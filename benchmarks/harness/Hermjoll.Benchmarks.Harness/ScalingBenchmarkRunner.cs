@@ -1,0 +1,235 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Hermjoll.Benchmarks.Harness;
+
+/// <summary>
+/// Executes separate-tree 1x -> 8x scaling benchmarks and enforces O(n log n) scaling ceilings.
+/// </summary>
+public static partial class ScalingBenchmarkRunner
+{
+    private const int ClockThreadCpuTimeId = 3;
+    private static readonly double NanosecondsPerTick = 1_000_000_000.0 / Stopwatch.Frequency;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Timespec
+    {
+        public long TvSec;
+        public long TvNsec;
+    }
+
+    [LibraryImport("libc", EntryPoint = "clock_gettime")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int ClockGetTime(int clockId, out Timespec tp);
+
+    private static long GetWorkTimestampNs()
+    {
+        if (OperatingSystem.IsLinux() && ClockGetTime(ClockThreadCpuTimeId, out var ts) == 0)
+        {
+            return (ts.TvSec * 1_000_000_000L) + ts.TvNsec;
+        }
+
+        return (long)(Stopwatch.GetTimestamp() * NanosecondsPerTick);
+    }
+
+    public static ScalingBenchmarkResult Run(IScalingBenchmark benchmark)
+    {
+        ArgumentNullException.ThrowIfNull(benchmark);
+        var spec = benchmark.Spec;
+        ArgumentNullException.ThrowIfNull(spec);
+        spec.Validate();
+
+        var state1x = benchmark.Prepare(spec.BaseSize);
+        var state8x = benchmark.Prepare(spec.ScaledSize);
+        long sink = 0;
+
+        for (var i = 0; i < spec.WarmupIterations; i++)
+        {
+            sink ^= benchmark.Run(spec.BaseSize, state1x);
+            sink ^= benchmark.Run(spec.ScaledSize, state8x);
+        }
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        var work1xSamples = new double[spec.MeasuredIterations];
+        var alloc1xSamples = new double[spec.MeasuredIterations];
+        var work8xSamples = new double[spec.MeasuredIterations];
+        var alloc8xSamples = new double[spec.MeasuredIterations];
+
+        // Interleave 1x and 8x measurements in alternating order so transient OS/CPU/JIT
+        // drift affects both problem sizes symmetrically.
+        for (var i = 0; i < spec.MeasuredIterations; i++)
+        {
+            if ((i & 1) == 0)
+            {
+                (work1xSamples[i], alloc1xSamples[i], var s1) = MeasureOnce(benchmark, spec.BaseSize, state1x);
+                (work8xSamples[i], alloc8xSamples[i], var s8) = MeasureOnce(benchmark, spec.ScaledSize, state8x);
+                sink ^= s1 ^ s8;
+            }
+            else
+            {
+                (work8xSamples[i], alloc8xSamples[i], var s8) = MeasureOnce(benchmark, spec.ScaledSize, state8x);
+                (work1xSamples[i], alloc1xSamples[i], var s1) = MeasureOnce(benchmark, spec.BaseSize, state1x);
+                sink ^= s1 ^ s8;
+            }
+        }
+
+        return Evaluate(
+            spec,
+            ComputeMedian(work1xSamples),
+            ComputeMedian(work8xSamples),
+            ComputeMedian(alloc1xSamples),
+            ComputeMedian(alloc8xSamples),
+            sink);
+    }
+
+    public static IReadOnlyList<ScalingBenchmarkResult> RunAll(IEnumerable<IScalingBenchmark> benchmarks)
+    {
+        ArgumentNullException.ThrowIfNull(benchmarks);
+        var results = new List<ScalingBenchmarkResult>();
+        foreach (var benchmark in benchmarks)
+        {
+            results.Add(Run(benchmark));
+        }
+
+        return results;
+    }
+
+    public static ScalingBenchmarkResult Evaluate(
+        ScalingBenchmarkSpec spec,
+        double medianWork1xNs,
+        double medianWork8xNs,
+        double medianAlloc1xBytes,
+        double medianAlloc8xBytes,
+        long checksumSink = 0)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        spec.Validate();
+
+        var workRatio = ComputeRatio(medianWork1xNs, medianWork8xNs);
+        var allocRatio = ComputeRatio(medianAlloc1xBytes, medianAlloc8xBytes);
+
+        var failures = new List<string>(2);
+        if (!(workRatio <= spec.MaxWorkRatio))
+        {
+            failures.Add(string.Format(
+                CultureInfo.InvariantCulture,
+                "work ratio {0:F2}x exceeded ceiling {1:F2}x",
+                workRatio,
+                spec.MaxWorkRatio));
+        }
+
+        if (!(allocRatio <= spec.MaxAllocationRatio))
+        {
+            failures.Add(string.Format(
+                CultureInfo.InvariantCulture,
+                "allocation ratio {0:F2}x exceeded ceiling {1:F2}x",
+                allocRatio,
+                spec.MaxAllocationRatio));
+        }
+
+        var passed = failures.Count == 0;
+        var failureReason = passed ? null : string.Join("; ", failures);
+
+        return new ScalingBenchmarkResult(
+            spec.Name,
+            spec.BaseSize,
+            spec.ScaledSize,
+            medianWork1xNs,
+            medianWork8xNs,
+            workRatio,
+            medianAlloc1xBytes,
+            medianAlloc8xBytes,
+            allocRatio,
+            spec.MaxWorkRatio,
+            spec.MaxAllocationRatio,
+            passed,
+            failureReason,
+            checksumSink);
+    }
+
+    public static double ComputeMedian(ReadOnlySpan<double> samples)
+    {
+        if (samples.IsEmpty)
+        {
+            throw new ArgumentException("At least one sample is required.", nameof(samples));
+        }
+
+        var copy = samples.ToArray();
+        Array.Sort(copy);
+        var mid = copy.Length / 2;
+        return (copy.Length & 1) == 1
+            ? copy[mid]
+            : (copy[mid - 1] + copy[mid]) * 0.5;
+    }
+
+    public static double ComputeRatio(double baseline, double scaled)
+    {
+        if (!double.IsFinite(baseline) || baseline < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(baseline), baseline, "Baseline measurement must be finite and non-negative.");
+        }
+
+        if (!double.IsFinite(scaled) || scaled < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scaled), scaled, "Scaled measurement must be finite and non-negative.");
+        }
+
+        if (baseline == 0.0)
+        {
+            return scaled == 0.0 ? 1.0 : double.PositiveInfinity;
+        }
+
+        return scaled / baseline;
+    }
+
+    public static string FormatMarkdownTable(IReadOnlyList<ScalingBenchmarkResult> results)
+    {
+        ArgumentNullException.ThrowIfNull(results);
+
+        var sb = new StringBuilder();
+        sb.AppendLine("| Benchmark | 1x -> 8x Size | Work 1x (us) | Work 8x (us) | Work Ratio | Alloc 1x (B) | Alloc 8x (B) | Alloc Ratio | Status |");
+        sb.AppendLine("|---|---:|---:|---:|---:|---:|---:|---:|---|");
+
+        foreach (var r in results)
+        {
+            var status = r.Passed ? "PASS" : $"FAIL ({r.FailureReason})";
+            sb.AppendFormat(
+                CultureInfo.InvariantCulture,
+                "| {0} | {1} -> {2} | {3:F1} | {4:F1} | {5:F2}x (<= {6:F1}x) | {7:F0} | {8:F0} | {9:F2}x (<= {10:F1}x) | {11} |",
+                r.Name,
+                r.BaseSize,
+                r.ScaledSize,
+                r.MedianWork1xNs / 1_000.0,
+                r.MedianWork8xNs / 1_000.0,
+                r.WorkRatio,
+                r.MaxWorkRatio,
+                r.MedianAlloc1xBytes,
+                r.MedianAlloc8xBytes,
+                r.AllocRatio,
+                r.MaxAllocationRatio,
+                status);
+            sb.AppendLine();
+        }
+
+        return sb.ToString();
+    }
+
+    private static (double WorkNs, double AllocBytes, long Sink) MeasureOnce(
+        IScalingBenchmark benchmark,
+        int size,
+        object? state)
+    {
+        var allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        var startNs = GetWorkTimestampNs();
+        var sink = benchmark.Run(size, state);
+        var elapsedNs = GetWorkTimestampNs() - startNs;
+        var allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+        return (Math.Max(0L, elapsedNs), Math.Max(0L, allocAfter - allocBefore), sink);
+    }
+}

@@ -1,5 +1,17 @@
 .obsidian/
 
+# .NET build and test artifacts
+bin/
+obj/
+TestResults/
+coverage/
+artifacts/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+
 # OS junk
 .DS_Store
 Thumbs.db

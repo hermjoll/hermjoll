@@ -1,0 +1,192 @@
+using Hermjoll.Benchmarks.Harness;
+using Xunit;
+
+namespace Hermjoll.Benchmarks.Harness.Tests;
+
+public sealed class ScalingBenchmarkHarnessTests
+{
+    [Fact]
+    public void Spec_validate_accepts_valid_defaults_and_extraneous_ceiling()
+    {
+        var standard = new ScalingBenchmarkSpec("linear", 1_024);
+        standard.Validate();
+        Assert.Equal(8_192, standard.ScaledSize);
+
+        var extraneous = new ScalingBenchmarkSpec(
+            "extraneous",
+            512,
+            WarmupIterations: 0,
+            MeasuredIterations: 1,
+            MaxWorkRatio: ScalingBenchmarkSpec.ExtraneousMaxRatio,
+            MaxAllocationRatio: ScalingBenchmarkSpec.ExtraneousMaxRatio);
+        extraneous.Validate();
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Spec_validate_rejects_empty_name(string name)
+    {
+        var spec = new ScalingBenchmarkSpec(name, 100);
+        Assert.Throws<ArgumentException>(spec.Validate);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-10)]
+    public void Spec_validate_rejects_non_positive_base_size(int baseSize)
+    {
+        var spec = new ScalingBenchmarkSpec("bad-size", baseSize);
+        Assert.Throws<ArgumentOutOfRangeException>(spec.Validate);
+    }
+
+    [Fact]
+    public void Spec_validate_rejects_overflowing_scaled_size()
+    {
+        var spec = new ScalingBenchmarkSpec("overflow", int.MaxValue);
+        Assert.Throws<OverflowException>(spec.Validate);
+    }
+
+    [Fact]
+    public void Spec_validate_rejects_negative_warmup_and_non_positive_iterations()
+    {
+        var badWarmup = new ScalingBenchmarkSpec("bad-warmup", 10, WarmupIterations: -1);
+        Assert.Throws<ArgumentOutOfRangeException>(badWarmup.Validate);
+
+        var badMeasured = new ScalingBenchmarkSpec("bad-measured", 10, MeasuredIterations: 0);
+        Assert.Throws<ArgumentOutOfRangeException>(badMeasured.Validate);
+    }
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(-1.0)]
+    [InlineData(10.6)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    public void Spec_validate_rejects_invalid_ratio_ceilings(double badRatio)
+    {
+        var badWork = new ScalingBenchmarkSpec("bad-work", 10, MaxWorkRatio: badRatio);
+        Assert.Throws<ArgumentOutOfRangeException>(badWork.Validate);
+
+        var badAlloc = new ScalingBenchmarkSpec("bad-alloc", 10, MaxAllocationRatio: badRatio);
+        Assert.Throws<ArgumentOutOfRangeException>(badAlloc.Validate);
+    }
+
+    [Fact]
+    public void ComputeMedian_handles_odd_even_and_empty_spans()
+    {
+        Assert.Equal(5.0, ScalingBenchmarkRunner.ComputeMedian([9.0, 1.0, 5.0]));
+        Assert.Equal(3.5, ScalingBenchmarkRunner.ComputeMedian([10.0, 1.0, 4.0, 3.0]));
+        Assert.Throws<ArgumentException>(() => ScalingBenchmarkRunner.ComputeMedian([]));
+    }
+
+    [Fact]
+    public void ComputeRatio_handles_zero_positive_negative_and_non_finite_measurements()
+    {
+        Assert.Equal(1.0, ScalingBenchmarkRunner.ComputeRatio(0.0, 0.0));
+        Assert.True(double.IsPositiveInfinity(ScalingBenchmarkRunner.ComputeRatio(0.0, 64.0)));
+        Assert.Equal(8.0, ScalingBenchmarkRunner.ComputeRatio(100.0, 800.0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScalingBenchmarkRunner.ComputeRatio(-1.0, 10.0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScalingBenchmarkRunner.ComputeRatio(10.0, -1.0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScalingBenchmarkRunner.ComputeRatio(double.NaN, 10.0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScalingBenchmarkRunner.ComputeRatio(10.0, double.NaN));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScalingBenchmarkRunner.ComputeRatio(double.PositiveInfinity, 10.0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScalingBenchmarkRunner.ComputeRatio(10.0, double.PositiveInfinity));
+    }
+
+    [Fact]
+    public void Evaluate_detects_passing_and_failing_work_and_allocation_ratios()
+    {
+        var spec = new ScalingBenchmarkSpec("eval", 1_000);
+
+        var ok = ScalingBenchmarkRunner.Evaluate(spec, 100.0, 820.0, 64.0, 512.0, checksumSink: 42);
+        Assert.True(ok.Passed);
+        Assert.Null(ok.FailureReason);
+        Assert.Equal(8.2, ok.WorkRatio, precision: 6);
+        Assert.Equal(8.0, ok.AllocRatio, precision: 6);
+        Assert.Equal(42, ok.ChecksumSink);
+
+        var workFail = ScalingBenchmarkRunner.Evaluate(spec, 100.0, 6_400.0, 0.0, 0.0);
+        Assert.False(workFail.Passed);
+        Assert.Contains("work ratio", workFail.FailureReason, StringComparison.Ordinal);
+        Assert.DoesNotContain("allocation ratio", workFail.FailureReason, StringComparison.Ordinal);
+
+        var allocFail = ScalingBenchmarkRunner.Evaluate(spec, 100.0, 800.0, 0.0, 256.0);
+        Assert.False(allocFail.Passed);
+        Assert.Contains("allocation ratio", allocFail.FailureReason, StringComparison.Ordinal);
+
+        var bothFail = ScalingBenchmarkRunner.Evaluate(spec, 100.0, 1_200.0, 100.0, 1_200.0);
+        Assert.False(bothFail.Passed);
+        Assert.Contains("work ratio", bothFail.FailureReason, StringComparison.Ordinal);
+        Assert.Contains("allocation ratio", bothFail.FailureReason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Run_and_RunAll_execute_linear_and_detect_quadratic_workloads()
+    {
+        var linear = new LinearComputeBenchmark(baseSize: 100_000);
+        var quadratic = new QuadraticWorkBenchmark(baseSize: 256);
+
+        var results = ScalingBenchmarkRunner.RunAll([linear, quadratic]);
+        Assert.Equal(2, results.Count);
+
+        Assert.True(results[0].Passed, results[0].FailureReason);
+        Assert.Equal(1.0, results[0].AllocRatio);
+
+        Assert.False(results[1].Passed);
+        Assert.Contains("work ratio", results[1].FailureReason, StringComparison.Ordinal);
+
+        var markdown = ScalingBenchmarkRunner.FormatMarkdownTable(results);
+        Assert.Contains("linear-scan", markdown, StringComparison.Ordinal);
+        Assert.Contains("PASS", markdown, StringComparison.Ordinal);
+        Assert.Contains("FAIL", markdown, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Null_guards_throw_ArgumentNullException()
+    {
+        Assert.Throws<ArgumentNullException>(() => ScalingBenchmarkRunner.Run(null!));
+        Assert.Throws<ArgumentNullException>(() => ScalingBenchmarkRunner.RunAll(null!));
+        Assert.Throws<ArgumentNullException>(() => ScalingBenchmarkRunner.Evaluate(null!, 1, 1, 0, 0));
+        Assert.Throws<ArgumentNullException>(() => ScalingBenchmarkRunner.FormatMarkdownTable(null!));
+    }
+
+    private sealed class LinearComputeBenchmark(int baseSize) : IScalingBenchmark
+    {
+        public ScalingBenchmarkSpec Spec { get; } = new("linear-scan", baseSize, WarmupIterations: 6, MeasuredIterations: 9);
+
+        public object? Prepare(int size) => null;
+
+        public long Run(int size, object? state)
+        {
+            long acc = 0x5A5A;
+            for (var i = 0; i < size; i++)
+            {
+                acc = (acc * 31L) ^ i;
+            }
+
+            return acc;
+        }
+    }
+
+    private sealed class QuadraticWorkBenchmark(int baseSize) : IScalingBenchmark
+    {
+        public ScalingBenchmarkSpec Spec { get; } = new("quadratic-work", baseSize, WarmupIterations: 1, MeasuredIterations: 3);
+
+        public object? Prepare(int size) => null;
+
+        public long Run(int size, object? state)
+        {
+            long acc = 0;
+            for (var i = 0; i < size; i++)
+            {
+                for (var j = 0; j < size; j++)
+                {
+                    acc += (i ^ j);
+                }
+            }
+
+            return acc;
+        }
+    }
+}

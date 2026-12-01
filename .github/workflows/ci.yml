@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize submodules over HTTPS
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --recursive
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Setup Node.js 24 (for plan_dag.md structural validation)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Validate docs/plan_dag.md structure
+        run: |
+          node -e '
+            import("./.github/skills/make-no-mistakes/src/plan.ts").then(({ buildPlanState }) => {
+              const fs = require("node:fs");
+              const state = buildPlanState(fs.readFileSync("docs/plan_dag.md", "utf8"));
+              console.log({ title: state.title, total: state.summary.total, subdagParents: state.summary.subdagParents, problems: state.problems });
+              if (state.problems.length > 0 || state.summary.subdagParents !== state.summary.total) process.exit(1);
+            });
+          '
+
+      - name: Restore .NET dependencies
+        run: dotnet restore Hermjoll.slnx
+
+      - name: Verify formatting
+        run: dotnet format Hermjoll.slnx --verify-no-changes --no-restore
+
+      - name: Build (Release)
+        run: dotnet build Hermjoll.slnx --configuration Release --no-restore
+
+      - name: Run tests with coverage
+        run: |
+          dotnet test Hermjoll.slnx --configuration Release --no-build \
+            --collect:"XPlat Code Coverage" \
+            --results-directory TestResults
+
+      - name: Run separate-tree 1x -> 8x scaling benchmarks (Release)
+        run: |
+          dotnet run --project benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj \
+            --configuration Release --no-build

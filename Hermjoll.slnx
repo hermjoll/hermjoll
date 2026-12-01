@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness/Hermjoll.Benchmarks.Harness.csproj" />
+    <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness.Tests/Hermjoll.Benchmarks.Harness.Tests.csproj" />
+    <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj" />
+  </Folder>
+</Solution>
