@@ -1,0 +1,3 @@
+[submodule ".github/skills/make-no-mistakes"]
+	path = .github/skills/make-no-mistakes
+	url = git@github.com:chalcolith/make-no-mistakes.git
