@@ -1,4 +1,24 @@
+---
+id: HERMJOLL-HOME
+title: The Hermjoll Project
+status: Accepted
+date: 2026-12-01
+dag_item: R0-02
+tags:
+  - home
+  - overview
+---
+
+# The Hermjoll Project
+
 The goal of the Hermjoll Project is to develop a novel computing system, from silicon to networked applications.
+
+## Navigation & Planning
+
+- [[plan_dag|Live Implementation & Design Plan DAG]] (`make-no-mistakes`)
+- [[Specs/README|Specification Conventions & Index]]
+- [[Specs/Decisions/bootstrapping-stack|ADR-001: Bootstrapping Implementation Stack]] (C# 15 / .NET 11 on Debian Linux -> early self-hosting -> FPGA -> custom ASIC)
+- [[Ideas/Some Ideas from Claude|Early Inspiration Notes]] *(non-normative brainstorming)*
 
 ## Components
 
@@ -18,4 +38,3 @@ The goal of the Hermjoll Project is to develop a novel computing system, from si
 	- Identity management
 	- Micropayments
 	- Workspaces in 3D space
-	

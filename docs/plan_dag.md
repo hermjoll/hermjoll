@@ -1,0 +1,173 @@
+# Hermjoll Project Implementation Plan DAG
+
+Tentative three-level development plan for the Hermjoll computing system
+(Verdandi language, Laeradr tiled interaction-net processor, simulated hardware
+and content-addressed networking, HermjollOS capability microkernel, and 3D
+spatial UX), organized into strictly nested architectural rings (`R0`–`R5`).
+
+Design decisions are intentionally deferred into explicit specification and ADR
+tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
+can read and navigate the evolving architecture directly.
+
+Current wave: Wave 1 (Bootstrapping Workspace & Parallel Core Specifications)
+
+## Status
+
+### Wave 1 — Ready Parallel Roots (`R0-03`, `R1-01`, `R2-01`, `R3-02`)
+
+- **Wave 0 sealed (`2/2` done):**
+  - `R0-01` (`Done:`): Accepted `ADR-001` (`docs/Specs/Decisions/bootstrapping-stack.md`) — C# 15 / .NET 11 on Debian Linux, early self-hosting after `R1-03`, hardware roadmap from simulator -> FPGA -> custom ASIC & mainboard.
+  - `R0-02` (`Done:`): Established Obsidian vault conventions (`docs/Specs/README.md`), component Maps of Content (`Verdandi.md`, `Laeradr.md`, `HermjollOS.md`), root hub (`docs/The Hermjoll Project.md`), `README.md`, and `AGENTS.md`.
+- **Ready to start in parallel:**
+  - `R0-03` — Initialize C# 15 / .NET 11 bootstrapping workspace, CI, lint, and `1x -> 8x` scaling harness.
+  - `R1-01` — Design Verdandi language syntax, type system, linearity, and effect semantics.
+  - `R2-01` — Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model.
+  - `R3-02` — Design IP networking protocol and content-addressed caching architecture.
+
+## Rings
+
+| Ring | Title |
+|---|---|
+| R0 | Foundation, Stack Decision & Vault Structure |
+| R1 | Verdandi Language & Reference Interpreter |
+| R2 | Laeradr ISA, Compiler & Chip Simulator |
+| R3 | Hardware Interfaces, Networking & Content Caching |
+| R4 | HermjollOS Capability Microkernel & Persistence |
+| R5 | HermjollOS 3D UX & Full-Stack System |
+
+## Items by level
+
+| Level | Id | Title | Size | Hard | Needs | Files |
+|---|---|---|---|---|---|---|
+| 0 | R0-01 | Done: Decide bootstrapping implementation stack and tooling ADR | S | no | none | `docs/Specs/Decisions/bootstrapping-stack.md` |
+| 0 | R0-02 | Done: Establish Obsidian vault architecture index and spec conventions | S | no | none | `README.md`, `AGENTS.md`, `docs/The Hermjoll Project.md`, `docs/Specs/README.md`, `docs/Specs/Verdandi.md`, `docs/Specs/Laeradr.md`, `docs/Specs/HermjollOS.md` |
+| 1 | R0-03 | Initialize bootstrapping workspace, CI, lint, and 1x->8x scaling harness | M | no | R0-01 | `tooling/`, `.github/workflows/`, `benchmarks/harness/` |
+| 1 | R1-01 | Design Verdandi language syntax, type system, linearity, and effect semantics | L | yes | R0-02 | `docs/Specs/Verdandi/` |
+| 1 | R2-01 | Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R0-02 | `docs/Specs/Laeradr/` |
+| 1 | R3-02 | Design IP networking protocol and content-addressed caching architecture | L | yes | R0-02 | `docs/Specs/Network/` |
+| 2 | R1-02 | Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
+| 2 | R2-02 | Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R0-03, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
+| 2 | R3-01 | Design hardware interfaces for screen, keyboard, mouse, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
+| 2 | R3-04 | Build prototype IP networking and content-addressed caching engine | L | yes | R0-03, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
+| 3 | R1-03 | Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
+| 3 | R2-03 | Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-02, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
+| 3 | R2-04 | Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
+| 3 | R4-01 | Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
+| 4 | R2-05 | Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R1-03, R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
+| 4 | R3-03 | Build simulated hardware peripherals (display, keyboard, mouse, NIC) on chip I/O | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
+| 4 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
+| 5 | R3-05 | Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
+| 6 | R4-02 | Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R2-05, R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
+| 7 | R4-03 | Build transparent caching and orthogonal persistence manager (network->disk->memory->chip) | L | yes | R4-02 | `os/persistence/`, `benchmarks/os-persistence/` |
+| 7 | R4-04 | Build identity management and micropayment capability services | M | yes | R4-02 | `os/identity-payments/`, `benchmarks/os-identity-payments/` |
+| 8 | R4-05 | End-to-end headless HermjollOS integration, security invariant, and fault-recovery suite | M | yes | R4-03, R4-04 | `tests/os-integration/`, `benchmarks/os-integration/` |
+| 9 | R5-02 | Build HermjollOS 3D spatial workspace compositor, input router, and interactive shell | L | yes | R4-05, R5-01 | `os/ux-shell/`, `benchmarks/os-ux-shell/` |
+| 10 | R5-03 | Full-stack Hermjoll system showcase, acceptance suite, and Obsidian architecture guide | M | no | R5-02 | `tests/system-acceptance/`, `docs/Specs/Architecture-Overview.md` |
+
+## Module sub-DAGs
+
+| Parent | Id | Title | Needs | Files |
+|---|---|---|---|---|
+| R0-01 | criteria | Done: Define bootstrapping evaluation criteria (perf, ergonomics, FFI, portability, test/bench tooling) | none | `docs/Specs/Decisions/bootstrapping-stack.md` |
+| R0-01 | options | Done: Compare candidate implementation stacks against Hermjoll simulator and compiler needs | criteria | `docs/Specs/Decisions/bootstrapping-stack.md` |
+| R0-01 | decision | Done: Record final bootstrapping stack ADR and migration path toward self-hosting | options | `docs/Specs/Decisions/bootstrapping-stack.md` |
+| R0-02 | conventions | Done: Define Obsidian vault structure, ADR template, and spec status metadata | none | `docs/Specs/README.md` |
+| R0-02 | mocs | Done: Create component Maps of Content for Verdandi, Laeradr, and HermjollOS | conventions | `docs/Specs/Verdandi.md`, `docs/Specs/Laeradr.md`, `docs/Specs/HermjollOS.md` |
+| R0-02 | hub | Done: Link root project overview, README, and AGENTS guide to specs and live plan DAG | mocs | `README.md`, `AGENTS.md`, `docs/The Hermjoll Project.md` |
+| R0-03 | layout | Create stack-appropriate workspace manifest and module directory layout | none | `tooling/` |
+| R0-03 | ci | Configure automated build, strict lint, formatting, and coverage CI checks | layout | `.github/workflows/` |
+| R0-03 | bench-harness | Build separate-tree 1x->8x scaling benchmark runner and ceiling validator | layout | `benchmarks/harness/` |
+| R1-01 | syntax | Decide Wirthian surface syntax, lexical grammar, and module structure | none | `docs/Specs/Verdandi/syntax.md` |
+| R1-01 | types | Decide dependent generics, union/intersection types, and interface polymorphism | syntax | `docs/Specs/Verdandi/type-system.md` |
+| R1-01 | linearity | Decide linearity/ownership model, duplication/erasure rules, and mutation semantics | types | `docs/Specs/Verdandi/linearity-and-memory.md` |
+| R1-01 | effects | Decide algebraic effects, IO capabilities, and concurrency/determinism semantics | linearity | `docs/Specs/Verdandi/effects-and-concurrency.md` |
+| R1-01 | semantics-review | Cross-check formal semantics, core examples, and edge cases in Obsidian spec | effects | `docs/Specs/Verdandi/README.md` |
+| R1-02 | lexer | Implement Verdandi lexer with spans and diagnostics | none | `verdandi/frontend/lexer/` |
+| R1-02 | parser | Implement Verdandi parser and lossless/typed AST | lexer | `verdandi/frontend/parser/` |
+| R1-02 | resolver | Implement name resolution, modules, and interface dispatch tables | parser | `verdandi/frontend/resolver/` |
+| R1-02 | typecheck | Implement dependent generic, union/intersection, and effect type checker | resolver | `verdandi/frontend/typecheck/` |
+| R1-02 | linearity-check | Implement linearity verifier and explicit copy/drop lowering checks | typecheck | `verdandi/frontend/linearity/` |
+| R1-02 | frontend-bench | Verify frontend unit/property coverage and 1x->8x scaling benchmarks | linearity-check | `benchmarks/verdandi-frontend/` |
+| R1-03 | ir | Define high-level semantic IR for reference evaluation | none | `verdandi/interpreter/ir/` |
+| R1-03 | eval | Implement deterministic reduction and algebraic-effect handler evaluator | ir | `verdandi/interpreter/eval/` |
+| R1-03 | trace | Add execution tracing, determinism checks, and interactive REPL/CLI runner | eval | `verdandi/interpreter/cli/` |
+| R1-03 | conformance | Build Verdandi language conformance suite and 1x->8x scaling benchmarks | trace | `verdandi/interpreter/tests/`, `benchmarks/verdandi-interpreter/` |
+| R2-01 | net-model | Decide interaction-net calculus, port model, and native value payloads | none | `docs/Specs/Laeradr/interaction-net-model.md` |
+| R2-01 | action-nodes | Decide action-node catalog, interaction rule table, and non-confluent primitives | net-model | `docs/Specs/Laeradr/action-nodes-and-rules.md` |
+| R2-01 | isa-encoding | Decide binary ISA encoding, net templates, and executable container format | action-nodes | `docs/Specs/Laeradr/isa-encoding.md` |
+| R2-01 | tile-arch | Decide tile pipeline, local memory/spilling, region partitioning, and interconnect model | action-nodes | `docs/Specs/Laeradr/tile-and-interconnect.md` |
+| R2-01 | debug-spec | Decide replay recording, profiling counters, and hardware-facing I/O boundary | isa-encoding, tile-arch | `docs/Specs/Laeradr/observability-and-io.md` |
+| R2-02 | binary-codec | Implement Laeradr ISA binary encoder and decoder | none | `laeradr/isa/codec/` |
+| R2-02 | asm | Implement human-readable textual net/ISA assembler and disassembler | binary-codec | `laeradr/isa/asm/` |
+| R2-02 | validator | Implement structural, linearity, and rule-table ISA binary validator | binary-codec | `laeradr/isa/validator/` |
+| R2-02 | isa-bench | Verify ISA codec/validator round-trip coverage and 1x->8x scaling benchmarks | asm, validator | `benchmarks/laeradr-isa/` |
+| R2-03 | linearize | Lower checked Verdandi AST to linear interaction-net intermediate graph | none | `verdandi/compiler/linearize/` |
+| R2-03 | regions | Implement region/seam discovery, cost estimation, and placement hints | linearize | `verdandi/compiler/regions/` |
+| R2-03 | codegen | Emit validated Laeradr net templates, rule tables, and executable binaries | regions | `verdandi/compiler/codegen/` |
+| R2-03 | compiler-bench | Verify compiler invariant tests and 1x->8x scaling benchmarks | codegen | `benchmarks/verdandi-compiler/` |
+| R2-04 | tile-core | Implement single-tile node memory, free-slot allocator, and rewrite pipeline | none | `laeradr/simulator/tile/` |
+| R2-04 | memory-spill | Implement region headers, cluster/off-chip spilling, and proxy addressing | tile-core | `laeradr/simulator/memory/` |
+| R2-04 | interconnect | Implement multi-tile mesh messaging, splitting, stealing, and merging scheduler | memory-spill | `laeradr/simulator/interconnect/` |
+| R2-04 | replay-prof | Implement deterministic replay logging, breakpoints, and cycle/region profiler | interconnect | `laeradr/simulator/observability/` |
+| R2-04 | sim-bench | Verify multi-tile confluence tests and 1x->8x scaling benchmarks | replay-prof | `benchmarks/laeradr-simulator/` |
+| R2-05 | harness | Build differential runner comparing Verdandi interpreter vs Laeradr simulator | none | `tests/differential/harness/` |
+| R2-05 | corpus | Author cross-cutting Verdandi benchmark and edge-case program corpus | harness | `tests/differential/corpus/` |
+| R2-05 | multi-tile-check | Verify 1-tile vs N-tile determinism and end-to-end 1x->8x scaling | corpus | `tests/differential/determinism/`, `benchmarks/end-to-end-sim/` |
+| R3-01 | io-cap-model | Decide how device capabilities bind to chip I/O tiles and effect handlers | none | `docs/Specs/Hardware/io-capability-model.md` |
+| R3-01 | display-spec | Decide screen/framebuffer/GPU command interface and timing contract | io-cap-model | `docs/Specs/Hardware/display-interface.md` |
+| R3-01 | input-spec | Decide keyboard and mouse event stream, focus, and latency contract | io-cap-model | `docs/Specs/Hardware/input-interfaces.md` |
+| R3-01 | nic-spec | Decide network interface packet/frame queues and DMA/message contract | io-cap-model | `docs/Specs/Hardware/network-interface.md` |
+| R3-02 | addressing | Decide content-addressing hash scheme, chunking, and immutable object graph | none | `docs/Specs/Network/content-addressing.md` |
+| R3-02 | ip-protocol | Decide IP-based transport, peer discovery, framing, and encryption/auth | addressing | `docs/Specs/Network/ip-protocol.md` |
+| R3-02 | cache-policy | Decide multi-tier cache coherence, eviction, pinning, and replication semantics | ip-protocol | `docs/Specs/Network/caching-semantics.md` |
+| R3-03 | display-dev | Implement simulated display peripheral and host preview window/framebuffer | none | `laeradr/peripherals/display/` |
+| R3-03 | input-dev | Implement simulated keyboard and mouse event injectors and drivers | none | `laeradr/peripherals/input/` |
+| R3-03 | nic-dev | Implement simulated IP network interface peripheral bridged to host/virtual net | none | `laeradr/peripherals/nic/` |
+| R3-03 | periph-bus | Wire peripherals into Laeradr simulator I/O tiles with tests and 1x->8x benchmarks | display-dev, input-dev, nic-dev | `laeradr/peripherals/bus/`, `benchmarks/laeradr-peripherals/` |
+| R3-04 | content-store | Implement content-addressed chunk store and Merkle graph verification | none | `network/cache-engine/store/` |
+| R3-04 | transport | Implement IP transport framing, peer sessions, and authenticated fetch/push | content-store | `network/cache-engine/transport/` |
+| R3-04 | cache-mgr | Implement tiered eviction, prefetch, and network-transparent lookup engine | transport | `network/cache-engine/cache/` |
+| R3-04 | net-bench | Verify network partition/corruption tests and 1x->8x scaling benchmarks | cache-mgr | `benchmarks/network-cache/` |
+| R3-05 | virtual-net | Build deterministic multi-node virtual IP testbed over simulated NICs | none | `tests/hardware-network/virtual-net/` |
+| R3-05 | io-e2e | Verify end-to-end display/input/NIC and content-addressed fetch on chip simulator | virtual-net | `tests/hardware-network/e2e/`, `benchmarks/hardware-network/` |
+| R4-01 | cap-model | Decide object-capability representation, attenuation, delegation, and revocation | none | `docs/Specs/HermjollOS/capability-model.md` |
+| R4-01 | kernel-abi | Decide microkernel boot sequence, scheduling, and actor/process isolation ABI | cap-model | `docs/Specs/HermjollOS/microkernel-abi.md` |
+| R4-01 | persistence-spec | Decide transparent caching and orthogonal persistence across network->disk->memory->chip | kernel-abi | `docs/Specs/HermjollOS/orthogonal-persistence.md` |
+| R4-01 | identity-spec | Decide cryptographic identity, key management, and trust delegation model | cap-model | `docs/Specs/HermjollOS/identity.md` |
+| R4-01 | payments-spec | Decide micropayment protocol, resource metering, and settlement architecture | identity-spec | `docs/Specs/HermjollOS/micropayments.md` |
+| R4-02 | boot | Implement microkernel bootstrap, initial capability root, and device binding | none | `os/microkernel/boot/` |
+| R4-02 | cap-table | Implement linear/attenuated capability table and authorization verifier | boot | `os/microkernel/capabilities/` |
+| R4-02 | isolation | Implement isolated actor/domain lifecycle, IPC, and resource quotas | cap-table | `os/microkernel/isolation/` |
+| R4-02 | kernel-bench | Verify microkernel security invariants and 1x->8x scaling benchmarks | isolation | `benchmarks/os-microkernel/` |
+| R4-03 | chip-mem-tier | Implement chip-SRAM <-> host-memory transparent region paging and pinning | none | `os/persistence/chip-mem/` |
+| R4-03 | disk-net-tier | Implement memory <-> local-disk <-> IP-network content-addressed cache promotion/eviction | chip-mem-tier | `os/persistence/disk-net/` |
+| R4-03 | checkpoints | Implement atomic orthogonal persistence snapshots and crash-consistent recovery | disk-net-tier | `os/persistence/checkpoints/` |
+| R4-03 | persist-bench | Verify power-loss replay invariants and 1x->8x scaling benchmarks | checkpoints | `benchmarks/os-persistence/` |
+| R4-04 | identity-svc | Implement cryptographic identity store, signing capabilities, and delegation | none | `os/identity-payments/identity/` |
+| R4-04 | payment-svc | Implement micropayment ledger, metering hooks, and peer settlement service | identity-svc | `os/identity-payments/payments/` |
+| R4-04 | idpay-bench | Verify cryptographic/accounting invariants and 1x->8x scaling benchmarks | payment-svc | `benchmarks/os-identity-payments/` |
+| R4-05 | multi-node-os | Boot multi-node HermjollOS cluster on simulated chips over virtual IP | none | `tests/os-integration/cluster/` |
+| R4-05 | security-audit | Run capability confinement, persistence recovery, and micropayment fault suites | multi-node-os | `tests/os-integration/security/`, `benchmarks/os-integration/` |
+| R5-01 | ux-principles | Decide HermjollOS UX philosophy, information architecture, and mental model | none | `docs/Specs/UX/ux-principles.md` |
+| R5-01 | spatial-model | Decide 3D workspace geometry, navigation, object placement, and persistence UX | ux-principles | `docs/Specs/UX/spatial-workspaces.md` |
+| R5-01 | input-interaction | Decide keyboard/mouse 3D interaction grammar, focus, and accessibility | spatial-model | `docs/Specs/UX/interaction-grammar.md` |
+| R5-01 | cap-ux | Decide human-legible UX for capabilities, identity, sharing, and micropayments | spatial-model | `docs/Specs/UX/capability-and-identity-ux.md` |
+| R5-01 | render-spec | Decide 3D scene-graph, typography, and rendering pipeline contract | input-interaction, cap-ux | `docs/Specs/UX/rendering-pipeline.md` |
+| R5-02 | scene-graph | Implement 3D spatial workspace scene graph and persistent layout state | none | `os/ux-shell/scene/` |
+| R5-02 | renderer | Implement 3D compositor and text/UI renderer targeting simulated display | scene-graph | `os/ux-shell/renderer/` |
+| R5-02 | input-router | Implement spatial hit-testing, focus, and keyboard/mouse command routing | scene-graph | `os/ux-shell/input/` |
+| R5-02 | shell-apps | Implement core workspace shell, capability/identity inspector, and demo apps | renderer, input-router | `os/ux-shell/shell/` |
+| R5-02 | ux-bench | Verify compositor frame/input tests and 1x->8x scene scaling benchmarks | shell-apps | `benchmarks/os-ux-shell/` |
+| R5-03 | showcase | Build end-to-end interactive demo running Verdandi apps in 3D HermjollOS | none | `tests/system-acceptance/showcase/` |
+| R5-03 | acceptance | Run full-stack V-model acceptance and performance validation suite | showcase | `tests/system-acceptance/suite/` |
+| R5-03 | vault-guide | Publish cohesive Obsidian architecture guide linking all specs and decisions | acceptance | `docs/Specs/Architecture-Overview.md` |
+
+## Completion log
+
+### R0-01 — 2026-12-01T16:50Z
+
+Accepted `ADR-001` (`docs/Specs/Decisions/bootstrapping-stack.md`) establishing **C# 15 / .NET 11** (`11.0.100`) on Debian Linux (`linux-x64`) as the unified bootstrapping implementation stack, with early self-hosting starting after `R1-03` (functioning Verdandi interpreter) and a hardware progression from software simulator -> FPGA -> custom ASIC and mainboard. Pure documentation/ADR milestone (unit tests and `1x -> 8x` scaling benchmarks N/A; reviewed and approved by the human architect). Unblocked `R0-03`.
+
+### R0-02 — 2026-12-01T16:56Z
+
+Established Obsidian vault specification conventions (`docs/Specs/README.md`), component Maps of Content (`Verdandi.md`, `Laeradr.md`, `HermjollOS.md`), updated root hub (`docs/The Hermjoll Project.md`), root `README.md`, and `AGENTS.md` workflow guide. Pure documentation/structure milestone (unit tests and `1x -> 8x` scaling benchmarks N/A; reviewed and approved by the human architect). Unblocked `R1-01`, `R2-01`, and `R3-02` in parallel.
