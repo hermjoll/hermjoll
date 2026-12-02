@@ -33,10 +33,12 @@ Related: [[Specs/Verdandi/README|Verdandi Spec Index]] · [[Specs/Verdandi/type-
   - Trailing commas are permitted (and optional when newline-separated) inside parenthesized argument lists.
 - **Compact single-line vs. multi-line rule:**
   - A declaration that fits cleanly on one line may be written inline:
+
     ```verdandi
     struct MinimalStruct has f : Array[4, i64] end
     func MinimalFunc n : i32 yields i32 ret n + 1 end
     ```
+
   - When a declaration spans multiple lines, each parameter, field, `where` clause, and `needs` clause occupies its own line.
 
 ## 2. Core Declarations
@@ -87,6 +89,7 @@ end
 ```
 
 *Note:* Standardizing on `implements` (consistent spelling) and requiring explicit return types (`yields T`) on methods keeps declarations uniform. Methods declare their receiver mode directly before `func`:
+
 - `func Name ...` — read-only receiver (`borrow self`, default; callable on both `T` and `mut T`).
 - `mut func Name ...` — mutable receiver (`borrow! self`; callable only on `mut T` or `borrow! T`).
 - `consume func Name ...` — consuming receiver (takes ownership of `self`, e.g., `consume func Close` on a `Linear` resource).
@@ -117,6 +120,7 @@ end
 ```
 
 Clause order on `func` (each optional except name and body):
+
 1. Parameter list (`name : Type`, one per line when multi-line)
 2. `where` — dependent value parameters (`n : i32`) and generic type parameters (`t <: Bound`)
 3. `needs` — boolean preconditions over parameters and `where` values
@@ -181,10 +185,12 @@ end
 ## 5. Namespaces & Content-Addressed Code Store
 
 ### Bootstrap Phase (Filesystem Hierarchy)
+
 - Like Pony, each directory is a namespace, and `import` supports relative paths (`import ../foo`, `import ./bar`) as well as package-root paths (`import std/collections`).
 - Importing a namespace brings its non-`_` symbols into scope under a qualifier (`foo.MyFunc(...)`) or explicit alias (`import ../foo as f`).
 
 ### Target Phase (Unison-Style Content-Addressed AST Store)
+
 - Every compiled top-level definition (struct, interface, effect, function) is normalized (alpha-equivalent local names, canonical DNF types, resolved hash references) and identified by a cryptographic hash of its AST (`#a9f3...`).
 - **Namespaces become metadata labels** mapping human names to AST hashes, enabling:
   - Zero-cost incremental compilation and caching across machines (aligning directly with HermjollOS's content-addressed storage in `R3-02` / `R4-01`).

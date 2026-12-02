@@ -33,6 +33,7 @@ Verdandi has **exactly two concrete type universes** (no separate affine/`opt` o
 | `Type` *(polymorphic kind)* | No (inside generic) | No (inside generic) | Generic parameter accepting **either** `Free` or `Linear` |
 
 ### Universe Propagation & Polymorphism Rules
+
 - A `struct` or tuple containing any `Linear` field/element is automatically `Linear`.
 - A `struct` whose fields are all `Free` is `Free` by default, unless declared `linear struct`.
 - **Universe polymorphism:**
@@ -86,6 +87,7 @@ AppendByte(target = borrow! buf, byte = 0x43)
 ```
 
 ### Interaction-Net Lowering & Disjoint Splitting
+
 - `borrow T` on a `Linear` value compiles to a **return-threaded wire** (value goes in, unchanged value returns at scope exit).
 - `borrow! T` compiles to a **wire pair** (old value wire in, updated value wire out).
 - **Disjoint field / tuple splitting:** Borrowing disjoint fields (`borrow! pair.0` and `borrow! pair.1`, or `borrow! s.left` and `borrow! s.right`) produces independent wire pairs that execute **in parallel** on Laeradr!
@@ -93,6 +95,7 @@ AppendByte(target = borrow! buf, byte = 0x43)
 ## 4. Promises (`Later[T]`)
 
 Verdandi includes **`Later[T]`** (`where t : Type`) as a built-in `Linear` promise/out-slot primitive (exposed as a `(slot, future)` wire pair):
+
 - The producer fills `slot` once; the consumer reads `future` and automatically blocks at net level only when `future` is actually needed—enabling callback-free asynchronous request/response with actors.
 
 ## 5. Loops & Lazy Ranges

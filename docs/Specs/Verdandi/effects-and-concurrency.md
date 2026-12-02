@@ -57,7 +57,9 @@ end
 *(Sugar: `throw expr` is shorthand for `perform Error.Throw(err = expr)`.)*
 
 ### Explicit Linear Cleanup on Abort (`defer` / `errdefer`)
+
 Verdandi forbids hidden RAII destructors (no implicit control flow). Whenever a `Linear` value is live in a scope that may exit via an aborting effect:
+
 - **`defer ... end`:** Executes explicitly on **both** normal exit and abort exit (in LIFO order).
 - **`errdefer ... end`:** Executes explicitly **only** on abort exit (in LIFO order).
 - **Static linearity check:** The compiler verifies that every live `Linear` variable is consumed **exact once** on every normal exit path *and* every abort exit path (via `defer`, `errdefer`, or local handling). Leaving a `Linear` variable unconsumed on any abort path is a compile-time error.
@@ -79,6 +81,7 @@ end
 Verdandi uses a **dual-form** handler syntax that keeps the happy path clean down the left column while supporting lossless 2D visual projection in HermjollOS (`R5-01`):
 
 1. **Canonical Structured Form (unambiguous AST core):**
+
    ```verdandi
    let baz = handle
        CanThrow(n = bar)
@@ -89,12 +92,14 @@ Verdandi uses a **dual-form** handler syntax that keeps the happy path clean dow
    ```
 
 2. **Compact Right-Rail Text Sugar (happy-path-left readability):**
+
    ```verdandi
    let bar = 123
    let baz = CanThrow(n = bar) \ on Error.Throw(err)
        \ let qux = 345
        \ ret qux * 2
    ```
+
    - The parser treats `\` at the end of a statement (and leading `\` on immediately following lines) as a right-rail handler attachment—requiring **no fragile column-alignment math** in plain text.
    - Both forms desugar to the **exact same canonical AST hash**. A visual/3D editor renders the happy path on the left and connected handler boxes on the right, round-tripping losslessly.
 
@@ -103,12 +108,14 @@ Verdandi uses a **dual-form** handler syntax that keeps the happy path clean dow
 Pure interaction nets provide automatic, deterministic, lock-free parallelism for all pure computation. For stateful identity over time, external I/O, capability confinement, failure isolation, and multi-machine execution, Verdandi separates two clean layers:
 
 ### `actor` — Single-Chip Concurrency & State Unit
+
 - An **`actor`** is confined to a **single Laeradr chip (CPU)** so its private linear state and mailbox never require distributed consensus or risk split-brain.
 - Its mailbox is a hardware/runtime **merge node** (the sole source of scheduling non-determinism), processing incoming messages sequentially with per-sender causal ordering.
 - Inside each message handler, ordinary pure computation still **auto-parallelizes across that chip's tiles**.
 - Actors communicate by transferring ownership of `Free` or `Linear` values (including `Later[T]` promise slots for callback-free request/response).
 
 ### `compartment` — Application / Process Boundary & Multi-Machine Distribution
+
 - A **`compartment`** corrals a group of cooperating `actor`s into a single security, capability, resource-quota, and supervision boundary (the OS equivalent of a process or application; higher-level UI coordination such as "Viewer" is deferred to `R5-01`).
 - **Spanning machines:** Actors belonging to the same `compartment` may execute on **different machines** over HermjollOS's IP networking layer (`R3-02`), communicating via typed actor messages with explicit network-fault effects.
 - **Actor migration:** Because Verdandi code is **content-addressed by AST hash** and an `actor`'s state is a **self-contained linear graph with zero shared mutable memory**, an `actor` can be paused, serialized as content-addressed chunks + code hashes, shipped to another machine, and resumed cleanly with a forwarding reference.

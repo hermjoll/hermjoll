@@ -36,11 +36,14 @@ Related: [[Specs/Verdandi/README|Verdandi Spec Index]] · [[Specs/Verdandi/synta
 ## 2. Dependent Value Parameters, Generics (`where`), and Preconditions (`needs`)
 
 ### `where` Clauses
+
 A `where` clause introduces two kinds of parameters on `struct`, `interface`, or `func`:
+
 - **Dependent value parameter:** `n : i32` — a compile-time or runtime-tracked value that may appear in types (`Array[n, i64]`) and `needs` predicates.
 - **Bounded type parameter:** `t <: Bound` — a type variable constrained to be a subtype of `Bound` (which may itself be a union, intersection, or interface, e.g., `t <: (i32 | Array[n, i64])` or `t <: (ISerializable & IHashable)`). Unbounded type parameters may be written `t : Type` (or `t <: Any`).
 
 ### `needs` Preconditions & Struct Invariants
+
 A `needs` clause states boolean predicates over parameters and `where` values—acting as **preconditions** on `func` and **type invariants** on `struct`:
 
 ```verdandi
@@ -67,6 +70,7 @@ yields Array[len, t]
 ```
 
 **Enforcement strategy (hybrid static + runtime):**
+
 1. **Separate clauses:** `where` (parameter declarations & type bounds) and `needs` (boolean preconditions/invariants) remain distinct clauses on both `struct` and `func`.
 2. **Static discharge first:** The type checker discharges provable linear-arithmetic inequalities (such as `0 <= m < n` after an `if (m >= 0) and (m < n) then` guard) at compile time with zero runtime overhead.
 3. **Compiler-inserted runtime checks:** When a `needs` predicate cannot be statically discharged, the compiler inserts a runtime check (throwing a contract-violation effect on failure). These runtime checks may be **elided in a dedicated performance build mode**.
@@ -76,13 +80,16 @@ yields Array[len, t]
 *(Clarifying notation: `|` is **Union** — "A or B", e.g., `(i32 | None)`; `&` is **Intersection** — "A and B", e.g., `(MyStruct & IDebug)`.)*
 
 ### Subtyping Rules
+
 - `A <: (A | B)` and `B <: (A | B)`.
 - `(A & B) <: A` and `(A & B) <: B`.
 - `Never <: T <: Any` for all `T`.
 - `S <: I` if and only if `struct S` or `singleton S` explicitly declares `implements I` (**strictly nominal** interface conformance).
 
 ### Disjunctive Normal Form (DNF) Canonicalization
+
 Every composite type is canonicalized during type checking (and before AST hashing) by:
+
 1. **Distributing `&` over `|`:** `A & (B | C)` -> `(A & B) | (A & C)`.
 2. **Flattening** nested `|` and `&`.
 3. **Simplifying identities & absorptions:**
@@ -102,6 +109,7 @@ This guarantees `(B | A) == (A | B)` and `A & (C | B) == (A & B) | (A & C)` stru
 - An `interface` declares method signatures (including `where`, `needs`, `yields`, `does`, and receiver linearity/borrow mode).
 - A `struct` or `singleton` declares explicit `implements InterfaceName ... end` blocks (strictly nominal).
 - **F-bounded polymorphism:** Type parameter bounds in `where` clauses may refer recursively to the bounded type parameter itself (e.g., `t <: IComparable[t]`), supporting self-referential interfaces such as `IComparable`, `IEquatable`, and algebraic operators:
+
   ```verdandi
   interface IComparable
   where
@@ -125,6 +133,7 @@ This guarantees `(B | A) == (A | B)` and `A & (C | B) == (A & B) | (A & C)` stru
       end
   end
   ```
+
   The subtyping checker uses an assumption set (coinductive guard) when verifying recursive F-bounds so checking terminates cleanly without infinite expansion.
 - **Generics vs. Existentials:**
   - `where t <: IFoo` is statically specialized (monomorphized or dictionary-passed with zero boxing).
@@ -157,10 +166,12 @@ where
 ## 7. Positional Tuples & Tuple–Union–Intersection Algebra
 
 Verdandi includes lightweight **positional tuples** `(T1, T2, ...)` (arity `>= 2`) as structural product types, especially ergonomic for multi-value returns such as `(result, next_capability)` without forcing one-off nominal struct definitions.
+
 - A tuple's universe is `Linear` if any element is `Linear`, and `Free` otherwise.
 - Tuples support destructuring (`let (a, b) = pair`) and element indexing (`pair.0`, `pair.1`).
 
 ### Semantic Subtyping Laws for Products, Unions, and Intersections
+
 Tuples integrate systematically with `|` and `&` via set-theoretic (semantic) subtyping:
 
 1. **Product distributes over union:**
@@ -174,7 +185,9 @@ Tuples integrate systematically with `|` and `&` via set-theoretic (semantic) su
    - Tuples of different arities have empty intersection (`(A, B) & (C, D, E) == Never`).
 
 ### Factored Canonical Form (Preventing Exponential Blowup)
+
 To preserve `O(n log n)` type-checker scaling and avoid $2^k$ blowup on $k$-tuples of unions:
+
 - **Canonical representation stays factored:** Each tuple element is canonicalized to ordered DNF independently (`(dnf(T1), dnf(T2), ...)`), pointwise tuple intersections are merged, and any tuple containing `Never` collapses to `Never`.
 - **Exact semantic subtyping & `match` exhaustiveness:** Subtyping `S <: T` and pattern-match exhaustiveness/narrowing apply product-over-union distributivity lazily during checking so nested tuple/union matches are exact without eagerly expanding every tuple in memory.
 
