@@ -24,35 +24,52 @@ public static class AstCanonicalHasher
         ArgumentNullException.ThrowIfNull(unit);
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var sb = new StringBuilder(256);
+        var env = new AlphaEnv();
+        var utf8Buf = new byte[1024];
+
         sb.Append("UNIT:");
         foreach (var imp in unit.Imports.OrderBy(static i => i.Path, StringComparer.Ordinal))
         {
             sb.Append("IMP(").Append(imp.Path).Append(',').Append(imp.Alias ?? string.Empty).Append(");");
         }
 
-        AppendChunk(hasher, sb);
+        AppendChunk(hasher, sb, ref utf8Buf);
 
         foreach (var decl in unit.Declarations)
         {
             sb.Clear();
-            var env = new AlphaEnv();
+            env.Reset();
             WriteDecl(sb, decl, env);
             sb.Append(';');
-            AppendChunk(hasher, sb);
+            AppendChunk(hasher, sb, ref utf8Buf);
         }
 
         return Convert.ToHexStringLower(hasher.GetHashAndReset());
     }
 
-    private static void AppendChunk(IncrementalHash hasher, StringBuilder sb)
+    private static void AppendChunk(IncrementalHash hasher, StringBuilder sb, ref byte[] utf8Buf)
     {
         if (sb.Length == 0)
         {
             return;
         }
 
-        var bytes = Encoding.UTF8.GetBytes(sb.ToString());
-        hasher.AppendData(bytes);
+        foreach (var chunk in sb.GetChunks())
+        {
+            if (chunk.IsEmpty)
+            {
+                continue;
+            }
+
+            var maxBytes = Encoding.UTF8.GetMaxByteCount(chunk.Length);
+            if (utf8Buf.Length < maxBytes)
+            {
+                utf8Buf = new byte[maxBytes];
+            }
+
+            var written = Encoding.UTF8.GetBytes(chunk.Span, utf8Buf);
+            hasher.AppendData(utf8Buf.AsSpan(0, written));
+        }
     }
 
     public static IReadOnlyDictionary<string, string> HashAllDeclarations(CompilationUnit unit)
@@ -94,7 +111,8 @@ public static class AstCanonicalHasher
             }
         }
 
-        AppendChunk(hasher, sb);
+        var utf8Buf = new byte[1024];
+        AppendChunk(hasher, sb, ref utf8Buf);
         return Convert.ToHexStringLower(hasher.GetHashAndReset());
     }
 
