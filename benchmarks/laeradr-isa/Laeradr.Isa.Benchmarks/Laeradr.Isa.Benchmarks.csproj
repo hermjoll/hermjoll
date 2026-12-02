@@ -4,6 +4,7 @@
     <AssemblyName>Laeradr.Isa.Benchmarks</AssemblyName>
     <RootNamespace>Laeradr.Isa.Benchmarks</RootNamespace>
     <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>

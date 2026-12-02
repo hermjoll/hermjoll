@@ -4,6 +4,7 @@
     <AssemblyName>Laeradr.Simulator.Benchmarks</AssemblyName>
     <RootNamespace>Laeradr.Simulator.Benchmarks</RootNamespace>
     <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>

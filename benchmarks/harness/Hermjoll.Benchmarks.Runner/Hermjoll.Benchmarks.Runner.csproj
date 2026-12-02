@@ -4,6 +4,7 @@
     <AssemblyName>Hermjoll.Benchmarks.Runner</AssemblyName>
     <RootNamespace>Hermjoll.Benchmarks.Runner</RootNamespace>
     <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>

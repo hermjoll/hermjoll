@@ -4,6 +4,7 @@
     <AssemblyName>Verdandi.Frontend.Benchmarks</AssemblyName>
     <RootNamespace>Verdandi.Frontend.Benchmarks</RootNamespace>
     <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>
