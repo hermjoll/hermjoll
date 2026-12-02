@@ -1,0 +1,32 @@
+// 01_parallel_recursion.vrd
+// Demonstrates:
+// - Implicit parallelism from interaction nets (independent recursive calls)
+// - Semantics-preserving region placement hints (@spread, @together)
+// - Bit-identical confluence across 1x1, 2x2, and 4x4 Laeradr tile grids
+
+@spread
+func Fib
+    n : i32
+yields i32
+    if n <= 1 then
+        ret n
+    else
+        ret Fib(n = n - 1) + Fib(n = n - 2)
+    end
+end
+
+@together
+func SquarePlus
+    x : i32
+    k : i32
+yields i32
+    ret (x * x) + k
+end
+
+func Main yields (i32, i32)
+    // Two independent sub-computations that reduce in parallel on Laeradr
+    let f = Fib(n = 10)
+    let s = SquarePlus(x = 7, k = 3)
+    // Returns (55, 52)
+    ret (f, s)
+end

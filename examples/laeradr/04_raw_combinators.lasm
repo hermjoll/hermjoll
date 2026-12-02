@@ -1,0 +1,16 @@
+; 04_raw_combinators.lasm
+; Hand-written Laeradr interaction-net assembly (.lasm):
+; Demonstrates 16-bit labeled DUP_1 duplicating ImmI32(21) and feeding both
+; copies into OP_INT.ADD_CHECKED -> 21 + 21 = 42!
+
+entry @double_21
+
+template @double_21 roots 1
+  node n0 : IMM_I32(21)
+  node n1 : DUP(1)
+  node n2 : OP_INT.ADD_CHECKED
+  wire n0.p  <-> n1.p
+  wire n1.a0 <-> n2.p
+  wire n1.a1 <-> n2.a0
+  wire n2.a1 <-> root.0
+end

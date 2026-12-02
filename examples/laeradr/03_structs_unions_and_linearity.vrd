@@ -1,0 +1,71 @@
+// 03_structs_unions_and_linearity.vrd
+// Demonstrates:
+// - Tagged struct representation (`TAG`) and in-place field updates via `mut func` + `borrow!`
+// - Linear resource return-threading (`linear struct` + `func` + `consume func`)
+// - Uniform union discriminators and `match` dispatch via `SWI` on Laeradr
+
+singleton Missing
+has
+    fallback : i32 = -1
+    func Code yields i32
+        ret fallback
+    end
+end
+
+typealias MaybeInt = (i32 | Missing)
+
+struct Accumulator
+has
+    value : i32 = 0
+    func Read yields i32
+        ret value
+    end
+    mut func Add
+        delta : i32
+    yields None
+        value = value + delta
+        ret None
+    end
+end
+
+linear struct Token
+has
+    weight : i32 = 0
+    func Peek yields i32
+        ret weight
+    end
+    consume func Claim yields i32
+        ret weight * 3
+    end
+end
+
+func Lookup
+    key : i32
+yields MaybeInt
+    if key == 1 then
+        ret 84
+    else
+        ret Missing
+    end
+end
+
+func Main yields (i32, i32, i32)
+    let acc : mut Accumulator = mut Accumulator with value = 10 end
+    acc.Add(delta = 15)
+
+    let tok = Token with weight = 9 end
+    let seen = tok.Peek()
+    let claimed = tok.Claim()
+
+    let found = Lookup(key = 1)
+    var resolved : i32 = 0
+    match found
+        case v : i32 then
+            resolved = v
+        case m : Missing then
+            resolved = m.Code()
+    end
+
+    // Returns (25, 36, 84)
+    ret (acc.Read(), seen + claimed, resolved)
+end

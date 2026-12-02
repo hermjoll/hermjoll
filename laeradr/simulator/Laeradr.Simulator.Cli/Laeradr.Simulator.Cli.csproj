@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Laeradr.Simulator.Cli</AssemblyName>
+    <RootNamespace>Laeradr.Simulator.Cli</RootNamespace>
+    <NoWarn>$(NoWarn);CA1303</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\verdandi\compiler\Verdandi.Compiler\Verdandi.Compiler.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\interpreter\Verdandi.Interpreter\Verdandi.Interpreter.csproj" />
+    <ProjectReference Include="..\..\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\Laeradr.Simulator\Laeradr.Simulator.csproj" />
+  </ItemGroup>
+</Project>

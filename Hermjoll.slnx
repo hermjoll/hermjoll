@@ -14,6 +14,7 @@
     <Project Path="laeradr/isa/Laeradr.Isa/Laeradr.Isa.csproj" />
     <Project Path="laeradr/isa/Laeradr.Isa.Tests/Laeradr.Isa.Tests.csproj" />
     <Project Path="laeradr/simulator/Laeradr.Simulator/Laeradr.Simulator.csproj" />
+    <Project Path="laeradr/simulator/Laeradr.Simulator.Cli/Laeradr.Simulator.Cli.csproj" />
     <Project Path="laeradr/simulator/Laeradr.Simulator.Tests/Laeradr.Simulator.Tests.csproj" />
   </Folder>
   <Folder Name="/tests/">

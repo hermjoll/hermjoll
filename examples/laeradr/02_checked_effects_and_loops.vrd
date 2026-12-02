@@ -1,0 +1,54 @@
+// 02_checked_effects_and_loops.vrd
+// Demonstrates:
+// - Vine-style tail-recursive REF loop templates over lazy ranges
+// - Checked integer division (`DivByZero`) caught inside `handle ... on ... end`
+// - Right-rail `\` effect handler compiled to tagged Laeradr error envelopes
+
+effect RangeErr
+has
+    op Negative
+        bad : i32
+    yields Never
+end
+
+func SumUpTo
+    limit : i32
+yields i32
+does RangeErr
+    if limit < 0 then
+        perform RangeErr.Negative(bad = limit)
+    end
+    var acc : i32 = 0
+    for i in 1..=limit do
+        acc = acc + i
+    end
+    ret acc
+end
+
+func SafeDiv
+    num : i32
+    den : i32
+yields i32
+    let q = handle
+        num / den
+    on DivByZero.Throw(err) then
+        ret -999
+    end
+    ret q
+end
+
+func Main yields (i32, i32, i32)
+    let ok = handle
+        SumUpTo(limit = 10)
+    on RangeErr.Negative(bad) then
+        ret 0
+    end
+
+    let caught = SumUpTo(limit = -3) \ on RangeErr.Negative(bad)
+                                     \ ret 100
+
+    let div0 = SafeDiv(num = 42, den = 0)
+
+    // Returns (55, 100, -999)
+    ret (ok, caught, div0)
+end
