@@ -13,14 +13,13 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 
 ## Status
 
-### Wave 1 — `R1-01` Sealed (`Done:`); `R1-02`, `R2-01`, `R3-02` Ready in Parallel
+### Wave 1 — `R1-01` Sealed (`Done:`); `R1-02` and `R2-01` Ready in Parallel
 
 - **Ring `R0` sealed (`3/3` done):** `R0-01`, `R0-02`, and `R0-03` landed and pushed on `main`.
-- **`R1-01` sealed (`Done:`):** Accepted Verdandi language specification (`docs/Specs/Verdandi/` — syntax, type system, linearity/borrowing/mutability, and abortive effects/`actor`/`compartment` concurrency). Unblocked `R1-02`.
+- **`R1-01` sealed (`Done:`):** Accepted Verdandi language specification (`docs/Specs/Verdandi/` — syntax, type system, linearity/borrowing/mutability, and abortive effects/`actor`/`compartment` concurrency). Unblocked `R1-02` and `R2-01`.
 - **Ready to start in parallel:**
   - `R1-02` — Build Verdandi frontend (lexer, parser, resolver, type & linearity verifier) in C# 15 / .NET 11.
   - `R2-01` — Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model.
-  - `R3-02` — Design IP networking protocol and content-addressed caching architecture.
 
 ## Rings
 
@@ -41,26 +40,26 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 | 0 | R0-02 | Done: Establish Obsidian vault architecture index and spec conventions | S | no | none | `README.md`, `AGENTS.md`, `docs/The Hermjoll Project.md`, `docs/Specs/README.md`, `docs/Specs/Verdandi.md`, `docs/Specs/Laeradr.md`, `docs/Specs/HermjollOS.md` |
 | 1 | R0-03 | Done: Initialize bootstrapping workspace, CI, lint, and 1x->8x scaling harness | M | no | R0-01 | `global.json`, `Directory.Build.props`, `Directory.Packages.props`, `.editorconfig`, `Hermjoll.slnx`, `tooling/`, `.github/workflows/`, `benchmarks/harness/` |
 | 1 | R1-01 | Done: Design Verdandi language syntax, type system, linearity, and effect semantics | L | yes | R0-02 | `docs/Specs/Verdandi/` |
-| 1 | R2-01 | Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R0-02 | `docs/Specs/Laeradr/` |
-| 1 | R3-02 | Design IP networking protocol and content-addressed caching architecture | L | yes | R0-02 | `docs/Specs/Network/` |
 | 2 | R1-02 | Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
-| 2 | R2-02 | Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R0-03, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
-| 2 | R3-01 | Design hardware interfaces for custom display, keyboard, mouse, accelerometers, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
-| 2 | R3-04 | Build prototype IP networking and content-addressed caching engine | L | yes | R0-03, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
+| 2 | R2-01 | Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R1-01 | `docs/Specs/Laeradr/` |
 | 3 | R1-03 | Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
-| 3 | R2-03 | Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-02, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
-| 3 | R2-04 | Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
-| 3 | R4-01 | Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
-| 4 | R2-05 | Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R1-03, R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
-| 4 | R3-03 | Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, accelerometers, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
-| 4 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
-| 5 | R3-05 | Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
-| 6 | R4-02 | Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R2-05, R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
-| 7 | R4-03 | Build transparent caching and orthogonal persistence manager (network->disk->memory->chip) | L | yes | R4-02 | `os/persistence/`, `benchmarks/os-persistence/` |
-| 7 | R4-04 | Build identity management and micropayment capability services | M | yes | R4-02 | `os/identity-payments/`, `benchmarks/os-identity-payments/` |
-| 8 | R4-05 | End-to-end headless HermjollOS integration, security invariant, and fault-recovery suite | M | yes | R4-03, R4-04 | `tests/os-integration/`, `benchmarks/os-integration/` |
-| 9 | R5-02 | Build HermjollOS 3D spatial workspace compositor, input router, and interactive shell | L | yes | R4-05, R5-01 | `os/ux-shell/`, `benchmarks/os-ux-shell/` |
-| 10 | R5-03 | Full-stack Hermjoll system showcase, acceptance suite, and Obsidian architecture guide | M | no | R5-02 | `tests/system-acceptance/`, `docs/Specs/Architecture-Overview.md` |
+| 3 | R2-02 | Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R1-02, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
+| 3 | R3-01 | Design hardware interfaces for custom display, keyboard, mouse, accelerometers, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
+| 3 | R3-02 | Design IP networking protocol and content-addressed caching architecture | L | yes | R2-01 | `docs/Specs/Network/` |
+| 4 | R2-03 | Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
+| 4 | R2-04 | Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
+| 4 | R3-04 | Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
+| 4 | R4-01 | Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
+| 5 | R2-05 | Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
+| 5 | R3-03 | Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, accelerometers, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
+| 5 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
+| 6 | R3-05 | Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R2-05, R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
+| 7 | R4-02 | Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
+| 8 | R4-03 | Build transparent caching and orthogonal persistence manager (network->disk->memory->chip) | L | yes | R4-02 | `os/persistence/`, `benchmarks/os-persistence/` |
+| 8 | R4-04 | Build identity management and micropayment capability services | M | yes | R4-02 | `os/identity-payments/`, `benchmarks/os-identity-payments/` |
+| 9 | R4-05 | End-to-end headless HermjollOS integration, security invariant, and fault-recovery suite | M | yes | R4-03, R4-04 | `tests/os-integration/`, `benchmarks/os-integration/` |
+| 10 | R5-02 | Build HermjollOS 3D spatial workspace compositor, input router, and interactive shell | L | yes | R4-05, R5-01 | `os/ux-shell/`, `benchmarks/os-ux-shell/` |
+| 11 | R5-03 | Full-stack Hermjoll system showcase, acceptance suite, and Obsidian architecture guide | M | no | R5-02 | `tests/system-acceptance/`, `docs/Specs/Architecture-Overview.md` |
 
 ## Module sub-DAGs
 
