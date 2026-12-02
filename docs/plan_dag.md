@@ -9,17 +9,17 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
+Current wave: Wave 2 (Verdandi Frontend Build & Laeradr ISA Design in Parallel)
 
 ## Status
 
-### Wave 1 — `R1-01` Sealed (`Done:`); `R1-02` and `R2-01` Ready in Parallel
+### Wave 2 — `R2-01` Sealed (`Done:`); `R1-02` Verified (Ready to Seal); `R3-01` & `R3-02` Ready
 
-- **Ring `R0` sealed (`3/3` done):** `R0-01`, `R0-02`, and `R0-03` landed and pushed on `main`.
-- **`R1-01` sealed (`Done:`):** Accepted Verdandi language specification (`docs/Specs/Verdandi/` — syntax, type system, linearity/borrowing/mutability, and abortive effects/`actor`/`compartment` concurrency). Unblocked `R1-02` and `R2-01`.
+- **Ring `R0` sealed (`3/3` done)**, **`R1-01` sealed (`Done:`)**, and **`R2-01` sealed (`Done:`):** Accepted Laeradr interaction-net & ISA specification (`docs/Specs/Laeradr/`), unblocking `R3-01` and `R3-02`.
+- **`R1-02` verified (queued to land):** Verdandi frontend (`Verdandi.Frontend`, `Verdandi.Frontend.Tests`, `Verdandi.Frontend.Benchmarks`) passed independent multi-pass audit (`61/61` frontend tests, `78/78` total, `92.05%` line / `87.80%` branch, all 4 `1x -> 8x` scaling benchmarks PASS `<= 9.0x`). Ready for your sign-off to seal `Done:` (which unblocks `R1-03` and `R2-02`).
 - **Ready to start in parallel:**
-  - `R1-02` — Build Verdandi frontend (lexer, parser, resolver, type & linearity verifier) in C# 15 / .NET 11.
-  - `R2-01` — Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model.
+  - `R3-01` — Design hardware interfaces (custom display, keyboard, mouse, accelerometers, NIC).
+  - `R3-02` — Design FLIP-inspired networking protocol and content-addressed caching architecture.
 
 ## Rings
 
@@ -40,12 +40,12 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 | 0 | R0-02 | Done: Establish Obsidian vault architecture index and spec conventions | S | no | none | `README.md`, `AGENTS.md`, `docs/The Hermjoll Project.md`, `docs/Specs/README.md`, `docs/Specs/Verdandi.md`, `docs/Specs/Laeradr.md`, `docs/Specs/HermjollOS.md` |
 | 1 | R0-03 | Done: Initialize bootstrapping workspace, CI, lint, and 1x->8x scaling harness | M | no | R0-01 | `global.json`, `Directory.Build.props`, `Directory.Packages.props`, `.editorconfig`, `Hermjoll.slnx`, `tooling/`, `.github/workflows/`, `benchmarks/harness/` |
 | 1 | R1-01 | Done: Design Verdandi language syntax, type system, linearity, and effect semantics | L | yes | R0-02 | `docs/Specs/Verdandi/` |
-| 2 | R1-02 | Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
-| 2 | R2-01 | Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R1-01 | `docs/Specs/Laeradr/` |
+| 2 | R1-02 | Verified: Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
+| 2 | R2-01 | Done: Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R1-01 | `docs/Specs/Laeradr/` |
 | 3 | R1-03 | Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
 | 3 | R2-02 | Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R1-02, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
 | 3 | R3-01 | Design hardware interfaces for custom display, keyboard, mouse, accelerometers, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
-| 3 | R3-02 | Design IP networking protocol and content-addressed caching architecture | L | yes | R2-01 | `docs/Specs/Network/` |
+| 3 | R3-02 | Design FLIP-inspired networking protocol and content-addressed caching architecture | L | yes | R2-01 | `docs/Specs/Network/` |
 | 4 | R2-03 | Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 4 | R2-04 | Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
 | 4 | R3-04 | Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
@@ -79,21 +79,21 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 | R1-01 | linearity | Done: Decide linearity/ownership model, duplication/erasure rules, and mutation semantics | types | `docs/Specs/Verdandi/linearity-and-memory.md` |
 | R1-01 | effects | Done: Decide algebraic effects, IO capabilities, and concurrency/determinism semantics | linearity | `docs/Specs/Verdandi/effects-and-concurrency.md` |
 | R1-01 | semantics-review | Done: Cross-check formal semantics, core examples, and edge cases in Obsidian spec | effects | `docs/Specs/Verdandi/README.md` |
-| R1-02 | lexer | Implement Verdandi lexer with spans and diagnostics | none | `verdandi/frontend/lexer/` |
-| R1-02 | parser | Implement Verdandi parser and lossless/typed AST | lexer | `verdandi/frontend/parser/` |
-| R1-02 | resolver | Implement name resolution, modules, and interface dispatch tables | parser | `verdandi/frontend/resolver/` |
-| R1-02 | typecheck | Implement dependent generic, union/intersection, and effect type checker | resolver | `verdandi/frontend/typecheck/` |
-| R1-02 | linearity-check | Implement linearity verifier and explicit copy/drop lowering checks | typecheck | `verdandi/frontend/linearity/` |
-| R1-02 | frontend-bench | Verify frontend unit/property coverage and 1x->8x scaling benchmarks | linearity-check | `benchmarks/verdandi-frontend/` |
+| R1-02 | lexer | Done: Implement Verdandi lexer with spans and diagnostics | none | `verdandi/frontend/lexer/` |
+| R1-02 | parser | Done: Implement Verdandi parser and lossless/typed AST | lexer | `verdandi/frontend/parser/` |
+| R1-02 | resolver | Done: Implement name resolution, modules, and interface dispatch tables | parser | `verdandi/frontend/resolver/` |
+| R1-02 | typecheck | Done: Implement dependent generic, union/intersection, and effect type checker | resolver | `verdandi/frontend/typecheck/` |
+| R1-02 | linearity-check | Done: Implement linearity verifier and explicit copy/drop lowering checks | typecheck | `verdandi/frontend/linearity/` |
+| R1-02 | frontend-bench | Verified: Verify frontend unit/property coverage and 1x->8x scaling benchmarks | linearity-check | `benchmarks/verdandi-frontend/` |
 | R1-03 | ir | Define high-level semantic IR for reference evaluation | none | `verdandi/interpreter/ir/` |
 | R1-03 | eval | Implement deterministic reduction and algebraic-effect handler evaluator | ir | `verdandi/interpreter/eval/` |
 | R1-03 | trace | Add execution tracing, determinism checks, and interactive REPL/CLI runner | eval | `verdandi/interpreter/cli/` |
 | R1-03 | conformance | Build Verdandi language conformance suite and 1x->8x scaling benchmarks | trace | `verdandi/interpreter/tests/`, `benchmarks/verdandi-interpreter/` |
-| R2-01 | net-model | Decide interaction-net calculus, port model, and native value payloads | none | `docs/Specs/Laeradr/interaction-net-model.md` |
-| R2-01 | action-nodes | Decide action-node catalog, interaction rule table, and non-confluent primitives | net-model | `docs/Specs/Laeradr/action-nodes-and-rules.md` |
-| R2-01 | isa-encoding | Decide binary ISA encoding, net templates, and executable container format | action-nodes | `docs/Specs/Laeradr/isa-encoding.md` |
-| R2-01 | tile-arch | Decide tile pipeline, local memory/spilling, region partitioning, and interconnect model | action-nodes | `docs/Specs/Laeradr/tile-and-interconnect.md` |
-| R2-01 | debug-spec | Decide replay recording, profiling counters, and hardware-facing I/O boundary | isa-encoding, tile-arch | `docs/Specs/Laeradr/observability-and-io.md` |
+| R2-01 | net-model | Done: Decide interaction-net calculus, port model, and native value payloads | none | `docs/Specs/Laeradr/interaction-net-model.md` |
+| R2-01 | action-nodes | Done: Decide action-node catalog, interaction rule table, and non-confluent primitives | net-model | `docs/Specs/Laeradr/action-nodes-and-rules.md` |
+| R2-01 | isa-encoding | Done: Decide binary ISA encoding, net templates, and executable container format | action-nodes | `docs/Specs/Laeradr/isa-encoding.md` |
+| R2-01 | tile-arch | Done: Decide tile pipeline, local memory/spilling, region partitioning, and interconnect model | action-nodes | `docs/Specs/Laeradr/tile-and-interconnect.md` |
+| R2-01 | debug-spec | Done: Decide replay recording, profiling counters, and hardware-facing I/O boundary | isa-encoding, tile-arch | `docs/Specs/Laeradr/observability-and-io.md` |
 | R2-02 | binary-codec | Implement Laeradr ISA binary encoder and decoder | none | `laeradr/isa/codec/` |
 | R2-02 | asm | Implement human-readable textual net/ISA assembler and disassembler | binary-codec | `laeradr/isa/asm/` |
 | R2-02 | validator | Implement structural, linearity, and rule-table ISA binary validator | binary-codec | `laeradr/isa/validator/` |
@@ -176,3 +176,7 @@ Initialized the C# 15 / .NET 11 (`11.0.100`) bootstrapping workspace (`global.js
 ### R1-01 — 2026-12-02T15:59Z
 
 Accepted the complete Verdandi v1 language specification in the Obsidian vault (`docs/Specs/Verdandi/`: `README.md`, `syntax.md`, `type-system.md`, `linearity-and-memory.md`, `effects-and-concurrency.md`, plus `docs/Specs/Verdandi.md`): Wirthian `end`-delimited syntax with explicit `ret`, parenthesized calls and multi-line expressions, `with ... end` constructors, named-argument punning, no mixed infix operator precedence, `_` namespace-private visibility, and Unison-style content-addressed AST store; separate `where` (dependent value/type parameters) and `needs` (static discharge + elidable runtime checks), `None` as sole 1-value singleton, rich `singleton` types, positional tuples with semantic product-over-union subtyping, ordered DNF union/intersection types, `typealias`, strictly nominal interfaces with F-bounded polymorphism, and checked default integer arithmetic; 2 universes (`Free`/`Linear`) + universe polymorphism (`Type`), orthogonal `let`/`var` vs. `T`/`mut T`, explicit method receiver modes (`func`, `mut func`, `consume func`), lexical `borrow`/`borrow!`, `Later[T]`, `for`/`while` loops with lazy `a..b` ranges, and semantics-preserving region hints; v1 abortive algebraic effects (`does E`), explicit `defer`/`errdefer` linear cleanup, dual-form `handle ... on ... end` + `\` right-rail handlers, and single-chip `actor`s corralled into multi-machine `compartment`s with actor migration. Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks N/A; iteratively reviewed and approved by the human architect). Unblocked `R1-02`.
+
+### R2-01 — 2026-12-02T19:45Z
+
+Accepted the complete Laeradr processor and interaction-net ISA specification in the Obsidian vault (`docs/Specs/Laeradr/`: `README.md`, `interaction-net-model.md`, `action-nodes-and-rules.md`, `isa-encoding.md`, `tile-and-interconnect.md`, `observability-and-io.md`, plus `docs/Specs/Laeradr.md`): 16-bit labeled 2-symmetric combinators (`0 = CON`, `1..65535 = DUP_k`, `ERA`), 16-byte fixed slots (32-bit ports) + 1-slot `NUM64` leaves, single-port checked arithmetic with hardware `ERR(code)` short-circuit propagation, and 64-byte fused chunk leaves; strictly fixed hardwired v1 action-node rules with `REF` net templates; universal capability-based actor messaging (`CAP` + `SEND` + `MERGE` + `Later[T]`) as the sole communication fabric across peers, OS services, spawning (`CompartmentManager`), edge-tile hardware, and remote machines (no separate syscall ABI), with defense-in-depth `CAP` unforgeability (validator + hardware slot tag bit) and principled revocation (hardware generation/epoch `ERR(Revoked)` + caretaker actors); fixed-width little-endian `.lbc` container with 32-bit local indices into the SHA-256 import/bundle table and lossless `.lasm` textual assembly; configurable `1x1`..`NxN` (`4x4` default) FIFO tile mesh, intra-chip actor migration via forwarding table, zero-fixup spilling, and future GALS/asynchronous-tile exploration note; `(MergeChoice, IoReply)` deterministic replay + optional full-trace mode, board-level `Clock` edge-tile actor + per-tile local interaction counters, protocol-agnostic/FLIP-ready NIC edge tile, and first-class fault-injection hooks. Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks N/A; iteratively reviewed and approved by the human architect). Unblocked `R3-01` and `R3-02` (and `R2-02` once `R1-02` seals).
