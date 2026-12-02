@@ -720,12 +720,12 @@ public sealed partial class TileEngine
                 _ => new SimValue(SimValueKind.U64, slot.Payload64Raw),
             },
             NodeKind.Err => new SimValue(SimValueKind.Err, LabelOrCode: slot.SubOpOrLabelRaw),
-            NodeKind.Comb => new SimValue(
+            NodeKind.Comb when port.PortSlot == PortSlot.Principal => new SimValue(
                 SimValueKind.Comb,
                 LabelOrCode: slot.SubOpOrLabelRaw,
                 Left: ReadPortValue(slot.Aux0Raw, tileLookup, maxDepth - 1),
                 Right: ReadPortValue(slot.Aux1Raw, tileLookup, maxDepth - 1)),
-            NodeKind.Tag => new SimValue(
+            NodeKind.Tag when port.PortSlot == PortSlot.Principal => new SimValue(
                 SimValueKind.Tag,
                 RawScalar: slot.PayloadHiRaw,
                 Left: ReadPortValue(slot.Aux0Raw, tileLookup, maxDepth - 1)),

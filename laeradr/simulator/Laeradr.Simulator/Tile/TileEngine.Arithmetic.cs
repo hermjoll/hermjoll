@@ -892,6 +892,11 @@ public sealed partial class TileEngine
             BitOp.Sar => unchecked((uint)((int)a32 >> (int)(b32 & 31))),
             _ => 0u,
         };
+        if (a.Kind == NodeKind.ImmBool && b.Kind == NodeKind.ImmBool && op is BitOp.And or BitOp.Or or BitOp.Xor)
+        {
+            return AllocateImmBool(res32 != 0, regionId);
+        }
+
         return AllocateImmU32(res32, regionId);
     }
 

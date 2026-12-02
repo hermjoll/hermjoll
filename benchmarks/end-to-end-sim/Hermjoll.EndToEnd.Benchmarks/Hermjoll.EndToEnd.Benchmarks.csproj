@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Hermjoll.EndToEnd.Benchmarks</AssemblyName>
+    <RootNamespace>Hermjoll.EndToEnd.Benchmarks</RootNamespace>
+    <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\verdandi\compiler\Verdandi.Compiler\Verdandi.Compiler.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
+    <ProjectReference Include="..\..\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>

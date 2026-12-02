@@ -42,5 +42,7 @@ dotnet run --project benchmarks/verdandi-compiler/Verdandi.Compiler.Benchmarks/V
   --configuration Release --no-build
 dotnet run --project benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/Laeradr.Simulator.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/end-to-end-sim/Hermjoll.EndToEnd.Benchmarks/Hermjoll.EndToEnd.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

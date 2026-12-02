@@ -32,6 +32,8 @@ public sealed class VerdandiLinearizer
     private readonly Dictionary<string, uint> _singletonTagIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ushort> _effectErrorCodes = new(StringComparer.Ordinal);
     private readonly Dictionary<(string ActorName, string MethodName), uint> _actorMethodIndices = [];
+    private readonly Dictionary<string, FuncDecl> _funcDeclsByName = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _handledTemplateIndexByName = new(StringComparer.Ordinal);
 
     private uint _nextTypeTagId = 1;
     private uint _nextSingletonTagId = 1;
@@ -122,6 +124,7 @@ public sealed class VerdandiLinearizer
                     break;
 
                 case FuncDecl fn:
+                    _funcDeclsByName[fn.Name] = fn;
                     ReserveTemplate(SanitizeName(fn.Name));
                     break;
             }
@@ -352,13 +355,41 @@ public sealed class VerdandiLinearizer
         return idx;
     }
 
+    private bool TryGetOrEmitHandledFunction(string fnName, out int templateIndex)
+    {
+        if (_handledTemplateIndexByName.TryGetValue(fnName, out templateIndex))
+        {
+            return true;
+        }
+
+        if (!_funcDeclsByName.TryGetValue(fnName, out var fn) || fn.Effects.Count == 0 || fn.Body is null)
+        {
+            templateIndex = -1;
+            return false;
+        }
+
+        var handledName = $"{SanitizeName(fn.Name)}__handled";
+        templateIndex = ReserveTemplate(handledName);
+        _handledTemplateIndexByName[fnName] = templateIndex;
+        LowerFunction(
+            templateIndex: templateIndex,
+            templateName: handledName,
+            role: LinearTemplateRole.Handler,
+            ownerTypeName: null,
+            ownerAnnotations: [],
+            fn: fn,
+            isInsideHandle: true);
+        return true;
+    }
+
     private void LowerFunction(
         int templateIndex,
         string templateName,
         LinearTemplateRole role,
         string? ownerTypeName,
         IReadOnlyList<Annotation> ownerAnnotations,
-        FuncDecl fn)
+        FuncDecl fn,
+        bool isInsideHandle = false)
     {
         var hint = ExtractPlacementHint(fn.Annotations);
         if (hint == PlacementHint.None)
@@ -409,7 +440,7 @@ public sealed class VerdandiLinearizer
             fn,
             returnThreadedParams,
             expectedReturnType,
-            isInsideHandle: false);
+            isInsideHandle: isInsideHandle);
 
         // Unpack root.0 into parameter bindings.
         var paramPorts = builder.UnpackTuple(PortRef.Root(0), paramEntries.Count);
@@ -779,7 +810,8 @@ public sealed class VerdandiLinearizer
         BlockExitKind Kind,
         PortRef Value,
         bool AlreadyPackedWithReturnThreads,
-        bool IsStatusEnvelope = false);
+        bool IsStatusEnvelope = false,
+        bool IsHandleEnvelope = false);
 
     private sealed class FunctionLoweringContext
     {
@@ -938,13 +970,36 @@ public sealed class VerdandiLinearizer
                 {
                     case LetStmt letStmt:
                         {
+                            if (_isInsideHandle
+                                && letStmt.Initializer is CallExpr { Callee: IdentExpr letCallIdent } letCall
+                                && _owner.TryGetOrEmitHandledFunction(letCallIdent.Name, out var handledLetIdx))
+                            {
+                                var envEnvelope = LowerDirectFunctionCall(letCallIdent.Name, (uint)handledLetIdx, letCall.Arguments);
+                                var initType = letStmt.TypeAnnotation is not null
+                                    ? _owner.ResolveTypeExprFallback(letStmt.TypeAnnotation)
+                                    : _owner.GetExprType(letStmt.Initializer);
+                                var handledExit = LowerHandledLetContinuation(
+                                    envEnvelope,
+                                    letStmt.Pattern,
+                                    initType,
+                                    statements,
+                                    i,
+                                    runNormalDefersOnExit);
+                                if (returned is PortRef prevLet)
+                                {
+                                    _builder.Erase(prevLet);
+                                }
+
+                                return handledExit;
+                            }
+
                             var initPort = LowerExpr(letStmt.Initializer);
                             var exprType = _owner.GetExprType(letStmt.Initializer);
-                            var initType = letStmt.TypeAnnotation is not null
+                            var initType2 = letStmt.TypeAnnotation is not null
                                 ? _owner.ResolveTypeExprFallback(letStmt.TypeAnnotation)
                                 : exprType;
-                            initPort = WrapUnionValueIfNeeded(initPort, exprType, initType);
-                            BindPattern(letStmt.Pattern, initPort, initType);
+                            initPort = WrapUnionValueIfNeeded(initPort, exprType, initType2);
+                            BindPattern(letStmt.Pattern, initPort, initType2);
                             break;
                         }
 
@@ -986,6 +1041,41 @@ public sealed class VerdandiLinearizer
 
                     case ExprStmt exprStmt:
                         {
+                            if (_isInsideHandle && i == statements.Count - 1 && returned is null && _funcDecl is null)
+                            {
+                                if (exprStmt.Expression is CallExpr { Callee: IdentExpr callIdent } handledCall
+                                    && _owner.TryGetOrEmitHandledFunction(callIdent.Name, out var handledFnIdx))
+                                {
+                                    var handledResult = LowerDirectFunctionCall(callIdent.Name, (uint)handledFnIdx, handledCall.Arguments);
+                                    if (runNormalDefersOnExit)
+                                    {
+                                        RunAllDefers(includeErrDefers: false);
+                                    }
+
+                                    return new BlockLoweringResult(
+                                        BlockExitKind.Fallthrough,
+                                        handledResult,
+                                        AlreadyPackedWithReturnThreads: false,
+                                        IsHandleEnvelope: true);
+                                }
+
+                                if (exprStmt.Expression is BinaryExpr { Op: BinaryOp.Divide or BinaryOp.Modulo } divExpr
+                                    && _owner.GetExprType(divExpr.Left) is not PrimitiveType { IsFloat: true })
+                                {
+                                    var guardedDiv = LowerHandledCheckedDivOrRem(divExpr);
+                                    if (runNormalDefersOnExit)
+                                    {
+                                        RunAllDefers(includeErrDefers: false);
+                                    }
+
+                                    return new BlockLoweringResult(
+                                        BlockExitKind.Fallthrough,
+                                        guardedDiv,
+                                        AlreadyPackedWithReturnThreads: false,
+                                        IsHandleEnvelope: true);
+                                }
+                            }
+
                             var exprPort = LowerExpr(exprStmt.Expression);
                             if (exprStmt.Expression is PerformExpr)
                             {
@@ -2510,7 +2600,14 @@ public sealed class VerdandiLinearizer
                 return false;
             }
 
-            // If this is a singleton field with a default value and `self` is a singleton, emit the field value.
+            // If this is a singleton field with a default value, emit the field value directly
+            // without untagging `self` (singletons are lowered as ImmSingleton, not TAG structs).
+            if (ownerSym.Kind == SymbolKind.Singleton && fieldSym.Declaration.DefaultValue is not null)
+            {
+                result = LowerExpr(fieldSym.Declaration.DefaultValue);
+                return true;
+            }
+
             var selfBinding = LookupBinding("self");
             if (selfBinding is null || selfBinding.IsConsumed)
             {
@@ -2786,6 +2883,12 @@ public sealed class VerdandiLinearizer
                 var sym = _owner.LookupTypeSymbol(nom.QualifiedName);
                 if (sym is not null && sym.Fields.ContainsKey(member.Member))
                 {
+                    if (sym.Kind == SymbolKind.Singleton && sym.Fields[member.Member].Declaration.DefaultValue is not null)
+                    {
+                        _builder.Erase(targetPort);
+                        return LowerExpr(sym.Fields[member.Member].Declaration.DefaultValue!);
+                    }
+
                     var fieldNames = sym.Fields.Keys.ToList();
                     var idx = fieldNames.IndexOf(member.Member);
                     return ProjectStructField(targetPort, sym.Name, idx, fieldNames.Count);
@@ -2891,14 +2994,18 @@ public sealed class VerdandiLinearizer
 
         private PortRef LowerMethodCall(MemberAccessExpr ma, IReadOnlyList<CallArg> args)
         {
-            // Handle `Later` promise methods (`Fill`, `Read`, `IsReady`) directly via SEND/CON nets.
-            if (ma.Member is "Fill" or "Read" or "IsReady")
+            var targetType = UnwrapMutBorrow(_owner.GetExprType(ma.Target));
+            TypeSymbol? typeSym = targetType is NominalType nom ? _owner.LookupTypeSymbol(nom.QualifiedName) : null;
+
+            // Handle `Later` promise methods (`Fill`, `Read`, `IsReady`) only when target is a `Later[T]` or untyped `Any`
+            // (never hijack struct/singleton/actor methods like `Counter.Read()`).
+            if (ma.Member is "Fill" or "Read" or "IsReady"
+                && (targetType is NominalType { Kind: NominalKind.Later } or AnyType)
+                && typeSym is null)
             {
                 return LowerLaterMethodCall(ma, args);
             }
 
-            var targetType = UnwrapMutBorrow(_owner.GetExprType(ma.Target));
-            TypeSymbol? typeSym = targetType is NominalType nom ? _owner.LookupTypeSymbol(nom.QualifiedName) : null;
             FuncSymbol? methodSym = null;
             typeSym?.Methods.TryGetValue(ma.Member, out methodSym);
 
@@ -3217,9 +3324,9 @@ public sealed class VerdandiLinearizer
             var bodyLiveOut = bodyCtx.CollectLiveOutputs(liveBindings);
             bodyCtx.CloseAllScopes();
 
-            // Inside handle_body, `ret` already wrapped as `(0, val)` and `perform` already wrapped as `(1, (errCode, args))`.
-            // Only plain fallthrough expressions need the `(0, val)` normal tag wrapper.
-            var taggedEnvelope = bodyRes.Kind == BlockExitKind.Fallthrough
+            // Inside handle_body, `ret` already wrapped as `(0, val)`, `perform` already wrapped as `(1, (errCode, args))`,
+            // and handled callee/checked-div calls already return `(isErr, payload)` envelopes.
+            var taggedEnvelope = (bodyRes.Kind == BlockExitKind.Fallthrough && !bodyRes.IsHandleEnvelope)
                 ? bodyB.PackTuple([bodyB.EmitLeaf(NodeDescriptor.ImmU32(0)), bodyRes.Value])
                 : bodyRes.Value;
 
@@ -3271,6 +3378,192 @@ public sealed class VerdandiLinearizer
             var finalParts = _builder.UnpackTuple(switched, 2);
             RestoreLiveEnvironment(liveBindings, finalParts[1]);
             return finalParts[0];
+        }
+
+        private PortRef LowerHandledCheckedDivOrRem(BinaryExpr divExpr)
+        {
+            var left = LowerExpr(divExpr.Left);
+            var right = LowerExpr(divExpr.Right);
+            var leftType = _owner.GetExprType(divExpr.Left) as PrimitiveType;
+
+            var dupRight = _builder.AddNode(NodeDescriptor.Dup(_owner.AllocateDupLabel()));
+            _builder.AddWire(right, PortRef.Node(dupRight, PortSlot.Principal));
+
+            var zero = leftType switch
+            {
+                { IsUnsignedInt: true } when leftType == PrimitiveType.U64 => _builder.EmitLeaf(NodeDescriptor.Num64U64(0)),
+                { IsUnsignedInt: true } => _builder.EmitLeaf(NodeDescriptor.ImmU32(0)),
+                { IsSignedInt: true } when leftType == PrimitiveType.I64 => _builder.EmitLeaf(NodeDescriptor.Num64I64(0)),
+                _ => _builder.EmitLeaf(NodeDescriptor.ImmI32(0)),
+            };
+
+            var isZero = _builder.EmitBinaryOp(
+                NodeDescriptor.OpCmp(CmpOp.Eq),
+                PortRef.Node(dupRight, PortSlot.Aux0),
+                zero);
+
+            var okName = _owner.AllocateChildTemplateName(_templateName, "div_ok");
+            var okIdx = _owner.ReserveTemplate(okName);
+            var okB = new LinearTemplateBuilder(okName, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
+            var okParts = okB.UnpackTuple(PortRef.Root(0), 2);
+            var opNode = (divExpr.Op, leftType) switch
+            {
+                (BinaryOp.Divide, { IsFloat: true }) => NodeDescriptor.OpFlt(FltOp.Div),
+                (BinaryOp.Divide, { IsUnsignedInt: true }) => NodeDescriptor.OpInt(IntOp.UDivChecked),
+                (BinaryOp.Divide, _) => NodeDescriptor.OpInt(IntOp.DivChecked),
+                (_, { IsUnsignedInt: true }) => NodeDescriptor.OpInt(IntOp.URemChecked),
+                _ => NodeDescriptor.OpInt(IntOp.RemChecked),
+            };
+            var quotient = okB.EmitBinaryOp(opNode, okParts[0], okParts[1]);
+            okB.AddWire(okB.PackTuple([okB.EmitLeaf(NodeDescriptor.ImmU32(0)), quotient]), PortRef.Root(1));
+            _owner._templates[okIdx] = okB.Build();
+
+            var errName = _owner.AllocateChildTemplateName(_templateName, "div_zero");
+            var errIdx = _owner.ReserveTemplate(errName);
+            var errB = new LinearTemplateBuilder(errName, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
+            var errParts = errB.UnpackTuple(PortRef.Root(0), 2);
+            errB.Erase(errParts[0]);
+            errB.Erase(errParts[1]);
+            var divZeroEnvelope = errB.PackTuple([
+                errB.EmitLeaf(NodeDescriptor.ImmU32(1)),
+                errB.PackTuple([errB.EmitLeaf(NodeDescriptor.ImmU32(ErrCodes.DivByZero)), errB.EmitLeaf(NodeDescriptor.ImmSingleton(0))]),
+            ]);
+            errB.AddWire(divZeroEnvelope, PortRef.Root(1));
+            _owner._templates[errIdx] = errB.Build();
+
+            return _builder.EmitSwitchApply(
+                isZero,
+                _builder.EmitRefClosure((uint)okIdx),
+                _builder.EmitRefClosure((uint)errIdx),
+                _builder.PackTuple([left, PortRef.Node(dupRight, PortSlot.Aux1)]));
+        }
+
+        private BlockLoweringResult LowerHandledLetContinuation(
+            PortRef handledEnvelope,
+            Pattern pattern,
+            VerdandiType bindingType,
+            IReadOnlyList<Stmt> parentStatements,
+            int currentStmtIndex,
+            bool runNormalDefersOnExit)
+        {
+            var envParts = _builder.UnpackTuple(handledEnvelope, 2);
+            var isErrPort = envParts[0];
+            var payloadPort = envParts[1];
+
+            var (liveBindings, envIn) = CaptureLiveEnvironment();
+            var activeDefers = SnapshotActiveDefers();
+            ClearActiveDefers();
+
+            var remainingStmts = currentStmtIndex + 1 < parentStatements.Count
+                ? parentStatements.Skip(currentStmtIndex + 1).ToList()
+                : [];
+
+            // Normal branch (isErr == 0): bind pattern to payload, run remaining statements, return (envelope, liveOut).
+            var okName = _owner.AllocateChildTemplateName(_templateName, "hlet_ok");
+            var okIdx = _owner.ReserveTemplate(okName);
+            var okB = new LinearTemplateBuilder(okName, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
+            var okCtx = new FunctionLoweringContext(
+                _owner,
+                okB,
+                okIdx,
+                okName,
+                _ownerTypeName,
+                _funcDecl,
+                _returnThreadedParams,
+                _expectedReturnType,
+                isInsideHandle: true,
+                _statusEnvelopeBindings);
+
+            var okIn = okB.UnpackTuple(PortRef.Root(0), 2);
+            var okEnvPorts = okB.UnpackTuple(okIn[1], liveBindings.Count);
+            for (var i = 0; i < liveBindings.Count; i++)
+            {
+                okCtx.Bind(liveBindings[i].Name, okEnvPorts[i], liveBindings[i].Type, liveBindings[i].IsLinear);
+            }
+
+            foreach (var d in activeDefers)
+            {
+                okCtx.CurrentScope.Defers.Add(d);
+            }
+
+            okCtx.BindPattern(pattern, okIn[0], bindingType);
+            var okRes = okCtx.LowerBlockStatements(remainingStmts, runNormalDefersOnExit);
+            var okVal = okRes.Value;
+            if (okRes.AlreadyPackedWithReturnThreads && _returnThreadedParams.Count > 0)
+            {
+                var unpacked = okB.UnpackTuple(okVal, 1 + _returnThreadedParams.Count);
+                okVal = unpacked[0];
+                for (var tIdx = 0; tIdx < _returnThreadedParams.Count; tIdx++)
+                {
+                    var rtName = _returnThreadedParams[tIdx];
+                    var liveMatch = liveBindings.Find(b => string.Equals(b.Name, rtName, StringComparison.Ordinal));
+                    if (liveMatch is not null)
+                    {
+                        okCtx.Bind(rtName, unpacked[1 + tIdx], liveMatch.Type, liveMatch.IsLinear);
+                    }
+                    else
+                    {
+                        okB.Erase(unpacked[1 + tIdx]);
+                    }
+                }
+            }
+
+            var okLiveOut = okCtx.CollectLiveOutputs(liveBindings);
+            okCtx.CloseAllScopes();
+            var okEnvelope = (okRes.Kind == BlockExitKind.Fallthrough && !okRes.IsHandleEnvelope)
+                ? okB.PackTuple([okB.EmitLeaf(NodeDescriptor.ImmU32(0)), okVal])
+                : okVal;
+            okB.AddWire(okB.PackTuple([okEnvelope, okLiveOut]), PortRef.Root(1));
+            _owner._templates[okIdx] = okB.Build();
+
+            // Abort branch (isErr == 1): run defers + errdefers, propagate (1, errPayload), return liveOut.
+            var abortName = _owner.AllocateChildTemplateName(_templateName, "hlet_abort");
+            var abortIdx = _owner.ReserveTemplate(abortName);
+            var abortB = new LinearTemplateBuilder(abortName, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
+            var abortCtx = new FunctionLoweringContext(
+                _owner,
+                abortB,
+                abortIdx,
+                abortName,
+                _ownerTypeName,
+                _funcDecl,
+                _returnThreadedParams,
+                _expectedReturnType,
+                isInsideHandle: true,
+                _statusEnvelopeBindings);
+
+            var abortIn = abortB.UnpackTuple(PortRef.Root(0), 2);
+            var abortEnvPorts = abortB.UnpackTuple(abortIn[1], liveBindings.Count);
+            for (var i = 0; i < liveBindings.Count; i++)
+            {
+                abortCtx.Bind(liveBindings[i].Name, abortEnvPorts[i], liveBindings[i].Type, liveBindings[i].IsLinear);
+            }
+
+            foreach (var d in activeDefers)
+            {
+                abortCtx.CurrentScope.Defers.Add(d);
+            }
+
+            abortCtx.RunAllDefers(includeErrDefers: true);
+            var abortLiveOut = abortCtx.CollectLiveOutputs(liveBindings);
+            abortCtx.CloseAllScopes();
+            var abortEnvelope = abortB.PackTuple([abortB.EmitLeaf(NodeDescriptor.ImmU32(1)), abortIn[0]]);
+            abortB.AddWire(abortB.PackTuple([abortEnvelope, abortLiveOut]), PortRef.Root(1));
+            _owner._templates[abortIdx] = abortB.Build();
+
+            var switched = _builder.EmitSwitchApply(
+                isErrPort,
+                _builder.EmitRefClosure((uint)okIdx),
+                _builder.EmitRefClosure((uint)abortIdx),
+                _builder.PackTuple([payloadPort, envIn]));
+
+            var outParts = _builder.UnpackTuple(switched, 2);
+            RestoreLiveEnvironment(liveBindings, outParts[1]);
+            return new BlockLoweringResult(
+                BlockExitKind.Fallthrough,
+                outParts[0],
+                AlreadyPackedWithReturnThreads: false,
+                IsHandleEnvelope: true);
         }
 
         private int EmitHandleUnhandledTemplate(List<VarBinding> liveBindings)

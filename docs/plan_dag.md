@@ -9,18 +9,17 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 5 (Ring R2 Capstone Differential Verification & Ring R3 Specifications)
+Current wave: Wave 6 (Ring R3 Hardware Interfaces & FLIP-Inspired Networking Specifications)
 
 ## Status
 
-### Wave 5 — `R2-03` & `R2-04` Sealed (`10/24` Done); `R2-05`, `R3-01` & `R3-02` Ready in Parallel
+### Wave 6 — Rings `R0`, `R1` & `R2` Sealed (`11/24` Done); `R3-01` & `R3-02` Ready in Parallel
 
-- **Rings sealed:** `R0` (`3/3`) and `R1` (`3/3`), plus `R2-01`–`R2-04` (`4/5` of Ring `R2` done).
-- **Wave 4 sealed (`2/2` done):**
-  - `R2-03` (`Done:`): `Verdandi.Compiler` (`38/38` tests, `93.81%` line / `86.54%` branch coverage, `1x -> 8x` scaling `7.51x–8.33x` work / `7.63x–7.97x` alloc; 13 audit findings caught & fixed across 3 passes).
-  - `R2-04` (`Done:`): `Laeradr.Simulator` (`87/87` tests, `89.83%` line / `84.84%` branch coverage, `Unsafe.SizeOf<NodeSlot>() == 16`, `1x -> 8x` scaling `6.24x–7.51x` work / `2.30x–4.68x` alloc; 10 audit findings caught & fixed across 2 passes).
-- **Ready to start in parallel:**
-  - `R2-05` — Differential verification: Verdandi interpreter vs. compiled ISA programs on the Laeradr chip simulator *(seals Ring `R2`!)*.
+- **Rings sealed (`3/6`):**
+  - `R0` (`3/3` done): Bootstrapping stack ADR, Obsidian vault structure, C# 15 / .NET 11 workspace, CI, and `1x -> 8x` scaling harness.
+  - `R1` (`3/3` done): Verdandi v1 language spec, frontend, and reference interpreter/CLI.
+  - `R2` (`5/5` done): Laeradr interaction-net ISA spec, `.lbc`/`.lasm` codec & `O(n)` validator, Verdandi-to-Laeradr compiler, tiled chip simulator, and `R2-05` differential verification proving bit-identical execution (`Verdandi.Interpreter` vs `Verdandi.Compiler -> Laeradr.Simulator` across `1x1`, `2x2`, `4x4` tile grids; `355/355` tests, `25/25` `1x -> 8x` scaling benchmarks PASS).
+- **Ready to start in parallel (Ring `R3` Specifications):**
   - `R3-01` — Design hardware interfaces (custom display framebuffer, keyboard, mouse, 3-axis accelerometers, protocol-agnostic NIC).
   - `R3-02` — Design FLIP-inspired networking protocol and content-addressed caching architecture.
 
@@ -53,7 +52,7 @@ Current wave: Wave 5 (Ring R2 Capstone Differential Verification & Ring R3 Speci
 | 4 | R2-04 | Done: Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
 | 4 | R3-04 | Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
 | 4 | R4-01 | Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
-| 5 | R2-05 | Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
+| 5 | R2-05 | Done: Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
 | 5 | R3-03 | Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, accelerometers, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
 | 5 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
 | 6 | R3-05 | Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R2-05, R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
@@ -110,9 +109,9 @@ Current wave: Wave 5 (Ring R2 Capstone Differential Verification & Ring R3 Speci
 | R2-04 | interconnect | Done: Implement multi-tile mesh messaging, splitting, stealing, and merging scheduler | memory-spill | `laeradr/simulator/interconnect/` |
 | R2-04 | replay-prof | Done: Implement deterministic replay logging, breakpoints, and cycle/region profiler | interconnect | `laeradr/simulator/observability/` |
 | R2-04 | sim-bench | Done: Verify multi-tile confluence tests and 1x->8x scaling benchmarks | replay-prof | `benchmarks/laeradr-simulator/` |
-| R2-05 | harness | Build differential runner comparing Verdandi interpreter vs Laeradr simulator | none | `tests/differential/harness/` |
-| R2-05 | corpus | Author cross-cutting Verdandi benchmark and edge-case program corpus | harness | `tests/differential/corpus/` |
-| R2-05 | multi-tile-check | Verify 1-tile vs N-tile determinism and end-to-end 1x->8x scaling | corpus | `tests/differential/determinism/`, `benchmarks/end-to-end-sim/` |
+| R2-05 | harness | Done: Build differential runner comparing Verdandi interpreter vs Laeradr simulator | none | `tests/differential/harness/` |
+| R2-05 | corpus | Done: Author cross-cutting Verdandi benchmark and edge-case program corpus | harness | `tests/differential/corpus/` |
+| R2-05 | multi-tile-check | Done: Verify 1-tile vs N-tile determinism and end-to-end 1x->8x scaling | corpus | `tests/differential/determinism/`, `benchmarks/end-to-end-sim/` |
 | R3-01 | io-cap-model | Decide how device capabilities bind to chip I/O tiles and effect handlers | none | `docs/Specs/Hardware/io-capability-model.md` |
 | R3-01 | display-spec | Decide custom framebuffer/display edge-tile interface and timing contract (no OpenGL/Vulkan) | io-cap-model | `docs/Specs/Hardware/display-interface.md` |
 | R3-01 | input-spec | Decide keyboard, mouse, and 3-axis accelerometer event streams, focus, and latency contract | io-cap-model | `docs/Specs/Hardware/input-and-sensors.md` |
@@ -203,3 +202,7 @@ Implemented the C# 15 / .NET 11 Verdandi-to-Laeradr compiler (`verdandi/compiler
 ### R2-04 — 2026-12-02T21:43Z
 
 Implemented the C# 15 / .NET 11 Laeradr tiled chip simulator (`laeradr/simulator/Laeradr.Simulator/`, `Laeradr.Simulator.Tests/`, and separate-tree `benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/`): exact 16-byte value-type `NodeSlot` arena (`Unsafe.SizeOf<NodeSlot>() == 16`) with hardware `CapTagBit`, FIFO active-pair ring queue, 64-byte `ChunkPool`, all ~15 fixed hardwired v1 rules (labeled `CON`/`DUP_k`, `ERA`, `REF`, `SWI`, `TAG`, `NUM64`, `ERR` short-circuit propagation, checked `OP_INT`/`OP_BIT`/`OP_CMP`/`OP_FLT`, `CHUNK`, `PROXY`, `EXT_MEM`, `SEND`/`MERGE`/`CAP` + epoch `ERR(Revoked)` & attenuation), zero-fixup spilling (`Tile SRAM -> Cluster SRAM -> Off-Chip`), configurable `1x1`..`NxN` (`4x4` default) 2D mesh interconnect with Cilk work stealing and intra-chip actor migration forwarding table, `(MergeChoice, IoReply)` replay + optional full-trace mode, rule/actor breakpoints, board-level `Clock` edge-tile actor, and first-class fault-injection hooks (`87/87` tests passing, `89.83%` line / `84.84%` branch coverage, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `laeradr-sim-combinator-1x1` `6.24x` work / `4.67x` alloc, `laeradr-sim-arith-ref-1x1` `7.51x` work / `4.68x` alloc, `laeradr-sim-multitile-4x4` `7.11x` work / `2.83x` alloc, `laeradr-sim-spill-migrate` `6.78x` work / `2.30x` alloc — all PASS `<= 9.0x`). Independent 2-pass code-review audit caught and resolved 10 soundness defects (cross-tile non-zero-arity `PROXY` reverse stubs + `NodeKind.Proxy` `PayloadHiRaw`/`ProxyCount` preservation + curried node inline operand shipping across `PROXY`, collision-safe `RestoreRegion` relocation + gap recycling + `_extendedRefTargets` persistence + boundary root proxying, exact `i8`/`i16`/`u8`/`u16` checked/sat `OP_INT` bounds, non-destructive `ActorMessage` breakpoint peek + `LastBreakpointHit` reset in `ProcessIncomingMessage`, in-flight `SEND_MSG` forwarding on actor migration, full `ReplayPlayer` `MergeChoice` ordering & failed `IoReply` fidelity, and `DUP_k` meeting curried 2-arity nodes) with regression tests in `AuditRegressionTests.cs`. Unblocked `R2-05`.
+
+### R2-05 — 2026-12-02T22:47Z
+
+Completed differential verification (`tests/differential/Hermjoll.Differential.Tests/`) and end-to-end scaling benchmarks (`benchmarks/end-to-end-sim/Hermjoll.EndToEnd.Benchmarks/`), sealing **Ring `R2` (`5/5` done)** (`32/32` differential tests passing / `355/355` total solution tests across 21 projects, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `end-to-end-sim-1x1` `6.74x` work / `6.62x` alloc, `end-to-end-sim-4x4` `5.98x` work / `4.29x` alloc — all `25/25` solution scaling benchmarks PASS). Verified bit-identical equivalence between `Verdandi.Interpreter` and `Verdandi.Compiler -> IsaValidator -> LbcCodec -> Laeradr.Simulator` across `1x1`, `2x2`, and `4x4` tile grids and placement hints (`@together`, `@spread`, `@pin`, `@frozen`), including all 4 pure runnable examples (`examples/verdandi/01..04*.vrd`). Differential execution + independent code-review audit caught and resolved 7 end-to-end bugs (`ImmBool` preservation on `BitOp.And`/`Or`/`Xor`, `ReadPortValue` `PortSlot.Principal` guard, `Later` method scoping, `SymbolKind.Singleton` field projection, `__handled` `does`-callee variants & integer-only `DivByZero` guards inside `handle`, and `LowerHandledLetContinuation` return-threaded unpacking). Rings `R0`, `R1`, and `R2` are now all sealed (`3/6` rings complete).
