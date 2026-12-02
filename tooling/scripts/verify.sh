@@ -38,5 +38,9 @@ dotnet run --project benchmarks/verdandi-interpreter/Verdandi.Interpreter.Benchm
   --configuration Release --no-build
 dotnet run --project benchmarks/laeradr-isa/Laeradr.Isa.Benchmarks/Laeradr.Isa.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/verdandi-compiler/Verdandi.Compiler.Benchmarks/Verdandi.Compiler.Benchmarks.csproj \
+  --configuration Release --no-build
+dotnet run --project benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/Laeradr.Simulator.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

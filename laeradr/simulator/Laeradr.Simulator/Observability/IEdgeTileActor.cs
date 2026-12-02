@@ -1,0 +1,43 @@
+namespace Laeradr.Simulator.Observability;
+
+/// <summary>
+/// Request delivered to an edge-tile hardware I/O actor over the universal CAP + SEND messaging fabric.
+/// </summary>
+public readonly record struct EdgeIoRequest(
+    uint ActorId,
+    ushort EdgeTileId,
+    ulong RequestSequence,
+    uint SenderId,
+    ulong CommandOrTag,
+    ulong Argument,
+    ReadOnlyMemory<byte> Payload);
+
+/// <summary>
+/// Response returned by an edge-tile hardware I/O actor.
+/// </summary>
+public readonly record struct EdgeIoResponse(
+    bool Succeeded,
+    ushort ErrorCode,
+    ulong ScalarResult,
+    ReadOnlyMemory<byte> PayloadBytes)
+{
+    public static EdgeIoResponse OkScalar(ulong value, ReadOnlyMemory<byte> payloadBytes = default) =>
+        new(true, 0, value, payloadBytes);
+
+    public static EdgeIoResponse Fail(ushort errorCode) =>
+        new(false, errorCode, 0, ReadOnlyMemory<byte>.Empty);
+}
+
+/// <summary>
+/// Edge-tile hardware I/O actor interface participating in universal capability-based actor messaging.
+/// </summary>
+public interface IEdgeTileActor
+{
+    uint ActorId { get; }
+
+    ushort EdgeTileId { get; }
+
+    string Name { get; }
+
+    EdgeIoResponse HandleMessage(EdgeIoRequest request);
+}

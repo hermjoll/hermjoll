@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Laeradr.Simulator.Benchmarks</AssemblyName>
+    <RootNamespace>Laeradr.Simulator.Benchmarks</RootNamespace>
+    <TieredCompilation>false</TieredCompilation>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
+    <ProjectReference Include="..\..\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>
