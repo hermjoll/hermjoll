@@ -13,14 +13,12 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 
 ## Status
 
-### Wave 1 — Ring `R0` Sealed (`3/3` Done); Parallel Spec Tracks Ready
+### Wave 1 — `R1-01` Sealed (`Done:`); `R1-02`, `R2-01`, `R3-02` Ready in Parallel
 
-- **Ring `R0` sealed (`3/3` done):**
-  - `R0-01` (`Done:`): Accepted `ADR-001` (C# 15 / .NET 11 on Debian Linux, early self-hosting after `R1-03`, simulator -> FPGA -> custom ASIC roadmap).
-  - `R0-02` (`Done:`): Obsidian vault spec conventions, component MOCs, `README.md`, and `AGENTS.md`.
-  - `R0-03` (`Done:`): C# 15 / .NET 11 workspace, GitHub Actions CI, `verify.sh`, and separate-tree `1x -> 8x` scaling benchmark harness (`17/17` tests, `98.8%` lines / `96.8%` branches, `7.2x–8.25x` O(n) / `9.58x–10.20x` O(n log n)).
+- **Ring `R0` sealed (`3/3` done):** `R0-01`, `R0-02`, and `R0-03` landed and pushed on `main`.
+- **`R1-01` sealed (`Done:`):** Accepted Verdandi language specification (`docs/Specs/Verdandi/` — syntax, type system, linearity/borrowing/mutability, and abortive effects/`actor`/`compartment` concurrency). Unblocked `R1-02`.
 - **Ready to start in parallel:**
-  - `R1-01` — Design Verdandi language syntax, type system, linearity, and effect semantics.
+  - `R1-02` — Build Verdandi frontend (lexer, parser, resolver, type & linearity verifier) in C# 15 / .NET 11.
   - `R2-01` — Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model.
   - `R3-02` — Design IP networking protocol and content-addressed caching architecture.
 
@@ -42,7 +40,7 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 | 0 | R0-01 | Done: Decide bootstrapping implementation stack and tooling ADR | S | no | none | `docs/Specs/Decisions/bootstrapping-stack.md` |
 | 0 | R0-02 | Done: Establish Obsidian vault architecture index and spec conventions | S | no | none | `README.md`, `AGENTS.md`, `docs/The Hermjoll Project.md`, `docs/Specs/README.md`, `docs/Specs/Verdandi.md`, `docs/Specs/Laeradr.md`, `docs/Specs/HermjollOS.md` |
 | 1 | R0-03 | Done: Initialize bootstrapping workspace, CI, lint, and 1x->8x scaling harness | M | no | R0-01 | `global.json`, `Directory.Build.props`, `Directory.Packages.props`, `.editorconfig`, `Hermjoll.slnx`, `tooling/`, `.github/workflows/`, `benchmarks/harness/` |
-| 1 | R1-01 | Design Verdandi language syntax, type system, linearity, and effect semantics | L | yes | R0-02 | `docs/Specs/Verdandi/` |
+| 1 | R1-01 | Done: Design Verdandi language syntax, type system, linearity, and effect semantics | L | yes | R0-02 | `docs/Specs/Verdandi/` |
 | 1 | R2-01 | Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R0-02 | `docs/Specs/Laeradr/` |
 | 1 | R3-02 | Design IP networking protocol and content-addressed caching architecture | L | yes | R0-02 | `docs/Specs/Network/` |
 | 2 | R1-02 | Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
@@ -77,11 +75,11 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 | R0-03 | layout | Done: Create stack-appropriate workspace manifest and module directory layout | none | `global.json`, `Directory.Build.props`, `Directory.Packages.props`, `.editorconfig`, `Hermjoll.slnx`, `tooling/` |
 | R0-03 | ci | Done: Configure automated build, strict lint, formatting, and coverage CI checks | layout | `.github/workflows/` |
 | R0-03 | bench-harness | Done: Build separate-tree 1x->8x scaling benchmark runner and ceiling validator | layout | `benchmarks/harness/` |
-| R1-01 | syntax | Decide Wirthian surface syntax, lexical grammar, and module structure | none | `docs/Specs/Verdandi/syntax.md` |
-| R1-01 | types | Decide dependent generics, union/intersection types, and interface polymorphism | syntax | `docs/Specs/Verdandi/type-system.md` |
-| R1-01 | linearity | Decide linearity/ownership model, duplication/erasure rules, and mutation semantics | types | `docs/Specs/Verdandi/linearity-and-memory.md` |
-| R1-01 | effects | Decide algebraic effects, IO capabilities, and concurrency/determinism semantics | linearity | `docs/Specs/Verdandi/effects-and-concurrency.md` |
-| R1-01 | semantics-review | Cross-check formal semantics, core examples, and edge cases in Obsidian spec | effects | `docs/Specs/Verdandi/README.md` |
+| R1-01 | syntax | Done: Decide Wirthian surface syntax, lexical grammar, and module structure | none | `docs/Specs/Verdandi/syntax.md` |
+| R1-01 | types | Done: Decide dependent generics, union/intersection types, and interface polymorphism | syntax | `docs/Specs/Verdandi/type-system.md` |
+| R1-01 | linearity | Done: Decide linearity/ownership model, duplication/erasure rules, and mutation semantics | types | `docs/Specs/Verdandi/linearity-and-memory.md` |
+| R1-01 | effects | Done: Decide algebraic effects, IO capabilities, and concurrency/determinism semantics | linearity | `docs/Specs/Verdandi/effects-and-concurrency.md` |
+| R1-01 | semantics-review | Done: Cross-check formal semantics, core examples, and edge cases in Obsidian spec | effects | `docs/Specs/Verdandi/README.md` |
 | R1-02 | lexer | Implement Verdandi lexer with spans and diagnostics | none | `verdandi/frontend/lexer/` |
 | R1-02 | parser | Implement Verdandi parser and lossless/typed AST | lexer | `verdandi/frontend/parser/` |
 | R1-02 | resolver | Implement name resolution, modules, and interface dispatch tables | parser | `verdandi/frontend/resolver/` |
@@ -175,3 +173,7 @@ Established Obsidian vault specification conventions (`docs/Specs/README.md`), c
 ### R0-03 — 2026-12-01T17:29Z
 
 Initialized the C# 15 / .NET 11 (`11.0.100`) bootstrapping workspace (`global.json`, `Directory.Build.props`, `Directory.Packages.props`, `.editorconfig`, `Hermjoll.slnx`), local verification script (`tooling/scripts/verify.sh`), GitHub Actions CI (`.github/workflows/ci.yml`), and separate-tree `1x -> 8x` scaling benchmark harness (`benchmarks/harness/`) (`17/17` tests passing across `6/6` consecutive runs, `98.8%` line / `96.8%` branch coverage, `1x -> 8x` scaling `7.20x–8.25x` work for O(n) arena scan / `9.58x–10.20x` work for O(n log n) merge sort / `1.00x` allocations `0 B -> 0 B`). Independent code-review audit caught and resolved 4 real issues: HTTPS rewrite for SSH submodule checkout in CI, switching from wall-clock `Stopwatch` to Linux `CLOCK_THREAD_CPUTIME_ID` with alternating interleaved `1x`/`8x` sampling and `<TieredCompilation>false</TieredCompilation>` to eliminate OS preemption and JIT-tier skew, adding `dotnet restore` to `verify.sh` for clean checkouts, and rejecting `NaN`/`Infinity` measurements in `ComputeRatio`/`Evaluate`. Ring `R0` sealed (`3/3` done).
+
+### R1-01 — 2026-12-02T15:59Z
+
+Accepted the complete Verdandi v1 language specification in the Obsidian vault (`docs/Specs/Verdandi/`: `README.md`, `syntax.md`, `type-system.md`, `linearity-and-memory.md`, `effects-and-concurrency.md`, plus `docs/Specs/Verdandi.md`): Wirthian `end`-delimited syntax with explicit `ret`, parenthesized calls and multi-line expressions, `with ... end` constructors, named-argument punning, no mixed infix operator precedence, `_` namespace-private visibility, and Unison-style content-addressed AST store; separate `where` (dependent value/type parameters) and `needs` (static discharge + elidable runtime checks), `None` as sole 1-value singleton, rich `singleton` types, positional tuples with semantic product-over-union subtyping, ordered DNF union/intersection types, `typealias`, strictly nominal interfaces with F-bounded polymorphism, and checked default integer arithmetic; 2 universes (`Free`/`Linear`) + universe polymorphism (`Type`), orthogonal `let`/`var` vs. `T`/`mut T`, explicit method receiver modes (`func`, `mut func`, `consume func`), lexical `borrow`/`borrow!`, `Later[T]`, `for`/`while` loops with lazy `a..b` ranges, and semantics-preserving region hints; v1 abortive algebraic effects (`does E`), explicit `defer`/`errdefer` linear cleanup, dual-form `handle ... on ... end` + `\` right-rail handlers, and single-chip `actor`s corralled into multi-machine `compartment`s with actor migration. Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks N/A; iteratively reviewed and approved by the human architect). Unblocked `R1-02`.

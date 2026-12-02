@@ -1,9 +1,9 @@
 ---
 id: MOC-VERDANDI
 title: Verdandi Programming Language
-status: Stub
-date: 2026-12-01
-dag_item: R0-02
+status: Accepted
+date: 2026-12-02
+dag_item: R1-01
 tags:
   - moc
   - verdandi
@@ -11,7 +11,7 @@ tags:
 
 # Verdandi Programming Language
 
-Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Specs/Laeradr]] · [[plan_dag]]
+Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Specs/Laeradr]] · [[Ideas/Verdandi Ideas]] · [[plan_dag]]
 
 **Verdandi** is Hermjoll's general-purpose programming language that compiles to interaction nets.
 
@@ -25,14 +25,13 @@ Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Spec
 - Automatic parallelism from interaction nets
 - Algebraic effects for error handling and I/O
 
-## Planned Specifications (`R1-01`)
+## Accepted Specifications (`R1-01` — Sealed `Done:`)
 
-All concrete syntax, type-system, linearity, and effect decisions are intentionally deferred to `R1-01` in [[plan_dag]]:
-
-- `docs/Specs/Verdandi/syntax.md` — Lexical grammar, Wirthian surface syntax, and module structure (`R1-01 / syntax`)
-- `docs/Specs/Verdandi/type-system.md` — Dependent generics, union/intersection types, and interface polymorphism (`R1-01 / types`)
-- `docs/Specs/Verdandi/linearity-and-memory.md` — Linearity/ownership rules, duplication/erasure, and mutation (`R1-01 / linearity`)
-- `docs/Specs/Verdandi/effects-and-concurrency.md` — Algebraic effects, I/O capabilities, and concurrency/determinism (`R1-01 / effects`)
+- [[Specs/Verdandi/README|Verdandi Specification Index & Overview]] (`Accepted`)
+- [[Specs/Verdandi/syntax|Syntax, Grammar, Namespaces & Code Store]] (`R1-01 / syntax` — `Accepted`)
+- [[Specs/Verdandi/type-system|Type System, Dependent Generics & Constraints]] (`R1-01 / types` — `Accepted`)
+- [[Specs/Verdandi/linearity-and-memory|Linearity, Borrowing, Mutability & Regions]] (`R1-01 / linearity` — `Accepted`)
+- [[Specs/Verdandi/effects-and-concurrency|Algebraic Effects, 2D Handler Syntax & Concurrency]] (`R1-01 / effects` — `Accepted`)
 
 ## Implementation & Verification Roadmap
 
