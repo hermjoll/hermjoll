@@ -34,5 +34,9 @@ dotnet run --project benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benc
   --configuration Release --no-build
 dotnet run --project benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/verdandi-interpreter/Verdandi.Interpreter.Benchmarks/Verdandi.Interpreter.Benchmarks.csproj \
+  --configuration Release --no-build
+dotnet run --project benchmarks/laeradr-isa/Laeradr.Isa.Benchmarks/Laeradr.Isa.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

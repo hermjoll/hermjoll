@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Verdandi.Interpreter.Cli</AssemblyName>
+    <RootNamespace>Verdandi.Interpreter.Cli</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Verdandi.Interpreter\Verdandi.Interpreter.csproj" />
+  </ItemGroup>
+</Project>

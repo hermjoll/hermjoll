@@ -9,19 +9,20 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 3 (Interpreter, ISA Codec & Parallel Hardware/Network Specifications)
+Current wave: Wave 4 (Compiler, Chip Simulator & Hardware/Network Specifications)
 
 ## Status
 
-### Wave 3 — Wave 2 Sealed (`R1-02` & `R2-01` Done); 4 Parallel Tracks Ready
+### Wave 4 — Rings `R0` & `R1` Sealed (`8/24` Done); 4 Parallel Tracks Ready
 
-- **Wave 2 sealed (`2/2` done):**
-  - `R1-02` (`Done:`): C# 15 / .NET 11 Verdandi frontend (`Verdandi.Frontend`, `61/61` tests, `92.05%` line / `87.80%` branch coverage, `1x -> 8x` scaling `5.80x–8.30x` work / `7.93x–8.07x` alloc; 12 audit defects caught and fixed across 3 independent passes).
-  - `R2-01` (`Done:`): Accepted Laeradr interaction-net & ISA specification (`docs/Specs/Laeradr/`).
+- **Rings sealed:** `R0` (`3/3` done) and `R1` (`3/3` done — Verdandi v1 language spec, frontend, and reference interpreter/CLI complete, unlocking early self-hosting per `ADR-001`!).
+- **Wave 3 sealed (`2/2` done):**
+  - `R1-03` (`Done:`): `Verdandi.Interpreter` + `Verdandi.Interpreter.Cli` (`35/35` conformance tests, `87.39%` line / `76.52%` branch coverage, `1x -> 8x` scaling `7.21x–8.16x` work / `7.94x–7.95x` alloc; 5 audit defects caught & fixed).
+  - `R2-02` (`Done:`): `Laeradr.Isa` (`.lbc` fixed-width binary codec, lossless `.lasm` assembler/disassembler, `O(n)` validator; `85/85` tests, `95.97%` line / `92.18%` branch coverage, `1x -> 8x` scaling `7.36x–7.85x` work / `7.91x–8.19x` alloc; 6 audit defects caught & fixed).
 - **Ready to start in parallel:**
-  - `R1-03` — Build Verdandi reference interpreter/simulator and conformance suite (unlocks early self-hosting per `ADR-001`).
-  - `R2-02` — Build Laeradr ISA binary codec, `.lasm` assembler/disassembler, and `O(n)` net validator.
-  - `R3-01` — Design hardware interfaces (custom display, keyboard, mouse, accelerometers, NIC).
+  - `R2-03` — Build Verdandi-to-Laeradr compiler (linearization, region partitioning, ISA codegen).
+  - `R2-04` — Build Laeradr tiled chip simulator (`1x1`..`NxN` FIFO tile mesh, spilling, interconnect, replay/full-trace).
+  - `R3-01` — Design hardware interfaces (custom display framebuffer, keyboard, mouse, 3-axis accelerometers, protocol-agnostic NIC).
   - `R3-02` — Design FLIP-inspired networking protocol and content-addressed caching architecture.
 
 ## Rings
@@ -45,8 +46,8 @@ Current wave: Wave 3 (Interpreter, ISA Codec & Parallel Hardware/Network Specifi
 | 1 | R1-01 | Done: Design Verdandi language syntax, type system, linearity, and effect semantics | L | yes | R0-02 | `docs/Specs/Verdandi/` |
 | 2 | R1-02 | Done: Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
 | 2 | R2-01 | Done: Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R1-01 | `docs/Specs/Laeradr/` |
-| 3 | R1-03 | Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
-| 3 | R2-02 | Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R1-02, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
+| 3 | R1-03 | Done: Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
+| 3 | R2-02 | Done: Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R1-02, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
 | 3 | R3-01 | Design hardware interfaces for custom display, keyboard, mouse, accelerometers, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
 | 3 | R3-02 | Design FLIP-inspired networking protocol and content-addressed caching architecture | L | yes | R2-01 | `docs/Specs/Network/` |
 | 4 | R2-03 | Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
@@ -88,19 +89,19 @@ Current wave: Wave 3 (Interpreter, ISA Codec & Parallel Hardware/Network Specifi
 | R1-02 | typecheck | Done: Implement dependent generic, union/intersection, and effect type checker | resolver | `verdandi/frontend/typecheck/` |
 | R1-02 | linearity-check | Done: Implement linearity verifier and explicit copy/drop lowering checks | typecheck | `verdandi/frontend/linearity/` |
 | R1-02 | frontend-bench | Done: Verify frontend unit/property coverage and 1x->8x scaling benchmarks | linearity-check | `benchmarks/verdandi-frontend/` |
-| R1-03 | ir | Define high-level semantic IR for reference evaluation | none | `verdandi/interpreter/ir/` |
-| R1-03 | eval | Implement deterministic reduction and algebraic-effect handler evaluator | ir | `verdandi/interpreter/eval/` |
-| R1-03 | trace | Add execution tracing, determinism checks, and interactive REPL/CLI runner | eval | `verdandi/interpreter/cli/` |
-| R1-03 | conformance | Build Verdandi language conformance suite and 1x->8x scaling benchmarks | trace | `verdandi/interpreter/tests/`, `benchmarks/verdandi-interpreter/` |
+| R1-03 | ir | Done: Define high-level semantic IR for reference evaluation | none | `verdandi/interpreter/ir/` |
+| R1-03 | eval | Done: Implement deterministic reduction and algebraic-effect handler evaluator | ir | `verdandi/interpreter/eval/` |
+| R1-03 | trace | Done: Add execution tracing, determinism checks, and interactive REPL/CLI runner | eval | `verdandi/interpreter/cli/` |
+| R1-03 | conformance | Done: Build Verdandi language conformance suite and 1x->8x scaling benchmarks | trace | `verdandi/interpreter/tests/`, `benchmarks/verdandi-interpreter/` |
 | R2-01 | net-model | Done: Decide interaction-net calculus, port model, and native value payloads | none | `docs/Specs/Laeradr/interaction-net-model.md` |
 | R2-01 | action-nodes | Done: Decide action-node catalog, interaction rule table, and non-confluent primitives | net-model | `docs/Specs/Laeradr/action-nodes-and-rules.md` |
 | R2-01 | isa-encoding | Done: Decide binary ISA encoding, net templates, and executable container format | action-nodes | `docs/Specs/Laeradr/isa-encoding.md` |
 | R2-01 | tile-arch | Done: Decide tile pipeline, local memory/spilling, region partitioning, and interconnect model | action-nodes | `docs/Specs/Laeradr/tile-and-interconnect.md` |
 | R2-01 | debug-spec | Done: Decide replay recording, profiling counters, and hardware-facing I/O boundary | isa-encoding, tile-arch | `docs/Specs/Laeradr/observability-and-io.md` |
-| R2-02 | binary-codec | Implement Laeradr ISA binary encoder and decoder | none | `laeradr/isa/codec/` |
-| R2-02 | asm | Implement human-readable textual net/ISA assembler and disassembler | binary-codec | `laeradr/isa/asm/` |
-| R2-02 | validator | Implement structural, linearity, and rule-table ISA binary validator | binary-codec | `laeradr/isa/validator/` |
-| R2-02 | isa-bench | Verify ISA codec/validator round-trip coverage and 1x->8x scaling benchmarks | asm, validator | `benchmarks/laeradr-isa/` |
+| R2-02 | binary-codec | Done: Implement Laeradr ISA binary encoder and decoder | none | `laeradr/isa/codec/` |
+| R2-02 | asm | Done: Implement human-readable textual net/ISA assembler and disassembler | binary-codec | `laeradr/isa/asm/` |
+| R2-02 | validator | Done: Implement structural, linearity, and rule-table ISA binary validator | binary-codec | `laeradr/isa/validator/` |
+| R2-02 | isa-bench | Done: Verify ISA codec/validator round-trip coverage and 1x->8x scaling benchmarks | asm, validator | `benchmarks/laeradr-isa/` |
 | R2-03 | linearize | Lower checked Verdandi AST to linear interaction-net intermediate graph | none | `verdandi/compiler/linearize/` |
 | R2-03 | regions | Implement region/seam discovery, cost estimation, and placement hints | linearize | `verdandi/compiler/regions/` |
 | R2-03 | codegen | Emit validated Laeradr net templates, rule tables, and executable binaries | regions | `verdandi/compiler/codegen/` |
@@ -187,3 +188,11 @@ Accepted the complete Laeradr processor and interaction-net ISA specification in
 ### R1-02 — 2026-12-02T19:48Z
 
 Implemented the complete C# 15 / .NET 11 Verdandi v1 frontend (`verdandi/frontend/Verdandi.Frontend/`, `Verdandi.Frontend.Tests/`, and separate-tree `benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/`), wired into `Hermjoll.slnx`, `tooling/scripts/verify.sh`, and `.github/workflows/ci.yml` (`61/61` frontend tests passing / `78/78` total solution tests, `92.05%` line / `87.80%` branch coverage, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `verdandi-lexer` `6.44x` work / `8.07x` alloc, `verdandi-parser-and-hash` `6.97x` work / `7.97x` alloc, `verdandi-type-dnf-algebra` `8.30x` work / `8.01x` alloc, `verdandi-full-pipeline` `5.80x` work / `7.93x` alloc — all PASS `<= 9.0x`). Independent 3-pass code-review audit caught and resolved 12 real soundness/parser/solver defects (branch-local & match-binding linear leaks, loop outer-linear consumption, use-after-move on borrow/member access, `mut func` & call-site borrow exclusivity ordering, `var` linear reassignment & wildcard/ExprStmt/TypeOnlyPattern linear drops, shadowed outer linear & `UseCount` tracking by `_allDeclared` index, method-call named-argument validation, `where t : Free` enforcement & cross-namespace `where` bound resolution, `borrow! T` invariance, `(mut T | None)` parsing, and tuple-index/`ConstraintSolver` overflow guards) with regression tests in `AuditRegressionTests.cs`. Unblocked `R1-03` and `R2-02`.
+
+### R1-03 — 2026-12-02T20:34Z
+
+Implemented the C# 15 / .NET 11 Verdandi reference interpreter, semantic IR lowerer, execution tracer/determinism verifier, CLI/REPL (`verdandi/interpreter/`), conformance suite (`Verdandi.Interpreter.Tests`), and separate-tree `1x -> 8x` scaling benchmarks (`benchmarks/verdandi-interpreter/`), completing **Ring `R1` (`3/3` done)** (`35/35` conformance tests passing, `87.39%` line / `76.52%` branch coverage, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `verdandi-ir-lowering` `8.00x` work / `7.94x` alloc, `verdandi-eval-loop-arith` `7.21x` work / `7.95x` alloc, `verdandi-eval-array-struct` `8.16x` work / `7.94x` alloc, `verdandi-eval-effects-handlers` `8.02x` work / `7.95x` alloc — all PASS `<= 9.0x`). Independent code-review audit caught and resolved 5 real evaluator bugs (deep-cloning `Free` mutable structs/arrays/tuples on value copy to eliminate silent aliasing, normalizing `perform` arguments & name-matching `EvalHandle` parameters, enforcing `Array.set` immutability on immutable slices & read-only borrows, checking `BorrowRefValue`/`ArrayValue` immutability & write forwarding in `ResolveBorrowRef`, and preserving exact signed/unsigned `RangeValue` element types in `ExecFor`) with regression tests in `AuditRegressionTests.cs`. Unblocked `R2-03` and early self-hosting (`ADR-001`).
+
+### R2-02 — 2026-12-02T20:34Z
+
+Implemented the C# 15 / .NET 11 Laeradr ISA binary codec (`.lbc` fixed-width little-endian format with SHA-256 canonical template hashing), lossless `.lasm` textual assembler/disassembler, `O(n)` exact-once wire linearity & defense-in-depth `CAP` unforgeability validator (`laeradr/isa/`), unit/round-trip test suite (`Laeradr.Isa.Tests`), and separate-tree `1x -> 8x` scaling benchmarks (`benchmarks/laeradr-isa/`) (`85/85` tests passing, `95.97%` line / `92.18%` branch coverage, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `laeradr-lbc-encode` `7.75x` work / `7.91x` alloc, `laeradr-lbc-decode` `7.60x` work / `8.02x` alloc, `laeradr-lasm-assemble` `7.77x` work / `7.98x` alloc, `laeradr-lasm-disassemble` `7.36x` work / `8.19x` alloc, `laeradr-isa-validate` `7.85x` work / `7.94x` alloc — all PASS `<= 9.0x`). Independent code-review audit caught and resolved 6 real security/soundness/round-trip defects (monotonic non-overlapping directory cursors in `LbcCodec.Decode` preventing OOM amplification DoS, `RootPortCount > wires.Length * 2` OOM guard `VAL026` in `IsaValidator`, bit-31 guard `ASM069` on numeric `REF(#...)`, `uint.MaxValue` root-index guard `ASM082`, backslash-aware comment stripping & strict string unquoting in `LasmAssembler`, and lossless collision-free anonymous import/chunk/template syntax in `LasmDisassembler`/`LasmAssembler`) with regression tests in `AuditRegressionTests.cs`. Unblocked `R2-03` and `R2-04`.

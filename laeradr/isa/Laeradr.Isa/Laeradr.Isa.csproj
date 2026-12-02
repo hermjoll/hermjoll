@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Laeradr.Isa</AssemblyName>
+    <RootNamespace>Laeradr.Isa</RootNamespace>
+  </PropertyGroup>
+</Project>

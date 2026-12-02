@@ -3,10 +3,19 @@
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness/Hermjoll.Benchmarks.Harness.csproj" />
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness.Tests/Hermjoll.Benchmarks.Harness.Tests.csproj" />
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj" />
+    <Project Path="benchmarks/laeradr-isa/Laeradr.Isa.Benchmarks/Laeradr.Isa.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj" />
+    <Project Path="benchmarks/verdandi-interpreter/Verdandi.Interpreter.Benchmarks/Verdandi.Interpreter.Benchmarks.csproj" />
+  </Folder>
+  <Folder Name="/laeradr/">
+    <Project Path="laeradr/isa/Laeradr.Isa/Laeradr.Isa.csproj" />
+    <Project Path="laeradr/isa/Laeradr.Isa.Tests/Laeradr.Isa.Tests.csproj" />
   </Folder>
   <Folder Name="/verdandi/">
     <Project Path="verdandi/frontend/Verdandi.Frontend/Verdandi.Frontend.csproj" />
     <Project Path="verdandi/frontend/Verdandi.Frontend.Tests/Verdandi.Frontend.Tests.csproj" />
+    <Project Path="verdandi/interpreter/Verdandi.Interpreter/Verdandi.Interpreter.csproj" />
+    <Project Path="verdandi/interpreter/Verdandi.Interpreter.Cli/Verdandi.Interpreter.Cli.csproj" />
+    <Project Path="verdandi/interpreter/Verdandi.Interpreter.Tests/Verdandi.Interpreter.Tests.csproj" />
   </Folder>
 </Solution>

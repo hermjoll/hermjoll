@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Verdandi.Interpreter</AssemblyName>
+    <RootNamespace>Verdandi.Interpreter</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\frontend\Verdandi.Frontend\Verdandi.Frontend.csproj" />
+  </ItemGroup>
+</Project>
