@@ -1,0 +1,37 @@
+// 01_wirthian_and_named_args.vrd
+// Demonstrates:
+// - Wirthian end-delimited blocks & explicit `ret`
+// - Mandatory named arguments & single-identifier punning
+// - No mixed infix operator precedence (parentheses required when mixing ops)
+// - Lazy range `for` loops (0..n and 0..=n)
+
+func WeightedSum
+    scale : i32
+    offset : i32
+    limit : i32
+needs
+    limit >= 0
+yields i32
+    var total : i32 = 0
+    for i in 0..=limit do
+        // Mixing `*` and `+` requires explicit parentheses (no hidden precedence!)
+        total = total + ((i * scale) + offset)
+    end
+    ret total
+end
+
+func Main yields i32
+    let scale = 3
+    let bump = 1
+
+    // `scale` uses single-identifier punning (variable name == parameter name);
+    // `offset = bump` and `limit = 4` must be explicitly named.
+    let result = WeightedSum
+        (
+            scale,
+            offset = bump,
+            limit = 4
+        )
+    // Sum for i = 0..=4 of ((i * 3) + 1) = 1 + 4 + 7 + 10 + 13 = 35
+    ret result
+end

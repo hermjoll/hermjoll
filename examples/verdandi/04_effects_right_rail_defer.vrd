@@ -1,0 +1,68 @@
+// 04_effects_right_rail_defer.vrd
+// Demonstrates:
+// - Abortive algebraic effects (`effect`, `op ... yields Never`, `does`, `perform`)
+// - Dual-form handlers: structured `handle ... on ... end` AND `\` right-rail sugar
+// - Explicit LIFO `defer` (normal + abort) and `errdefer` (abort only) linear cleanup
+// - Checked default integer arithmetic throwing `DivByZero`
+
+effect ParseErr
+has
+    op Fail
+        line : i32
+        code : i32
+    yields Never
+end
+
+linear struct Guard
+has
+    tag : i32 = 0
+    consume func Close yields None
+        ret None
+    end
+end
+
+func ParseValue
+    input : i32
+yields i32
+does ParseErr
+    let guard = Guard with tag = 1 end
+    // Explicit linear cleanup on every exit path (zero implicit destructors!)
+    defer guard.Close() end
+
+    if input < 0 then
+        // Named arguments in any order — handler still binds by parameter name!
+        perform ParseErr.Fail(code = 422, line = 12)
+    end
+    ret input * 2
+end
+
+func SafeDivide
+    a : i32
+    b : i32
+yields i32
+    // Default `/` throws abortive DivByZero effect when b == 0
+    let q = handle
+        a / b
+    on DivByZero.Throw(err) then
+        ret -1
+    end
+    ret q
+end
+
+func Main yields (i32, Any, i32)
+    // Happy path
+    let ok = handle
+        ParseValue(input = 21)
+    on ParseErr.Fail(line, code) then
+        ret 0
+    end
+
+    // Right-rail `\` sugar keeps the happy path clean down the left column
+    let recovered = ParseValue(input = -5) \ on ParseErr.Fail(line, code)
+        \ ret line + code
+
+    let div_fallback = SafeDivide(a = 10, b = 0)
+
+    // Returns (42, 434, -1)
+    ret (ok, recovered, div_fallback)
+end

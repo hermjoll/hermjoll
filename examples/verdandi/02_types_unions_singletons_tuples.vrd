@@ -1,0 +1,82 @@
+// 02_types_unions_singletons_tuples.vrd
+// Demonstrates:
+// - Rich `singleton` types (can hold data fields and methods, e.g., NotFound)
+// - Union types (`|`) & transparent `typealias`
+// - Positional tuples `(T1, T2)` with pattern matching
+// - Strictly nominal `interface` + F-bounded polymorphism (`IComparable`)
+// - Separate `where` (type/value params) and `needs` (preconditions)
+
+singleton NotFound
+has
+    code : i32 = 404
+    func StatusCode yields i32
+        ret code
+    end
+end
+
+typealias LookupResult = (i32 | NotFound)
+
+interface IComparable
+where
+    self <: IComparable[self]
+has
+    func Compare
+        other : borrow self
+    yields i32
+end
+
+struct Score
+has
+    points : i32 = 0
+implements IComparable[Score]
+    func Compare
+        other : borrow Score
+    yields i32
+        ret points - other.points
+    end
+end
+
+func PickHigher
+    a : borrow t
+    b : borrow t
+where
+    t <: IComparable[t]
+yields i32
+    if a.Compare(other = b) >= 0 then
+        ret 1
+    else
+        ret 2
+    end
+end
+
+func FindScore
+    index : i32
+needs
+    index >= 0
+yields LookupResult
+    if index == 0 then
+        ret 95
+    elsif index == 1 then
+        ret 88
+    else
+        ret NotFound
+    end
+end
+
+func Main yields (i32, i32)
+    let first = Score with points = 42 end
+    let second = Score with points = 77 end
+    let winner = PickHigher(a = borrow first, b = borrow second)
+
+    let missing = FindScore(index = 9)
+    var fallback : i32 = 0
+    match missing
+        case found : i32 then
+            fallback = found
+        case nf : NotFound then
+            fallback = nf.StatusCode()
+    end
+
+    // Returns (2, 404): `second` won via F-bounded IComparable, and missing lookup yielded NotFound.StatusCode()
+    ret (winner, fallback)
+end

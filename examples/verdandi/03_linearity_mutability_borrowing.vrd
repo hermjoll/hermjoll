@@ -1,0 +1,60 @@
+// 03_linearity_mutability_borrowing.vrd
+// Demonstrates:
+// - Orthogonal binding mutability (`let`/`var`) vs. data mutability (`T`/`mut T`)
+// - Explicit method receiver modes (`func`, `mut func`, `consume func`)
+// - Value-copy isolation for `Free` `mut` structs (zero shared mutable aliasing!)
+// - Lexical `borrow` / `borrow!` for in-place mutation without aliasing
+// - Strict `Linear` resources that must be consumed exact once
+
+struct Counter
+has
+    n : i32 = 0
+    func Read yields i32
+        ret n
+    end
+    mut func Add
+        delta : i32
+    yields None
+        n = n + delta
+        ret None
+    end
+end
+
+linear struct Ticket
+has
+    id : i32 = 0
+    func PeekId yields i32
+        ret id
+    end
+    consume func Redeem yields i32
+        ret id * 10
+    end
+end
+
+func BumpViaBorrow
+    target : borrow! Counter
+    amount : i32
+yields None
+    target.Add(delta = amount)
+    ret None
+end
+
+func Main yields (i32, i32, i32)
+    // `let` slot (cannot reassign `orig`), holding mutable data (`mut Counter`)
+    let orig : mut Counter = mut Counter with n = 10 end
+
+    // Copying a Free `mut` struct duplicates it — zero shared mutable aliasing!
+    let copy : mut Counter = orig
+    copy.Add(delta = 5)
+
+    // Lexical `borrow!` mutates `orig` in place within the call scope
+    BumpViaBorrow(target = borrow! orig, amount = 20)
+
+    // Strict Linear resource: borrow read-only, then consume exact once via `consume func`
+    let ticket = Ticket with id = 7 end
+    let peeked = ticket.PeekId()
+    let payout = ticket.Redeem()
+
+    // orig.Read() == 30, copy.Read() == 15, payout + peeked == 77
+    ret (orig.Read(), copy.Read(), payout + peeked)
+end

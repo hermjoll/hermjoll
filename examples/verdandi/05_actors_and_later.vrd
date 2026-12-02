@@ -1,0 +1,45 @@
+// 05_actors_and_later.vrd
+// Demonstrates:
+// - Single-chip `actor` with private mutable state
+// - `Later[T]` linear promise slot for callback-free request/response
+// - Deterministic execution verifiable with `--check-determinism --trace`
+
+actor Accumulator
+has
+    total : i32 = 0
+
+    mut func Deposit
+        amount : i32
+    yields None
+        total = total + amount
+        ret None
+    end
+
+    func ComputeAsync
+        factor : i32
+        reply : Any
+    yields None
+        reply.Fill(value = total * factor)
+        ret None
+    end
+
+    consume func Finalize yields i32
+        ret total
+    end
+end
+
+func Main yields (Any, i32, Any)
+    let acc : mut Accumulator = mut Accumulator with total = 100 end
+    acc.Deposit(amount = 25)
+    acc.Deposit(amount = 17)
+
+    // `Later()` promise slot: actor fills it asynchronously, caller reads when needed
+    let promise = Later()
+    let ready_before = promise.IsReady()
+    acc.ComputeAsync(factor = 2, reply = promise)
+    let doubled = promise.Read()
+    let final_total = acc.Finalize()
+
+    // Returns (284, 142, false)
+    ret (doubled, final_total, ready_before)
+end
