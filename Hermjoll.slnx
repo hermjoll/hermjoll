@@ -3,5 +3,10 @@
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness/Hermjoll.Benchmarks.Harness.csproj" />
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness.Tests/Hermjoll.Benchmarks.Harness.Tests.csproj" />
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj" />
+    <Project Path="benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj" />
+  </Folder>
+  <Folder Name="/verdandi/">
+    <Project Path="verdandi/frontend/Verdandi.Frontend/Verdandi.Frontend.csproj" />
+    <Project Path="verdandi/frontend/Verdandi.Frontend.Tests/Verdandi.Frontend.Tests.csproj" />
   </Folder>
 </Solution>

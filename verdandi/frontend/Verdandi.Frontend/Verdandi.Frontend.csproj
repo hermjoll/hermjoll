@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Verdandi.Frontend</AssemblyName>
+    <RootNamespace>Verdandi.Frontend</RootNamespace>
+  </PropertyGroup>
+</Project>

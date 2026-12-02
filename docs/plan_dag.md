@@ -9,15 +9,18 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 2 (Verdandi Frontend Build & Laeradr ISA Design in Parallel)
+Current wave: Wave 3 (Interpreter, ISA Codec & Parallel Hardware/Network Specifications)
 
 ## Status
 
-### Wave 2 — `R2-01` Sealed (`Done:`); `R1-02` Verified (Ready to Seal); `R3-01` & `R3-02` Ready
+### Wave 3 — Wave 2 Sealed (`R1-02` & `R2-01` Done); 4 Parallel Tracks Ready
 
-- **Ring `R0` sealed (`3/3` done)**, **`R1-01` sealed (`Done:`)**, and **`R2-01` sealed (`Done:`):** Accepted Laeradr interaction-net & ISA specification (`docs/Specs/Laeradr/`), unblocking `R3-01` and `R3-02`.
-- **`R1-02` verified (queued to land):** Verdandi frontend (`Verdandi.Frontend`, `Verdandi.Frontend.Tests`, `Verdandi.Frontend.Benchmarks`) passed independent multi-pass audit (`61/61` frontend tests, `78/78` total, `92.05%` line / `87.80%` branch, all 4 `1x -> 8x` scaling benchmarks PASS `<= 9.0x`). Ready for your sign-off to seal `Done:` (which unblocks `R1-03` and `R2-02`).
+- **Wave 2 sealed (`2/2` done):**
+  - `R1-02` (`Done:`): C# 15 / .NET 11 Verdandi frontend (`Verdandi.Frontend`, `61/61` tests, `92.05%` line / `87.80%` branch coverage, `1x -> 8x` scaling `5.80x–8.30x` work / `7.93x–8.07x` alloc; 12 audit defects caught and fixed across 3 independent passes).
+  - `R2-01` (`Done:`): Accepted Laeradr interaction-net & ISA specification (`docs/Specs/Laeradr/`).
 - **Ready to start in parallel:**
+  - `R1-03` — Build Verdandi reference interpreter/simulator and conformance suite (unlocks early self-hosting per `ADR-001`).
+  - `R2-02` — Build Laeradr ISA binary codec, `.lasm` assembler/disassembler, and `O(n)` net validator.
   - `R3-01` — Design hardware interfaces (custom display, keyboard, mouse, accelerometers, NIC).
   - `R3-02` — Design FLIP-inspired networking protocol and content-addressed caching architecture.
 
@@ -40,7 +43,7 @@ Current wave: Wave 2 (Verdandi Frontend Build & Laeradr ISA Design in Parallel)
 | 0 | R0-02 | Done: Establish Obsidian vault architecture index and spec conventions | S | no | none | `README.md`, `AGENTS.md`, `docs/The Hermjoll Project.md`, `docs/Specs/README.md`, `docs/Specs/Verdandi.md`, `docs/Specs/Laeradr.md`, `docs/Specs/HermjollOS.md` |
 | 1 | R0-03 | Done: Initialize bootstrapping workspace, CI, lint, and 1x->8x scaling harness | M | no | R0-01 | `global.json`, `Directory.Build.props`, `Directory.Packages.props`, `.editorconfig`, `Hermjoll.slnx`, `tooling/`, `.github/workflows/`, `benchmarks/harness/` |
 | 1 | R1-01 | Done: Design Verdandi language syntax, type system, linearity, and effect semantics | L | yes | R0-02 | `docs/Specs/Verdandi/` |
-| 2 | R1-02 | Verified: Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
+| 2 | R1-02 | Done: Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
 | 2 | R2-01 | Done: Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R1-01 | `docs/Specs/Laeradr/` |
 | 3 | R1-03 | Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
 | 3 | R2-02 | Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R1-02, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
@@ -84,7 +87,7 @@ Current wave: Wave 2 (Verdandi Frontend Build & Laeradr ISA Design in Parallel)
 | R1-02 | resolver | Done: Implement name resolution, modules, and interface dispatch tables | parser | `verdandi/frontend/resolver/` |
 | R1-02 | typecheck | Done: Implement dependent generic, union/intersection, and effect type checker | resolver | `verdandi/frontend/typecheck/` |
 | R1-02 | linearity-check | Done: Implement linearity verifier and explicit copy/drop lowering checks | typecheck | `verdandi/frontend/linearity/` |
-| R1-02 | frontend-bench | Verified: Verify frontend unit/property coverage and 1x->8x scaling benchmarks | linearity-check | `benchmarks/verdandi-frontend/` |
+| R1-02 | frontend-bench | Done: Verify frontend unit/property coverage and 1x->8x scaling benchmarks | linearity-check | `benchmarks/verdandi-frontend/` |
 | R1-03 | ir | Define high-level semantic IR for reference evaluation | none | `verdandi/interpreter/ir/` |
 | R1-03 | eval | Implement deterministic reduction and algebraic-effect handler evaluator | ir | `verdandi/interpreter/eval/` |
 | R1-03 | trace | Add execution tracing, determinism checks, and interactive REPL/CLI runner | eval | `verdandi/interpreter/cli/` |
@@ -180,3 +183,7 @@ Accepted the complete Verdandi v1 language specification in the Obsidian vault (
 ### R2-01 — 2026-12-02T19:45Z
 
 Accepted the complete Laeradr processor and interaction-net ISA specification in the Obsidian vault (`docs/Specs/Laeradr/`: `README.md`, `interaction-net-model.md`, `action-nodes-and-rules.md`, `isa-encoding.md`, `tile-and-interconnect.md`, `observability-and-io.md`, plus `docs/Specs/Laeradr.md`): 16-bit labeled 2-symmetric combinators (`0 = CON`, `1..65535 = DUP_k`, `ERA`), 16-byte fixed slots (32-bit ports) + 1-slot `NUM64` leaves, single-port checked arithmetic with hardware `ERR(code)` short-circuit propagation, and 64-byte fused chunk leaves; strictly fixed hardwired v1 action-node rules with `REF` net templates; universal capability-based actor messaging (`CAP` + `SEND` + `MERGE` + `Later[T]`) as the sole communication fabric across peers, OS services, spawning (`CompartmentManager`), edge-tile hardware, and remote machines (no separate syscall ABI), with defense-in-depth `CAP` unforgeability (validator + hardware slot tag bit) and principled revocation (hardware generation/epoch `ERR(Revoked)` + caretaker actors); fixed-width little-endian `.lbc` container with 32-bit local indices into the SHA-256 import/bundle table and lossless `.lasm` textual assembly; configurable `1x1`..`NxN` (`4x4` default) FIFO tile mesh, intra-chip actor migration via forwarding table, zero-fixup spilling, and future GALS/asynchronous-tile exploration note; `(MergeChoice, IoReply)` deterministic replay + optional full-trace mode, board-level `Clock` edge-tile actor + per-tile local interaction counters, protocol-agnostic/FLIP-ready NIC edge tile, and first-class fault-injection hooks. Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks N/A; iteratively reviewed and approved by the human architect). Unblocked `R3-01` and `R3-02` (and `R2-02` once `R1-02` seals).
+
+### R1-02 — 2026-12-02T19:48Z
+
+Implemented the complete C# 15 / .NET 11 Verdandi v1 frontend (`verdandi/frontend/Verdandi.Frontend/`, `Verdandi.Frontend.Tests/`, and separate-tree `benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/`), wired into `Hermjoll.slnx`, `tooling/scripts/verify.sh`, and `.github/workflows/ci.yml` (`61/61` frontend tests passing / `78/78` total solution tests, `92.05%` line / `87.80%` branch coverage, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `verdandi-lexer` `6.44x` work / `8.07x` alloc, `verdandi-parser-and-hash` `6.97x` work / `7.97x` alloc, `verdandi-type-dnf-algebra` `8.30x` work / `8.01x` alloc, `verdandi-full-pipeline` `5.80x` work / `7.93x` alloc — all PASS `<= 9.0x`). Independent 3-pass code-review audit caught and resolved 12 real soundness/parser/solver defects (branch-local & match-binding linear leaks, loop outer-linear consumption, use-after-move on borrow/member access, `mut func` & call-site borrow exclusivity ordering, `var` linear reassignment & wildcard/ExprStmt/TypeOnlyPattern linear drops, shadowed outer linear & `UseCount` tracking by `_allDeclared` index, method-call named-argument validation, `where t : Free` enforcement & cross-namespace `where` bound resolution, `borrow! T` invariance, `(mut T | None)` parsing, and tuple-index/`ConstraintSolver` overflow guards) with regression tests in `AuditRegressionTests.cs`. Unblocked `R1-03` and `R2-02`.

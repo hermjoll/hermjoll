@@ -32,5 +32,7 @@ dotnet test Hermjoll.slnx --configuration Release --no-build \
 echo "==> Running separate-tree 1x -> 8x scaling benchmarks (Release)"
 dotnet run --project benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."
