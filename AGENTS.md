@@ -14,9 +14,11 @@ This repository develops the **Hermjoll Project**: the **Verdandi** programming 
 ## Bootstrapping Stack (`ADR-001`)
 
 Per `docs/Specs/Decisions/bootstrapping-stack.md`:
-- **Host stack:** C# 15 on .NET 11 (`net11.0`, `LangVersion=15`) targeting **Debian Linux (`linux-x64`)**. Cross-platform host portability is not required.
+- **Host stack:** C# 15 on .NET 11 (`net11.0`, `LangVersion=15`), targeting **cross-platform desktop (Linux, macOS, Windows)** with **Avalonia UI** for the simulator workbench.
+- **Custom 3D & Framebuffer UI:** 3D rendering is custom to Hermjoll (no OpenGL/Vulkan/Metal host APIs); the Avalonia workbench presents a pure managed RGBA framebuffer alongside virtual peripheral controls (keyboard, mouse, accelerometers, tile/network inspectors).
+- **Dual-Mode Networking:** Headless core supports both a local simulated virtual switch (multi-instance on one machine) and real cross-platform IP sockets (multi-machine).
 - **Self-hosting:** Begin self-hosting Verdandi components once a functioning Verdandi interpreter exists (`R1-03`); write HermjollOS and UX in Verdandi once differential verification (`R2-05`) seals.
-- **Hardware roadmap:** Software chip simulator -> FPGA -> custom ASIC and custom main board with peripherals.
+- **Hardware roadmap:** Cross-platform software chip simulator -> FPGA -> custom ASIC and custom main board with peripherals.
 
 ## Required Workflow (`make-no-mistakes`)
 

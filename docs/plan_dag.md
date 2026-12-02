@@ -45,14 +45,14 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 | 1 | R3-02 | Design IP networking protocol and content-addressed caching architecture | L | yes | R0-02 | `docs/Specs/Network/` |
 | 2 | R1-02 | Build Verdandi frontend: lexer, parser, type checker, and linearity verifier | L | yes | R0-03, R1-01 | `verdandi/frontend/`, `benchmarks/verdandi-frontend/` |
 | 2 | R2-02 | Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R0-03, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
-| 2 | R3-01 | Design hardware interfaces for screen, keyboard, mouse, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
+| 2 | R3-01 | Design hardware interfaces for custom display, keyboard, mouse, accelerometers, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
 | 2 | R3-04 | Build prototype IP networking and content-addressed caching engine | L | yes | R0-03, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
 | 3 | R1-03 | Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
 | 3 | R2-03 | Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-02, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 3 | R2-04 | Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
 | 3 | R4-01 | Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
 | 4 | R2-05 | Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R1-03, R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
-| 4 | R3-03 | Build simulated hardware peripherals (display, keyboard, mouse, NIC) on chip I/O | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
+| 4 | R3-03 | Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, accelerometers, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
 | 4 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
 | 5 | R3-05 | Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
 | 6 | R4-02 | Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R2-05, R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
@@ -112,16 +112,16 @@ Current wave: Wave 1 (Parallel Core Specifications — R0 Sealed)
 | R2-05 | corpus | Author cross-cutting Verdandi benchmark and edge-case program corpus | harness | `tests/differential/corpus/` |
 | R2-05 | multi-tile-check | Verify 1-tile vs N-tile determinism and end-to-end 1x->8x scaling | corpus | `tests/differential/determinism/`, `benchmarks/end-to-end-sim/` |
 | R3-01 | io-cap-model | Decide how device capabilities bind to chip I/O tiles and effect handlers | none | `docs/Specs/Hardware/io-capability-model.md` |
-| R3-01 | display-spec | Decide screen/framebuffer/GPU command interface and timing contract | io-cap-model | `docs/Specs/Hardware/display-interface.md` |
-| R3-01 | input-spec | Decide keyboard and mouse event stream, focus, and latency contract | io-cap-model | `docs/Specs/Hardware/input-interfaces.md` |
+| R3-01 | display-spec | Decide custom framebuffer/display edge-tile interface and timing contract (no OpenGL/Vulkan) | io-cap-model | `docs/Specs/Hardware/display-interface.md` |
+| R3-01 | input-spec | Decide keyboard, mouse, and 3-axis accelerometer event streams, focus, and latency contract | io-cap-model | `docs/Specs/Hardware/input-and-sensors.md` |
 | R3-01 | nic-spec | Decide network interface packet/frame queues and DMA/message contract | io-cap-model | `docs/Specs/Hardware/network-interface.md` |
 | R3-02 | addressing | Decide content-addressing hash scheme, chunking, and immutable object graph | none | `docs/Specs/Network/content-addressing.md` |
 | R3-02 | ip-protocol | Decide IP-based transport, peer discovery, framing, and encryption/auth | addressing | `docs/Specs/Network/ip-protocol.md` |
 | R3-02 | cache-policy | Decide multi-tier cache coherence, eviction, pinning, and replication semantics | ip-protocol | `docs/Specs/Network/caching-semantics.md` |
-| R3-03 | display-dev | Implement simulated display peripheral and host preview window/framebuffer | none | `laeradr/peripherals/display/` |
-| R3-03 | input-dev | Implement simulated keyboard and mouse event injectors and drivers | none | `laeradr/peripherals/input/` |
-| R3-03 | nic-dev | Implement simulated IP network interface peripheral bridged to host/virtual net | none | `laeradr/peripherals/nic/` |
-| R3-03 | periph-bus | Wire peripherals into Laeradr simulator I/O tiles with tests and 1x->8x benchmarks | display-dev, input-dev, nic-dev | `laeradr/peripherals/bus/`, `benchmarks/laeradr-peripherals/` |
+| R3-03 | display-dev | Implement simulated framebuffer display peripheral and Avalonia WriteableBitmap viewport | none | `laeradr/peripherals/display/` |
+| R3-03 | input-dev | Implement simulated keyboard, mouse, and virtual accelerometer controls and drivers | none | `laeradr/peripherals/input/` |
+| R3-03 | nic-dev | Implement dual-mode IP NIC peripheral (local virtual multi-instance switch + real System.Net.Sockets IP) | none | `laeradr/peripherals/nic/` |
+| R3-03 | periph-bus | Wire peripherals and Avalonia workbench into Laeradr simulator I/O tiles with tests and 1x->8x benchmarks | display-dev, input-dev, nic-dev | `laeradr/peripherals/bus/`, `benchmarks/laeradr-peripherals/` |
 | R3-04 | content-store | Implement content-addressed chunk store and Merkle graph verification | none | `network/cache-engine/store/` |
 | R3-04 | transport | Implement IP transport framing, peer sessions, and authenticated fetch/push | content-store | `network/cache-engine/transport/` |
 | R3-04 | cache-mgr | Implement tiered eviction, prefetch, and network-transparent lookup engine | transport | `network/cache-engine/cache/` |
