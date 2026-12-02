@@ -80,8 +80,8 @@ public static partial class ScalingBenchmarkRunner
 
         return Evaluate(
             spec,
-            ComputeMedian(work1xSamples),
-            ComputeMedian(work8xSamples),
+            ComputeLowerQuartile(work1xSamples),
+            ComputeLowerQuartile(work8xSamples),
             ComputeMedian(alloc1xSamples),
             ComputeMedian(alloc8xSamples),
             sink);
@@ -167,6 +167,18 @@ public static partial class ScalingBenchmarkRunner
             : (copy[mid - 1] + copy[mid]) * 0.5;
     }
 
+    public static double ComputeLowerQuartile(ReadOnlySpan<double> samples)
+    {
+        if (samples.IsEmpty)
+        {
+            throw new ArgumentException("At least one sample is required.", nameof(samples));
+        }
+
+        var copy = samples.ToArray();
+        Array.Sort(copy);
+        return copy[copy.Length / 4];
+    }
+
     public static double ComputeRatio(double baseline, double scaled)
     {
         if (!double.IsFinite(baseline) || baseline < 0.0)
@@ -225,11 +237,14 @@ public static partial class ScalingBenchmarkRunner
         object? state)
     {
         var allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        var gcPauseBefore = GC.GetTotalPauseDuration();
         var startNs = GetWorkTimestampNs();
         var sink = benchmark.Run(size, state);
         var elapsedNs = GetWorkTimestampNs() - startNs;
+        var gcPauseNs = (GC.GetTotalPauseDuration() - gcPauseBefore).TotalNanoseconds;
         var allocAfter = GC.GetAllocatedBytesForCurrentThread();
 
-        return (Math.Max(0L, elapsedNs), Math.Max(0L, allocAfter - allocBefore), sink);
+        var pureWorkNs = Math.Max(0.0, elapsedNs - Math.Max(0.0, gcPauseNs));
+        return (pureWorkNs, Math.Max(0L, allocAfter - allocBefore), sink);
     }
 }

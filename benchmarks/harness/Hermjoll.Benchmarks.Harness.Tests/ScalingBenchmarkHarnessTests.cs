@@ -78,6 +78,9 @@ public sealed class ScalingBenchmarkHarnessTests
         Assert.Equal(5.0, ScalingBenchmarkRunner.ComputeMedian([9.0, 1.0, 5.0]));
         Assert.Equal(3.5, ScalingBenchmarkRunner.ComputeMedian([10.0, 1.0, 4.0, 3.0]));
         Assert.Throws<ArgumentException>(() => ScalingBenchmarkRunner.ComputeMedian([]));
+
+        Assert.Equal(3.0, ScalingBenchmarkRunner.ComputeLowerQuartile([10.0, 1.0, 4.0, 3.0, 8.0]));
+        Assert.Throws<ArgumentException>(() => ScalingBenchmarkRunner.ComputeLowerQuartile([]));
     }
 
     [Fact]

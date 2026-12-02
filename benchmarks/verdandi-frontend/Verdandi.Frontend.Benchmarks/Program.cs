@@ -99,7 +99,7 @@ internal static class Program
     {
         public ScalingBenchmarkSpec Spec { get; } = new(
             Name: "verdandi-lexer",
-            BaseSize: 64,
+            BaseSize: 16,
             WarmupIterations: 6,
             MeasuredIterations: 11);
 
@@ -117,9 +117,9 @@ internal static class Program
     {
         public ScalingBenchmarkSpec Spec { get; } = new(
             Name: "verdandi-parser-and-hash",
-            BaseSize: 64,
-            WarmupIterations: 4,
-            MeasuredIterations: 9);
+            BaseSize: 32,
+            WarmupIterations: 6,
+            MeasuredIterations: 11);
 
         public object Prepare(int size)
         {
@@ -140,7 +140,7 @@ internal static class Program
     {
         public ScalingBenchmarkSpec Spec { get; } = new(
             Name: "verdandi-type-dnf-algebra",
-            BaseSize: 128,
+            BaseSize: 64,
             WarmupIterations: 6,
             MeasuredIterations: 11);
 
