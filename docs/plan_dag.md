@@ -9,18 +9,20 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 6 (`R3-01` Sealed; `R3-02` & `R3-03` Ready in Parallel)
+Current wave: Wave 7 (`R3-01` & `R3-02` Sealed; `R3-03`, `R3-04` & `R4-01` Ready in Parallel)
 
 ## Status
 
-### Wave 6 — `R3-01` Sealed (`12/24` Done); `R3-02` & `R3-03` Ready in Parallel
+### Wave 7 — Ring `R3` Specifications Sealed (`13/24` Done); `R3-03`, `R3-04` & `R4-01` Ready in Parallel
 
-- **Sealed in Wave 6:**
-  - `R3-01` (`Done`): Accepted complete edge-tile hardware interface specifications in `docs/Specs/Hardware/` (`README.md`, `io-capability-model.md`, `display-interface.md`, `input-and-sensors.md`, `network-interface.md`) — unblocking `R3-03`.
-- **Ready to start in parallel:**
-  - `R3-02` — Design FLIP-inspired networking protocol and content-addressed caching architecture (`docs/Specs/Network/`).
+- **Sealed in Wave 6 (`R3` Specifications Complete):**
+  - `R3-01` (`Done`): Accepted edge-tile hardware interface specifications in `docs/Specs/Hardware/` (`io-capability-model`, `display-interface`, `input-and-sensors` [6-axis IMU], `network-interface`).
+  - `R3-02` (`Done`): Accepted FLIP-inspired networking & content-addressed caching specifications in `docs/Specs/Network/` (`content-addressing`, `ip-protocol`, `caching-semantics`).
+- **Ready to start in parallel (Wave 7):**
   - `R3-03` — Build cross-platform Avalonia simulator workbench and simulated peripherals (`laeradr/peripherals/`, `benchmarks/laeradr-peripherals/`).
-- **Rings sealed (`3/6`, `12/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`1/5`).
+  - `R3-04` — Build prototype FLIP/IP networking and content-addressed caching engine (`network/cache-engine/`, `benchmarks/network-cache/`).
+  - `R4-01` — Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments (`docs/Specs/HermjollOS/`).
+- **Rings sealed (`3/6`, `13/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`2/5`).
 
 ## Rings
 
@@ -46,7 +48,7 @@ Current wave: Wave 6 (`R3-01` Sealed; `R3-02` & `R3-03` Ready in Parallel)
 | 3 | R1-03 | Done: Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
 | 3 | R2-02 | Done: Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R1-02, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
 | 3 | R3-01 | Done: Design hardware interfaces for custom display, keyboard, mouse, 6-axis IMU, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
-| 3 | R3-02 | Design FLIP-inspired networking protocol and content-addressed caching architecture | L | yes | R2-01 | `docs/Specs/Network/` |
+| 3 | R3-02 | Done: Design FLIP-inspired networking protocol and content-addressed caching architecture | L | yes | R2-01 | `docs/Specs/Network/` |
 | 4 | R2-03 | Done: Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 4 | R2-04 | Done: Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
 | 4 | R3-04 | Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
@@ -115,9 +117,9 @@ Current wave: Wave 6 (`R3-01` Sealed; `R3-02` & `R3-03` Ready in Parallel)
 | R3-01 | display-spec | Done: Decide custom framebuffer/display edge-tile interface and timing contract (no OpenGL/Vulkan) | io-cap-model | `docs/Specs/Hardware/display-interface.md` |
 | R3-01 | input-spec | Done: Decide keyboard, mouse, and 6-axis IMU event streams, focus, and latency contract | io-cap-model | `docs/Specs/Hardware/input-and-sensors.md` |
 | R3-01 | nic-spec | Done: Decide network interface packet/frame queues and DMA/message contract | io-cap-model | `docs/Specs/Hardware/network-interface.md` |
-| R3-02 | addressing | Decide content-addressing hash scheme, chunking, and immutable object graph | none | `docs/Specs/Network/content-addressing.md` |
-| R3-02 | ip-protocol | Decide IP-based transport, peer discovery, framing, and encryption/auth | addressing | `docs/Specs/Network/ip-protocol.md` |
-| R3-02 | cache-policy | Decide multi-tier cache coherence, eviction, pinning, and replication semantics | ip-protocol | `docs/Specs/Network/caching-semantics.md` |
+| R3-02 | addressing | Done: Decide content-addressing hash scheme, chunking, and immutable object graph | none | `docs/Specs/Network/content-addressing.md` |
+| R3-02 | ip-protocol | Done: Decide IP-based transport, peer discovery, framing, and encryption/auth | addressing | `docs/Specs/Network/ip-protocol.md` |
+| R3-02 | cache-policy | Done: Decide multi-tier cache coherence, eviction, pinning, and replication semantics | ip-protocol | `docs/Specs/Network/caching-semantics.md` |
 | R3-03 | display-dev | Implement simulated framebuffer display peripheral and Avalonia WriteableBitmap viewport | none | `laeradr/peripherals/display/` |
 | R3-03 | input-dev | Implement simulated keyboard, mouse, and virtual accelerometer controls and drivers | none | `laeradr/peripherals/input/` |
 | R3-03 | nic-dev | Implement dual-mode IP NIC peripheral (local virtual multi-instance switch + real System.Net.Sockets IP) | none | `laeradr/peripherals/nic/` |
@@ -210,6 +212,10 @@ Completed differential verification (`tests/differential/Hermjoll.Differential.T
 
 Accepted the complete edge-tile hardware interface specifications in the Obsidian vault (`docs/Specs/Hardware/`: `README.md`, `io-capability-model.md`, `display-interface.md`, `input-and-sensors.md`, `network-interface.md`, linked from `docs/Specs/Laeradr.md`): board-level `DeviceDirectory` (`actorId = 0`) alongside sealed `Clock` (`actorId = 1`) with single-claim `ClaimDevice`, `ReclaimAndReset`, and full credit-based hot-plug/unplug lifecycle (`DeviceAttached` / `DeviceDetached` / zero-credit `ManifestResyncRequired`, monotonic `device_id` & `manifest_epoch`, automatic generation bump & `Later[BufferCap]` abort on detach); zero-copy 64-byte-aligned linear `BufferCap`/`EXT_MEM` bulk handoff + credit-gated `Subscribe` push + `Later[T]` + standardized `HardwareError` codes (`0x8100..0x81FF`) and Verdandi `Linear` handles with `does Error[HardwareError]`; mandatory `RGBA8888` sRGB (64-byte-aligned stride) + optional `RGBA16F` HDR Display with `VSync`/`Mailbox` `BufferCap` presentation, `dirty_rect`, VSync/mode/connector events, and reserved feature-flagged `SubmitCommandList` hook for `R5-01` (zero OpenGL/Vulkan/Metal); per-unit hot-pluggable `Keyboard` (USB HID Usage IDs + modifiers + optional UTF-8), `Pointer` (switchable Absolute/Relative, coalesced motion, lossless buttons with ordering barrier), and AR-ready unified 6-axis `Imu` (axis-presence flags, co-latched SI `f32` m/s² + rad/s up to `1000 Hz`, `SampleNow`); and protocol-agnostic 64-bit-addressed L2-style NIC (`1500..9000 B` MTU, FLIP `0x88F0`, linear `BufferCap` TX handoff + pre-posted `BufferCap` RX pool + `<= 64 B` inline fast path, dual-mode `VirtualSwitchBackend` + `UdpEncapBackend`). Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks `n/a (pure specification milestone)`; negative controls defined for `R3-03`/`R3-05`; iteratively reviewed and approved by the human architect). Unblocked `R3-03`.
 
+### R3-02 — 2026-12-07T22:06Z
+
+Accepted the complete FLIP-inspired networking and content-addressed caching specifications in the Obsidian vault (`docs/Specs/Network/`: `README.md`, `content-addressing.md`, `ip-protocol.md`, `caching-semantics.md`, linked from `docs/Specs/HermjollOS.md`): domain-separated 32-byte SHA-256 (`ContentHash` reusing `R2-02`, with `HashAlg` agility byte reserving `BLAKE3` and `SHA-384`), Fixed 4 KiB structured chunking + deterministic FastCDC (`4..64 KiB`, `64 KiB` hard cap), 6-kind canonical binary Merkle DAG (`RawLeaf`, `MerkleBranch`, `StructNode`, `CodeBundle`, `RegionImage`, post-quantum-agile `SignedRoot` supporting `Ed25519` / `ML-DSA-65` / `Hybrid Ed25519 + ML-DSA-65` / reserved `SLH-DSA`), and ciphertext-addressed AEAD private blocks with `ReadCap` capabilities; self-certifying `NodeId` + migratory cryptographic `FlipAddr` with `FlipRouteTable`, unified 32-byte-header `FlipPacket` over both raw `R3-01` NIC L2 (`0x88F0`) and UDP/IP (`4318`), 1-RTT Noise-inspired mutual-auth handshake with hybrid post-quantum `X25519 + ML-KEM-768` + `ChaCha20-Poly1305` AEAD + stateless anti-amplification cookie, dual-scope LAN `LOCATE`/`HEREIS` + WAN XOR-DHT discovery, single-`u64` `SACK` `64 KiB` block transfer, AIMD congestion control, and per-sender causal `ActorSend`; and transparent 4-tier (`T0`–`T3`) caching with kind-aware `O(1)` S3-FIFO scan-resistant eviction, singleflight demand fetch & bounded sibling prefetch, durable `PinSet` + iterative mark-and-sweep GC + flat signed `PinManifest` for untrusted encrypted pinners, causal fork-preserving `SignedRoot` coherence + `CacheOnly`/`StaleWhileRevalidate`/`QuorumFresh` freshness modes, and opportunistic + `RF = k` `StorageReceipt` replication with pluggable `IStorageQuotaPolicy` for `R4-04`. Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks `n/a (pure specification milestone)`; negative controls defined for `R3-04`/`R3-05`; iteratively reviewed and approved by the human architect). Unblocked `R3-04` and `R4-01`.
+
 ## Task status log
 
 ### R3-01/io-cap-model — 2026-12-07T02:17Z [Active]
@@ -271,3 +277,47 @@ Human architect approved `docs/Specs/Hardware/network-interface.md` (`status: Ac
 ### R3-01 — 2026-12-07T16:22Z [Done]
 
 Sealed `R3-01` (all 4 sub-tasks `Done:`, all specs `Accepted` in `docs/Specs/Hardware/`, linked in `docs/Specs/Laeradr.md`). Unblocked `R3-03` alongside `R3-02`.
+
+### R3-02/addressing — 2026-12-07T18:10Z [Active]
+
+Started `R3-02` FLIP-inspired networking and content-addressed caching design with foundational sub-task `addressing` (`docs/Specs/Network/content-addressing.md`). Reviewed sealed `R1-01` Verdandi AST hashing, `R2-01`/`R2-02` `ContentHash` (32-byte SHA-256) & 64-byte `CHUNK` leaves, and `R3-01` protocol-agnostic NIC contract; presenting core content-addressing, chunking, Merkle object-graph, and confidentiality decisions to the human architect.
+
+### R3-02/addressing — 2026-12-07T18:13Z [Verifying]
+
+Authored `docs/Specs/Network/content-addressing.md` (`status: Proposed`) and `docs/Specs/Network/README.md` (`status: Draft`) recording all four architect-approved decisions (domain-separated 32-byte SHA-256 reusing `R2-02` `ContentHash` + `HashAlg` agility byte, Fixed 4 KiB structured chunking + deterministic FastCDC `4..64 KiB` with `64 KiB` hard cap, 6-kind canonical binary Merkle DAG with `O(log n)` seeking & `O(links)` traversal, and ciphertext-addressed AEAD `ReadCap` encryption). Handed off to the human architect for review before sealing `addressing` and proceeding to `ip-protocol`.
+
+### R3-02/addressing — 2026-12-07T20:36Z [Verifying]
+
+Updated `SignedRoot` in `docs/Specs/Network/content-addressing.md` to be post-quantum signature-agile (32-byte `SignedRootHeader` with `sig_alg`, `pubkey_len`, `sig_len`, `signer_id_hint`, and variable-length key/signature bytes supporting `Ed25519`, `ML-DSA-65`, `Hybrid Ed25519 + ML-DSA-65`, and reserved `SLH-DSA-SHA2-128s`), reserved `HashAlg = 0x03` (`SHA-384`) for future `version = 2` CNSA-2.0 envelopes, and added `SignedRoot` length/algorithm negative controls. Ready for final architect sign-off.
+
+### R3-02/addressing — 2026-12-07T21:15Z [Done]
+
+Human architect approved `docs/Specs/Network/content-addressing.md` (`status: Accepted`). Sealed `R3-02/addressing` and unblocked `R3-02/ip-protocol`.
+
+### R3-02/ip-protocol — 2026-12-07T21:15Z [Active]
+
+Started `docs/Specs/Network/ip-protocol.md` design interview (FLIP location-independent addressing, dual raw-NIC `0x88F0` + UDP/IP underlay framing, hybrid PQ session security, and peer discovery / SACK reliability).
+
+### R3-02/ip-protocol — 2026-12-07T21:18Z [Verifying]
+
+Authored `docs/Specs/Network/ip-protocol.md` (`status: Proposed`) recording all four architect-approved decisions (self-certifying `NodeId` + migratory cryptographic `FlipAddr` with `FlipRouteTable`, unified 32-byte-header `FlipPacket` over both raw `R3-01` NIC `0x88F0` and UDP/IP `4318`, 1-RTT Noise-inspired mutual-auth handshake with hybrid PQ `X25519 + ML-KEM-768` + `ChaCha20-Poly1305` AEAD + stateless anti-amplification cookie, dual-scope LAN `LOCATE`/`HEREIS` + WAN XOR-DHT discovery, single-`u64` `SACK` 64 KiB block transfer, AIMD congestion control, and per-sender causal `ActorSend`). Handed off to the human architect for review before sealing `ip-protocol` and proceeding to `cache-policy`.
+
+### R3-02/ip-protocol — 2026-12-07T21:46Z [Done]
+
+Human architect approved `docs/Specs/Network/ip-protocol.md` (`status: Accepted`). Sealed `R3-02/ip-protocol` and unblocked `R3-02/cache-policy`.
+
+### R3-02/cache-policy — 2026-12-07T21:46Z [Active]
+
+Started `docs/Specs/Network/caching-semantics.md` design interview (multi-tier `network -> disk -> memory -> chip` eviction/promotion, Merkle-DAG pinning & GC, `SignedRoot` coherence/fork semantics, and replication / `R4-04` storage quota hooks).
+
+### R3-02/cache-policy — 2026-12-07T22:00Z [Verifying]
+
+Authored `docs/Specs/Network/caching-semantics.md` (`status: Proposed`) recording all four architect-approved decisions (kind-aware `O(1)` S3-FIFO scan-resistant eviction across `T0`–`T3` with singleflight demand promotion & bounded sibling prefetch, durable local `PinSet` + iterative epoch mark-and-sweep GC + flat signed `PinManifest` for untrusted encrypted pinners, causal monotonic `SignedRoot` convergence with explicit fork preservation & `CacheOnly`/`StaleWhileRevalidate`/`QuorumFresh` freshness modes, and opportunistic caching + `RF = k` push replication with signed `StorageReceipt` proofs & pluggable `IStorageQuotaPolicy` for `R4-04`). Handed off to the human architect for final review to seal `cache-policy` and `R3-02`.
+
+### R3-02/cache-policy — 2026-12-07T22:06Z [Done]
+
+Human architect approved `docs/Specs/Network/caching-semantics.md` (`status: Accepted`). Sealed `R3-02/cache-policy`.
+
+### R3-02 — 2026-12-07T22:06Z [Done]
+
+Sealed `R3-02` (all 3 sub-tasks `Done:`, all specs `Accepted` in `docs/Specs/Network/`, linked in `docs/Specs/HermjollOS.md`). Unblocked `R3-04` and `R4-01` alongside `R3-03`.

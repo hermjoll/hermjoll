@@ -28,7 +28,7 @@ Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Spec
 
 All concrete networking, caching, capability, persistence, identity, micropayment, and 3D UX decisions are intentionally deferred to `R3-02`, `R4-01`, and `R5-01` in [[plan_dag]]:
 
-- `docs/Specs/Network/` — Content addressing, IP protocol, and multi-tier cache semantics (`R3-02`)
+- [[Specs/Network/README|FLIP-Inspired Networking & Content-Addressed Caching]] — Content addressing, FLIP/UDP transport & PQ security, and multi-tier cache semantics (`R3-02` — `Accepted`)
 - `docs/Specs/HermjollOS/capability-model.md` — Object capabilities, attenuation, delegation, and revocation (`R4-01 / cap-model`)
 - `docs/Specs/HermjollOS/microkernel-abi.md` — Boot sequence, scheduling, and actor/domain isolation (`R4-01 / kernel-abi`)
 - `docs/Specs/HermjollOS/orthogonal-persistence.md` — Transparent `network -> disk -> memory -> chip` caching hierarchy (`R4-01 / persistence-spec`)
