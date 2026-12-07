@@ -22,21 +22,21 @@ jobs:
         with:
           global-json-file: global.json
 
-      - name: Setup Node.js 24 (for plan_dag.md structural validation)
-        uses: actions/setup-node@v4
+      - name: Cache make-no-mistakes Rust validator build
+        uses: actions/cache@v4
         with:
-          node-version: '24'
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            .github/skills/make-no-mistakes/target/
+          key: ${{ runner.os }}-make-no-mistakes-${{ hashFiles('.github/skills/make-no-mistakes/Cargo.lock', '.github/skills/make-no-mistakes/src/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-make-no-mistakes-${{ hashFiles('.github/skills/make-no-mistakes/Cargo.lock') }}
+            ${{ runner.os }}-make-no-mistakes-
 
       - name: Validate docs/plan_dag.md structure
-        run: |
-          node -e '
-            import("./.github/skills/make-no-mistakes/src/plan.ts").then(({ buildPlanState }) => {
-              const fs = require("node:fs");
-              const state = buildPlanState(fs.readFileSync("docs/plan_dag.md", "utf8"));
-              console.log({ title: state.title, total: state.summary.total, subdagParents: state.summary.subdagParents, problems: state.problems });
-              if (state.problems.length > 0 || state.summary.subdagParents !== state.summary.total) process.exit(1);
-            });
-          '
+        run: ./tooling/scripts/validate-plan-dag.sh docs/plan_dag.md
 
       - name: Restore .NET dependencies
         run: dotnet restore Hermjoll.slnx

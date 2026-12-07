@@ -17,15 +17,15 @@ The [`docs/`](./docs/) directory is an **Obsidian vault** containing the project
 
 ## Live Plan DAG Viewer
 
-Project planning and progress tracking use the [`make-no-mistakes`](./.github/skills/make-no-mistakes/) methodology and live browser visualizer (requires Node.js `>= 22.6`):
+Project planning and progress tracking use the [`make-no-mistakes`](./.github/skills/make-no-mistakes/) methodology and native Rust live browser visualizer (requires Cargo/Rust to build once):
 
 ```bash
-# On a fresh clone, initialize the skill submodule and install its sole dependency (d3-dag):
+# On a fresh clone, initialize the skill submodule and build the Rust visualizer binary:
 git submodule update --init
-(cd .github/skills/make-no-mistakes && npm ci)
+cargo build --release --manifest-path .github/skills/make-no-mistakes/Cargo.toml
 
 # Start the live DAG viewer at http://127.0.0.1:4317/
-node .github/skills/make-no-mistakes/src/server.ts \
+.github/skills/make-no-mistakes/target/release/make-no-mistakes \
   --plan docs/plan_dag.md \
   --repo . \
   --port 4317
