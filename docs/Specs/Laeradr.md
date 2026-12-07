@@ -23,7 +23,7 @@ Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Spec
 - [[Specs/Laeradr/isa-encoding|Binary ISA Encoding, Net Templates & Container Format]] (`R2-01 / isa-encoding` — `Accepted`)
 - [[Specs/Laeradr/tile-and-interconnect|Tile Pipeline, Local Memory, Spilling & Interconnect Scheduler]] (`R2-01 / tile-arch` — `Accepted`)
 - [[Specs/Laeradr/observability-and-io|Deterministic Replay, Profiling & Edge-Tile I/O Boundary]] (`R2-01 / debug-spec` — `Accepted`)
-- `docs/Specs/Hardware/` — Screen/custom-3D framebuffer, keyboard, mouse, accelerometer, and networking device interfaces (`R3-01`, deferred)
+- [[Specs/Hardware/README|Hardware Device Interfaces]] — Edge-tile capability/hot-plug model, custom RGBA display framebuffer, keyboard/pointer/6-axis IMU, and protocol-agnostic NIC (`R3-01` — `Accepted`)
 
 ## Implementation & Verification Roadmap
 

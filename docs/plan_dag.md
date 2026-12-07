@@ -9,19 +9,18 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 6 (Ring R3 Hardware Interfaces & FLIP-Inspired Networking Specifications)
+Current wave: Wave 6 (`R3-01` Sealed; `R3-02` & `R3-03` Ready in Parallel)
 
 ## Status
 
-### Wave 6 — Rings `R0`, `R1` & `R2` Sealed (`11/24` Done); `R3-01` & `R3-02` Ready in Parallel
+### Wave 6 — `R3-01` Sealed (`12/24` Done); `R3-02` & `R3-03` Ready in Parallel
 
-- **Rings sealed (`3/6`):**
-  - `R0` (`3/3` done): Bootstrapping stack ADR, Obsidian vault structure, C# 15 / .NET 11 workspace, CI, and `1x -> 8x` scaling harness.
-  - `R1` (`3/3` done): Verdandi v1 language spec, frontend, and reference interpreter/CLI.
-  - `R2` (`5/5` done): Laeradr interaction-net ISA spec, `.lbc`/`.lasm` codec & `O(n)` validator, Verdandi-to-Laeradr compiler, tiled chip simulator, and `R2-05` differential verification proving bit-identical execution (`Verdandi.Interpreter` vs `Verdandi.Compiler -> Laeradr.Simulator` across `1x1`, `2x2`, `4x4` tile grids; `355/355` tests, `25/25` `1x -> 8x` scaling benchmarks PASS).
-- **Ready to start in parallel (Ring `R3` Specifications):**
-  - `R3-01` — Design hardware interfaces (custom display framebuffer, keyboard, mouse, 3-axis accelerometers, protocol-agnostic NIC).
-  - `R3-02` — Design FLIP-inspired networking protocol and content-addressed caching architecture.
+- **Sealed in Wave 6:**
+  - `R3-01` (`Done`): Accepted complete edge-tile hardware interface specifications in `docs/Specs/Hardware/` (`README.md`, `io-capability-model.md`, `display-interface.md`, `input-and-sensors.md`, `network-interface.md`) — unblocking `R3-03`.
+- **Ready to start in parallel:**
+  - `R3-02` — Design FLIP-inspired networking protocol and content-addressed caching architecture (`docs/Specs/Network/`).
+  - `R3-03` — Build cross-platform Avalonia simulator workbench and simulated peripherals (`laeradr/peripherals/`, `benchmarks/laeradr-peripherals/`).
+- **Rings sealed (`3/6`, `12/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`1/5`).
 
 ## Rings
 
@@ -46,7 +45,7 @@ Current wave: Wave 6 (Ring R3 Hardware Interfaces & FLIP-Inspired Networking Spe
 | 2 | R2-01 | Done: Design Laeradr interaction-net action nodes, reduction rules, ISA, and tile model | L | yes | R1-01 | `docs/Specs/Laeradr/` |
 | 3 | R1-03 | Done: Build Verdandi reference interpreter/simulator and conformance suite | L | yes | R1-02 | `verdandi/interpreter/`, `benchmarks/verdandi-interpreter/` |
 | 3 | R2-02 | Done: Build Laeradr ISA binary codec, assembler/disassembler, and net validator | M | no | R1-02, R2-01 | `laeradr/isa/`, `benchmarks/laeradr-isa/` |
-| 3 | R3-01 | Design hardware interfaces for custom display, keyboard, mouse, accelerometers, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
+| 3 | R3-01 | Done: Design hardware interfaces for custom display, keyboard, mouse, 6-axis IMU, and networking | M | no | R2-01 | `docs/Specs/Hardware/` |
 | 3 | R3-02 | Design FLIP-inspired networking protocol and content-addressed caching architecture | L | yes | R2-01 | `docs/Specs/Network/` |
 | 4 | R2-03 | Done: Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 4 | R2-04 | Done: Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
@@ -112,10 +111,10 @@ Current wave: Wave 6 (Ring R3 Hardware Interfaces & FLIP-Inspired Networking Spe
 | R2-05 | harness | Done: Build differential runner comparing Verdandi interpreter vs Laeradr simulator | none | `tests/differential/harness/` |
 | R2-05 | corpus | Done: Author cross-cutting Verdandi benchmark and edge-case program corpus | harness | `tests/differential/corpus/` |
 | R2-05 | multi-tile-check | Done: Verify 1-tile vs N-tile determinism and end-to-end 1x->8x scaling | corpus | `tests/differential/determinism/`, `benchmarks/end-to-end-sim/` |
-| R3-01 | io-cap-model | Decide how device capabilities bind to chip I/O tiles and effect handlers | none | `docs/Specs/Hardware/io-capability-model.md` |
-| R3-01 | display-spec | Decide custom framebuffer/display edge-tile interface and timing contract (no OpenGL/Vulkan) | io-cap-model | `docs/Specs/Hardware/display-interface.md` |
-| R3-01 | input-spec | Decide keyboard, mouse, and 3-axis accelerometer event streams, focus, and latency contract | io-cap-model | `docs/Specs/Hardware/input-and-sensors.md` |
-| R3-01 | nic-spec | Decide network interface packet/frame queues and DMA/message contract | io-cap-model | `docs/Specs/Hardware/network-interface.md` |
+| R3-01 | io-cap-model | Done: Decide how device capabilities bind to chip I/O tiles and effect handlers | none | `docs/Specs/Hardware/io-capability-model.md` |
+| R3-01 | display-spec | Done: Decide custom framebuffer/display edge-tile interface and timing contract (no OpenGL/Vulkan) | io-cap-model | `docs/Specs/Hardware/display-interface.md` |
+| R3-01 | input-spec | Done: Decide keyboard, mouse, and 6-axis IMU event streams, focus, and latency contract | io-cap-model | `docs/Specs/Hardware/input-and-sensors.md` |
+| R3-01 | nic-spec | Done: Decide network interface packet/frame queues and DMA/message contract | io-cap-model | `docs/Specs/Hardware/network-interface.md` |
 | R3-02 | addressing | Decide content-addressing hash scheme, chunking, and immutable object graph | none | `docs/Specs/Network/content-addressing.md` |
 | R3-02 | ip-protocol | Decide IP-based transport, peer discovery, framing, and encryption/auth | addressing | `docs/Specs/Network/ip-protocol.md` |
 | R3-02 | cache-policy | Decide multi-tier cache coherence, eviction, pinning, and replication semantics | ip-protocol | `docs/Specs/Network/caching-semantics.md` |
@@ -206,3 +205,69 @@ Implemented the C# 15 / .NET 11 Laeradr tiled chip simulator (`laeradr/simulator
 ### R2-05 — 2026-12-02T22:47Z
 
 Completed differential verification (`tests/differential/Hermjoll.Differential.Tests/`) and end-to-end scaling benchmarks (`benchmarks/end-to-end-sim/Hermjoll.EndToEnd.Benchmarks/`), sealing **Ring `R2` (`5/5` done)** (`32/32` differential tests passing / `355/355` total solution tests across 21 projects, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `end-to-end-sim-1x1` `6.74x` work / `6.62x` alloc, `end-to-end-sim-4x4` `5.98x` work / `4.29x` alloc — all `25/25` solution scaling benchmarks PASS). Verified bit-identical equivalence between `Verdandi.Interpreter` and `Verdandi.Compiler -> IsaValidator -> LbcCodec -> Laeradr.Simulator` across `1x1`, `2x2`, and `4x4` tile grids and placement hints (`@together`, `@spread`, `@pin`, `@frozen`), including all 4 pure runnable examples (`examples/verdandi/01..04*.vrd`). Differential execution + independent code-review audit caught and resolved 7 end-to-end bugs (`ImmBool` preservation on `BitOp.And`/`Or`/`Xor`, `ReadPortValue` `PortSlot.Principal` guard, `Later` method scoping, `SymbolKind.Singleton` field projection, `__handled` `does`-callee variants & integer-only `DivByZero` guards inside `handle`, and `LowerHandledLetContinuation` return-threaded unpacking). Rings `R0`, `R1`, and `R2` are now all sealed (`3/6` rings complete).
+
+### R3-01 — 2026-12-07T16:22Z
+
+Accepted the complete edge-tile hardware interface specifications in the Obsidian vault (`docs/Specs/Hardware/`: `README.md`, `io-capability-model.md`, `display-interface.md`, `input-and-sensors.md`, `network-interface.md`, linked from `docs/Specs/Laeradr.md`): board-level `DeviceDirectory` (`actorId = 0`) alongside sealed `Clock` (`actorId = 1`) with single-claim `ClaimDevice`, `ReclaimAndReset`, and full credit-based hot-plug/unplug lifecycle (`DeviceAttached` / `DeviceDetached` / zero-credit `ManifestResyncRequired`, monotonic `device_id` & `manifest_epoch`, automatic generation bump & `Later[BufferCap]` abort on detach); zero-copy 64-byte-aligned linear `BufferCap`/`EXT_MEM` bulk handoff + credit-gated `Subscribe` push + `Later[T]` + standardized `HardwareError` codes (`0x8100..0x81FF`) and Verdandi `Linear` handles with `does Error[HardwareError]`; mandatory `RGBA8888` sRGB (64-byte-aligned stride) + optional `RGBA16F` HDR Display with `VSync`/`Mailbox` `BufferCap` presentation, `dirty_rect`, VSync/mode/connector events, and reserved feature-flagged `SubmitCommandList` hook for `R5-01` (zero OpenGL/Vulkan/Metal); per-unit hot-pluggable `Keyboard` (USB HID Usage IDs + modifiers + optional UTF-8), `Pointer` (switchable Absolute/Relative, coalesced motion, lossless buttons with ordering barrier), and AR-ready unified 6-axis `Imu` (axis-presence flags, co-latched SI `f32` m/s² + rad/s up to `1000 Hz`, `SampleNow`); and protocol-agnostic 64-bit-addressed L2-style NIC (`1500..9000 B` MTU, FLIP `0x88F0`, linear `BufferCap` TX handoff + pre-posted `BufferCap` RX pool + `<= 64 B` inline fast path, dual-mode `VirtualSwitchBackend` + `UdpEncapBackend`). Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks `n/a (pure specification milestone)`; negative controls defined for `R3-03`/`R3-05`; iteratively reviewed and approved by the human architect). Unblocked `R3-03`.
+
+## Task status log
+
+### R3-01/io-cap-model — 2026-12-07T02:17Z [Active]
+
+Started `R3-01` hardware interface design with foundational sub-task `io-cap-model` (`docs/Specs/Hardware/io-capability-model.md`). Reviewed accepted upstream specs (`R0-01` `ADR-001`, `R1-01` Verdandi effects/linearity, `R2-01` Laeradr universal actor messaging & edge-tile I/O boundary) and sealed `R2-04` simulator interfaces (`IEdgeTileActor`, `ClockEdgeActor`, `CapPermissions`, `ReplayLog`, `IFaultInjector`); presenting core capability-binding and I/O transport design decisions to the human architect.
+
+### R3-01/io-cap-model — 2026-12-07T02:21Z [Verifying]
+
+Authored `docs/Specs/Hardware/io-capability-model.md` (`status: Proposed`) and `docs/Specs/Hardware/README.md` (`status: Draft`) recording all four architect-approved decisions (`DeviceDirectory` at `actorId = 0` + `Clock` at `actorId = 1`, linear `BufferCap`/`EXT_MEM` zero-copy bulk handoff, credit-based `Subscribe` push + `Later[T]`, and Verdandi `Linear` device handles with `does Error[HardwareError]`). Handed off to the human architect for review before sealing `io-cap-model` and unlocking `display-spec`, `input-spec`, and `nic-spec`.
+
+### R3-01/io-cap-model — 2026-12-07T02:43Z [Verifying]
+
+Incorporated Approach 1 hot-plug and hot-unplug lifecycle into `docs/Specs/Hardware/io-capability-model.md` (Section 3 & 3.1): credit-based `DeviceDirectory` `Subscribe` (`DeviceAttached` / `DeviceDetached` / zero-credit `ManifestResyncRequired`), monotonic `device_id` and `manifest_epoch`, race-free `Subscribe`-then-`ListDevices` initialization, automatic generation bump + `Later[BufferCap]` abort (`ERR(DeviceDisconnected)`) + subscription teardown on detach, device-detach vs. port-link boundary, replay/fault-injection coverage, and negative controls. Ready for final architect sign-off.
+
+### R3-01/io-cap-model — 2026-12-07T02:45Z [Done]
+
+Human architect approved `docs/Specs/Hardware/io-capability-model.md` (`status: Accepted`). Sealed `R3-01/io-cap-model` and unblocked `display-spec`, `input-spec`, and `nic-spec` in parallel.
+
+### R3-01/display-spec — 2026-12-07T02:45Z [Active]
+
+Started `docs/Specs/Hardware/display-interface.md` design interview (pixel format, custom 3D command-list extension boundary, VSync/presentation modes).
+
+### R3-01/input-spec — 2026-12-07T02:45Z [Active]
+
+Started `docs/Specs/Hardware/input-and-sensors.md` design interview (device granularity, scancodes/UTF-8, pointer absolute/relative modes, 3-axis accelerometer units/rates).
+
+### R3-01/nic-spec — 2026-12-07T02:45Z [Active]
+
+Started `docs/Specs/Hardware/network-interface.md` design interview (protocol-agnostic L2 framing/MTU for `R3-02` FLIP-inspired protocol, `BufferCap` TX/RX ring handoff, dual-mode simulator backing).
+
+### R3-01/display-spec — 2026-12-07T02:49Z [Verifying]
+
+Authored `docs/Specs/Hardware/display-interface.md` (`status: Proposed`): mandatory `RGBA8888` sRGB (64-byte-aligned row stride) + optional `RGBA16F` HDR, `VSync` and `Mailbox` linear `BufferCap` presentation with optional `dirty_rect`, credit-gated `VSync` / `ModeChanged` / connector link events, reserved feature-flagged `SubmitCommandList` hook for `R5-01`, deterministic replay/fault hooks, and negative controls. Ready for architect sign-off.
+
+### R3-01/input-spec — 2026-12-07T02:49Z [Verifying]
+
+Authored `docs/Specs/Hardware/input-and-sensors.md` (`status: Proposed`): separate hot-pluggable logical devices (`Keyboard`, `Pointer`, `Accelerometer3Axis`) under `DeviceKind = 0x0003`, common 24-byte timestamped `InputEventHeader`, USB HID Usage IDs + modifiers + optional UTF-8 codepoint, switchable Absolute/Relative pointer with coalesced motion/scroll and lossless discrete buttons/keys + ordering barrier, right-handed SI `f32` `(ax, ay, az)` accelerometer (`0..200 Hz`, coalesce-to-latest + `SampleNow`), and negative controls. Ready for architect sign-off.
+
+### R3-01/nic-spec — 2026-12-07T02:49Z [Verifying]
+
+Authored `docs/Specs/Hardware/network-interface.md` (`status: Proposed`): protocol-agnostic 64-bit-addressed L2-style frames (`1500..9000 B` MTU, FLIP `0x88F0` tag, 48-bit MAC compatible), linear `BufferCap` TX handoff + pre-posted `BufferCap` RX pool + `<= 64 B` inline fast path, strict credit/RX-pool drop counters, dual-mode simulator backing (`VirtualSwitchBackend` + `UdpEncapBackend`), replay/fault hooks, and negative controls. Ready for architect sign-off.
+
+### R3-01/input-spec — 2026-12-07T16:13Z [Verifying]
+
+Updated `docs/Specs/Hardware/input-and-sensors.md` (`InputSubKind = 0x03`) from 3-axis accelerometer to unified AR-ready **6-axis `Imu`** (`IMU_HAS_LINEAR_ACCEL`, `IMU_HAS_ANGULAR_VEL`, reserved `IMU_HAS_MAGNETOMETER`): co-latched SI `f32` `(ax, ay, az)` in m/s² + `(gx, gy, gz)` in rad/s on one shared `clock_ticks`, `GetImuInfo`/`ConfigureImu`/`SampleNow`, configurable `0..1000 Hz` sample rate + accel/gyro full-scale ranges, `ImuSampleEvent` with `valid_axes_mask`, and updated `docs/Specs/Hardware/README.md` and `io-capability-model.md` for consistency. Ready for final architect sign-off.
+
+### R3-01/display-spec — 2026-12-07T16:22Z [Done]
+
+Human architect approved `docs/Specs/Hardware/display-interface.md` (`status: Accepted`). Sealed `R3-01/display-spec`.
+
+### R3-01/input-spec — 2026-12-07T16:22Z [Done]
+
+Human architect approved `docs/Specs/Hardware/input-and-sensors.md` (`status: Accepted`) with the unified 6-axis `Imu` specification. Sealed `R3-01/input-spec`.
+
+### R3-01/nic-spec — 2026-12-07T16:22Z [Done]
+
+Human architect approved `docs/Specs/Hardware/network-interface.md` (`status: Accepted`). Sealed `R3-01/nic-spec`.
+
+### R3-01 — 2026-12-07T16:22Z [Done]
+
+Sealed `R3-01` (all 4 sub-tasks `Done:`, all specs `Accepted` in `docs/Specs/Hardware/`, linked in `docs/Specs/Laeradr.md`). Unblocked `R3-03` alongside `R3-02`.
