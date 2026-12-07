@@ -9,7 +9,7 @@ This repository develops the **Hermjoll Project**: the **Verdandi** programming 
   - `docs/plan_dag.md` — Authoritative three-level development plan DAG (`## Rings`, `## Items by level`, `## Module sub-DAGs`, `## Status`, `## Completion log`).
   - `docs/Specs/` — Normative specifications and ADRs (see `docs/Specs/README.md` for frontmatter, status lifecycle, and templates).
   - `docs/Ideas/` — Early inspiration notes (**non-normative**; never treat examples here as finalized specs).
-- `.github/skills/make-no-mistakes/` — Git submodule providing the `make-no-mistakes` methodology skill and live DAG viewer/validator (`src/server.ts`).
+- `.github/skills/make-no-mistakes/` — Git submodule providing the `make-no-mistakes` methodology skill (registered for auto-discovery in `.agents/skills.json`) and live DAG viewer/validator (native Rust binary `target/release/make-no-mistakes`, built via `cargo build --release`).
 
 ## Bootstrapping Stack (`ADR-001`)
 
