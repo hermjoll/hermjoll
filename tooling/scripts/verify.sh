@@ -43,5 +43,7 @@ dotnet run --project benchmarks/network-cache/Hermjoll.Network.CacheEngine.Bench
   --configuration Release --no-build
 dotnet run --project benchmarks/hardware-network/Hermjoll.HardwareNetwork.Benchmarks/Hermjoll.HardwareNetwork.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/os-microkernel/Hermjoll.OS.Microkernel.Benchmarks/Hermjoll.OS.Microkernel.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

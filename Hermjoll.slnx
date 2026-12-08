@@ -9,6 +9,7 @@
     <Project Path="benchmarks/laeradr-peripherals/Laeradr.Peripherals.Benchmarks/Laeradr.Peripherals.Benchmarks.csproj" />
     <Project Path="benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/Laeradr.Simulator.Benchmarks.csproj" />
     <Project Path="benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/Hermjoll.Network.CacheEngine.Benchmarks.csproj" />
+    <Project Path="benchmarks/os-microkernel/Hermjoll.OS.Microkernel.Benchmarks/Hermjoll.OS.Microkernel.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-compiler/Verdandi.Compiler.Benchmarks/Verdandi.Compiler.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-interpreter/Verdandi.Interpreter.Benchmarks/Verdandi.Interpreter.Benchmarks.csproj" />
@@ -26,6 +27,10 @@
   <Folder Name="/network/">
     <Project Path="network/cache-engine/Hermjoll.Network.CacheEngine/Hermjoll.Network.CacheEngine.csproj" />
     <Project Path="network/cache-engine/Hermjoll.Network.CacheEngine.Tests/Hermjoll.Network.CacheEngine.Tests.csproj" />
+  </Folder>
+  <Folder Name="/os/">
+    <Project Path="os/microkernel/Hermjoll.OS.Microkernel/Hermjoll.OS.Microkernel.csproj" />
+    <Project Path="os/microkernel/Hermjoll.OS.Microkernel.Tests/Hermjoll.OS.Microkernel.Tests.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/differential/Hermjoll.Differential.Tests/Hermjoll.Differential.Tests.csproj" />

@@ -9,18 +9,16 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 8 Complete (`R3-05` & `R4-01` Done — `17/24` Done)
+Current wave: Wave 9 Complete (`R4-02` Done — `18/24` Done)
 
 ## Status
 
-### Wave 8 Complete — Ring `R3` & `R4-01` Sealed (`17/24` Done)
+### Wave 9 Complete — `R4-02` Sealed (`18/24` Done)
 
-- **Sealed (`R3-05` — closes Ring `R3`, `5/5` Done):**
-  - `R3-05` (`Done`): End-to-end hardware + FLIP/IP content-addressed caching integration suite (`tests/hardware-network/`, `14/14` tests / `458/458` full solution tests passing across 31 projects, `0` warnings/errors, `dotnet format` clean) and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/hardware-network/`, `3/3` PASS `<= 9.0x`).
-- **Sealed (`R4-01` — HermjollOS Core Architecture Specifications):**
-  - `R4-01` (`Done`): All 5 normative specs (`capability-model.md`, `microkernel-abi.md`, `identity.md`, `orthogonal-persistence.md`, `micropayments.md`) + `README.md` accepted by human architect and linked in `docs/Specs/HermjollOS.md`. Unblocked `R4-02` and `R5-01`.
-- **Next Ready:** `R4-02` (starting next per architect instruction) and `R5-01`.
-- **Rings sealed (`4/6`, `17/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`5/5`); `R4` (`1/5`).
+- **Sealed (`R4-02` — HermjollOS Capability Microkernel & Isolated Execution Runtime):**
+  - `R4-02` (`Done`): Implemented verified `"HBMF"` `BootManifest` boot sequence, unified 3-layer `OsCap` capability table (`HardwareCap`/`ReadCap`/`CapToken` `"HCAP"`/chained `Caveat`s/transitive `Membrane` + `RevokeHandle`/`CapBridge`), `CompartmentManager` + hierarchical conservative `BudgetSlice` scheduler + Erlang/OTP supervision + `LogStream`/`InspectPort`/`CodeUpgrade`, `38/38` unit/security-invariant tests (`94.80%` line / `88.15%` branch coverage, `496/496` full-solution tests across 34 projects, `0` warnings/errors, `dotnet format` clean), and `4/4` separate-tree `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x` (`os/microkernel/`, `benchmarks/os-microkernel/`). Passed 3-pass independent security & systems V-model audit (`auditor-kernel`, 10 Pass-1 + 1 residual Stage-2 rollback defects resolved with `AuditRegressionTests.cs`). Unblocked `R4-03` and `R4-04` in parallel.
+- **Next Ready:** `R4-03` (Transparent caching & orthogonal persistence), `R4-04` (Identity & micropayment services), and `R5-01` (HermjollOS 3D UX specifications).
+- **Rings sealed (`4/6`, `18/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`5/5`); `R4` (`2/5`).
 
 ## Rings
 
@@ -55,7 +53,7 @@ Current wave: Wave 8 Complete (`R3-05` & `R4-01` Done — `17/24` Done)
 | 5 | R3-03 | Done: Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, 6-axis IMU, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
 | 5 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
 | 6 | R3-05 | Done: Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R2-05, R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
-| 7 | R4-02 | Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
+| 7 | R4-02 | Done: Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
 | 8 | R4-03 | Build transparent caching and orthogonal persistence manager (network->disk->memory->chip) | L | yes | R4-02 | `os/persistence/`, `benchmarks/os-persistence/` |
 | 8 | R4-04 | Build identity management and micropayment capability services | M | yes | R4-02 | `os/identity-payments/`, `benchmarks/os-identity-payments/` |
 | 9 | R4-05 | End-to-end headless HermjollOS integration, security invariant, and fault-recovery suite | M | yes | R4-03, R4-04 | `tests/os-integration/`, `benchmarks/os-integration/` |
@@ -133,10 +131,10 @@ Current wave: Wave 8 Complete (`R3-05` & `R4-01` Done — `17/24` Done)
 | R4-01 | persistence-spec | Done: Decide transparent caching and orthogonal persistence across network->disk->memory->chip | kernel-abi | `docs/Specs/HermjollOS/orthogonal-persistence.md` |
 | R4-01 | identity-spec | Done: Decide cryptographic identity, key management, and trust delegation model | cap-model | `docs/Specs/HermjollOS/identity.md` |
 | R4-01 | payments-spec | Done: Decide micropayment protocol, resource metering, and settlement architecture | identity-spec | `docs/Specs/HermjollOS/micropayments.md` |
-| R4-02 | boot | Implement microkernel bootstrap, initial capability root, and device binding | none | `os/microkernel/boot/` |
-| R4-02 | cap-table | Implement linear/attenuated capability table and authorization verifier | boot | `os/microkernel/capabilities/` |
-| R4-02 | isolation | Implement isolated actor/domain lifecycle, IPC, and resource quotas | cap-table | `os/microkernel/isolation/` |
-| R4-02 | kernel-bench | Verify microkernel security invariants and 1x->8x scaling benchmarks | isolation | `benchmarks/os-microkernel/` |
+| R4-02 | boot | Done: Implement microkernel bootstrap, initial capability root, and device binding | none | `os/microkernel/boot/` |
+| R4-02 | cap-table | Done: Implement linear/attenuated capability table and authorization verifier | boot | `os/microkernel/capabilities/` |
+| R4-02 | isolation | Done: Implement isolated actor/domain lifecycle, IPC, and resource quotas | cap-table | `os/microkernel/isolation/` |
+| R4-02 | kernel-bench | Done: Verify microkernel security invariants and 1x->8x scaling benchmarks | isolation | `benchmarks/os-microkernel/` |
 | R4-03 | chip-mem-tier | Implement chip-SRAM <-> host-memory transparent region paging and pinning | none | `os/persistence/chip-mem/` |
 | R4-03 | disk-net-tier | Implement memory <-> local-disk <-> IP-network content-addressed cache promotion/eviction | chip-mem-tier | `os/persistence/disk-net/` |
 | R4-03 | checkpoints | Implement atomic orthogonal persistence snapshots and crash-consistent recovery | disk-net-tier | `os/persistence/checkpoints/` |
@@ -229,6 +227,10 @@ Integrated the simulated `Laeradr.Peripherals` NIC (`NicEdgeActor` over both `Vi
 ### R4-01 — 2026-12-08T21:18Z
 
 Accepted the complete HermjollOS core architecture specifications in the Obsidian vault (`docs/Specs/HermjollOS/`: `README.md`, `capability-model.md`, `microkernel-abi.md`, `identity.md`, `orthogonal-persistence.md`, `micropayments.md`, linked in `docs/Specs/HermjollOS.md`): strict POLA (zero ambient authority) unified 3-layer `OsCap` (`HardwareCap` 16 B / `ReadCap` 68 B / PQ-signed `"HCAP"` `CapToken` + `CapBridge`), coarse hardware bitmask + composable fail-closed `Caveat` chains, 3-tier revocation (`O(1)` hardware generation bump, linear `RevokeHandle` transitive membranes, and `NotAfter`/`SignedRoot` `revocation_epoch`), and truthful `CapDescriptor` introspection (`CapError` `0x8200..0x823F`); minimal verified `"HBMF"` `BootManifest` microkernel TCB spawning strictly attenuated user-space OS services, `CompartmentManager`, hierarchical conservative `BudgetSlice` fair scheduling (`RealtimeUi`/`Interactive`/`Background` + tile masks), and Erlang/OTP supervision with attenuated `LogStream`/`InspectPort`/`CodeUpgrade` ports (`KernelError` `0x8240..0x827F`); hierarchical `Domain` + single-owner transferable `Persona` (`OwnershipTransferCert` & multi-`Domain` `MembershipCert`s), 3-tier PQ-agile key hierarchy (`Hybrid Ed25519 + ML-DSA-65`) with owned-`Persona` `PersonaKeyResetCert` & `M-of-N` guardian recovery, local machine `Locked`/`Unlocked` Argon2id vault gate, capability-enforced Introduction Protocol (`ContactCap`/`CommentCap` + shared-`Domain` `AutoIntroPolicy` + mutual-contact vouching), and Zooko-safe Petname + `Domain`-Scoped Directory naming (`IdentityError` `0x8280..0x82BF`); unified `T0`–`T3` `RegionImage` demand-paging over `R3-02` `TieredCacheEngine`/`PinSet`, incremental copy-on-write `"HCHK"` checkpoints + workspace causal barriers, atomic two-phase `SignedRoot` commit + bounded `"HDLT"` `(MergeChoice, IoReply)` delta-log crash recovery, and non-destructive Undo & fork preservation (`PersistenceError` `0x82C0..0x82FF`); and currency-agnostic PQ-signed bidirectional Payment Channels + `O(1)` monotonic `"HVCH"` `PaymentVoucher`s over pluggable `ISettlementAdapter` rails, capability-scoped `BudgetCap` + `"HQUO"` `PriceQuote` metering integrated with `IStorageQuotaPolicy`/`StorageReceipt`, stale-close dispute protection, and zero-fee `Domain` peering (`PaymentError` `0x8300..0x833F`). Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks `n/a (pure specification milestone)`; negative controls defined for `R4-02`..`R4-05`; iteratively reviewed and approved by the human architect). Unblocked `R4-02` and `R5-01`.
+
+### R4-02 — 2026-12-08T22:01Z
+
+Implemented the C# 15 / .NET 11 HermjollOS capability microkernel and isolated execution runtime (`os/microkernel/Hermjoll.OS.Microkernel/`: `Boot/` verified `"HBMF"` `BootManifest` codec + `BootTrustAnchor` PQ `SignedRoot` verification + anti-rollback + `IsaValidator` check + 5-stage `KernelBoot` + `IKernelFaultInjector`; `Capabilities/` unified 3-layer `OsCap` [`HardwareCap`/`ReadCap`/`CapToken` `"HCAP"` PQ delegation chain up to 16 hops] + all 8 fail-closed `Caveat` kinds with chained ancestor `CaveatSegment` two-phase commit + `O(1)` `CapabilityTable` + parent-chained transitive `Membrane`/`RevokeHandle` + `CapBridge` + zero-secret `InspectCap` `CapDescriptor`; `Isolation/` 40-byte `BudgetSlice` with strict `UncommittedAvailable` conservation & monotonic priority/tile-mask + `CompartmentManager` ABI `0x0100..0x0107` backed by `Laeradr.Simulator.ChipSimulator` + `O(1)` 3-priority `HierarchicalScheduler` [`RealtimeUi`/`Interactive`/`Background`] + Erlang/OTP `Supervisor` [`OneForOne`/`Escalate`/`FreezeForDebug`/`TerminateSilent`] + credit-gated `LogStream`, read-only `InspectPort`, and `IsaValidator`-gated `CodeUpgradePort` with 1-step rollback), test suite (`os/microkernel/Hermjoll.OS.Microkernel.Tests/`), and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/os-microkernel/Hermjoll.OS.Microkernel.Benchmarks/`), wired into `Hermjoll.slnx`, `tooling/scripts/verify.sh`, and `.github/workflows/ci.yml` (`38/38` microkernel tests passing / `496/496` full-solution tests across `34` projects, `94.80%` line / `88.15%` branch coverage on `Hermjoll.OS.Microkernel`, `0` warnings / `0` errors, `dotnet format --verify-no-changes` clean; `1x -> 8x` Release scaling: `os-microkernel-cap-table-auth` `7.94x` work / `8.01x` alloc, `os-microkernel-token-chain-verify` `8.10x` work / `8.00x` alloc, `os-microkernel-compartment-lifecycle` `8.27x` work / `8.09x` alloc, `os-microkernel-scheduler-dispatch` `7.92x` work / `7.96x` alloc — all PASS `<= 9.0x`). Independent 3-pass security & systems audit (`auditor-kernel`) caught and resolved 11 real security/isolation/concurrency defects (chained `CaveatSegment` preventing stateful caveat reset on `Attenuate`, parent-chained `Membrane` & caretaker `RevokeHandle` + partial-insert cleanup, fail-closed `CapToken.Verify` for direct `OsCap.FromToken`, `BudgetSlice` `UncommittedAvailable` & `Available.StepsPerEpoch` conservation across tree depth, non-root `SpawnCompartment` `InitialCapHandles` POLA enforcement + `targetCompartmentId`/`RestartPolicy`/`LogRingCapacityBytes` checks, atomic caretaker+`CapBridge` two-phase commit, `KernelBoot` non-colliding actor ID + Stage-1 `entryIndex` bounds + deferred `ClaimHardwareDevices` guaranteeing zero leaked device claims on Stage 1/2 failure + unconditional `signedRootObj` hash check + duplicate service-name rejection, `preferredTileId >= _chipTileCount` guard + scheduler re-routing after `AdjustBudget`, `CodeUpgradePort` `FrozenFault`/`MaxNodeSlots`/`ContentHash` + `TriggerFault(0)` guard + `OneForOne` secondary-actor cleanup, and acyclic `Lock` synchronization + saturating `LogStream.GrantCredits` + `Caveat.CreateRaw` & `CapToken.Verify` holder/expiry tightening) with dedicated regression tests in `AuditRegressionTests.cs`. Unblocked `R4-03` and `R4-04` in parallel.
 
 ## Task status log
 
@@ -611,3 +613,95 @@ Human architect approved `docs/Specs/HermjollOS/micropayments.md` (`status: Acce
 ### R4-01 — 2026-12-08T21:18Z [Done]
 
 Sealed `R4-01` (all 5 sub-tasks `Done:`, all normative specs `Accepted` in `docs/Specs/HermjollOS/`, linked in `docs/Specs/HermjollOS.md`). Unblocked `R4-02` and `R5-01`.
+
+### R4-02/boot — 2026-12-08T21:20Z [Active]
+
+Scaffolded `os/microkernel/Hermjoll.OS.Microkernel`, `os/microkernel/Hermjoll.OS.Microkernel.Tests`, and `benchmarks/os-microkernel/Hermjoll.OS.Microkernel.Benchmarks`, wired into `Hermjoll.slnx`, `tooling/scripts/verify.sh`, and `.github/workflows/ci.yml`. Dispatched `worker-kernel` to implement verified `"HBMF"` `BootManifest` boot, unified 3-layer `OsCap` capability table/membranes/`CapBridge`, `CompartmentManager` + conservative `BudgetSlice` scheduler + Erlang/OTP supervision + `LogStream`/`InspectPort`/`CodeUpgrade`, security-invariant test suite, and `1x -> 8x` Release scaling benchmarks.
+
+### R4-02/boot — 2026-12-08T21:40Z [Verifying]
+
+Implemented `Boot/` (`KernelErrorCodes.cs`, `BootManifest.cs`, `KernelBoot.cs`) with `"HBMF"` codec, PQ trust-anchor `SignedRoot` verification, anti-rollback, `IsaValidator` check, and attenuated Stage-2 service instantiation. Handed off to independent `auditor-kernel`.
+
+### R4-02/cap-table — 2026-12-08T21:40Z [Verifying]
+
+Implemented `Capabilities/` (`CapErrorCodes.cs`, `Caveat.cs`, `CapToken.cs`, `OsCap.cs`, `CapDescriptor.cs`, `CapabilityTable.cs`) with 3-layer `OsCap`, `"HCAP"` PQ delegation chain, conjunctive fail-closed `Caveat`s, transitive `O(1)` `Membrane` + linear `RevokeHandle`, `CapBridge`, and `InspectCap`. Handed off to independent `auditor-kernel`.
+
+### R4-02/isolation — 2026-12-08T21:40Z [Verifying]
+
+Implemented `Isolation/` (`BudgetSlice.cs`, `DiagnosticPorts.cs`, `Supervisor.cs`, `HierarchicalScheduler.cs`, `CompartmentManager.cs`) with conservative `BudgetSlice` carve-outs, 3-priority `O(1)` scheduler, Erlang/OTP supervision, `LogStream`/`InspectPort`/`CodeUpgrade`, and `ChipSimulator` backing. Handed off to independent `auditor-kernel`.
+
+### R4-02/kernel-bench — 2026-12-08T21:40Z [Verifying]
+
+Implemented `27/27` tests (`94.49%` line / `88.57%` branch coverage, `0` warnings/errors) and `4/4` separate-tree `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x` across 2 runs (`cap-table-auth` `8.06x–8.20x`, `token-chain-verify` `8.16x–8.21x`, `compartment-lifecycle` `8.29x–8.78x`, `scheduler-dispatch` `7.70x–8.11x`). Handed off to independent `auditor-kernel`.
+
+### R4-02/boot — 2026-12-08T21:46Z [Active]
+
+Returned from Pass-1 independent security audit (`auditor-kernel`) for Defect 7: `KernelBoot` `actorId = 2` collision with `DeviceDirectoryEdgeActor.FirstPeripheralActorId`, incomplete Stage 1/2 failure cleanup (unsubscribed `DeviceDirectory` & claimed device reset/rollback), unconditional `signedRootObj` hash verification, and duplicate service-name rejection in `BootManifest.TryDecodePayload`.
+
+### R4-02/cap-table — 2026-12-08T21:46Z [Active]
+
+Returned from Pass-1 independent security audit (`auditor-kernel`) for Defects 1, 2, 3, 6, 10: chained ancestor `CaveatEnforcementState` on `Attenuate`, parent-chained `Membrane` & caretaker revocation + partial-insert cleanup, fail-closed `CapToken.Verify` for direct `OsCap.FromToken`, atomic caretaker+`CapBridge` two-phase caveat commit, `CapabilityTable`/`CaveatEnforcementState` thread safety, `Caveat.CreateRaw` validation, and `CapToken.Verify` holder/expiry checks.
+
+### R4-02/isolation — 2026-12-08T21:46Z [Active]
+
+Returned from Pass-1 independent security audit (`auditor-kernel`) for Defects 4, 5, 8, 9, 10: `BudgetSlice` conservation against `Available - LocalUsed` & `EpochStepsRemaining` from `Available.StepsPerEpoch`, non-root `SpawnCompartment` `InitialCaps` POLA ownership/Membrane/Caveat enforcement + `targetCompartmentId` & `LogRingCapacityBytes`/`RestartPolicy` validation, `preferredTileId >= _chipTileCount` guard + scheduler re-routing after `AdjustBudget`, `CodeUpgradePort` `FrozenFault`/`MaxNodeSlots`/`ContentHash` checks + `TriggerFault(0)` guard + `OneForOne` secondary-actor cleanup, and `CompartmentManager`/`LogStream` synchronization & saturating credits.
+
+### R4-02/kernel-bench — 2026-12-08T21:46Z [Active]
+
+Returned to add `AuditRegressionTests.cs` covering all 10 Pass-1 audit defects and re-verify `>= 92%` line / `>= 85%` branch coverage + `4/4` Release `1x -> 8x` scaling benchmarks `<= 9.0x`.
+
+### R4-02/boot — 2026-12-08T21:55Z [Verifying]
+
+Fixed Defect 7 (`KernelBoot` non-colliding actor ID preserving `DisplayEdgeActor`, Stage 1/2 failure cleanup & `Unsubscribe`, unconditional `signedRootObj` hash check, duplicate service-name rejection in `BootManifest.TryDecodePayload`). Returned to `auditor-kernel` for Pass-2 verification.
+
+### R4-02/cap-table — 2026-12-08T21:55Z [Verifying]
+
+Fixed Defects 1, 2, 3, 6, 10 (chained `CaveatSegment` two-phase commit, parent-chained `Membrane` + caretaker revocation + partial-insert cleanup, fail-closed direct `OsCap.FromToken` verification, atomic caretaker+`CapBridge` commit, deterministic ID-ordered `Lock` synchronization, `Caveat.CreateRaw` validation, `CapToken.Verify` holder/expiry checks). Returned to `auditor-kernel` for Pass-2 verification.
+
+### R4-02/isolation — 2026-12-08T21:55Z [Verifying]
+
+Fixed Defects 4, 5, 8, 9, 10 (`BudgetSlice` `UncommittedAvailable` & `Available.StepsPerEpoch` replenishment, non-root `SpawnCompartment` `InitialCapHandles` POLA enforcement + `targetCompartmentId`/`RestartPolicy`/`LogRingCapacityBytes` checks, `preferredTileId` guard & scheduler re-routing after `AdjustBudget`, `CodeUpgradePort` `FrozenFault`/`MaxNodeSlots`/`ContentHash` + `TriggerFault(0)` + `OneForOne` secondary-actor cleanup, `LogStream` lock + saturating credits). Returned to `auditor-kernel` for Pass-2 verification.
+
+### R4-02/kernel-bench — 2026-12-08T21:55Z [Verifying]
+
+Added 10 regression tests in `AuditRegressionTests.cs` (`37/37` tests passing, `94.56%` line / `87.82%` branch coverage, `0` warnings/errors, `4/4` Release `1x -> 8x` scaling benchmarks PASS `<= 9.0x` across 2 consecutive runs). Returned to `auditor-kernel` for Pass-2 verification.
+
+### R4-02/cap-table — 2026-12-08T21:57Z [Verified]
+
+Pass-2 independent security audit (`auditor-kernel`) confirmed PASS (Defects 1, 2, 3, 6, 10 completely resolved, acyclic lock hierarchy verified).
+
+### R4-02/isolation — 2026-12-08T21:57Z [Verified]
+
+Pass-2 independent security audit (`auditor-kernel`) confirmed PASS (Defects 4, 5, 8, 9, 10 completely resolved, zero loopholes).
+
+### R4-02/boot — 2026-12-08T21:57Z [Active]
+
+Returned for final residual Defect 7: defer `ClaimHardwareDevices` until after all Stage-2 `SpawnCompartment` calls succeed + validate `validatedEntryIndices[i] < decodedLbc.Value.Templates.Length` in Stage 1 so Stage-2 boot failures leave zero devices claimed.
+
+### R4-02/kernel-bench — 2026-12-08T21:57Z [Active]
+
+Returned to add Stage-2 rollback regression test to `AuditRegressionTests.cs` (`Defect07`) and re-verify Release build/tests/format.
+
+### R4-02/boot — 2026-12-08T21:58Z [Verifying]
+
+Fixed residual Defect 7 (`KernelBoot.cs` Stage-1 `entryIndex` bounds check + deferred `ClaimHardwareDevices` until after all Stage-2 `SpawnCompartment` calls succeed). Returned to `auditor-kernel` for Pass-3 verification.
+
+### R4-02/kernel-bench — 2026-12-08T21:58Z [Verifying]
+
+Added `Defect07_Stage2_Boot_Failure_Leaves_Devices_Unclaimed_And_Allows_Clean_Subsequent_Boot` (`38/38` tests passing, `94.80%` line / `88.15%` branch coverage, `0` warnings/errors). Returned to `auditor-kernel` for Pass-3 verification.
+
+### R4-02/boot — 2026-12-08T21:59Z [Verified]
+
+Pass-3 independent security audit (`auditor-kernel`) confirmed PASS (Stage-1 `entryIndex` check + deferred `ClaimHardwareDevices` guarantee zero leaked device claims on Stage 1/2 failure).
+
+### R4-02/kernel-bench — 2026-12-08T21:59Z [Verified]
+
+Pass-3 independent security audit (`auditor-kernel`) confirmed PASS (`38/38` tests passing, `94.80%` line / `88.15%` branch coverage, `4/4` Release `1x -> 8x` scaling benchmarks PASS `<= 9.0x`).
+
+### R4-02 — 2026-12-08T21:59Z [Verified]
+
+All 4 `R4-02` sub-tasks verified PASS by independent security & systems auditor (`auditor-kernel`, acyclic lock hierarchy, 0 remaining defects). Running final full-solution format, Release build, test, and scaling gate before sealing `Done:`.
+
+### R4-02 — 2026-12-08T22:01Z [Done]
+
+Sealed `R4-02` (`boot`, `cap-table`, `isolation`, `kernel-bench`) after full-solution format (`0` issues), Release build (`34` projects, `0` warnings/errors), full-solution test (`496/496` passing, `94.80%` line / `88.15%` branch on `Hermjoll.OS.Microkernel`), and `4/4` `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x`. Unblocked `R4-03` and `R4-04` in parallel.
