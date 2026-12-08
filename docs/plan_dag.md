@@ -9,17 +9,18 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 8 (`R3-05` Done / Ring `R3` Sealed; `R4-01` Active)
+Current wave: Wave 8 Complete (`R3-05` & `R4-01` Done — `17/24` Done)
 
 ## Status
 
-### Wave 8 — Ring `R3` Sealed (`16/24` Done) & `R4-01/cap-model` Under Architect Review
+### Wave 8 Complete — Ring `R3` & `R4-01` Sealed (`17/24` Done)
 
 - **Sealed (`R3-05` — closes Ring `R3`, `5/5` Done):**
-  - `R3-05` (`Done`): End-to-end hardware + FLIP/IP content-addressed caching integration suite (`tests/hardware-network/`, `14/14` tests / `458/458` full solution tests passing across 31 projects, `0` warnings/errors, `dotnet format` clean) and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/hardware-network/`, `3/3` PASS `<= 9.0x`). Passed 3-pass independent V-model audit (`auditor-hwnet`, 5 concrete lifecycle/concurrency/flake defects fixed with `AuditRegressionTests.cs`).
-- **Active (`R4-01` — HermjollOS Architecture Specifications):**
-  - `R4-01/cap-model` (`Verifying [architect]`): Proposed `docs/Specs/HermjollOS/capability-model.md` and `docs/Specs/HermjollOS/README.md`; awaiting human-architect sign-off to unlock `kernel-abi` and `identity-spec` in parallel.
-- **Rings sealed (`4/6`, `16/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`5/5`).
+  - `R3-05` (`Done`): End-to-end hardware + FLIP/IP content-addressed caching integration suite (`tests/hardware-network/`, `14/14` tests / `458/458` full solution tests passing across 31 projects, `0` warnings/errors, `dotnet format` clean) and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/hardware-network/`, `3/3` PASS `<= 9.0x`).
+- **Sealed (`R4-01` — HermjollOS Core Architecture Specifications):**
+  - `R4-01` (`Done`): All 5 normative specs (`capability-model.md`, `microkernel-abi.md`, `identity.md`, `orthogonal-persistence.md`, `micropayments.md`) + `README.md` accepted by human architect and linked in `docs/Specs/HermjollOS.md`. Unblocked `R4-02` and `R5-01`.
+- **Next Ready:** `R4-02` (starting next per architect instruction) and `R5-01`.
+- **Rings sealed (`4/6`, `17/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`5/5`); `R4` (`1/5`).
 
 ## Rings
 
@@ -49,7 +50,7 @@ Current wave: Wave 8 (`R3-05` Done / Ring `R3` Sealed; `R4-01` Active)
 | 4 | R2-03 | Done: Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 4 | R2-04 | Done: Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
 | 4 | R3-04 | Done: Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
-| 4 | R4-01 | Active [lead]: Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
+| 4 | R4-01 | Done: Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
 | 5 | R2-05 | Done: Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
 | 5 | R3-03 | Done: Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, 6-axis IMU, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
 | 5 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
@@ -127,11 +128,11 @@ Current wave: Wave 8 (`R3-05` Done / Ring `R3` Sealed; `R4-01` Active)
 | R3-04 | net-bench | Done: Verify network partition/corruption tests and 1x->8x scaling benchmarks | cache-mgr | `benchmarks/network-cache/` |
 | R3-05 | virtual-net | Done: Build deterministic multi-node virtual IP testbed over simulated NICs | none | `tests/hardware-network/virtual-net/` |
 | R3-05 | io-e2e | Done: Verify end-to-end display/input/NIC and content-addressed fetch on chip simulator | virtual-net | `tests/hardware-network/e2e/`, `benchmarks/hardware-network/` |
-| R4-01 | cap-model | Verifying [architect]: Decide object-capability representation, attenuation, delegation, and revocation | none | `docs/Specs/HermjollOS/capability-model.md` |
-| R4-01 | kernel-abi | Decide microkernel boot sequence, scheduling, and actor/process isolation ABI | cap-model | `docs/Specs/HermjollOS/microkernel-abi.md` |
-| R4-01 | persistence-spec | Decide transparent caching and orthogonal persistence across network->disk->memory->chip | kernel-abi | `docs/Specs/HermjollOS/orthogonal-persistence.md` |
-| R4-01 | identity-spec | Decide cryptographic identity, key management, and trust delegation model | cap-model | `docs/Specs/HermjollOS/identity.md` |
-| R4-01 | payments-spec | Decide micropayment protocol, resource metering, and settlement architecture | identity-spec | `docs/Specs/HermjollOS/micropayments.md` |
+| R4-01 | cap-model | Done: Decide object-capability representation, attenuation, delegation, and revocation | none | `docs/Specs/HermjollOS/capability-model.md` |
+| R4-01 | kernel-abi | Done: Decide microkernel boot sequence, scheduling, and actor/process isolation ABI | cap-model | `docs/Specs/HermjollOS/microkernel-abi.md` |
+| R4-01 | persistence-spec | Done: Decide transparent caching and orthogonal persistence across network->disk->memory->chip | kernel-abi | `docs/Specs/HermjollOS/orthogonal-persistence.md` |
+| R4-01 | identity-spec | Done: Decide cryptographic identity, key management, and trust delegation model | cap-model | `docs/Specs/HermjollOS/identity.md` |
+| R4-01 | payments-spec | Done: Decide micropayment protocol, resource metering, and settlement architecture | identity-spec | `docs/Specs/HermjollOS/micropayments.md` |
 | R4-02 | boot | Implement microkernel bootstrap, initial capability root, and device binding | none | `os/microkernel/boot/` |
 | R4-02 | cap-table | Implement linear/attenuated capability table and authorization verifier | boot | `os/microkernel/capabilities/` |
 | R4-02 | isolation | Implement isolated actor/domain lifecycle, IPC, and resource quotas | cap-table | `os/microkernel/isolation/` |
@@ -224,6 +225,10 @@ Implemented the C# 15 / .NET 11 prototype FLIP-inspired networking and content-a
 ### R3-05 — 2026-12-08T19:43Z
 
 Integrated the simulated `Laeradr.Peripherals` NIC (`NicEdgeActor` over both `VirtualSwitchBackend` and real loopback `UdpEncapBackend`), `PeripheralBus`, Display, Keyboard/Pointer/6-axis IMU, `Verdandi.Frontend`/`Verdandi.Compiler`, `Laeradr.Isa`, `Laeradr.Simulator` (`1x1` & `4x4`), and `Hermjoll.Network.CacheEngine` (`IFlipUnderlay` + hybrid PQ FLIP + `TieredCacheEngine` + `ReplicationManager` + `SignedRootTable`), sealing **Ring `R3` (`5/5` done; `4/6` rings complete)**: built `NicFlipUnderlay`, `VirtualHardwareNode`, `VirtualHardwareCluster`, `14/14` end-to-end & audit-regression tests (`tests/hardware-network/Hermjoll.HardwareNetwork.Tests/`, covering 4-node virtual-switch & real-UDP FLIP `LOCATE` + PQ handshake + Merkle DAG fetch + `ReadCap` encryption, packet loss/reorder/partition recovery + `RF = 2` replication repair + causal `SignedRoot` fork preservation, tampered block `HashMismatch` / AEAD bit-flip / attenuated read-only `NicCap` `PermissionDenied` negative controls, Verdandi source -> `.lbc` `CodeBundle` shipped over NIC -> `1x1` & `4x4` `ChipSimulator` -> Display `BufferCap` + `dirty_rect` exact SHA-256 verification, interactive Keyboard/Pointer/6-axis IMU -> compute -> display + deterministic `1x1` vs `4x4` `(MergeChoice, IoReply)` replay verification, hot-unplug `DeviceDetached` + `ERR(DeviceDisconnected)` + zero-leak `ReclaimAndReset`, and causal actor migration), and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/hardware-network/Hermjoll.HardwareNetwork.Benchmarks/`), wired into `Hermjoll.slnx`, `tooling/scripts/verify.sh`, and `.github/workflows/ci.yml` (`458/458` full-solution tests passing across `31` projects, `0` warnings / `0` errors, `dotnet format --verify-no-changes` clean; `1x -> 8x` Release scaling: `hw-net-nic-flip-fetch` `8.59x` work / `8.41x` alloc, `hw-net-e2e-io-pipeline` `7.88x` work / `8.00x` alloc, `hw-net-cluster-routing-scale` `8.21x` work / `7.28x` alloc — all PASS `<= 9.0x`). Independent 3-pass V-model audit (`auditor-hwnet`) caught and resolved 5 concrete defects (`NicFlipUnderlay.Dispose()` passing `_subscriptionId` instead of `NicStreamMask.All` to `Unsubscribe`, `UdpEncapBackend` RX/TX `BufferCap` disposal concurrency races, `VirtualHardwareNode.Dispose()` missing `DetachNic()`, `BenchNicFlipUnderlay.Dispose()` no-op + unchecked `AllocPacketBuffer` + missing partial-init cleanup in `ClusterRoutingScaleBenchmark.Prepare()`, and a pre-start `Task.Run(..., cts.Token)` flake in `AuditRegressionTests.cs`). Ready to unblock `R4-02` as soon as `R4-01` seals.
+
+### R4-01 — 2026-12-08T21:18Z
+
+Accepted the complete HermjollOS core architecture specifications in the Obsidian vault (`docs/Specs/HermjollOS/`: `README.md`, `capability-model.md`, `microkernel-abi.md`, `identity.md`, `orthogonal-persistence.md`, `micropayments.md`, linked in `docs/Specs/HermjollOS.md`): strict POLA (zero ambient authority) unified 3-layer `OsCap` (`HardwareCap` 16 B / `ReadCap` 68 B / PQ-signed `"HCAP"` `CapToken` + `CapBridge`), coarse hardware bitmask + composable fail-closed `Caveat` chains, 3-tier revocation (`O(1)` hardware generation bump, linear `RevokeHandle` transitive membranes, and `NotAfter`/`SignedRoot` `revocation_epoch`), and truthful `CapDescriptor` introspection (`CapError` `0x8200..0x823F`); minimal verified `"HBMF"` `BootManifest` microkernel TCB spawning strictly attenuated user-space OS services, `CompartmentManager`, hierarchical conservative `BudgetSlice` fair scheduling (`RealtimeUi`/`Interactive`/`Background` + tile masks), and Erlang/OTP supervision with attenuated `LogStream`/`InspectPort`/`CodeUpgrade` ports (`KernelError` `0x8240..0x827F`); hierarchical `Domain` + single-owner transferable `Persona` (`OwnershipTransferCert` & multi-`Domain` `MembershipCert`s), 3-tier PQ-agile key hierarchy (`Hybrid Ed25519 + ML-DSA-65`) with owned-`Persona` `PersonaKeyResetCert` & `M-of-N` guardian recovery, local machine `Locked`/`Unlocked` Argon2id vault gate, capability-enforced Introduction Protocol (`ContactCap`/`CommentCap` + shared-`Domain` `AutoIntroPolicy` + mutual-contact vouching), and Zooko-safe Petname + `Domain`-Scoped Directory naming (`IdentityError` `0x8280..0x82BF`); unified `T0`–`T3` `RegionImage` demand-paging over `R3-02` `TieredCacheEngine`/`PinSet`, incremental copy-on-write `"HCHK"` checkpoints + workspace causal barriers, atomic two-phase `SignedRoot` commit + bounded `"HDLT"` `(MergeChoice, IoReply)` delta-log crash recovery, and non-destructive Undo & fork preservation (`PersistenceError` `0x82C0..0x82FF`); and currency-agnostic PQ-signed bidirectional Payment Channels + `O(1)` monotonic `"HVCH"` `PaymentVoucher`s over pluggable `ISettlementAdapter` rails, capability-scoped `BudgetCap` + `"HQUO"` `PriceQuote` metering integrated with `IStorageQuotaPolicy`/`StorageReceipt`, stale-close dispute protection, and zero-fee `Domain` peering (`PaymentError` `0x8300..0x833F`). Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks `n/a (pure specification milestone)`; negative controls defined for `R4-02`..`R4-05`; iteratively reviewed and approved by the human architect). Unblocked `R4-02` and `R5-01`.
 
 ## Task status log
 
@@ -546,3 +551,63 @@ All `R3-05` sub-tasks verified PASS by independent auditor (`auditor-hwnet`). Ru
 ### R3-05 — 2026-12-08T19:43Z [Done]
 
 Sealed `R3-05` (`virtual-net`, `io-e2e`) and **Ring `R3` (`5/5` done; `4/6` rings complete)** after full-solution format (`0` issues), Release build (`31` projects, `0` warnings/errors), full-solution test (`458/458` passing), and `3/3` `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x`.
+
+### R4-01/cap-model — 2026-12-08T19:45Z [Done]
+
+Human architect approved `docs/Specs/HermjollOS/capability-model.md` (`status: Accepted`). Sealed `R4-01/cap-model` and unblocked `R4-01/kernel-abi` and `R4-01/identity-spec` in parallel.
+
+### R4-01/kernel-abi — 2026-12-08T19:45Z [Active]
+
+Started `docs/Specs/HermjollOS/microkernel-abi.md` design interview (boot capability root, scheduling & tile allocation, compartment isolation/quotas/fault supervision, and IPC/observability).
+
+### R4-01/identity-spec — 2026-12-08T19:45Z [Active]
+
+Started `docs/Specs/HermjollOS/identity.md` design interview (Realm/Persona terminology & ownership-transfer model, PQ key hierarchy & recovery, cross-device/global single-system image key sync, and introduction-based trust delegation).
+
+### R4-01/kernel-abi — 2026-12-08T19:57Z [Verifying]
+
+Authored `docs/Specs/HermjollOS/microkernel-abi.md` (`status: Proposed`) recording all architect-approved decisions (minimal verified `BootManifest` microkernel TCB spawning attenuated user-space services, hierarchical `BudgetSlice` fair scheduling with `RealtimeUi`/`Interactive`/`Background` priorities & tile masks, Erlang/OTP supervised compartment trees with attenuated `LogStream`/`InspectPort`/`CodeUpgrade` diagnostic ports, and `KernelError` `0x8240..0x827F` + negative controls). Handed off to the human architect for review before sealing `kernel-abi` and unlocking `persistence-spec`.
+
+### R4-01/identity-spec — 2026-12-08T19:57Z [Verifying]
+
+Authored `docs/Specs/HermjollOS/identity.md` (`status: Proposed`) recording all architect-approved decisions (hierarchical `Domain` + single-owner transferable `Persona` with multi-`Domain` `MembershipCert`s, 3-tier PQ-agile key hierarchy [`Hybrid Ed25519 + ML-DSA-65`] with `M-of-N` guardian recovery & individually revocable per-device `DeviceSubkey`s, capability-enforced Introduction Protocol [`ContactCap`/`CommentCap` + shared-`Domain` `AutoIntroPolicy` + mutual-contact vouching], Zooko-safe Petname + `Domain`-Scoped Directory naming, and `IdentityError` `0x8280..0x82BF` + negative controls). Handed off to the human architect for review before sealing `identity-spec` and unlocking `payments-spec`.
+
+### R4-01/kernel-abi — 2026-12-08T21:05Z [Done]
+
+Human architect approved `docs/Specs/HermjollOS/microkernel-abi.md` (`status: Accepted`). Sealed `R4-01/kernel-abi` and unblocked `R4-01/persistence-spec`.
+
+### R4-01/identity-spec — 2026-12-08T21:07Z [Verifying]
+
+Added Section 2.1 owned-`Persona` recovery (`PersonaKeyResetCert` signed by owning `Domain` with optional cancelable time-lock) and Section 2.2 local machine authentication (`Locked`/`Unlocked` vault state machine, AEAD at-rest sealing, pluggable `AuthFactorKind` with Argon2id `Passphrase` + reserved `HardwareToken`/`BiometricGate`, `UnlockDeviceVault`/`LockDeviceVault` opcodes, `ERR(VaultLocked)`, and negative controls) to `docs/Specs/HermjollOS/identity.md`. Ready for final architect sign-off.
+
+### R4-01/identity-spec — 2026-12-08T21:08Z [Done]
+
+Human architect approved `docs/Specs/HermjollOS/identity.md` (`status: Accepted`). Sealed `R4-01/identity-spec` and unblocked `R4-01/payments-spec`.
+
+### R4-01/persistence-spec — 2026-12-08T21:08Z [Active]
+
+Started `docs/Specs/HermjollOS/orthogonal-persistence.md` design interview (per-compartment copy-on-write checkpoints & Undo versioning, 4-tier `T0..T3` transparent paging over `R3-02` `TieredCacheEngine`, and power-loss crash recovery).
+
+### R4-01/payments-spec — 2026-12-08T21:08Z [Active]
+
+Started `docs/Specs/HermjollOS/micropayments.md` design interview (currency-agnostic PQ payment channels & vouchers, `BudgetCap`/`PriceQuote` metering over `IStorageQuotaPolicy`, and pluggable `ISettlementAdapter` settlement & dispute safety).
+
+### R4-01/persistence-spec — 2026-12-08T21:13Z [Verifying]
+
+Authored `docs/Specs/HermjollOS/orthogonal-persistence.md` (`status: Proposed`) recording all architect-approved decisions (epoch-coordinated per-compartment copy-on-write `"HCHK"` checkpoints + optional workspace causal barriers, unified `T0`–`T3` `RegionImage` demand-paging directly over `R3-02` `TieredCacheEngine`/`PinSet` with `ReadCap` encryption, immutable Merkle DAG + two-phase atomic `SignedRoot` commit + bounded `"HDLT"` `(MergeChoice, IoReply)` delta-log power-loss recovery, non-destructive Undo & fork preservation, and `PersistenceError` `0x82C0..0x82FF` + negative controls). Handed off to the human architect for final sign-off.
+
+### R4-01/payments-spec — 2026-12-08T21:13Z [Verifying]
+
+Authored `docs/Specs/HermjollOS/micropayments.md` (`status: Proposed`) recording all architect-approved decisions (currency-agnostic PQ-signed bidirectional Payment Channels + `O(1)` monotonic cumulative `"HVCH"` `PaymentVoucher`s backed by pluggable `ISettlementAdapter` rails, explicit capability-scoped `BudgetCap` caveats + signed `"HQUO"` `PriceQuote` metering integrated with `R3-02` `IStorageQuotaPolicy`/`StorageReceipt`, bounded-deposit batch settlement with stale-close dispute protection & zero-fee `Domain` peering, and `PaymentError` `0x8300..0x833F` + negative controls). Handed off to the human architect for final sign-off.
+
+### R4-01/persistence-spec — 2026-12-08T21:18Z [Done]
+
+Human architect approved `docs/Specs/HermjollOS/orthogonal-persistence.md` (`status: Accepted`). Sealed `R4-01/persistence-spec`.
+
+### R4-01/payments-spec — 2026-12-08T21:18Z [Done]
+
+Human architect approved `docs/Specs/HermjollOS/micropayments.md` (`status: Accepted`). Sealed `R4-01/payments-spec`.
+
+### R4-01 — 2026-12-08T21:18Z [Done]
+
+Sealed `R4-01` (all 5 sub-tasks `Done:`, all normative specs `Accepted` in `docs/Specs/HermjollOS/`, linked in `docs/Specs/HermjollOS.md`). Unblocked `R4-02` and `R5-01`.

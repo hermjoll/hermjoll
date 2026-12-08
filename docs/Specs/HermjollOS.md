@@ -24,16 +24,17 @@ Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Spec
 - Micropayments
 - Workspaces in 3D space
 
-## Planned Specifications (`R3-02`, `R4-01`, `R5-01`)
+## Specifications (`R3-02`, `R4-01`, `R5-01`)
 
-All concrete networking, caching, capability, persistence, identity, micropayment, and 3D UX decisions are intentionally deferred to `R3-02`, `R4-01`, and `R5-01` in [[plan_dag]]:
+Normative networking, caching, capability, microkernel, persistence, identity, and micropayment specifications are accepted (`R3-02`, `R4-01`), while 3D UX specifications remain planned for `R5-01` in [[plan_dag]]:
 
 - [[Specs/Network/README|FLIP-Inspired Networking & Content-Addressed Caching]] — Content addressing, FLIP/UDP transport & PQ security, and multi-tier cache semantics (`R3-02` — `Accepted`)
-- `docs/Specs/HermjollOS/capability-model.md` — Object capabilities, attenuation, delegation, and revocation (`R4-01 / cap-model`)
-- `docs/Specs/HermjollOS/microkernel-abi.md` — Boot sequence, scheduling, and actor/domain isolation (`R4-01 / kernel-abi`)
-- `docs/Specs/HermjollOS/orthogonal-persistence.md` — Transparent `network -> disk -> memory -> chip` caching hierarchy (`R4-01 / persistence-spec`)
-- `docs/Specs/HermjollOS/identity.md` — Cryptographic identity and trust delegation (`R4-01 / identity-spec`)
-- `docs/Specs/HermjollOS/micropayments.md` — Micropayment protocol, metering, and settlement (`R4-01 / payments-spec`)
+- [[Specs/HermjollOS/README|HermjollOS Core Architecture Index]] (`R4-01` — `Accepted`):
+  - [[Specs/HermjollOS/capability-model|Object-Capability Model]] — Unified 3-layer `OsCap`, attenuation, delegation, and 3-tier revocation (`R4-01 / cap-model` — `Accepted`)
+  - [[Specs/HermjollOS/microkernel-abi|Microkernel ABI]] — Verified `BootManifest`, hierarchical `BudgetSlice` scheduling, compartment isolation, and Erlang/OTP supervision (`R4-01 / kernel-abi` — `Accepted`)
+  - [[Specs/HermjollOS/orthogonal-persistence|Transparent Caching & Orthogonal Persistence]] — Unified `T0`–`T3` `RegionImage` paging, copy-on-write checkpoints, and power-loss recovery (`R4-01 / persistence-spec` — `Accepted`)
+  - [[Specs/HermjollOS/identity|Cryptographic Identity]] — Hierarchical `Domain` + transferable `Persona`, 3-tier PQ keys, local Argon2id vault gate, Introduction Protocol, and Petnames (`R4-01 / identity-spec` — `Accepted`)
+  - [[Specs/HermjollOS/micropayments|Micropayments]] — Currency-agnostic PQ payment channels, `BudgetCap` metering, and pluggable `ISettlementAdapter` (`R4-01 / payments-spec` — `Accepted`)
 - `docs/Specs/UX/` — UX principles, 3D spatial workspace model, input grammar, capability UX, and rendering pipeline (`R5-01`)
 
 ## Implementation & Verification Roadmap
