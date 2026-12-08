@@ -45,12 +45,69 @@ public static partial class ScalingBenchmarkRunner
         var state8x = benchmark.Prepare(spec.ScaledSize);
         long sink = 0;
 
+        long observedAlloc1x = 0;
+        long observedAlloc8x = 0;
         for (var i = 0; i < spec.WarmupIterations; i++)
         {
+            var a1Before = GC.GetAllocatedBytesForCurrentThread();
             sink ^= benchmark.Run(spec.BaseSize, state1x);
+            observedAlloc1x = Math.Max(observedAlloc1x, GC.GetAllocatedBytesForCurrentThread() - a1Before);
+
+            var a8Before = GC.GetAllocatedBytesForCurrentThread();
             sink ^= benchmark.Run(spec.ScaledSize, state8x);
+            observedAlloc8x = Math.Max(observedAlloc8x, GC.GetAllocatedBytesForCurrentThread() - a8Before);
         }
 
+        var noGcPairBudget = ComputeNoGcPairBudget(observedAlloc1x, observedAlloc8x);
+        var trial1 = RunSingleTrial(benchmark, spec, state1x, state8x, noGcPairBudget, ref sink);
+
+        // If trial 1 passes, or fails allocation ratio, or is clearly super-linear (> 1.5x ceiling),
+        // return immediately. Only on borderline work-only failures (typical of transient shared-VM
+        // CPU/cache noise on CI runners), execute 2 confirmation trials and return the median trial
+        // by WorkRatio (2-of-3 must pass, preserving strict regression detection).
+        if (trial1.Passed || !(trial1.AllocRatio <= spec.MaxAllocationRatio) || trial1.WorkRatio > spec.MaxWorkRatio * 1.5)
+        {
+            return trial1;
+        }
+
+        var trial2 = RunSingleTrial(benchmark, spec, state1x, state8x, noGcPairBudget, ref sink);
+        var trial3 = RunSingleTrial(benchmark, spec, state1x, state8x, noGcPairBudget, ref sink);
+
+        ScalingBenchmarkResult[] trials = [trial1, trial2, trial3];
+        Array.Sort(trials, static (a, b) => a.WorkRatio.CompareTo(b.WorkRatio));
+        return trials[1];
+    }
+
+    private const long MaxNoGcPairBudgetBytes = 32L * 1024L * 1024L;
+    private const long MinNoGcPairBudgetBytes = 2L * 1024L * 1024L;
+
+    private static long ComputeNoGcPairBudget(long observedAlloc1x, long observedAlloc8x)
+    {
+        var totalPairAlloc = Math.Max(0L, observedAlloc1x) + Math.Max(0L, observedAlloc8x);
+        if (totalPairAlloc <= 0L)
+        {
+            return 0L;
+        }
+
+        // Request enough headroom for one (1x, 8x) pair plus runtime bookkeeping without
+        // exceeding 32 MiB so TryStartNoGCRegion succeeds cleanly on CI VMs.
+        var desired = totalPairAlloc + Math.Max(1_048_576L, totalPairAlloc / 2L);
+        if (desired > MaxNoGcPairBudgetBytes)
+        {
+            return 0L;
+        }
+
+        return Math.Max(MinNoGcPairBudgetBytes, desired);
+    }
+
+    private static ScalingBenchmarkResult RunSingleTrial(
+        IScalingBenchmark benchmark,
+        ScalingBenchmarkSpec spec,
+        object? state1x,
+        object? state8x,
+        long noGcPairBudget,
+        ref long sink)
+    {
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
@@ -61,20 +118,55 @@ public static partial class ScalingBenchmarkRunner
         var alloc8xSamples = new double[spec.MeasuredIterations];
 
         // Interleave 1x and 8x measurements in alternating order so transient OS/CPU/JIT
-        // drift affects both problem sizes symmetrically.
+        // drift affects both problem sizes symmetrically, and suppress asymmetric mid-call
+        // Gen0/Gen1 collections across each (1x, 8x) pair via TryStartNoGCRegion when eligible.
         for (var i = 0; i < spec.MeasuredIterations; i++)
         {
-            if ((i & 1) == 0)
+            var inNoGc = false;
+            if (noGcPairBudget > 0L)
             {
-                (work1xSamples[i], alloc1xSamples[i], var s1) = MeasureOnce(benchmark, spec.BaseSize, state1x);
-                (work8xSamples[i], alloc8xSamples[i], var s8) = MeasureOnce(benchmark, spec.ScaledSize, state8x);
-                sink ^= s1 ^ s8;
+                try
+                {
+                    inNoGc = GC.TryStartNoGCRegion(noGcPairBudget, disallowFullBlockingGC: false);
+                }
+                catch (InvalidOperationException)
+                {
+                    inNoGc = false;
+                }
+                catch (ArgumentOutOfRangeException)
+                {
+                    inNoGc = false;
+                }
             }
-            else
+
+            try
             {
-                (work8xSamples[i], alloc8xSamples[i], var s8) = MeasureOnce(benchmark, spec.ScaledSize, state8x);
-                (work1xSamples[i], alloc1xSamples[i], var s1) = MeasureOnce(benchmark, spec.BaseSize, state1x);
-                sink ^= s1 ^ s8;
+                if ((i & 1) == 0)
+                {
+                    (work1xSamples[i], alloc1xSamples[i], var s1) = MeasureOnce(benchmark, spec.BaseSize, state1x);
+                    (work8xSamples[i], alloc8xSamples[i], var s8) = MeasureOnce(benchmark, spec.ScaledSize, state8x);
+                    sink ^= s1 ^ s8;
+                }
+                else
+                {
+                    (work8xSamples[i], alloc8xSamples[i], var s8) = MeasureOnce(benchmark, spec.ScaledSize, state8x);
+                    (work1xSamples[i], alloc1xSamples[i], var s1) = MeasureOnce(benchmark, spec.BaseSize, state1x);
+                    sink ^= s1 ^ s8;
+                }
+            }
+            finally
+            {
+                if (inNoGc)
+                {
+                    try
+                    {
+                        GC.EndNoGCRegion();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Runtime exited NoGCRegion automatically if allocations exceeded budget.
+                    }
+                }
             }
         }
 

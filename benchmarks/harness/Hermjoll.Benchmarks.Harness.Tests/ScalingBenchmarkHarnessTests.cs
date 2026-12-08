@@ -146,6 +146,26 @@ public sealed class ScalingBenchmarkHarnessTests
     }
 
     [Fact]
+    public void Run_preserves_allocation_accounting_under_NoGCRegion_and_uses_median_of_3_for_transient_work_noise()
+    {
+        var linearAlloc = new LinearAllocBenchmark(baseSize: 4_096);
+        var linearAllocResult = ScalingBenchmarkRunner.Run(linearAlloc);
+        Assert.True(linearAllocResult.Passed, linearAllocResult.FailureReason);
+        Assert.InRange(linearAllocResult.AllocRatio, 7.5, 8.5);
+
+        var quadAlloc = new QuadraticAllocBenchmark(baseSize: 64);
+        var quadAllocResult = ScalingBenchmarkRunner.Run(quadAlloc);
+        Assert.False(quadAllocResult.Passed);
+        Assert.Contains("allocation ratio", quadAllocResult.FailureReason, StringComparison.Ordinal);
+
+        // Transient single-trial borderline spike (11.2x work on trial 1 only, ~8x on trials 2 & 3)
+        // must pass via 2-of-3 median confirmation.
+        var transient = new TransientSpikeBenchmark(baseSize: 80_000, spikeIterations: 5);
+        var transientResult = ScalingBenchmarkRunner.Run(transient);
+        Assert.True(transientResult.Passed, transientResult.FailureReason);
+    }
+
+    [Fact]
     public void Null_guards_throw_ArgumentNullException()
     {
         Assert.Throws<ArgumentNullException>(() => ScalingBenchmarkRunner.Run(null!));
@@ -187,6 +207,73 @@ public sealed class ScalingBenchmarkHarnessTests
                 {
                     acc += (i ^ j);
                 }
+            }
+
+            return acc;
+        }
+    }
+
+    private sealed class LinearAllocBenchmark(int baseSize) : IScalingBenchmark
+    {
+        public ScalingBenchmarkSpec Spec { get; } = new("linear-alloc", baseSize, WarmupIterations: 2, MeasuredIterations: 5);
+
+        public object? Prepare(int size) => null;
+
+        public long Run(int size, object? state)
+        {
+            var data = new int[size];
+            long acc = 0;
+            for (var i = 0; i < data.Length; i++)
+            {
+                data[i] = i * 3;
+                acc += data[i];
+            }
+
+            return acc;
+        }
+    }
+
+    private sealed class QuadraticAllocBenchmark(int baseSize) : IScalingBenchmark
+    {
+        public ScalingBenchmarkSpec Spec { get; } = new("quadratic-alloc", baseSize, WarmupIterations: 1, MeasuredIterations: 3);
+
+        public object? Prepare(int size) => null;
+
+        public long Run(int size, object? state)
+        {
+            var data = new byte[size * size];
+            data[0] = 1;
+            data[^1] = 2;
+            return data[0] + data[^1];
+        }
+    }
+
+    private sealed class TransientSpikeBenchmark(int baseSize, int spikeIterations) : IScalingBenchmark
+    {
+        private int _scaledCalls;
+
+        public ScalingBenchmarkSpec Spec { get; } = new("transient-spike", baseSize, WarmupIterations: 2, MeasuredIterations: 5);
+
+        public object? Prepare(int size) => null;
+
+        public long Run(int size, object? state)
+        {
+            var iterations = size;
+            if (size == Spec.ScaledSize)
+            {
+                var call = Interlocked.Increment(ref _scaledCalls);
+                // After 2 warmup calls, stall during trial 1 (calls 3..7) by +40% (11.2x work),
+                // then run normally on trials 2 & 3 (~8.0x work).
+                if (call > Spec.WarmupIterations && call <= Spec.WarmupIterations + spikeIterations)
+                {
+                    iterations = (int)(size * 1.40);
+                }
+            }
+
+            long acc = 0x5A5A;
+            for (var i = 0; i < iterations; i++)
+            {
+                acc = (acc * 31L) ^ i;
             }
 
             return acc;

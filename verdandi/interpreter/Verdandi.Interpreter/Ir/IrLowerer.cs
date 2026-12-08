@@ -101,7 +101,7 @@ public sealed class IrLowerer
                 funcs[fnSym.Name] = LowerFunction(ns, ownerType: null, fnSym);
             }
 
-            var imports = new Dictionary<string, string>(StringComparer.Ordinal);
+            var imports = new Dictionary<string, string>(ns.Imports.Count, StringComparer.Ordinal);
             foreach (var imp in ns.Imports)
             {
                 imports[imp.Key] = imp.Value.Name;
@@ -149,7 +149,7 @@ public sealed class IrLowerer
             fields.Add(new IrField(f.Name, f.IsImmutable, f.ResolvedType, defExpr));
         }
 
-        var methods = new Dictionary<string, IrFunction>(StringComparer.Ordinal);
+        var methods = new Dictionary<string, IrFunction>(typeSym.Methods.Count, StringComparer.Ordinal);
         foreach (var m in typeSym.Methods.Values)
         {
             methods[m.Name] = LowerFunction(ns, typeSym, m);
@@ -185,7 +185,7 @@ public sealed class IrLowerer
             fields.Add(new IrField(f.Name, f.IsImmutable, f.ResolvedType, defExpr));
         }
 
-        var methods = new Dictionary<string, IrFunction>(StringComparer.Ordinal);
+        var methods = new Dictionary<string, IrFunction>(typeSym.Methods.Count, StringComparer.Ordinal);
         foreach (var m in typeSym.Methods.Values)
         {
             methods[m.Name] = LowerFunction(ns, typeSym, m);
@@ -210,7 +210,7 @@ public sealed class IrLowerer
             fields.Add(new IrField(f.Name, f.IsImmutable, f.ResolvedType, defExpr));
         }
 
-        var methods = new Dictionary<string, IrFunction>(StringComparer.Ordinal);
+        var methods = new Dictionary<string, IrFunction>(typeSym.Methods.Count, StringComparer.Ordinal);
         foreach (var m in typeSym.Methods.Values)
         {
             methods[m.Name] = LowerFunction(ns, typeSym, m);
