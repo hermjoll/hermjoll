@@ -9,20 +9,20 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 7 (`R3-01` & `R3-02` Sealed; `R3-03`, `R3-04` & `R4-01` Ready in Parallel)
+Current wave: Wave 8 (`R3-03` & `R3-04` Sealed; `R3-05` & `R4-01` Ready in Parallel)
 
 ## Status
 
-### Wave 7 — Ring `R3` Specifications Sealed (`13/24` Done); `R3-03`, `R3-04` & `R4-01` Ready in Parallel
+### Wave 8 — `R3-03` & `R3-04` Sealed (`15/24` Done); `R3-05` & `R4-01` Ready in Parallel
 
-- **Sealed in Wave 6 (`R3` Specifications Complete):**
-  - `R3-01` (`Done`): Accepted edge-tile hardware interface specifications in `docs/Specs/Hardware/` (`io-capability-model`, `display-interface`, `input-and-sensors` [6-axis IMU], `network-interface`).
-  - `R3-02` (`Done`): Accepted FLIP-inspired networking & content-addressed caching specifications in `docs/Specs/Network/` (`content-addressing`, `ip-protocol`, `caching-semantics`).
-- **Ready to start in parallel (Wave 7):**
-  - `R3-03` — Build cross-platform Avalonia simulator workbench and simulated peripherals (`laeradr/peripherals/`, `benchmarks/laeradr-peripherals/`).
-  - `R3-04` — Build prototype FLIP/IP networking and content-addressed caching engine (`network/cache-engine/`, `benchmarks/network-cache/`).
+- **Sealed in Wave 7 (`4/5` of Ring `R3` complete):**
+  - `R3-03` (`Done`): Cross-platform Avalonia `WriteableBitmap` workbench (`Laeradr.Workbench`) + 100% headless peripherals (`Laeradr.Peripherals`: `DeviceDirectory` hot-plug/unplug, `BufferCapTable`, `DisplayEdgeActor`, `Keyboard`/`Pointer`/6-axis `Imu`, dual-mode `NicEdgeActor` with `VirtualSwitchBackend` + `UdpEncapBackend`, `PeripheralBus`) — `38/38` tests, `95.98%` line / `90.36%` branch coverage, `4/4` `1x -> 8x` scaling benchmarks PASS `<= 9.0x`, 3-pass independent audit (13 real defects caught & resolved).
+  - `R3-04` (`Done`): Prototype FLIP/IP networking & content-addressed caching engine (`Hermjoll.Network.CacheEngine`: `"HJOB"` Merkle store + Fixed 4 KiB/FastCDC + PQ-agile `SignedRoot` + AEAD `ReadCap`, 1-RTT hybrid PQ `X25519 + ML-KEM-768` FLIP/UDP transport + LAN `LOCATE`/XOR-DHT + single-`u64` `SACK` + causal `ActorSend` migration, kind-aware `O(1)` S3-FIFO + durable `PinSet`/GC + fork-preserving `SignedRootTable` + `RF = k` `StorageReceipt` replication) — `51/51` tests, `93.99%` line / `87.64%` branch coverage, `4/4` `1x -> 8x` scaling benchmarks PASS `<= 9.0x`, 2-pass independent security/systems audit (19 real defects caught & resolved).
+  - Full solution gate: `444/444` tests passing across `29` projects (`0` warnings, `0` errors, `dotnet format --verify-no-changes` clean).
+- **Ready to start in parallel (Wave 8):**
+  - `R3-05` — Integrate simulated NIC with content-addressed network caching and hardware I/O suite (`tests/hardware-network/`, `benchmarks/hardware-network/`) — closes Ring `R3`!
   - `R4-01` — Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments (`docs/Specs/HermjollOS/`).
-- **Rings sealed (`3/6`, `13/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`2/5`).
+- **Rings sealed (`3/6`, `15/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`4/5`).
 
 ## Rings
 
@@ -51,10 +51,10 @@ Current wave: Wave 7 (`R3-01` & `R3-02` Sealed; `R3-03`, `R3-04` & `R4-01` Ready
 | 3 | R3-02 | Done: Design FLIP-inspired networking protocol and content-addressed caching architecture | L | yes | R2-01 | `docs/Specs/Network/` |
 | 4 | R2-03 | Done: Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 4 | R2-04 | Done: Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
-| 4 | R3-04 | Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
+| 4 | R3-04 | Done: Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
 | 4 | R4-01 | Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
 | 5 | R2-05 | Done: Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
-| 5 | R3-03 | Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, accelerometers, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
+| 5 | R3-03 | Done: Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, 6-axis IMU, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
 | 5 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
 | 6 | R3-05 | Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R2-05, R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
 | 7 | R4-02 | Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
@@ -120,14 +120,14 @@ Current wave: Wave 7 (`R3-01` & `R3-02` Sealed; `R3-03`, `R3-04` & `R4-01` Ready
 | R3-02 | addressing | Done: Decide content-addressing hash scheme, chunking, and immutable object graph | none | `docs/Specs/Network/content-addressing.md` |
 | R3-02 | ip-protocol | Done: Decide IP-based transport, peer discovery, framing, and encryption/auth | addressing | `docs/Specs/Network/ip-protocol.md` |
 | R3-02 | cache-policy | Done: Decide multi-tier cache coherence, eviction, pinning, and replication semantics | ip-protocol | `docs/Specs/Network/caching-semantics.md` |
-| R3-03 | display-dev | Implement simulated framebuffer display peripheral and Avalonia WriteableBitmap viewport | none | `laeradr/peripherals/display/` |
-| R3-03 | input-dev | Implement simulated keyboard, mouse, and virtual accelerometer controls and drivers | none | `laeradr/peripherals/input/` |
-| R3-03 | nic-dev | Implement dual-mode IP NIC peripheral (local virtual multi-instance switch + real System.Net.Sockets IP) | none | `laeradr/peripherals/nic/` |
-| R3-03 | periph-bus | Wire peripherals and Avalonia workbench into Laeradr simulator I/O tiles with tests and 1x->8x benchmarks | display-dev, input-dev, nic-dev | `laeradr/peripherals/bus/`, `benchmarks/laeradr-peripherals/` |
-| R3-04 | content-store | Implement content-addressed chunk store and Merkle graph verification | none | `network/cache-engine/store/` |
-| R3-04 | transport | Implement IP transport framing, peer sessions, and authenticated fetch/push | content-store | `network/cache-engine/transport/` |
-| R3-04 | cache-mgr | Implement tiered eviction, prefetch, and network-transparent lookup engine | transport | `network/cache-engine/cache/` |
-| R3-04 | net-bench | Verify network partition/corruption tests and 1x->8x scaling benchmarks | cache-mgr | `benchmarks/network-cache/` |
+| R3-03 | display-dev | Done: Implement simulated framebuffer display peripheral and Avalonia WriteableBitmap viewport | none | `laeradr/peripherals/display/` |
+| R3-03 | input-dev | Done: Implement simulated keyboard, mouse, and virtual 6-axis IMU controls and drivers | none | `laeradr/peripherals/input/` |
+| R3-03 | nic-dev | Done: Implement dual-mode IP NIC peripheral (local virtual multi-instance switch + real System.Net.Sockets IP) | none | `laeradr/peripherals/nic/` |
+| R3-03 | periph-bus | Done: Wire peripherals and Avalonia workbench into Laeradr simulator I/O tiles with tests and 1x->8x benchmarks | display-dev, input-dev, nic-dev | `laeradr/peripherals/bus/`, `benchmarks/laeradr-peripherals/` |
+| R3-04 | content-store | Done: Implement content-addressed chunk store and Merkle graph verification | none | `network/cache-engine/store/` |
+| R3-04 | transport | Done: Implement IP transport framing, peer sessions, and authenticated fetch/push | content-store | `network/cache-engine/transport/` |
+| R3-04 | cache-mgr | Done: Implement tiered eviction, prefetch, and network-transparent lookup engine | transport | `network/cache-engine/cache/` |
+| R3-04 | net-bench | Done: Verify network partition/corruption tests and 1x->8x scaling benchmarks | cache-mgr | `benchmarks/network-cache/` |
 | R3-05 | virtual-net | Build deterministic multi-node virtual IP testbed over simulated NICs | none | `tests/hardware-network/virtual-net/` |
 | R3-05 | io-e2e | Verify end-to-end display/input/NIC and content-addressed fetch on chip simulator | virtual-net | `tests/hardware-network/e2e/`, `benchmarks/hardware-network/` |
 | R4-01 | cap-model | Decide object-capability representation, attenuation, delegation, and revocation | none | `docs/Specs/HermjollOS/capability-model.md` |
@@ -215,6 +215,14 @@ Accepted the complete edge-tile hardware interface specifications in the Obsidia
 ### R3-02 — 2026-12-07T22:06Z
 
 Accepted the complete FLIP-inspired networking and content-addressed caching specifications in the Obsidian vault (`docs/Specs/Network/`: `README.md`, `content-addressing.md`, `ip-protocol.md`, `caching-semantics.md`, linked from `docs/Specs/HermjollOS.md`): domain-separated 32-byte SHA-256 (`ContentHash` reusing `R2-02`, with `HashAlg` agility byte reserving `BLAKE3` and `SHA-384`), Fixed 4 KiB structured chunking + deterministic FastCDC (`4..64 KiB`, `64 KiB` hard cap), 6-kind canonical binary Merkle DAG (`RawLeaf`, `MerkleBranch`, `StructNode`, `CodeBundle`, `RegionImage`, post-quantum-agile `SignedRoot` supporting `Ed25519` / `ML-DSA-65` / `Hybrid Ed25519 + ML-DSA-65` / reserved `SLH-DSA`), and ciphertext-addressed AEAD private blocks with `ReadCap` capabilities; self-certifying `NodeId` + migratory cryptographic `FlipAddr` with `FlipRouteTable`, unified 32-byte-header `FlipPacket` over both raw `R3-01` NIC L2 (`0x88F0`) and UDP/IP (`4318`), 1-RTT Noise-inspired mutual-auth handshake with hybrid post-quantum `X25519 + ML-KEM-768` + `ChaCha20-Poly1305` AEAD + stateless anti-amplification cookie, dual-scope LAN `LOCATE`/`HEREIS` + WAN XOR-DHT discovery, single-`u64` `SACK` `64 KiB` block transfer, AIMD congestion control, and per-sender causal `ActorSend`; and transparent 4-tier (`T0`–`T3`) caching with kind-aware `O(1)` S3-FIFO scan-resistant eviction, singleflight demand fetch & bounded sibling prefetch, durable `PinSet` + iterative mark-and-sweep GC + flat signed `PinManifest` for untrusted encrypted pinners, causal fork-preserving `SignedRoot` coherence + `CacheOnly`/`StaleWhileRevalidate`/`QuorumFresh` freshness modes, and opportunistic + `RF = k` `StorageReceipt` replication with pluggable `IStorageQuotaPolicy` for `R4-04`. Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks `n/a (pure specification milestone)`; negative controls defined for `R3-04`/`R3-05`; iteratively reviewed and approved by the human architect). Unblocked `R3-04` and `R4-01`.
+
+### R3-03 — 2026-12-08T18:19Z
+
+Implemented the cross-platform Avalonia 11.3 simulator workbench (`laeradr/peripherals/Laeradr.Workbench/`, pure managed `WriteableBitmap` RGBA viewport with zero GPU APIs, keyboard/pointer capture, 6-axis virtual IMU controls, 4x4 tile heatmap, hot-plug & NIC inspectors), 100% headless simulated peripherals (`laeradr/peripherals/Laeradr.Peripherals/`: `DeviceDirectoryEdgeActor` with Approach 1 hot-plug/unplug & `ManifestResyncRequired`, `BufferCapTable`, `CreditSubscriptionStream`, `PeripheralBus`, `DisplayEdgeActor` with `RGBA8888`/`RGBA16F` + `VSync`/`Mailbox` + `dirty_rect`, `KeyboardEdgeActor`/`PointerEdgeActor`/6-axis `ImuEdgeActor`, and dual-mode `NicEdgeActor` with deterministic `VirtualSwitchBackend` + real `UdpEncapBackend`), unit/integration/negative-control test suite (`Laeradr.Peripherals.Tests`), and separate-tree `1x -> 8x` scaling benchmarks (`benchmarks/laeradr-peripherals/Laeradr.Peripherals.Benchmarks/`), wired into `Hermjoll.slnx`, `verify.sh`, and CI (`38/38` tests passing, `95.98%` line / `90.36%` branch coverage on `Laeradr.Peripherals`, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `laeradr-periph-display-present` `7.64x` work / `8.00x` alloc, `laeradr-periph-input-imu-stream` `8.16x` work / `6.85x` alloc, `laeradr-periph-nic-vswitch-txrx` `7.95x` work / `7.24x` alloc, `laeradr-periph-bus-hotplug-dispatch` `7.41x` work / `8.14x` alloc — all PASS `<= 9.0x`). Independent 3-pass V-model audit (`auditor-periph`) caught and resolved 13 real defects (`CreditSubscriptionStream` reentrancy `uint` underflow, `DeviceManifest.Decode` signed `int` overflow, `PeripheralBus` delayed-command LIFO ordering & hot-unplug abort, `DrainRxBuffers`/`DeviceDirectory` 64->32 truncation, `ComputeAlignedStride` overflow & resize-with-queued-presents `BufferCap` leak, `MainWindow` `Marshal.Copy` bounds, `PointerEdgeActor` partial-unsubscribe head-of-line deadlock, `NicEdgeActor` `AllocPacketBuffer` overflow + `_activeMtu` clamp/TOCTOU + mid-TX `ResetDevice` `_txInFlight` wrap-around, `DeviceDirectoryEdgeActor`/`PeripheralBus`/`UdpEncapBackend` cross-thread synchronization, and `DisplayPresentBenchmark` setup-in-`Run` allocation masking) with regression tests in `AuditRegressionTests.cs`.
+
+### R3-04 — 2026-12-08T18:19Z
+
+Implemented the C# 15 / .NET 11 prototype FLIP-inspired networking and content-addressed caching engine (`network/cache-engine/Hermjoll.Network.CacheEngine/`: `Store/` canonical `"HJOB"` codec + domain-separated SHA-256 `ContentHash` + Fixed 4 KiB & deterministic FastCDC chunkers + balanced fan-out-128 `MerkleBranch` `O(log n)` range reader + PQ-agile `SignedRoot` [`Ed25519`/`ML-DSA-65`/`Hybrid`] + AEAD `ReadCap` [`ChaCha20Poly1305`/`AesGcm`] + `InMemoryContentStore`/`DiskContentStore`; `Transport/` self-certifying `NodeId` & migratory `FlipAddr` + `FlipRouteTable` + 32B `FlipWireHeader` + 1-RTT hybrid PQ `X25519 + ML-KEM-768` handshake with stateless `HandshakeCookie` & 256-packet anti-replay window + LAN `LOCATE`/`HEREIS` & bounded XOR-DHT + single-`u64` `BlockSack` transfer + causal `ActorSend` migration + `SimulatedFlipNetwork`/`UdpFlipUnderlay`; `Cache/` kind-aware `O(1)` `S3FifoCache` + durable `PinSet`/journal/GC/`PinManifest` + fork-preserving `SignedRootTable` + `ReplicationManager`/`StorageReceipt`/`IStorageQuotaPolicy` + `TieredCacheEngine`), test suite (`Hermjoll.Network.CacheEngine.Tests`), and separate-tree `1x -> 8x` scaling benchmarks (`benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/`), wired into `Hermjoll.slnx`, `verify.sh`, and CI (`51/51` tests passing / `444/444` full solution tests across `29` projects, `93.99%` line / `87.64%` branch coverage on `Hermjoll.Network.CacheEngine`, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `network-cache-chunk-merkle-fixed` `8.16x` work / `7.74x` alloc, `network-cache-chunk-fastcdc` `8.01x` work / `7.88x` alloc, `network-cache-flip-aead-sack` `8.39x` work / `8.00x` alloc, `network-cache-s3fifo-and-gc` `8.18x` work / `7.85x` alloc — all PASS `<= 9.0x`). Diagnosed out-of-order `BlockFrag` arrival ahead of `PushBlock` offer + independent 2-pass cryptographic/systems audit (`auditor-net`) caught and resolved 19 real defects (shared-DAG height bypass in `ValidateMerkleDag`/`VerifyCompleteDag`, `SeekLeaf` `LogicalSize`/`CompressedZstd`/`localOffset` bounds, fixed-prefix `HandshakeCookie` for 1200 B WAN fragment 0 + `_handshakeFrags` cap/TTL, wrapped BouncyCastle/socket exceptions, `2^32` nonce-exhaustion & rekey guard, random session IDs + unauthenticated `HandshakeResp` DoS + cookie source & `AllowClassicalSuite` checks, `HEREIS` replay & `HostEndpoint` hijack prevention via `expectedResponderNodeId`, `BlockReassembler` pre-latch validation & asymmetric MTU, session-scoped transfers, thread safety, push/actor DoS caps, bounded `XorDht` + saturating TTL, exact `LinkedList` Ghost ring & pin/unpin tombstoning in `S3FifoCache`, `PinSet` journal tail truncation, asymmetric-length `SignedRoot` fork preservation, thread-safe `Lazy<Task>` cancellation-isolated singleflight & T2-only `TryPin` in `TieredCacheEngine`, and `ReplicationManager` expired-receipt rejection + full `RecursiveDag` repair) with regression tests in `AuditRegressionTests.cs`. Together with `R3-03`, unblocked `R3-05`.
 
 ## Task status log
 
@@ -321,3 +329,167 @@ Human architect approved `docs/Specs/Network/caching-semantics.md` (`status: Acc
 ### R3-02 — 2026-12-07T22:06Z [Done]
 
 Sealed `R3-02` (all 3 sub-tasks `Done:`, all specs `Accepted` in `docs/Specs/Network/`, linked in `docs/Specs/HermjollOS.md`). Unblocked `R3-04` and `R4-01` alongside `R3-03`.
+
+### R3-03/display-dev — 2026-12-07T22:29Z [Active]
+
+Dispatched parallel `worker-periph` subagent to implement `R3-03` simulated RGBA framebuffer display edge actor (`DisplayEdgeActor`) and Avalonia `WriteableBitmap` viewport per `docs/Specs/Hardware/display-interface.md`.
+
+### R3-03/input-dev — 2026-12-07T22:29Z [Active]
+
+Dispatched parallel `worker-periph` subagent to implement `R3-03` simulated `KeyboardEdgeActor`, `PointerEdgeActor`, and unified 6-axis `ImuEdgeActor` + Avalonia virtual controls per `docs/Specs/Hardware/input-and-sensors.md`.
+
+### R3-03/nic-dev — 2026-12-07T22:29Z [Active]
+
+Dispatched parallel `worker-periph` subagent to implement `R3-03` dual-mode protocol-agnostic `NicEdgeActor` (`VirtualSwitchBackend` + `UdpEncapBackend`) per `docs/Specs/Hardware/network-interface.md`.
+
+### R3-04/content-store — 2026-12-07T22:29Z [Active]
+
+Dispatched parallel `worker-net` subagent to implement `R3-04` content-addressed `"HJOB"` Merkle object store, Fixed 4 KiB + FastCDC chunkers, PQ-agile `SignedRoot`, and ciphertext-addressed AEAD `ReadCap` per `docs/Specs/Network/content-addressing.md`.
+
+### R3-03/display-dev — 2026-12-07T22:59Z [Verifying]
+
+Implemented `DisplayEdgeActor` (`RGBA8888`/`RGBA16F`, 64B-aligned stride, `VSync`/`Mailbox`, `dirty_rect`, `SubmitCommandList` rejection, VSync coalescing) and Avalonia `WriteableBitmap` viewport (`Laeradr.Workbench`). Handed off to independent `auditor-periph`.
+
+### R3-03/input-dev — 2026-12-07T22:59Z [Verifying]
+
+Implemented `KeyboardEdgeActor`, `PointerEdgeActor`, and unified 6-axis `ImuEdgeActor` + Avalonia virtual controls & `WorkbenchViewModel`. Handed off to independent `auditor-periph`.
+
+### R3-03/nic-dev — 2026-12-07T22:59Z [Verifying]
+
+Implemented protocol-agnostic `NicEdgeActor` with `VirtualSwitchBackend` (deterministic learning switch, `IFaultInjector`, partition/heal) and `UdpEncapBackend` (`System.Net.Sockets`). Handed off to independent `auditor-periph`.
+
+### R3-03/periph-bus — 2026-12-07T22:59Z [Verifying]
+
+Implemented `DeviceDirectoryEdgeActor` (hot-plug/unplug, `manifest_epoch`, `ManifestResyncRequired`), `BufferCapTable`, `CreditSubscriptionStream`, and `PeripheralBus` wired into `ChipSimulator` (`26/26` tests passing, `96.22%` line / `91.18%` branch coverage, `4/4` `1x -> 8x` scaling benchmarks PASS `<= 9.0x`, `0` warnings/errors). Handed off to independent `auditor-periph`.
+
+### R3-03/display-dev — 2026-12-07T23:06Z [Active]
+
+Returned for audit fixes: `ComputeAlignedStride` overflow & `SetDynamicViewportSize` `uint*uint` overflow, mode/viewport resize with queued presents leaking `BufferCap`s, and `MainWindow.BlitFramebufferToBitmap` unmanaged `Marshal.Copy` bounds safety.
+
+### R3-03/input-dev — 2026-12-07T23:06Z [Active]
+
+Returned for audit fixes: `PointerEdgeActor` partial `Unsubscribe` head-of-line deadlock and stale queue/counter clearing on `Unsubscribe` in `PointerEdgeActor`/`KeyboardEdgeActor`.
+
+### R3-03/nic-dev — 2026-12-07T23:06Z [Active]
+
+Returned for audit fixes: `HandleDrainRxBuffers` negative `int` crash & 64->32 truncation, `HandleAllocPacketBuffer` `OverflowException`, `_activeMtu > MaxMtu` clamp, RX pool head-of-line wedge after MTU increase, and `UdpEncapBackend` cross-thread/disposal races.
+
+### R3-03/periph-bus — 2026-12-07T23:06Z [Active]
+
+Returned for audit fixes: `CreditSubscriptionStream.TryPush` reentrancy `uint` underflow, `DeviceManifest.Decode` signed `int` overflow, `PeripheralBus` delayed-command LIFO ordering & immediate detach abort, `DeviceDirectoryEdgeActor` 64->32 `device_id` truncation, thread safety across `BufferCapTable`/`PeripheralBus`/`WorkbenchViewModel`, and `DisplayPresentBenchmark` setup-in-`Run` allocation masking.
+
+### R3-03/periph-bus — 2026-12-07T23:18Z [Verifying]
+
+All 11 audit defects fixed across `display-dev`, `input-dev`, `nic-dev`, and `periph-bus` with 10 dedicated regression tests in `AuditRegressionTests.cs` (`36/36` tests passing, `95.79%` line / `90.26%` branch coverage on `Laeradr.Peripherals`, `4/4` `1x -> 8x` Release benchmarks PASS `<= 9.0x` including `8.00x` exact alloc on `laeradr-periph-display-present`, `0` warnings/errors). Returned to `auditor-periph` for Pass-2 verification.
+
+### R3-03/display-dev — 2026-12-07T23:21Z [Verified]
+
+Pass-2 independent audit verified `DisplayEdgeActor`, `DisplayTypes`, `FramebufferBlitter`, `MainWindow`, and `DisplayPresentBenchmark` completely clean.
+
+### R3-03/input-dev — 2026-12-07T23:21Z [Verified]
+
+Pass-2 independent audit verified `KeyboardEdgeActor`, `PointerEdgeActor`, and 6-axis `ImuEdgeActor` completely clean.
+
+### R3-03/nic-dev — 2026-12-07T23:21Z [Active]
+
+Pass-2 audit caught `NicEdgeActor` `HandlePostRxBuffer` `_activeMtu` TOCTOU check outside `_rxLock` and `ushort _txInFlight` wrap-around to `65535` on mid-TX `ResetDevice`; returned to `worker-periph`.
+
+### R3-03/periph-bus — 2026-12-07T23:21Z [Active]
+
+Pass-2 audit caught unsynchronized `DeviceDirectoryEdgeActor` access to `_actorDirectory` and `_devicesByActorId` under concurrent `UdpEncapBackend` RX dispatch; returned to `worker-periph`.
+
+### R3-03/nic-dev — 2026-12-07T23:24Z [Verifying]
+
+Fixed `NicEdgeActor` `HandlePostRxBuffer` `_activeMtu` TOCTOU and mid-TX `ResetDevice` `_txInFlight` wrap-around with regression test (`38/38` tests passing). Returned to `auditor-periph` for Pass-3 sign-off.
+
+### R3-03/periph-bus — 2026-12-07T23:24Z [Verifying]
+
+Fixed `DeviceDirectoryEdgeActor` `_dirLock -> _busLock -> ∅` lock ordering and `_actorDirectory` synchronization with concurrent stress test (`38/38` tests passing, `95.98%` line / `90.36%` branch coverage, `4/4` scaling benchmarks PASS `<= 9.0x`). Returned to `auditor-periph` for Pass-3 sign-off.
+
+### R3-03/nic-dev — 2026-12-07T23:25Z [Verified]
+
+Pass-3 independent audit confirmed PASS (`HandlePostRxBuffer` locked `_activeMtu`, guarded `_txInFlight` under mid-TX reset, zero remaining defects).
+
+### R3-03/periph-bus — 2026-12-07T23:25Z [Verified]
+
+Pass-3 independent audit confirmed PASS (`DeviceDirectoryEdgeActor` acyclic lock hierarchy `_dirLock -> _busLock -> ∅`, `38/38` tests passing, `95.98%` line / `90.36%` branch coverage, `4/4` `1x -> 8x` scaling benchmarks PASS `<= 9.0x`). Queued to land with Wave 7.
+
+### R3-03 — 2026-12-07T23:25Z [Verified]
+
+All 4 sub-tasks (`display-dev`, `input-dev`, `nic-dev`, `periph-bus`) passed 3-pass independent V-model verification (13 real defects caught and resolved with regression tests). Queued for batched Wave 7 seal once `R3-04` verifies.
+
+### R3-04/content-store — 2026-12-08T17:50Z [Verifying]
+
+Implemented `"HJOB"` canonical object codec, domain-separated SHA-256 `ContentHash`, Fixed 4 KiB & deterministic FastCDC chunkers, balanced fan-out-128 `MerkleBranch` + `O(log n)` range reader, PQ-agile `SignedRoot` (`Ed25519`/`ML-DSA-65`/`Hybrid`), AEAD `ReadCap` (`ChaCha20Poly1305`/`AesGcm`), and `InMemoryContentStore`/`DiskContentStore`. Handed off to independent `auditor-net`.
+
+### R3-04/transport — 2026-12-08T17:50Z [Verifying]
+
+Implemented FLIP `NodeId`/`FlipAddr`/`FlipRouteTable`, 32B `FlipWireHeader` + `InnerFrameHeader`, 1-RTT hybrid PQ `X25519 + ML-KEM-768` handshake + stateless `HandshakeCookie` + 256-packet anti-replay window, LAN `LOCATE`/`HEREIS` + XOR-DHT, single-`u64` `BlockSack` transfer, causal `ActorSend` migration, and `SimulatedFlipNetwork`/`UdpFlipUnderlay`. Diagnosed and fixed out-of-order `BlockFrag` arrival ahead of `PushBlock` offer that hung `ReplicationManager` test (`30/30` tests now pass in `479 ms`). Handed off to independent `auditor-net`.
+
+### R3-04/cache-mgr — 2026-12-08T17:50Z [Verifying]
+
+Implemented kind-aware `S3FifoCache`, durable `PinSet` + checksummed journal + iterative GC + `PinManifest`, fork-preserving `SignedRootTable` + freshness modes, `ReplicationManager` + `StorageReceipt` + `IStorageQuotaPolicy`, and `TieredCacheEngine`. Handed off to independent `auditor-net`.
+
+### R3-04/net-bench — 2026-12-08T17:50Z [Verifying]
+
+Built separate-tree `1x -> 8x` Release benchmarks (`3/4` PASS: `fixed` `8.65x`, `fastcdc` `8.18x`, `flip-aead-sack` `8.25x`; `s3fifo-and-gc` at `10.19x` work / `8.01x` alloc to be hardened alongside audit findings and coverage expansion from `84.38%` to `>= 92%`). Handed off to independent `auditor-net`.
+
+### R3-04/content-store — 2026-12-08T17:58Z [Active]
+
+Returned for audit fixes (Defects 1–2): iterative post-order subtree height memoization in `ValidateMerkleDag`/`VerifyCompleteDag`, `SeekLeaf` `LogicalSize == childSize` + `CompressedZstd` + `localOffset` overflow validation.
+
+### R3-04/transport — 2026-12-08T17:58Z [Active]
+
+Returned for audit fixes (Defects 3–12): move `HandshakeCookie` to fixed `HandshakeInit` prefix & cap/expire `_handshakeFrags`, wrap BouncyCastle/socket exceptions in `FlipHandshake`/`UdpFlipUnderlay`, enforce `2^32` rekey/nonce guard, random session IDs + verified `HandshakeResp` before waiter removal + `HandshakeCookie` source check + initiator `AllowClassicalSuite` check, `HEREIS` replay & `expectedResponderNodeId` hijack protection, `BlockReassembler` strict pre-latch validation & asymmetric MTU handling, session-scoped `_inboundPushTransfers`/`_outboundBlockTransfers`, `RouteTable`/`Congestion` thread safety, `totalBytes` bounds + caps/TTLs on push/actor queues, and `XorDht` bounded `_providers` + saturating TTL.
+
+### R3-04/cache-mgr — 2026-12-08T17:58Z [Active]
+
+Returned for audit fixes (Defects 13–19): `S3FifoCache` exact `LinkedList` Ghost queue & tombstone pin/unpin transitions, `PinSet` journal tail truncation & lease pruning, `SignedRootTable` multi-hop causal common-ancestor fork check, `TieredCacheEngine` thread-safe `S3FifoCache` + `Lazy<Task>` cancellation-safe singleflight + T2-only `TryPin` without `O(N^2)` GC, and `ReplicationManager` expired-receipt rejection + full `RecursiveDag` repair.
+
+### R3-04/net-bench — 2026-12-08T17:58Z [Active]
+
+Returned for scaling & coverage hardening: eliminate `InMemoryContentStore.EnumerateHashes` double-copy, pre-size `S3FifoCache`, calibrate `network-cache-s3fifo-and-gc` to avoid L2/L3 cliff (`<= 9.0x` work & alloc), and expand tests to `>= 92%` line / `>= 85%` branch coverage.
+
+### R3-04/content-store — 2026-12-08T18:16Z [Verifying]
+
+Fixed Defects 1–2 (iterative post-order `heightMemo` + cycle guard in `ValidateMerkleDag`/`VerifyCompleteDag`; `SeekLeaf` `LogicalSize == childSize`, `CompressedZstd`, and `localOffset` overflow checks) with regression tests. Returned to `auditor-net` for Pass-2 verification.
+
+### R3-04/transport — 2026-12-08T18:16Z [Verifying]
+
+Fixed Defects 3–12 (fixed-prefix `HandshakeCookie` + `_handshakeFrags` cap/TTL, wrapped BouncyCastle/socket exceptions, `2^32` rekey/nonce guard, random session IDs + verified `HandshakeResp` before waiter removal + `HandshakeCookie` source & `AllowClassicalSuite` checks, `HEREIS` replay & `expectedResponderNodeId` hijack prevention, `BlockReassembler` pre-latch validation & asymmetric MTU, session-scoped transfers, lock synchronization, push/actor DoS caps, and bounded `XorDht` + saturating TTL). Returned to `auditor-net` for Pass-2 verification.
+
+### R3-04/cache-mgr — 2026-12-08T18:16Z [Verifying]
+
+Fixed Defects 13–19 (`S3FifoCache` exact `LinkedList` Ghost queue & pin/unpin tombstoning, `PinSet` journal tail truncation & lease pruning, `SignedRootTable` multi-hop common-ancestor fork preservation & backing-store signature checks, `TieredCacheEngine` synchronized `S3FifoCache` + `Lazy<Task>` cancellation-safe singleflight + T2-only `TryPin` subgraph marking, and `ReplicationManager` expired-receipt rejection + full `RecursiveDag` repair). Returned to `auditor-net` for Pass-2 verification.
+
+### R3-04/net-bench — 2026-12-08T18:16Z [Verifying]
+
+All 4 `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x` across 2 consecutive clean runs (`fixed` `8.52x`, `fastcdc` `8.23x`, `flip-aead-sack` `7.91x`, `s3fifo-and-gc` `8.00x–8.14x` work / `7.85x` alloc) and `Hermjoll.Network.CacheEngine` reaches `51/51` tests passing with `93.99%` line / `87.64%` branch coverage (`0` warnings/errors). Returned to `auditor-net` for Pass-2 verification.
+
+### R3-04/content-store — 2026-12-08T18:18Z [Verified]
+
+Pass-2 independent audit confirmed PASS (iterative post-order height memoization, `SeekLeaf` bounds & compression checks, zero remaining defects).
+
+### R3-04/transport — 2026-12-08T18:18Z [Verified]
+
+Pass-2 independent audit confirmed PASS (fixed-prefix `HandshakeCookie`, BouncyCastle/UDP hardening, `2^32` rekey/nonce guard, random session IDs, `HEREIS` replay & `HostEndpoint` hijack prevention, asymmetric-MTU `BlockReassembler`, session-scoped transfers, thread safety, DoS caps, bounded `XorDht`).
+
+### R3-04/cache-mgr — 2026-12-08T18:18Z [Verified]
+
+Pass-2 independent audit confirmed PASS (`S3FifoCache` exact Ghost ring & pin/unpin tombstoning, `PinSet` journal tail truncation, `SignedRootTable` multi-hop common-ancestor forks, thread-safe `TieredCacheEngine` strict singleflight & T2-only `TryPin`, `ReplicationManager` receipt validation & full `RecursiveDag` repair).
+
+### R3-04/net-bench — 2026-12-08T18:18Z [Verified]
+
+Pass-2 independent audit confirmed PASS (`51/51` tests, `93.99%` line / `87.64%` branch coverage, `4/4` `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x`).
+
+### R3-04 — 2026-12-08T18:18Z [Verified]
+
+All 4 sub-tasks passed 2-pass independent cryptographic/systems V-model verification (19 real defects caught and resolved with regression tests). Queued for batched Wave 7 seal with `R3-03`.
+
+### R3-03 — 2026-12-08T18:19Z [Done]
+
+Sealed `R3-03` (`display-dev`, `input-dev`, `nic-dev`, `periph-bus`) after full-solution format/Release build/444-test gate and 4/4 `1x -> 8x` scaling benchmarks PASS `<= 9.0x`.
+
+### R3-04 — 2026-12-08T18:19Z [Done]
+
+Sealed `R3-04` (`content-store`, `transport`, `cache-mgr`, `net-bench`) after full-solution format/Release build/444-test gate and 4/4 `1x -> 8x` scaling benchmarks PASS `<= 9.0x`. Unblocked `R3-05` alongside `R4-01`.

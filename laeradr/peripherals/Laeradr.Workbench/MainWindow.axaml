@@ -1,0 +1,173 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Laeradr.Workbench"
+        xmlns:bus="clr-namespace:Laeradr.Peripherals.Bus;assembly=Laeradr.Peripherals"
+        x:Class="Laeradr.Workbench.MainWindow"
+        x:DataType="local:WorkbenchViewModel"
+        Title="Laeradr Hardware Simulator Workbench"
+        Width="1480"
+        Height="860"
+        MinWidth="1024"
+        MinHeight="640">
+
+  <DockPanel Margin="10">
+    <!-- Top Status & Quick Action Bar -->
+    <Border DockPanel.Dock="Top" Background="#1E222A" CornerRadius="6" Padding="10" Margin="0,0,0,8">
+      <Grid ColumnDefinitions="*,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="16" VerticalAlignment="Center">
+          <TextBlock Text="Laeradr Simulator Workbench" FontWeight="SemiBold" FontSize="15" />
+          <TextBlock Text="{Binding DisplayWidth, StringFormat='FB: {0}'}" Foreground="#98C379" />
+          <TextBlock Text="{Binding DisplayHeight, StringFormat='x {0}'}" Foreground="#98C379" Margin="-12,0,0,0" />
+          <TextBlock Text="{Binding PresentedFrames, StringFormat='Frames: {0}'}" Foreground="#61AFEF" />
+          <TextBlock Text="{Binding GlobalStep, StringFormat='Step: {0}'}" Foreground="#E5C07B" />
+          <TextBlock Text="{Binding TotalInteractions, StringFormat='Ops: {0}'}" Foreground="#C678DD" />
+        </StackPanel>
+
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+          <Button Content="Step 16 Cycles" Click="OnStepSimulationClick" />
+          <Button Content="Render Full Frame" Click="OnRenderFullFrameClick" />
+          <Button Content="Render Dirty Rect" Click="OnRenderDirtyRectClick" />
+          <CheckBox Content="Relative Pointer (Ctrl+Alt+G)"
+                    IsChecked="{Binding IsRelativePointerMode, Mode=TwoWay}"
+                    VerticalAlignment="Center" />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- Bottom Status Line -->
+    <Border DockPanel.Dock="Bottom" Background="#181A1F" CornerRadius="4" Padding="8,4" Margin="0,8,0,0">
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBlock Text="{Binding StatusMessage}" Foreground="#ABB2BF" />
+        <TextBlock Grid.Column="1"
+                   Text="{Binding FramebufferSha256, StringFormat='SHA-256: {0}'}"
+                   FontFamily="Monospace"
+                   FontSize="11"
+                   Foreground="#5C6370" />
+      </Grid>
+    </Border>
+
+    <!-- Main Split: Framebuffer Viewport + Peripheral Inspector Sidebar -->
+    <Grid ColumnDefinitions="*,390">
+      <!-- Pure Managed RGBA8888 WriteableBitmap Viewport -->
+      <Border Background="#0D0F14"
+              BorderBrush="#2C313C"
+              BorderThickness="1"
+              CornerRadius="6"
+              Margin="0,0,10,0"
+              Focusable="True"
+              Name="ViewportHost"
+              PointerMoved="OnViewportPointerMoved"
+              PointerPressed="OnViewportPointerPressed"
+              PointerReleased="OnViewportPointerReleased"
+              PointerWheelChanged="OnViewportPointerWheelChanged"
+              KeyDown="OnViewportKeyDown"
+              KeyUp="OnViewportKeyUp">
+        <Image Name="FramebufferImage" Stretch="Uniform" />
+      </Border>
+
+      <!-- Right Sidebar: 6-Axis IMU, Hot-Plug Devices, Tile Heatmap, Dual-Mode NIC -->
+      <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="10">
+          <!-- 6-Axis Virtual IMU Panel -->
+          <Border Background="#1E222A" CornerRadius="6" Padding="10">
+            <StackPanel Spacing="6">
+              <TextBlock Text="6-Axis Virtual IMU (AR-Ready)" FontWeight="SemiBold" Foreground="#61AFEF" />
+              <TextBlock Text="{Binding ImuReadout}" FontSize="11" Foreground="#98C379" TextWrapping="Wrap" />
+
+              <TextBlock Text="{Binding ImuPitchDegrees, StringFormat='Pitch (°): {0:F1}'}" FontSize="12" />
+              <Slider Minimum="-180" Maximum="180" Value="{Binding ImuPitchDegrees, Mode=TwoWay}" />
+
+              <TextBlock Text="{Binding ImuRollDegrees, StringFormat='Roll (°): {0:F1}'}" FontSize="12" />
+              <Slider Minimum="-180" Maximum="180" Value="{Binding ImuRollDegrees, Mode=TwoWay}" />
+
+              <TextBlock Text="{Binding ImuYawDegrees, StringFormat='Yaw (°): {0:F1}'}" FontSize="12" />
+              <Slider Minimum="-180" Maximum="180" Value="{Binding ImuYawDegrees, Mode=TwoWay}" />
+
+              <TextBlock Text="{Binding ImuGyroX, StringFormat='Gyro X (rad/s): {0:F2}'}" FontSize="12" />
+              <Slider Minimum="-10" Maximum="10" Value="{Binding ImuGyroX, Mode=TwoWay}" />
+
+              <TextBlock Text="{Binding ImuGyroY, StringFormat='Gyro Y (rad/s): {0:F2}'}" FontSize="12" />
+              <Slider Minimum="-10" Maximum="10" Value="{Binding ImuGyroY, Mode=TwoWay}" />
+
+              <TextBlock Text="{Binding ImuGyroZ, StringFormat='Gyro Z (rad/s): {0:F2}'}" FontSize="12" />
+              <Slider Minimum="-10" Maximum="10" Value="{Binding ImuGyroZ, Mode=TwoWay}" />
+
+              <WrapPanel Orientation="Horizontal">
+                <Button Content="Flat" Click="OnImuFlatClick" Margin="0,2,6,2" />
+                <Button Content="Portrait" Click="OnImuPortraitClick" Margin="0,2,6,2" />
+                <Button Content="Landscape" Click="OnImuLandscapeClick" Margin="0,2,6,2" />
+                <Button Content="Shake!" Click="OnImuShakeClick" Margin="0,2,0,2" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <!-- Dual-Mode NIC Inspector -->
+          <Border Background="#1E222A" CornerRadius="6" Padding="10">
+            <StackPanel Spacing="6">
+              <TextBlock Text="Dual-Mode NIC (L2 / FLIP)" FontWeight="SemiBold" Foreground="#E5C07B" />
+              <TextBlock Text="{Binding NicBackendMode, StringFormat='Backend: {0}'}" FontSize="12" />
+              <StackPanel Orientation="Horizontal" Spacing="12">
+                <TextBlock Text="{Binding NicTxFrames, StringFormat='TX: {0}'}" FontSize="12" Foreground="#98C379" />
+                <TextBlock Text="{Binding NicRxFrames, StringFormat='RX: {0}'}" FontSize="12" Foreground="#61AFEF" />
+                <TextBlock Text="{Binding NicDroppedFrames, StringFormat='Drop: {0}'}" FontSize="12" Foreground="#E06C75" />
+              </StackPanel>
+              <WrapPanel Orientation="Horizontal">
+                <Button Content="Send FLIP Frame" Click="OnSendFlipFrameClick" Margin="0,2,6,2" />
+                <Button Content="Toggle Virtual/UDP" Click="OnToggleNicBackendClick" Margin="0,2,6,2" />
+                <Button Content="Partition / Heal" Click="OnTogglePartitionClick" Margin="0,2,0,2" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <!-- DeviceDirectory & Hot-Plug Controls -->
+          <Border Background="#1E222A" CornerRadius="6" Padding="10">
+            <StackPanel Spacing="6">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="DeviceDirectory &amp; Hot-Plug" FontWeight="SemiBold" Foreground="#C678DD" />
+                <TextBlock Grid.Column="1" Text="{Binding ManifestEpoch, StringFormat='Epoch {0}'}" FontSize="11" Foreground="#ABB2BF" />
+              </Grid>
+              <WrapPanel Orientation="Horizontal">
+                <Button Content="+ Attach IMU" Click="OnAttachImuClick" Margin="0,2,6,2" />
+                <Button Content="+ Attach Keyboard" Click="OnAttachKeyboardClick" Margin="0,2,6,2" />
+                <Button Content="Detach Last" Click="OnDetachLastDeviceClick" Margin="0,2,0,2" />
+              </WrapPanel>
+              <ItemsControl ItemsSource="{Binding Devices}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="bus:DeviceDescriptor">
+                    <Border Background="#282C34" CornerRadius="4" Padding="6,3" Margin="0,2">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="{Binding Name}" FontSize="11" />
+                        <TextBlock Grid.Column="1" Text="{Binding State}" FontSize="11" Foreground="#98C379" />
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
+          <!-- Live 4x4 Tile Heatmap Summary -->
+          <Border Background="#1E222A" CornerRadius="6" Padding="10">
+            <StackPanel Spacing="6">
+              <TextBlock Text="4x4 Tile Mesh Activity" FontWeight="SemiBold" Foreground="#56B6C2" />
+              <ItemsControl ItemsSource="{Binding TileHeatmap}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <UniformGrid Columns="4" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="local:TileHeatmapItem">
+                    <Border Background="#282C34" BorderBrush="#3E4451" BorderThickness="1" CornerRadius="3" Padding="4" Margin="2">
+                      <TextBlock Text="{Binding Label}" FontSize="10" HorizontalAlignment="Center" />
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+    </Grid>
+  </DockPanel>
+</Window>

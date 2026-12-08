@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Laeradr.Peripherals.Benchmarks</AssemblyName>
+    <RootNamespace>Laeradr.Peripherals.Benchmarks</RootNamespace>
+    <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
+    <ProjectReference Include="..\..\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>

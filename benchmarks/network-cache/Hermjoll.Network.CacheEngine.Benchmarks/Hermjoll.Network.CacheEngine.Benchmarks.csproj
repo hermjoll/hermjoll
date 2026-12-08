@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Hermjoll.Network.CacheEngine.Benchmarks</AssemblyName>
+    <RootNamespace>Hermjoll.Network.CacheEngine.Benchmarks</RootNamespace>
+    <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\network\cache-engine\Hermjoll.Network.CacheEngine\Hermjoll.Network.CacheEngine.csproj" />
+    <ProjectReference Include="..\..\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>

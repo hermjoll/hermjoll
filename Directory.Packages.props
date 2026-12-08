@@ -1,5 +1,9 @@
 <Project>
   <ItemGroup>
+    <PackageVersion Include="Avalonia" Version="11.3.21" />
+    <PackageVersion Include="Avalonia.Desktop" Version="11.3.21" />
+    <PackageVersion Include="Avalonia.Themes.Fluent" Version="11.3.21" />
+    <PackageVersion Include="BouncyCastle.Cryptography" Version="2.6.1" />
     <PackageVersion Include="coverlet.collector" Version="6.0.4" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />

@@ -37,5 +37,9 @@ dotnet run --project benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/L
   --configuration Release --no-build
 dotnet run --project benchmarks/end-to-end-sim/Hermjoll.EndToEnd.Benchmarks/Hermjoll.EndToEnd.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/laeradr-peripherals/Laeradr.Peripherals.Benchmarks/Laeradr.Peripherals.Benchmarks.csproj \
+  --configuration Release --no-build
+dotnet run --project benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/Hermjoll.Network.CacheEngine.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

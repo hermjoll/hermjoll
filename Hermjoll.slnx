@@ -5,7 +5,9 @@
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness.Tests/Hermjoll.Benchmarks.Harness.Tests.csproj" />
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj" />
     <Project Path="benchmarks/laeradr-isa/Laeradr.Isa.Benchmarks/Laeradr.Isa.Benchmarks.csproj" />
+    <Project Path="benchmarks/laeradr-peripherals/Laeradr.Peripherals.Benchmarks/Laeradr.Peripherals.Benchmarks.csproj" />
     <Project Path="benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/Laeradr.Simulator.Benchmarks.csproj" />
+    <Project Path="benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/Hermjoll.Network.CacheEngine.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-compiler/Verdandi.Compiler.Benchmarks/Verdandi.Compiler.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-interpreter/Verdandi.Interpreter.Benchmarks/Verdandi.Interpreter.Benchmarks.csproj" />
@@ -13,9 +15,16 @@
   <Folder Name="/laeradr/">
     <Project Path="laeradr/isa/Laeradr.Isa/Laeradr.Isa.csproj" />
     <Project Path="laeradr/isa/Laeradr.Isa.Tests/Laeradr.Isa.Tests.csproj" />
+    <Project Path="laeradr/peripherals/Laeradr.Peripherals/Laeradr.Peripherals.csproj" />
+    <Project Path="laeradr/peripherals/Laeradr.Peripherals.Tests/Laeradr.Peripherals.Tests.csproj" />
+    <Project Path="laeradr/peripherals/Laeradr.Workbench/Laeradr.Workbench.csproj" />
     <Project Path="laeradr/simulator/Laeradr.Simulator/Laeradr.Simulator.csproj" />
     <Project Path="laeradr/simulator/Laeradr.Simulator.Cli/Laeradr.Simulator.Cli.csproj" />
     <Project Path="laeradr/simulator/Laeradr.Simulator.Tests/Laeradr.Simulator.Tests.csproj" />
+  </Folder>
+  <Folder Name="/network/">
+    <Project Path="network/cache-engine/Hermjoll.Network.CacheEngine/Hermjoll.Network.CacheEngine.csproj" />
+    <Project Path="network/cache-engine/Hermjoll.Network.CacheEngine.Tests/Hermjoll.Network.CacheEngine.Tests.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/differential/Hermjoll.Differential.Tests/Hermjoll.Differential.Tests.csproj" />

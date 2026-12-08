@@ -1,0 +1,1058 @@
+using System.Collections.Immutable;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Globalization;
+using System.Net;
+using System.Runtime.CompilerServices;
+using System.Text;
+using Laeradr.Isa.Codec;
+using Laeradr.Isa.Model;
+using Laeradr.Peripherals.Bus;
+using Laeradr.Peripherals.Display;
+using Laeradr.Peripherals.Input;
+using Laeradr.Peripherals.Nic;
+using Laeradr.Simulator;
+using Laeradr.Simulator.Tile;
+
+namespace Laeradr.Workbench;
+
+internal sealed record TileHeatmapItem(
+    ushort TileId,
+    ulong Interactions,
+    int LiveSlots,
+    ulong CrossTileMessages,
+    double ActivityIntensity)
+{
+    public string Label => string.Create(CultureInfo.InvariantCulture, $"T{TileId}: {Interactions} ops");
+}
+
+/// <summary>
+/// UI-independent, headless-testable state model for the Laeradr Avalonia simulator workbench.
+/// Wires a 4x4 <see cref="ChipSimulator"/>, <see cref="PeripheralBus"/>, Display framebuffer,
+/// Keyboard, Pointer, 6-Axis Virtual IMU, and Dual-Mode NIC (Virtual Switch / UDP Encap).
+/// </summary>
+internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
+{
+    public const ulong PrimaryNicHwAddr = 0x0000_4845_524D_0001UL;
+    public const ulong PeerNicHwAddr = 0x0000_4845_524D_0002UL;
+    private const uint HostDriverSinkActorId = 70_000;
+
+    private readonly Action<Action> _uiDispatcher;
+    private readonly CapabilityToken _hostSinkCap;
+    private readonly CapabilityToken _displayCap;
+    private readonly CapabilityToken _keyboardCap;
+    private readonly CapabilityToken _pointerCap;
+    private readonly CapabilityToken _imuCap;
+    private readonly CapabilityToken _primaryNicCap;
+    private readonly CapabilityToken _peerNicCap;
+    private readonly BufferCap _primaryTxBuffer;
+    private readonly BufferCap _peerRxBuffer;
+
+    private BufferCap _activeFramebuffer;
+    private UdpEncapBackend? _udpBackendA;
+    private UdpEncapBackend? _udpBackendB;
+    private NicEdgeActor? _udpNicA;
+    private NicEdgeActor? _udpNicB;
+    private CapabilityToken _udpNicACap;
+    private CapabilityToken _udpNicBCap;
+    private BufferCap _udpTxBuffer;
+    private BufferCap _udpRxBuffer;
+
+    private double _imuPitchDegrees;
+    private double _imuRollDegrees;
+    private double _imuYawDegrees;
+    private double _imuGyroX;
+    private double _imuGyroY;
+    private double _imuGyroZ;
+    private float _imuAccelX;
+    private float _imuAccelY;
+    private float _imuAccelZ = ImuEdgeActor.StandardGravityMps2;
+
+    private bool _isRelativePointerMode;
+    private bool _isSwitchPartitioned;
+    private bool _useUdpBackend;
+    private double _lastViewportPointerX;
+    private double _lastViewportPointerY;
+    private bool _hasLastPointerPos;
+
+    private ulong _presentedFrames;
+    private ulong _dirtyRectUpdates;
+    private ulong _capturedKeyCount;
+    private ulong _capturedPointerEventCount;
+    private ulong _imuSampleCount;
+    private ulong _totalInteractions;
+    private ulong _globalStep;
+    private ulong _manifestEpoch;
+    private ulong _nicTxFrames;
+    private ulong _nicRxFrames;
+    private ulong _nicDroppedFrames;
+    private string _framebufferSha256 = string.Empty;
+    private string _statusMessage = "Ready";
+    private int _extraDeviceCounter = 1;
+    private int _demoFrameCounter;
+    private bool _disposed;
+
+    public WorkbenchViewModel(Action<Action>? uiDispatcher = null)
+    {
+        _uiDispatcher = uiDispatcher ?? (static action => action());
+        var container = BuildWorkbenchDemoContainer();
+        Simulator = new ChipSimulator(
+            container,
+            new SimulatorConfig(
+                MeshWidth: 4,
+                MeshHeight: 4,
+                SlotsPerTile: 2048,
+                ActiveQueueCapacity: 512,
+                ValidateContainer: true,
+                EnableSpilling: false));
+
+        for (ushort t = 0; t < Simulator.TileCount; t++)
+        {
+            Simulator.GetTile(t).LoadEntryTemplate(0, regionId: 0);
+        }
+
+        Bus = new PeripheralBus(Simulator);
+        VirtualSwitch = new VirtualSwitchBackend(Simulator.Router.FaultInjector);
+        _hostSinkCap = Bus.RegisterSink(HostDriverSinkActorId, hostTileId: 0, onEvent: OnHostSinkEvent);
+
+        // Subscribe to DeviceDirectory hot-plug notifications before listing/attaching extra devices.
+        Bus.Send(
+            Bus.RootDirectoryCap,
+            PeripheralCommandIds.Subscribe,
+            PeripheralBus.PackSubscribeArg(DeviceDirectoryStreamMask.All, 128),
+            _hostSinkCap.ToBytes());
+
+        Display = new DisplayEdgeActor(Bus.Directory.AllocatePeripheralActorId(), Bus.Buffers, Bus.Clock, edgeTileId: 0);
+        Keyboard = new KeyboardEdgeActor(Bus.Directory.AllocatePeripheralActorId(), Bus.Clock, edgeTileId: 0);
+        PointerDevice = new PointerEdgeActor(Bus.Directory.AllocatePeripheralActorId(), Bus.Clock, edgeTileId: 0);
+        Imu = new ImuEdgeActor(Bus.Directory.AllocatePeripheralActorId(), Bus.Clock, edgeTileId: 0);
+        PrimaryNic = new NicEdgeActor(
+            Bus.Directory.AllocatePeripheralActorId(),
+            PrimaryNicHwAddr,
+            Bus.Buffers,
+            Bus.Clock,
+            VirtualSwitch,
+            edgeTileId: 0,
+            name: "VirtualNic0");
+        PeerNic = new NicEdgeActor(
+            Bus.Directory.AllocatePeripheralActorId(),
+            PeerNicHwAddr,
+            Bus.Buffers,
+            Bus.Clock,
+            VirtualSwitch,
+            edgeTileId: 1,
+            name: "PeerNic1");
+
+        var dispDesc = Bus.AttachPeripheral(Display);
+        var kbdDesc = Bus.AttachPeripheral(Keyboard);
+        var ptrDesc = Bus.AttachPeripheral(PointerDevice);
+        var imuDesc = Bus.AttachPeripheral(Imu);
+        var nic0Desc = Bus.AttachPeripheral(PrimaryNic);
+        var nic1Desc = Bus.AttachPeripheral(PeerNic);
+
+        _displayCap = ClaimCapability(dispDesc.DeviceId);
+        _keyboardCap = ClaimCapability(kbdDesc.DeviceId);
+        _pointerCap = ClaimCapability(ptrDesc.DeviceId);
+        _imuCap = ClaimCapability(imuDesc.DeviceId);
+        _primaryNicCap = ClaimCapability(nic0Desc.DeviceId);
+        _peerNicCap = ClaimCapability(nic1Desc.DeviceId);
+
+        // Subscribe to all peripheral streams with generous credit windows.
+        SubscribeDevice(_displayCap, DisplayStreamMask.All, 128);
+        SubscribeDevice(_keyboardCap, KeyboardStreamMask.KeyEvents, 128);
+        SubscribeDevice(_pointerCap, PointerStreamMask.All, 256);
+        SubscribeDevice(_imuCap, ImuStreamMask.Samples, 128);
+        SubscribeDevice(_primaryNicCap, NicStreamMask.All, 128);
+        SubscribeDevice(_peerNicCap, NicStreamMask.All, 128);
+
+        // Configure 6-axis IMU to 60 Hz default simulator rate.
+        Bus.Send(
+            _imuCap,
+            InputCommandIds.ConfigureImu,
+            payload: new ImuConfig(SampleRateHz: 60, AccelRangeG: 8, GyroRangeDps: 1000).Encode());
+
+        // Allocate initial framebuffer and NIC packet buffers.
+        _activeFramebuffer = AllocateFramebufferForActiveMode();
+        _primaryTxBuffer = AllocateNicBuffer(_primaryNicCap, 1536);
+        _peerRxBuffer = AllocateNicBuffer(_peerNicCap, 1536);
+        Bus.Send(_peerNicCap, NicCommandIds.PostRxBuffer, payload: _peerRxBuffer.ToBytes());
+
+        ApplyImuSensorState();
+        RefreshDevices();
+        RefreshTileHeatmap();
+        RenderDemoFrame(useDirtyRect: false);
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public ChipSimulator Simulator { get; }
+
+    public PeripheralBus Bus { get; }
+
+    public VirtualSwitchBackend VirtualSwitch { get; }
+
+    public DisplayEdgeActor Display { get; }
+
+    public KeyboardEdgeActor Keyboard { get; }
+
+    public PointerEdgeActor PointerDevice { get; }
+
+    public ImuEdgeActor Imu { get; }
+
+    public NicEdgeActor PrimaryNic { get; }
+
+    public NicEdgeActor PeerNic { get; }
+
+    public ObservableCollection<DeviceDescriptor> Devices { get; } = [];
+
+    public ObservableCollection<TileHeatmapItem> TileHeatmap { get; } = [];
+
+    public uint DisplayWidth => Display.ActiveMode.Width;
+
+    public uint DisplayHeight => Display.ActiveMode.Height;
+
+    public ulong PresentedFrames
+    {
+        get => _presentedFrames;
+        private set => SetField(ref _presentedFrames, value);
+    }
+
+    public ulong DirtyRectUpdates
+    {
+        get => _dirtyRectUpdates;
+        private set => SetField(ref _dirtyRectUpdates, value);
+    }
+
+    public string FramebufferSha256
+    {
+        get => _framebufferSha256;
+        private set => SetField(ref _framebufferSha256, value);
+    }
+
+    public bool IsRelativePointerMode
+    {
+        get => _isRelativePointerMode;
+        set
+        {
+            if (_isRelativePointerMode == value)
+            {
+                return;
+            }
+
+            var mode = value ? PointerMode.Relative : PointerMode.Absolute;
+            var resp = Bus.Send(_pointerCap, InputCommandIds.SetPointerMode, argument: (ulong)mode);
+            if (resp.Succeeded)
+            {
+                _isRelativePointerMode = value;
+                _hasLastPointerPos = false;
+                OnPropertyChanged();
+                StatusMessage = value
+                    ? "Pointer mode: Relative (press Ctrl+Alt+G to release capture)"
+                    : "Pointer mode: Absolute";
+            }
+        }
+    }
+
+    public ulong CapturedKeyCount
+    {
+        get => _capturedKeyCount;
+        private set => SetField(ref _capturedKeyCount, value);
+    }
+
+    public ulong CapturedPointerEventCount
+    {
+        get => _capturedPointerEventCount;
+        private set => SetField(ref _capturedPointerEventCount, value);
+    }
+
+    public double ImuPitchDegrees
+    {
+        get => _imuPitchDegrees;
+        set
+        {
+            if (SetField(ref _imuPitchDegrees, Math.Clamp(value, -180.0, 180.0)))
+            {
+                ApplyImuSensorState();
+            }
+        }
+    }
+
+    public double ImuRollDegrees
+    {
+        get => _imuRollDegrees;
+        set
+        {
+            if (SetField(ref _imuRollDegrees, Math.Clamp(value, -180.0, 180.0)))
+            {
+                ApplyImuSensorState();
+            }
+        }
+    }
+
+    public double ImuYawDegrees
+    {
+        get => _imuYawDegrees;
+        set
+        {
+            if (SetField(ref _imuYawDegrees, Math.Clamp(value, -180.0, 180.0)))
+            {
+                ApplyImuSensorState();
+            }
+        }
+    }
+
+    public double ImuGyroX
+    {
+        get => _imuGyroX;
+        set
+        {
+            if (SetField(ref _imuGyroX, Math.Clamp(value, -10.0, 10.0)))
+            {
+                ApplyImuSensorState();
+            }
+        }
+    }
+
+    public double ImuGyroY
+    {
+        get => _imuGyroY;
+        set
+        {
+            if (SetField(ref _imuGyroY, Math.Clamp(value, -10.0, 10.0)))
+            {
+                ApplyImuSensorState();
+            }
+        }
+    }
+
+    public double ImuGyroZ
+    {
+        get => _imuGyroZ;
+        set
+        {
+            if (SetField(ref _imuGyroZ, Math.Clamp(value, -10.0, 10.0)))
+            {
+                ApplyImuSensorState();
+            }
+        }
+    }
+
+    public float ImuAccelX => _imuAccelX;
+
+    public float ImuAccelY => _imuAccelY;
+
+    public float ImuAccelZ => _imuAccelZ;
+
+    public ulong ImuSampleCount
+    {
+        get => _imuSampleCount;
+        private set => SetField(ref _imuSampleCount, value);
+    }
+
+    public string ImuReadout => string.Create(
+        CultureInfo.InvariantCulture,
+        $"Accel (m/s²): ({_imuAccelX:F2}, {_imuAccelY:F2}, {_imuAccelZ:F2}) | Gyro (rad/s): ({_imuGyroX:F2}, {_imuGyroY:F2}, {_imuGyroZ:F2})");
+
+    public ulong GlobalStep
+    {
+        get => _globalStep;
+        private set => SetField(ref _globalStep, value);
+    }
+
+    public ulong TotalInteractions
+    {
+        get => _totalInteractions;
+        private set => SetField(ref _totalInteractions, value);
+    }
+
+    public ulong ManifestEpoch
+    {
+        get => _manifestEpoch;
+        private set => SetField(ref _manifestEpoch, value);
+    }
+
+    public string NicBackendMode => _useUdpBackend ? "UdpEncap (Loopback)" : "VirtualSwitch (L2)";
+
+    public bool IsSwitchPartitioned
+    {
+        get => _isSwitchPartitioned;
+        private set => SetField(ref _isSwitchPartitioned, value);
+    }
+
+    public ulong NicTxFrames
+    {
+        get => _nicTxFrames;
+        private set => SetField(ref _nicTxFrames, value);
+    }
+
+    public ulong NicRxFrames
+    {
+        get => _nicRxFrames;
+        private set => SetField(ref _nicRxFrames, value);
+    }
+
+    public ulong NicDroppedFrames
+    {
+        get => _nicDroppedFrames;
+        private set => SetField(ref _nicDroppedFrames, value);
+    }
+
+    public string StatusMessage
+    {
+        get => _statusMessage;
+        private set => SetField(ref _statusMessage, value);
+    }
+
+    public void RenderDemoFrame(bool useDirtyRect = false)
+    {
+        var mode = Display.ActiveMode;
+        var expectedBytes = (ulong)mode.StrideBytes * mode.Height;
+        if (_activeFramebuffer.ByteLength < expectedBytes
+            || !Bus.Buffers.TryGetComputeSpan(_activeFramebuffer, requireWrite: true, out var span, out _))
+        {
+            _activeFramebuffer = AllocateFramebufferForActiveMode();
+            if (!Bus.Buffers.TryGetComputeSpan(_activeFramebuffer, requireWrite: true, out span, out _))
+            {
+                return;
+            }
+        }
+
+        _demoFrameCounter++;
+        var width = (int)mode.Width;
+        var height = (int)mode.Height;
+        var stride = (int)mode.StrideBytes;
+        var phase = _demoFrameCounter * 7;
+
+        DirtyRect dirtyRect = default;
+        if (useDirtyRect && width >= 128 && height >= 128)
+        {
+            var boxW = Math.Min(192, width / 4);
+            var boxH = Math.Min(128, height / 4);
+            var boxX = (_demoFrameCounter * 23) % Math.Max(1, width - boxW);
+            var boxY = (_demoFrameCounter * 17) % Math.Max(1, height - boxH);
+            dirtyRect = new DirtyRect((uint)boxX, (uint)boxY, (uint)boxW, (uint)boxH);
+
+            for (var y = boxY; y < boxY + boxH; y++)
+            {
+                var rowOffset = y * stride;
+                for (var x = boxX; x < boxX + boxW; x++)
+                {
+                    var p = rowOffset + (x * 4);
+                    span[p] = (byte)((x + phase) & 0xFF);
+                    span[p + 1] = (byte)((y + (phase * 2)) & 0xFF);
+                    span[p + 2] = 0xE0;
+                    span[p + 3] = 0xFF;
+                }
+            }
+        }
+        else
+        {
+            for (var y = 0; y < height; y++)
+            {
+                var rowOffset = y * stride;
+                var yNorm = (byte)((y * 255) / Math.Max(1, height - 1));
+                for (var x = 0; x < width; x++)
+                {
+                    var p = rowOffset + (x * 4);
+                    var xNorm = (byte)((x * 255) / Math.Max(1, width - 1));
+                    var checker = (((x >> 5) ^ (y >> 5)) & 1) == 0 ? 18 : 0;
+                    span[p] = (byte)Math.Min(255, ((xNorm + phase) & 0xFF) / 2 + checker);
+                    span[p + 1] = (byte)Math.Min(255, (yNorm / 2) + 32 + checker);
+                    span[p + 2] = (byte)Math.Min(255, 110 + (xNorm / 3) + checker);
+                    span[p + 3] = 0xFF;
+                }
+            }
+        }
+
+        var presentReq = new PresentBufferRequest(
+            _activeFramebuffer,
+            mode.Width,
+            mode.Height,
+            mode.StrideBytes,
+            mode.PixelFormat,
+            PresentMode.Mailbox,
+            useDirtyRect && dirtyRect.Width > 0,
+            dirtyRect);
+
+        var resp = Bus.Send(_displayCap, DisplayCommandIds.PresentBuffer, payload: presentReq.Encode());
+        if (resp.Succeeded)
+        {
+            Display.TriggerVBlank();
+            PresentedFrames++;
+            if (presentReq.HasDirtyRect)
+            {
+                DirtyRectUpdates++;
+            }
+
+            FramebufferSha256 = Display.ComputeFrontBufferSha256().ToHexString();
+            ReplenishCreditsIfLow(_displayCap, Display.Subscription, DisplayStreamMask.All);
+        }
+    }
+
+    public bool ResizeDisplay(uint width, uint height, uint dpiScaleMilli = 1000)
+    {
+        if (width < 64 || height < 64)
+        {
+            return false;
+        }
+
+        if (!Display.SetDynamicViewportSize(width, height, dpiScaleMilli))
+        {
+            return false;
+        }
+
+        Bus.Send(_displayCap, DisplayCommandIds.FreeFramebuffer, payload: _activeFramebuffer.ToBytes());
+        _activeFramebuffer = AllocateFramebufferForActiveMode();
+        OnPropertyChanged(nameof(DisplayWidth));
+        OnPropertyChanged(nameof(DisplayHeight));
+        RenderDemoFrame(useDirtyRect: false);
+        return true;
+    }
+
+    public void OnKeyEvent(ushort hidUsage, KeyAction action, KeyModifiers modifiers = KeyModifiers.None, uint utf8Codepoint = 0)
+    {
+        Keyboard.InjectKeyEvent(hidUsage, action, modifiers, utf8Codepoint);
+        ReplenishCreditsIfLow(_keyboardCap, Keyboard.Subscription, KeyboardStreamMask.KeyEvents);
+    }
+
+    public void OnPointerMoved(double x, double y, double viewportWidth, double viewportHeight)
+    {
+        if (viewportWidth <= 0 || viewportHeight <= 0)
+        {
+            return;
+        }
+
+        if (_isRelativePointerMode)
+        {
+            if (_hasLastPointerPos)
+            {
+                var dx = (int)Math.Round(x - _lastViewportPointerX);
+                var dy = (int)Math.Round(y - _lastViewportPointerY);
+                if (dx != 0 || dy != 0)
+                {
+                    PointerDevice.InjectMotionRel(dx, dy);
+                }
+            }
+
+            _lastViewportPointerX = x;
+            _lastViewportPointerY = y;
+            _hasLastPointerPos = true;
+        }
+        else
+        {
+            var nx = (uint)Math.Clamp(Math.Round((x / viewportWidth) * PointerDevice.AbsMaxX), 0, PointerDevice.AbsMaxX);
+            var ny = (uint)Math.Clamp(Math.Round((y / viewportHeight) * PointerDevice.AbsMaxY), 0, PointerDevice.AbsMaxY);
+            PointerDevice.InjectMotionAbs(nx, ny);
+        }
+
+        ReplenishCreditsIfLow(_pointerCap, PointerDevice.Subscription, PointerStreamMask.All);
+    }
+
+    public void OnPointerButton(ushort buttonId, bool isDown)
+    {
+        PointerDevice.InjectButton(buttonId, isDown);
+        ReplenishCreditsIfLow(_pointerCap, PointerDevice.Subscription, PointerStreamMask.All);
+    }
+
+    public void OnPointerWheel(double deltaX, double deltaY)
+    {
+        PointerDevice.InjectScroll((int)Math.Round(deltaX * 1000.0), (int)Math.Round(deltaY * 1000.0));
+        ReplenishCreditsIfLow(_pointerCap, PointerDevice.Subscription, PointerStreamMask.All);
+    }
+
+    public void OnWindowFocusLost()
+    {
+        var keysReleased = Keyboard.OnHostFocusLost();
+        var btnsReleased = PointerDevice.OnHostFocusLost();
+        _hasLastPointerPos = false;
+        StatusMessage = string.Create(
+            CultureInfo.InvariantCulture,
+            $"Focus lost: released {keysReleased} keys, {btnsReleased} buttons");
+    }
+
+    public void OnWindowFocusGained()
+    {
+        Keyboard.OnHostFocusGained();
+        PointerDevice.OnHostFocusGained();
+        StatusMessage = "Focus restored";
+    }
+
+    public void ReleaseRelativePointerCapture() => IsRelativePointerMode = false;
+
+    public void ApplyImuFlatPreset()
+    {
+        _imuPitchDegrees = 0;
+        _imuRollDegrees = 0;
+        _imuYawDegrees = 0;
+        _imuGyroX = 0;
+        _imuGyroY = 0;
+        _imuGyroZ = 0;
+        NotifyAllImuProperties();
+        ApplyImuSensorState();
+        StatusMessage = "IMU preset: Flat face-up (0, 0, +9.81 m/s²)";
+    }
+
+    public void ApplyImuPortraitPreset()
+    {
+        _imuPitchDegrees = 90;
+        _imuRollDegrees = 0;
+        _imuYawDegrees = 0;
+        _imuGyroX = 0;
+        _imuGyroY = 0;
+        _imuGyroZ = 0;
+        NotifyAllImuProperties();
+        ApplyImuSensorState();
+        StatusMessage = "IMU preset: Upright Portrait (0, +9.81, 0 m/s²)";
+    }
+
+    public void ApplyImuLandscapePreset()
+    {
+        _imuPitchDegrees = 0;
+        _imuRollDegrees = 90;
+        _imuYawDegrees = 0;
+        _imuGyroX = 0;
+        _imuGyroY = 0;
+        _imuGyroZ = 0;
+        NotifyAllImuProperties();
+        ApplyImuSensorState();
+        StatusMessage = "IMU preset: Landscape (+9.81, 0, 0 m/s²)";
+    }
+
+    public void TriggerImuShakeImpulse()
+    {
+        Imu.SetSensorState(
+            _imuAccelX + 18.0f,
+            _imuAccelY - 12.0f,
+            _imuAccelZ + 6.0f,
+            (float)_imuGyroX + 4.5f,
+            (float)_imuGyroY - 3.0f,
+            (float)_imuGyroZ + 2.0f);
+        StepImuSample();
+        ApplyImuSensorState();
+        StatusMessage = "IMU shake impulse injected";
+    }
+
+    public void StepImuSample()
+    {
+        Bus.Clock.Advance(16);
+        Imu.TickSample();
+        ReplenishCreditsIfLow(_imuCap, Imu.Subscription, ImuStreamMask.Samples);
+    }
+
+    public void StepSimulation(int cycles = 16)
+    {
+        for (var i = 0; i < cycles; i++)
+        {
+            Simulator.StepCycle(out _);
+            Bus.AdvanceDelayedCommands();
+            VirtualSwitch.StepSwitch();
+        }
+
+        StepImuSample();
+        RefreshTileHeatmap();
+        StatusMessage = string.Create(
+            CultureInfo.InvariantCulture,
+            $"Stepped {cycles} cycles (global step {GlobalStep}, {TotalInteractions} ops)");
+    }
+
+    public DeviceDescriptor AttachExtraImu()
+    {
+        var imu = new ImuEdgeActor(
+            Bus.Directory.AllocatePeripheralActorId(),
+            Bus.Clock,
+            edgeTileId: 0,
+            name: string.Create(CultureInfo.InvariantCulture, $"ArControllerImu{_extraDeviceCounter++}"));
+        var desc = Bus.AttachPeripheral(imu);
+        RefreshDevices();
+        StatusMessage = string.Create(CultureInfo.InvariantCulture, $"Hot-plugged {desc.Name} (device_id={desc.DeviceId})");
+        return desc;
+    }
+
+    public DeviceDescriptor AttachExtraKeyboard()
+    {
+        var kbd = new KeyboardEdgeActor(
+            Bus.Directory.AllocatePeripheralActorId(),
+            Bus.Clock,
+            edgeTileId: 0,
+            name: string.Create(CultureInfo.InvariantCulture, $"UsbKeyboard{_extraDeviceCounter++}"));
+        var desc = Bus.AttachPeripheral(kbd);
+        RefreshDevices();
+        StatusMessage = string.Create(CultureInfo.InvariantCulture, $"Hot-plugged {desc.Name} (device_id={desc.DeviceId})");
+        return desc;
+    }
+
+    public bool DetachDevice(uint deviceId)
+    {
+        var detached = Bus.DetachPeripheral(deviceId);
+        if (detached)
+        {
+            RefreshDevices();
+            StatusMessage = string.Create(CultureInfo.InvariantCulture, $"Detached device_id={deviceId}");
+        }
+
+        return detached;
+    }
+
+    public void ToggleSwitchPartition()
+    {
+        if (_isSwitchPartitioned)
+        {
+            VirtualSwitch.Heal();
+            IsSwitchPartitioned = false;
+            StatusMessage = "Virtual switch partition healed";
+        }
+        else
+        {
+            VirtualSwitch.Partition([PrimaryNicHwAddr], [PeerNicHwAddr]);
+            IsSwitchPartitioned = true;
+            StatusMessage = "Virtual switch partitioned (Nic0 <-> PeerNic1)";
+        }
+    }
+
+    public void ToggleNicBackendMode()
+    {
+        if (!_useUdpBackend)
+        {
+            EnsureUdpLoopbackReady();
+            _useUdpBackend = true;
+        }
+        else
+        {
+            _useUdpBackend = false;
+        }
+
+        OnPropertyChanged(nameof(NicBackendMode));
+        RefreshNicStats();
+        StatusMessage = $"NIC backend switched to {NicBackendMode}";
+    }
+
+    public bool SendTestFlipFrame(string message = "HERMJOLL-FLIP-PING")
+    {
+        var payloadBytes = Encoding.UTF8.GetBytes(message);
+        if (_useUdpBackend && _udpNicA is not null && _udpNicB is not null)
+        {
+            if (!Bus.Buffers.TryWriteComputeBytes(_udpTxBuffer, 0, payloadBytes, out _))
+            {
+                return false;
+            }
+
+            if (_udpNicB.RxPoolDepth == 0)
+            {
+                Bus.Send(_udpNicBCap, NicCommandIds.PostRxBuffer, payload: _udpRxBuffer.ToBytes());
+            }
+
+            var req = new TransmitBufferRequest(
+                _udpTxBuffer,
+                new TxMeta(_udpNicB.HwAddr, NicProtocolTags.Flip, PayloadOffset: 0, (ushort)payloadBytes.Length));
+            var resp = Bus.Send(_udpNicACap, NicCommandIds.TransmitBuffer, payload: req.Encode());
+            RefreshNicStats();
+            return resp.Succeeded;
+        }
+
+        if (!Bus.Buffers.TryWriteComputeBytes(_primaryTxBuffer, 0, payloadBytes, out _))
+        {
+            return false;
+        }
+
+        if (PeerNic.RxPoolDepth == 0)
+        {
+            Bus.Send(_peerNicCap, NicCommandIds.PostRxBuffer, payload: _peerRxBuffer.ToBytes());
+        }
+
+        var vReq = new TransmitBufferRequest(
+            _primaryTxBuffer,
+            new TxMeta(PeerNicHwAddr, NicProtocolTags.Flip, PayloadOffset: 0, (ushort)payloadBytes.Length));
+        var vResp = Bus.Send(_primaryNicCap, NicCommandIds.TransmitBuffer, payload: vReq.Encode());
+        ReplenishCreditsIfLow(_peerNicCap, PeerNic.Subscription, NicStreamMask.All);
+        RefreshNicStats();
+        StatusMessage = vResp.Succeeded
+            ? $"Sent FLIP frame ({payloadBytes.Length} B) over {NicBackendMode}"
+            : $"FLIP TX failed (0x{vResp.ErrorCode:X4})";
+        return vResp.Succeeded;
+    }
+
+    public void RefreshDevices()
+    {
+        var resp = Bus.Send(Bus.RootDirectoryCap, PeripheralCommandIds.ListDevices);
+        if (!resp.Succeeded)
+        {
+            return;
+        }
+
+        var manifest = DeviceManifest.Decode(resp.PayloadBytes.Span);
+        ManifestEpoch = manifest.ManifestEpoch;
+        Devices.Clear();
+        for (var i = 0; i < manifest.Devices.Count; i++)
+        {
+            Devices.Add(manifest.Devices[i]);
+        }
+
+        ReplenishCreditsIfLow(Bus.RootDirectoryCap, Bus.Directory.Subscription, DeviceDirectoryStreamMask.All);
+    }
+
+    public void RefreshTileHeatmap()
+    {
+        GlobalStep = Simulator.GlobalStep;
+        ulong maxOps = 1;
+        ulong total = 0;
+        var raw = new (TileCounters Counters, int LiveSlots)[Simulator.TileCount];
+
+        for (ushort i = 0; i < Simulator.TileCount; i++)
+        {
+            var tile = Simulator.GetTile(i);
+            var c = tile.GetCounters();
+            raw[i] = (c, tile.LiveSlotCount);
+            total += c.TotalInteractions;
+            if (c.TotalInteractions > maxOps)
+            {
+                maxOps = c.TotalInteractions;
+            }
+        }
+
+        TotalInteractions = total;
+        TileHeatmap.Clear();
+        for (var i = 0; i < raw.Length; i++)
+        {
+            var (c, liveSlots) = raw[i];
+            var intensity = (double)c.TotalInteractions / maxOps;
+            TileHeatmap.Add(new TileHeatmapItem(c.TileId, c.TotalInteractions, liveSlots, c.CrossTileMessages, intensity));
+        }
+    }
+
+    public void RefreshNicStats()
+    {
+        if (_useUdpBackend && _udpNicA is not null && _udpNicB is not null)
+        {
+            var txStats = _udpNicA.StatsSnapshot;
+            var rxStats = _udpNicB.StatsSnapshot;
+            NicTxFrames = txStats.TxFrames;
+            NicRxFrames = rxStats.RxFrames;
+            NicDroppedFrames = txStats.TxDropped + rxStats.RxDroppedNoCredit + rxStats.RxDroppedNoBuffer;
+            return;
+        }
+
+        var pStats = PrimaryNic.StatsSnapshot;
+        var peerStats = PeerNic.StatsSnapshot;
+        NicTxFrames = pStats.TxFrames;
+        NicRxFrames = peerStats.RxFrames;
+        NicDroppedFrames = pStats.TxDropped + peerStats.RxDroppedNoCredit + peerStats.RxDroppedNoBuffer;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _udpBackendA?.Dispose();
+        _udpBackendB?.Dispose();
+    }
+
+    private void EnsureUdpLoopbackReady()
+    {
+        if (_udpBackendA is not null)
+        {
+            return;
+        }
+
+        _udpBackendA = new UdpEncapBackend(new IPEndPoint(IPAddress.Loopback, 0));
+        _udpBackendB = new UdpEncapBackend(new IPEndPoint(IPAddress.Loopback, 0));
+
+        const ulong udpAddrA = 0x0000_5544_5000_0001UL;
+        const ulong udpAddrB = 0x0000_5544_5000_0002UL;
+        _udpBackendA.AddPeer(udpAddrB, _udpBackendB.LocalEndPoint);
+        _udpBackendB.AddPeer(udpAddrA, _udpBackendA.LocalEndPoint);
+
+        _udpNicA = new NicEdgeActor(
+            Bus.Directory.AllocatePeripheralActorId(),
+            udpAddrA,
+            Bus.Buffers,
+            Bus.Clock,
+            _udpBackendA,
+            edgeTileId: 0,
+            name: "UdpNic0");
+        _udpNicB = new NicEdgeActor(
+            Bus.Directory.AllocatePeripheralActorId(),
+            udpAddrB,
+            Bus.Buffers,
+            Bus.Clock,
+            _udpBackendB,
+            edgeTileId: 1,
+            name: "UdpPeerNic1");
+
+        var dA = Bus.AttachPeripheral(_udpNicA);
+        var dB = Bus.AttachPeripheral(_udpNicB);
+        _udpNicACap = ClaimCapability(dA.DeviceId);
+        _udpNicBCap = ClaimCapability(dB.DeviceId);
+        SubscribeDevice(_udpNicACap, NicStreamMask.All, 128);
+        SubscribeDevice(_udpNicBCap, NicStreamMask.All, 128);
+
+        _udpTxBuffer = AllocateNicBuffer(_udpNicACap, 1536);
+        _udpRxBuffer = AllocateNicBuffer(_udpNicBCap, 1536);
+        Bus.Send(_udpNicBCap, NicCommandIds.PostRxBuffer, payload: _udpRxBuffer.ToBytes());
+        RefreshDevices();
+    }
+
+    private void ApplyImuSensorState()
+    {
+        var (ax, ay, az) = ImuEdgeActor.ComputeGravityFromEulerDegrees((float)_imuPitchDegrees, (float)_imuRollDegrees);
+        _imuAccelX = ax;
+        _imuAccelY = ay;
+        _imuAccelZ = az;
+        Imu.SetSensorState(ax, ay, az, (float)_imuGyroX, (float)_imuGyroY, (float)_imuGyroZ);
+        OnPropertyChanged(nameof(ImuAccelX));
+        OnPropertyChanged(nameof(ImuAccelY));
+        OnPropertyChanged(nameof(ImuAccelZ));
+        OnPropertyChanged(nameof(ImuReadout));
+    }
+
+    private void NotifyAllImuProperties()
+    {
+        OnPropertyChanged(nameof(ImuPitchDegrees));
+        OnPropertyChanged(nameof(ImuRollDegrees));
+        OnPropertyChanged(nameof(ImuYawDegrees));
+        OnPropertyChanged(nameof(ImuGyroX));
+        OnPropertyChanged(nameof(ImuGyroY));
+        OnPropertyChanged(nameof(ImuGyroZ));
+    }
+
+    private void OnHostSinkEvent(PushedHardwareEvent evt)
+    {
+        if (evt.SourceActorId == Keyboard.ActorId)
+        {
+            _uiDispatcher(() => CapturedKeyCount++);
+        }
+        else if (evt.SourceActorId == PointerDevice.ActorId)
+        {
+            _uiDispatcher(() => CapturedPointerEventCount++);
+        }
+        else if (evt.SourceActorId == Imu.ActorId)
+        {
+            _uiDispatcher(() => ImuSampleCount++);
+        }
+        else if (evt.SourceActorId == PeerNic.ActorId && evt.EventTag == NicEventTag.RxBufferFrame)
+        {
+            var rx = RxBufferFrameEvent.Decode(evt.Payload.Span);
+            Bus.Send(_peerNicCap, NicCommandIds.PostRxBuffer, payload: rx.Buffer.ToBytes());
+            _uiDispatcher(RefreshNicStats);
+        }
+        else if (_udpNicB is not null && evt.SourceActorId == _udpNicB.ActorId && evt.EventTag == NicEventTag.RxBufferFrame)
+        {
+            var rx = RxBufferFrameEvent.Decode(evt.Payload.Span);
+            Bus.Send(_udpNicBCap, NicCommandIds.PostRxBuffer, payload: rx.Buffer.ToBytes());
+            _uiDispatcher(RefreshNicStats);
+        }
+    }
+
+    private CapabilityToken ClaimCapability(uint deviceId)
+    {
+        var resp = Bus.Send(Bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, argument: deviceId);
+        if (!resp.Succeeded || !CapabilityToken.TryReadFrom(resp.PayloadBytes.Span, out var cap))
+        {
+            throw new InvalidOperationException($"Failed to claim device {deviceId} (0x{resp.ErrorCode:X4}).");
+        }
+
+        return cap;
+    }
+
+    private void SubscribeDevice(CapabilityToken deviceCap, uint streamMask, uint credits)
+    {
+        Bus.Send(
+            deviceCap,
+            PeripheralCommandIds.Subscribe,
+            PeripheralBus.PackSubscribeArg(streamMask, credits),
+            _hostSinkCap.ToBytes());
+    }
+
+    private void ReplenishCreditsIfLow(CapabilityToken deviceCap, CreditSubscriptionStream stream, uint streamMask)
+    {
+        if (stream.IsSubscribed && stream.Credits < 32)
+        {
+            Bus.Send(
+                deviceCap,
+                PeripheralCommandIds.GrantCredits,
+                PeripheralBus.PackSubscribeArg(streamMask, 64));
+        }
+    }
+
+    private BufferCap AllocateFramebufferForActiveMode()
+    {
+        var mode = Display.ActiveMode;
+        var resp = Bus.Send(
+            _displayCap,
+            DisplayCommandIds.AllocFramebuffer,
+            payload: new AllocFramebufferRequest(mode.Width, mode.Height, mode.PixelFormat).Encode());
+        if (!resp.Succeeded || !BufferCap.TryReadFrom(resp.PayloadBytes.Span, out var cap))
+        {
+            throw new InvalidOperationException($"Failed to allocate workbench framebuffer (0x{resp.ErrorCode:X4}).");
+        }
+
+        return cap;
+    }
+
+    private BufferCap AllocateNicBuffer(CapabilityToken nicCap, ulong byteLength)
+    {
+        var resp = Bus.Send(nicCap, NicCommandIds.AllocPacketBuffer, argument: byteLength);
+        if (!resp.Succeeded || !BufferCap.TryReadFrom(resp.PayloadBytes.Span, out var cap))
+        {
+            throw new InvalidOperationException($"Failed to allocate NIC buffer (0x{resp.ErrorCode:X4}).");
+        }
+
+        return cap;
+    }
+
+    private bool SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+        {
+            return false;
+        }
+
+        field = value;
+        OnPropertyChanged(propertyName);
+        return true;
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+
+    private static LaeradrContainer BuildWorkbenchDemoContainer()
+    {
+        var nodes = ImmutableArray.CreateBuilder<NodeDescriptor>(33);
+        var wires = ImmutableArray.CreateBuilder<Wire>(33);
+        nodes.Add(NodeDescriptor.ImmI32(1));
+        var prev = PortRef.Node(0, PortSlot.Principal);
+
+        for (var i = 0; i < 16; i++)
+        {
+            var opIdx = (uint)nodes.Count;
+            nodes.Add(NodeDescriptor.OpInt(IntOp.AddChecked));
+            var cIdx = (uint)nodes.Count;
+            nodes.Add(NodeDescriptor.ImmI32(1));
+            wires.Add(new Wire(prev, PortRef.Node(opIdx, PortSlot.Principal)));
+            wires.Add(new Wire(PortRef.Node(opIdx, PortSlot.Aux0), PortRef.Node(cIdx, PortSlot.Principal)));
+            prev = PortRef.Node(opIdx, PortSlot.Aux1);
+        }
+
+        wires.Add(new Wire(prev, PortRef.Root(0)));
+        var template = new NetTemplate(
+            "workbench_demo",
+            ContentHash.Zero,
+            RootPortCount: 1,
+            SeamMetadata.Default,
+            nodes.MoveToImmutable(),
+            wires.MoveToImmutable(),
+            []);
+        var hashed = template with { ContentHash = LbcCodec.ComputeTemplateHash(template) };
+
+        return new LaeradrContainer(
+            LbcFormat.CurrentVersion,
+            FeatureFlags: 0,
+            Imports: [],
+            Templates: [hashed],
+            ConstantChunks: [],
+            EntryTemplateIndex: 0);
+    }
+}
