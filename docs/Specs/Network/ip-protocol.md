@@ -130,6 +130,9 @@ Inside an authenticated `SessionData` packet, inner frames use a fixed 8-byte `I
 |---|---|---|
 | `0x0001` | `Ping` / `Pong` | RTT measurement, liveness keepalive, path-MTU probe (`DF` / padded probe). |
 | `0x0002` | `PeerExchange` / `DhtRpc` | `FIND_NODE`, `FIND_PROVIDERS`, `ANNOUNCE_PROVIDER`, `PEER_EXCHANGE` payloads. |
+| `0x0003` | `EndpointObserve` / `EndpointReport` | Lightweight STUN-equivalent reflexive UDP `(ip_ver, ip_bytes, udp_port)` observation over an authenticated session (NAT mapping discovery). |
+| `0x0004` | `PunchCoordinate` | Coordinated simultaneous UDP hole-punch signaling `(target_node_id, candidate_endpoints[], punch_nonce, start_offset_ms)` mediated via a mutually reachable peer/relay. |
+| `0x0005` | `RelayForward` | Opaque end-to-end PQ-encrypted `FlipPacket` forwarding `(dst_node_id, opaque_flip_packet)` through a mutually reachable relay (`hop_limit` decremented; zero relay plaintext visibility). |
 | `0x0010` | `HaveQuery` | Batch query of up to `32` `ContentHash`es to check peer cache presence in 1 RTT. |
 | `0x0011` | `HaveResp` | `(query_id: u64, present_mask: u32, cost_hint_mask: u32)` — bit `i` = peer holds `hashes[i]`. |
 | `0x0012` | `GetBlock` | Requests an immutable `HermjollObject` by `(transfer_id: u64, content_hash: ContentHash, max_frag_bytes: u16, initial_frag_mask: u64)` (allows resuming partial transfers!). |
@@ -148,6 +151,29 @@ Inside an authenticated `SessionData` packet, inner frames use a fixed 8-byte `I
 - **Per-Peer Resource Caps:** Bounded concurrent transfers (`max_concurrent_transfers`, default `32`), bounded reassembly memory per peer, and explicit `ActorAck` credits prevent slow-loris and memory-exhaustion DoS attacks.
 - **Deterministic Simulation & Replay (`R3-04` / `R3-05`):** All timers (`rto`, `rekey`, `dht_refresh`) derive strictly from the board `Clock` (`ClockEdgeActor` / injected virtual clock) and all randomness derives from an injectable `IRng` / entropy edge actor — ensuring multi-node network partition, drop, reorder, and actor-migration suites run 100% deterministically under `IFaultInjector`!
 
+### 7. WAN NAT Traversal, Encrypted Relay Fallback & Bare-Metal IP/UDP Shim
+
+Because real-world Internet paths frequently place peers behind consumer IPv4 NATs, carrier-grade NAT (CGNAT), or restrictive Wi-Fi/corporate firewalls, FLIP specifies a three-step WAN connectivity ladder that preserves **100% end-to-end hybrid PQ encryption** and requires zero trusted intermediaries:
+
+1. **Direct Reachability & Seamless Roaming (Preferred Path):**
+   - Peers first attempt direct UDP (`4318`) over IPv6 or publicly reachable IPv4.
+   - Because `FlipWireHeader.session_id` identifies sessions independently of source `(IP, port)` and every packet is AEAD-authenticated, a peer whose NAT rebinds its outer UDP port or roams from Wi-Fi to cellular updates its active underlay endpoint automatically upon receiving any valid authenticated `SessionData` packet (verified return-routability before switching outbound path to prevent spoofed-source redirection).
+2. **Reflexive Discovery & Coordinated UDP Hole Punching (`EndpointObserve` + `PunchCoordinate`):**
+   - Every WAN node maintains lightweight authenticated sessions to one or more publicly reachable **Relay / Seed Peers** (which may be user-owned VPS/home servers, `Domain`-operated relays, or community/metered peers).
+   - Via `EndpointObserve` (`0x0003`), a node learns its observed external `(ip, udp_port)` mapping and NAT behavior (endpoint-independent vs. symmetric).
+   - When Node A wants to reach NAT-bound Node B directly, both hold sessions to a mutually reachable Relay R (advertised in Node B's `ProviderRecord` / `HEREIS` hints):
+     1. Node A sends `PunchCoordinate` (`0x0004`) to R naming `Node B` and A's candidate `(LAN, reflexive WAN)` endpoints.
+     2. R forwards the authenticated `PunchCoordinate` to B and replies to A with B's candidates.
+     3. Both A and B simultaneously emit low-rate UDP `Ping` / `HandshakeInit` probes to each other's candidate endpoints to open stateful NAT pinholes; once direct bidirectional `SessionData` succeeds, both transparently promote the path from relayed -> direct with zero session reset (`session_id` unchanged!).
+3. **Zero-Trust Encrypted Relay Fallback (`RelayForward`, DERP/TURN-Style):**
+   - If symmetric CGNAT or a hostile firewall blocks direct UDP hole-punching, traffic flows immediately (even during hole-punch negotiation, so first-byte latency stays 1 RTT!) via `RelayForward` (`0x0005`) over the relay session:
+     - **Zero plaintext exposure:** The inner payload of `RelayForward` is a standard end-to-end PQ-encrypted `FlipPacket` between Node A and Node B (`X25519 + ML-KEM-768` + `ChaCha20-Poly1305`). The relay sees only `(src_node_id, dst_node_id, packet_len)` — never actor messages, `ReadCap`s, or content payloads.
+     - **Firewall-traversal transport binding:** Relays MAY listen on **UDP `4318`**, **UDP `443`**, and an optional **TLS-over-TCP `443` framing tunnel** (`2-byte length prefix || FlipPacket`) strictly as a last-resort underlay carrier when networks drop all outbound UDP.
+     - **Anti-abuse & micropayment metering:** Relays enforce strict per-`NodeId` rate limits, decrement `FlipWireHeader.hop_limit` (max `hop_limit = 1` for single-hop relay forwarding by default, preventing relay loops), and may advertise signed `PriceQuote(BandwidthBlock)` offers settled via `R4-01` [[Specs/HermjollOS/micropayments|Micropayments]] (`PaymentVoucher`) or free peering inside a shared `Domain`!
+4. **Future Bare-Metal Hardware IP/UDP Shim (FPGA / ASIC Milestone):**
+   - In the C# simulator (`ADR-001`), the host OS supplies Ethernet ARP/NDP, DHCP/SLAAC, and IPv4/IPv6/UDP beneath `System.Net.Sockets`.
+   - When HermjollOS runs natively on bare-metal FPGA/ASIC Ethernet connected to standard Internet routers, the user-space `FlipRouter` compartment wraps `FlipPacket` inside a minimal stateless IP/UDP shim (**ARP / IPv6 NDP + DHCPv4 / SLAAC + IPv4/IPv6/UDP header wrap/unwrap** — requiring **zero TCP stack, zero HTTP, and zero DNS** in the core OS, unless an optional TLS-443 relay fallback plugin is enabled).
+
 ## Invariants & Verification Criteria
 
 1. **Zero-trust integrity & authenticity:** Every received `HermjollObject` MUST pass `ContentHash` verification before entering any cache tier (`BlockSack.status = HashMismatch` on tamper); every `SessionData` packet MUST pass AEAD + anti-replay checks; every `HEREIS` for a `FlipAddr` MUST verify its cryptographic ownership signature.
@@ -160,7 +186,8 @@ Inside an authenticated `SessionData` packet, inner frames use a fixed 8-byte `I
    - Corrupting 1 bit in a `BlockFrag` payload MUST fail `ContentHash` verification on reassembly and emit `BlockSack(status = HashMismatch)` without polluting the cache.
    - Flooding unauthenticated `HandshakeInit` packets over UDP MUST trigger stateless `HandshakeCookie` retry with zero session-table allocation and `<= 1x` bandwidth amplification.
    - Under `IFaultInjector` 20% deterministic frame drop + reordering, `GetBlock` (64 KiB) MUST still complete and verify bit-identically via `BlockSack` retransmissions.
+   - A `RelayForward` packet with `hop_limit == 0` MUST be dropped immediately without forwarding; tampering with 1 byte inside an opaque relayed `FlipPacket` MUST fail end-to-end AEAD authentication at the destination peer (zero relay trust).
 
 ## Open Questions
 
-*(All `R3-02 / ip-protocol` architectural decisions — true FLIP cryptographic location-independent `FlipAddr` + `NodeId` & dynamic routing table, unified binary `FlipPacket` over both raw `R3-01` NIC `0x88F0` and UDP/IP `4318`, 1-RTT hybrid post-quantum `X25519 + ML-KEM-768` + PQ-agile `NodeId` authentication + `ChaCha20-Poly1305` AEAD, and dual-scope LAN `LOCATE`/`HEREIS` + WAN XOR-DHT discovery with single-`u64` `SACK` block transfer & causal `ActorSend` — were reviewed and accepted by the human architect on 2026-12-07.)*
+*(All `R3-02 / ip-protocol` architectural decisions — true FLIP cryptographic location-independent `FlipAddr` + `NodeId` & dynamic routing table, unified binary `FlipPacket` over both raw `R3-01` NIC `0x88F0` and UDP/IP `4318`, 1-RTT hybrid post-quantum `X25519 + ML-KEM-768` + PQ-agile `NodeId` authentication + `ChaCha20-Poly1305` AEAD, dual-scope LAN `LOCATE`/`HEREIS` + WAN XOR-DHT discovery with single-`u64` `SACK` block transfer & causal `ActorSend`, plus Section 7 WAN NAT traversal, zero-trust encrypted relay fallback, and bare-metal IP/UDP shim — were reviewed and accepted by the human architect.)*
