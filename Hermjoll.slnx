@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/benchmarks/">
     <Project Path="benchmarks/end-to-end-sim/Hermjoll.EndToEnd.Benchmarks/Hermjoll.EndToEnd.Benchmarks.csproj" />
+    <Project Path="benchmarks/hardware-network/Hermjoll.HardwareNetwork.Benchmarks/Hermjoll.HardwareNetwork.Benchmarks.csproj" />
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness/Hermjoll.Benchmarks.Harness.csproj" />
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Harness.Tests/Hermjoll.Benchmarks.Harness.Tests.csproj" />
     <Project Path="benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj" />
@@ -28,6 +29,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/differential/Hermjoll.Differential.Tests/Hermjoll.Differential.Tests.csproj" />
+    <Project Path="tests/hardware-network/Hermjoll.HardwareNetwork.Tests/Hermjoll.HardwareNetwork.Tests.csproj" />
   </Folder>
   <Folder Name="/verdandi/">
     <Project Path="verdandi/compiler/Verdandi.Compiler/Verdandi.Compiler.csproj" />

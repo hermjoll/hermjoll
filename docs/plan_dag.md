@@ -9,20 +9,17 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 8 (`R3-03` & `R3-04` Sealed; `R3-05` & `R4-01` Ready in Parallel)
+Current wave: Wave 8 (`R3-05` Done / Ring `R3` Sealed; `R4-01` Active)
 
 ## Status
 
-### Wave 8 — `R3-03` & `R3-04` Sealed (`15/24` Done); `R3-05` & `R4-01` Ready in Parallel
+### Wave 8 — Ring `R3` Sealed (`16/24` Done) & `R4-01/cap-model` Under Architect Review
 
-- **Sealed in Wave 7 (`4/5` of Ring `R3` complete):**
-  - `R3-03` (`Done`): Cross-platform Avalonia `WriteableBitmap` workbench (`Laeradr.Workbench`) + 100% headless peripherals (`Laeradr.Peripherals`: `DeviceDirectory` hot-plug/unplug, `BufferCapTable`, `DisplayEdgeActor`, `Keyboard`/`Pointer`/6-axis `Imu`, dual-mode `NicEdgeActor` with `VirtualSwitchBackend` + `UdpEncapBackend`, `PeripheralBus`) — `38/38` tests, `95.98%` line / `90.36%` branch coverage, `4/4` `1x -> 8x` scaling benchmarks PASS `<= 9.0x`, 3-pass independent audit (13 real defects caught & resolved).
-  - `R3-04` (`Done`): Prototype FLIP/IP networking & content-addressed caching engine (`Hermjoll.Network.CacheEngine`: `"HJOB"` Merkle store + Fixed 4 KiB/FastCDC + PQ-agile `SignedRoot` + AEAD `ReadCap`, 1-RTT hybrid PQ `X25519 + ML-KEM-768` FLIP/UDP transport + LAN `LOCATE`/XOR-DHT + single-`u64` `SACK` + causal `ActorSend` migration, kind-aware `O(1)` S3-FIFO + durable `PinSet`/GC + fork-preserving `SignedRootTable` + `RF = k` `StorageReceipt` replication) — `51/51` tests, `93.99%` line / `87.64%` branch coverage, `4/4` `1x -> 8x` scaling benchmarks PASS `<= 9.0x`, 2-pass independent security/systems audit (19 real defects caught & resolved).
-  - Full solution gate: `444/444` tests passing across `29` projects (`0` warnings, `0` errors, `dotnet format --verify-no-changes` clean).
-- **Ready to start in parallel (Wave 8):**
-  - `R3-05` — Integrate simulated NIC with content-addressed network caching and hardware I/O suite (`tests/hardware-network/`, `benchmarks/hardware-network/`) — closes Ring `R3`!
-  - `R4-01` — Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments (`docs/Specs/HermjollOS/`).
-- **Rings sealed (`3/6`, `15/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`4/5`).
+- **Sealed (`R3-05` — closes Ring `R3`, `5/5` Done):**
+  - `R3-05` (`Done`): End-to-end hardware + FLIP/IP content-addressed caching integration suite (`tests/hardware-network/`, `14/14` tests / `458/458` full solution tests passing across 31 projects, `0` warnings/errors, `dotnet format` clean) and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/hardware-network/`, `3/3` PASS `<= 9.0x`). Passed 3-pass independent V-model audit (`auditor-hwnet`, 5 concrete lifecycle/concurrency/flake defects fixed with `AuditRegressionTests.cs`).
+- **Active (`R4-01` — HermjollOS Architecture Specifications):**
+  - `R4-01/cap-model` (`Verifying [architect]`): Proposed `docs/Specs/HermjollOS/capability-model.md` and `docs/Specs/HermjollOS/README.md`; awaiting human-architect sign-off to unlock `kernel-abi` and `identity-spec` in parallel.
+- **Rings sealed (`4/6`, `16/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`5/5`).
 
 ## Rings
 
@@ -52,11 +49,11 @@ Current wave: Wave 8 (`R3-03` & `R3-04` Sealed; `R3-05` & `R4-01` Ready in Paral
 | 4 | R2-03 | Done: Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 4 | R2-04 | Done: Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
 | 4 | R3-04 | Done: Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
-| 4 | R4-01 | Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
+| 4 | R4-01 | Active [lead]: Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
 | 5 | R2-05 | Done: Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
 | 5 | R3-03 | Done: Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, 6-axis IMU, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
 | 5 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
-| 6 | R3-05 | Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R2-05, R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
+| 6 | R3-05 | Done: Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R2-05, R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
 | 7 | R4-02 | Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
 | 8 | R4-03 | Build transparent caching and orthogonal persistence manager (network->disk->memory->chip) | L | yes | R4-02 | `os/persistence/`, `benchmarks/os-persistence/` |
 | 8 | R4-04 | Build identity management and micropayment capability services | M | yes | R4-02 | `os/identity-payments/`, `benchmarks/os-identity-payments/` |
@@ -128,9 +125,9 @@ Current wave: Wave 8 (`R3-03` & `R3-04` Sealed; `R3-05` & `R4-01` Ready in Paral
 | R3-04 | transport | Done: Implement IP transport framing, peer sessions, and authenticated fetch/push | content-store | `network/cache-engine/transport/` |
 | R3-04 | cache-mgr | Done: Implement tiered eviction, prefetch, and network-transparent lookup engine | transport | `network/cache-engine/cache/` |
 | R3-04 | net-bench | Done: Verify network partition/corruption tests and 1x->8x scaling benchmarks | cache-mgr | `benchmarks/network-cache/` |
-| R3-05 | virtual-net | Build deterministic multi-node virtual IP testbed over simulated NICs | none | `tests/hardware-network/virtual-net/` |
-| R3-05 | io-e2e | Verify end-to-end display/input/NIC and content-addressed fetch on chip simulator | virtual-net | `tests/hardware-network/e2e/`, `benchmarks/hardware-network/` |
-| R4-01 | cap-model | Decide object-capability representation, attenuation, delegation, and revocation | none | `docs/Specs/HermjollOS/capability-model.md` |
+| R3-05 | virtual-net | Done: Build deterministic multi-node virtual IP testbed over simulated NICs | none | `tests/hardware-network/virtual-net/` |
+| R3-05 | io-e2e | Done: Verify end-to-end display/input/NIC and content-addressed fetch on chip simulator | virtual-net | `tests/hardware-network/e2e/`, `benchmarks/hardware-network/` |
+| R4-01 | cap-model | Verifying [architect]: Decide object-capability representation, attenuation, delegation, and revocation | none | `docs/Specs/HermjollOS/capability-model.md` |
 | R4-01 | kernel-abi | Decide microkernel boot sequence, scheduling, and actor/process isolation ABI | cap-model | `docs/Specs/HermjollOS/microkernel-abi.md` |
 | R4-01 | persistence-spec | Decide transparent caching and orthogonal persistence across network->disk->memory->chip | kernel-abi | `docs/Specs/HermjollOS/orthogonal-persistence.md` |
 | R4-01 | identity-spec | Decide cryptographic identity, key management, and trust delegation model | cap-model | `docs/Specs/HermjollOS/identity.md` |
@@ -223,6 +220,10 @@ Implemented the cross-platform Avalonia 11.3 simulator workbench (`laeradr/perip
 ### R3-04 — 2026-12-08T18:19Z
 
 Implemented the C# 15 / .NET 11 prototype FLIP-inspired networking and content-addressed caching engine (`network/cache-engine/Hermjoll.Network.CacheEngine/`: `Store/` canonical `"HJOB"` codec + domain-separated SHA-256 `ContentHash` + Fixed 4 KiB & deterministic FastCDC chunkers + balanced fan-out-128 `MerkleBranch` `O(log n)` range reader + PQ-agile `SignedRoot` [`Ed25519`/`ML-DSA-65`/`Hybrid`] + AEAD `ReadCap` [`ChaCha20Poly1305`/`AesGcm`] + `InMemoryContentStore`/`DiskContentStore`; `Transport/` self-certifying `NodeId` & migratory `FlipAddr` + `FlipRouteTable` + 32B `FlipWireHeader` + 1-RTT hybrid PQ `X25519 + ML-KEM-768` handshake with stateless `HandshakeCookie` & 256-packet anti-replay window + LAN `LOCATE`/`HEREIS` & bounded XOR-DHT + single-`u64` `BlockSack` transfer + causal `ActorSend` migration + `SimulatedFlipNetwork`/`UdpFlipUnderlay`; `Cache/` kind-aware `O(1)` `S3FifoCache` + durable `PinSet`/journal/GC/`PinManifest` + fork-preserving `SignedRootTable` + `ReplicationManager`/`StorageReceipt`/`IStorageQuotaPolicy` + `TieredCacheEngine`), test suite (`Hermjoll.Network.CacheEngine.Tests`), and separate-tree `1x -> 8x` scaling benchmarks (`benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/`), wired into `Hermjoll.slnx`, `verify.sh`, and CI (`51/51` tests passing / `444/444` full solution tests across `29` projects, `93.99%` line / `87.64%` branch coverage on `Hermjoll.Network.CacheEngine`, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `network-cache-chunk-merkle-fixed` `8.16x` work / `7.74x` alloc, `network-cache-chunk-fastcdc` `8.01x` work / `7.88x` alloc, `network-cache-flip-aead-sack` `8.39x` work / `8.00x` alloc, `network-cache-s3fifo-and-gc` `8.18x` work / `7.85x` alloc — all PASS `<= 9.0x`). Diagnosed out-of-order `BlockFrag` arrival ahead of `PushBlock` offer + independent 2-pass cryptographic/systems audit (`auditor-net`) caught and resolved 19 real defects (shared-DAG height bypass in `ValidateMerkleDag`/`VerifyCompleteDag`, `SeekLeaf` `LogicalSize`/`CompressedZstd`/`localOffset` bounds, fixed-prefix `HandshakeCookie` for 1200 B WAN fragment 0 + `_handshakeFrags` cap/TTL, wrapped BouncyCastle/socket exceptions, `2^32` nonce-exhaustion & rekey guard, random session IDs + unauthenticated `HandshakeResp` DoS + cookie source & `AllowClassicalSuite` checks, `HEREIS` replay & `HostEndpoint` hijack prevention via `expectedResponderNodeId`, `BlockReassembler` pre-latch validation & asymmetric MTU, session-scoped transfers, thread safety, push/actor DoS caps, bounded `XorDht` + saturating TTL, exact `LinkedList` Ghost ring & pin/unpin tombstoning in `S3FifoCache`, `PinSet` journal tail truncation, asymmetric-length `SignedRoot` fork preservation, thread-safe `Lazy<Task>` cancellation-isolated singleflight & T2-only `TryPin` in `TieredCacheEngine`, and `ReplicationManager` expired-receipt rejection + full `RecursiveDag` repair) with regression tests in `AuditRegressionTests.cs`. Together with `R3-03`, unblocked `R3-05`.
+
+### R3-05 — 2026-12-08T19:43Z
+
+Integrated the simulated `Laeradr.Peripherals` NIC (`NicEdgeActor` over both `VirtualSwitchBackend` and real loopback `UdpEncapBackend`), `PeripheralBus`, Display, Keyboard/Pointer/6-axis IMU, `Verdandi.Frontend`/`Verdandi.Compiler`, `Laeradr.Isa`, `Laeradr.Simulator` (`1x1` & `4x4`), and `Hermjoll.Network.CacheEngine` (`IFlipUnderlay` + hybrid PQ FLIP + `TieredCacheEngine` + `ReplicationManager` + `SignedRootTable`), sealing **Ring `R3` (`5/5` done; `4/6` rings complete)**: built `NicFlipUnderlay`, `VirtualHardwareNode`, `VirtualHardwareCluster`, `14/14` end-to-end & audit-regression tests (`tests/hardware-network/Hermjoll.HardwareNetwork.Tests/`, covering 4-node virtual-switch & real-UDP FLIP `LOCATE` + PQ handshake + Merkle DAG fetch + `ReadCap` encryption, packet loss/reorder/partition recovery + `RF = 2` replication repair + causal `SignedRoot` fork preservation, tampered block `HashMismatch` / AEAD bit-flip / attenuated read-only `NicCap` `PermissionDenied` negative controls, Verdandi source -> `.lbc` `CodeBundle` shipped over NIC -> `1x1` & `4x4` `ChipSimulator` -> Display `BufferCap` + `dirty_rect` exact SHA-256 verification, interactive Keyboard/Pointer/6-axis IMU -> compute -> display + deterministic `1x1` vs `4x4` `(MergeChoice, IoReply)` replay verification, hot-unplug `DeviceDetached` + `ERR(DeviceDisconnected)` + zero-leak `ReclaimAndReset`, and causal actor migration), and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/hardware-network/Hermjoll.HardwareNetwork.Benchmarks/`), wired into `Hermjoll.slnx`, `tooling/scripts/verify.sh`, and `.github/workflows/ci.yml` (`458/458` full-solution tests passing across `31` projects, `0` warnings / `0` errors, `dotnet format --verify-no-changes` clean; `1x -> 8x` Release scaling: `hw-net-nic-flip-fetch` `8.59x` work / `8.41x` alloc, `hw-net-e2e-io-pipeline` `7.88x` work / `8.00x` alloc, `hw-net-cluster-routing-scale` `8.21x` work / `7.28x` alloc — all PASS `<= 9.0x`). Independent 3-pass V-model audit (`auditor-hwnet`) caught and resolved 5 concrete defects (`NicFlipUnderlay.Dispose()` passing `_subscriptionId` instead of `NicStreamMask.All` to `Unsubscribe`, `UdpEncapBackend` RX/TX `BufferCap` disposal concurrency races, `VirtualHardwareNode.Dispose()` missing `DetachNic()`, `BenchNicFlipUnderlay.Dispose()` no-op + unchecked `AllocPacketBuffer` + missing partial-init cleanup in `ClusterRoutingScaleBenchmark.Prepare()`, and a pre-start `Task.Run(..., cts.Token)` flake in `AuditRegressionTests.cs`). Ready to unblock `R4-02` as soon as `R4-01` seals.
 
 ## Task status log
 
@@ -493,3 +494,55 @@ Sealed `R3-03` (`display-dev`, `input-dev`, `nic-dev`, `periph-bus`) after full-
 ### R3-04 — 2026-12-08T18:19Z [Done]
 
 Sealed `R3-04` (`content-store`, `transport`, `cache-mgr`, `net-bench`) after full-solution format/Release build/444-test gate and 4/4 `1x -> 8x` scaling benchmarks PASS `<= 9.0x`. Unblocked `R3-05` alongside `R4-01`.
+
+### R3-05/virtual-net — 2026-12-08T19:16Z [Active]
+
+Dispatched `worker-hwnet` subagent to build deterministic multi-node virtual FLIP/IP testbed bridging `R3-03` simulated `NicEdgeActor`s (`VirtualSwitchBackend` + `UdpEncapBackend`) to `R3-04`'s `IFlipUnderlay` (`tests/hardware-network/`), followed by end-to-end display/input/6-axis IMU/NIC + content-addressed fetch verification and separate-tree `1x -> 8x` scaling benchmarks (`benchmarks/hardware-network/`).
+
+### R4-01/cap-model — 2026-12-08T19:16Z [Active]
+
+Started `R4-01` HermjollOS architecture specification with foundational sub-task `cap-model` (`docs/Specs/HermjollOS/capability-model.md`); presenting core object-capability representation, attenuation, delegation, and revocation decisions to the human architect.
+
+### R4-01/cap-model — 2026-12-08T19:27Z [Verifying]
+
+Authored `docs/Specs/HermjollOS/capability-model.md` (`status: Proposed`) and `docs/Specs/HermjollOS/README.md` (`status: Draft`) recording all four architect-approved decisions (unified 3-layer `OsCap` [`HardwareCap` / `ReadCap` / PQ-signed `CapToken` + `CapBridge`], coarse hardware bitmask + composable structured `Caveat` chains, 3-tier revocation with transitive linear `RevokeHandle` membranes & remote `revocation_epoch` leases, and strict POLA + `CapDescriptor` introspection for `R5-01`). Handed off to the human architect for review before sealing `cap-model` and unlocking `kernel-abi` and `identity-spec` in parallel.
+
+### R3-05/virtual-net — 2026-12-08T19:31Z [Verifying]
+
+Implemented `NicFlipUnderlay`, `VirtualHardwareNode`, `VirtualHardwareCluster`, and 7 multi-node virtual-net/dual-mode/fault-injection/partition/replication E2E tests (`VirtualNetTestbedTests.cs`). Handed off to independent `auditor-hwnet`.
+
+### R3-05/io-e2e — 2026-12-08T19:31Z [Verifying]
+
+Implemented 4 end-to-end Verdandi->CodeBundle-over-NIC->ChipSimulator(1x1&4x4)->Display/Input/6-axis-IMU/replay/hot-unplug/actor-migration tests (`HardwareIoEndToEndTests.cs`, `11/11` total passing in `875 ms`, `0` warnings/errors) and 3 separate-tree `1x -> 8x` Release benchmarks (`hw-net-nic-flip-fetch` `7.99x–8.21x`, `hw-net-e2e-io-pipeline` `7.23x–8.06x`, `hw-net-cluster-routing-scale` `7.79x–8.18x`, all PASS `<= 9.0x`). Handed off to independent `auditor-hwnet`.
+
+### R3-05/virtual-net — 2026-12-08T19:37Z [Active]
+
+Returned from Pass-1 independent audit (`auditor-hwnet`) for Defects 1–3: `NicFlipUnderlay.Dispose()` passing `_subscriptionId` instead of `NicStreamMask.All` to `Unsubscribe`, `UdpEncapBackend` RX/TX `BufferCap` disposal concurrency races (`_rxRefillLock`, sink termination ordering, `TryAllocateFreshTxSlot` & `TransmitFrame` `_disposed` cleanup), and `VirtualHardwareNode.Dispose()` missing `DetachNic()`.
+
+### R3-05/io-e2e — 2026-12-08T19:37Z [Active]
+
+Returned from Pass-1 independent audit (`auditor-hwnet`) for Defect 4: `BenchNicFlipUnderlay.Dispose()` empty no-op leaking NIC subscriptions/sinks/`BufferCap`s, unchecked `alloc.Succeeded` in `BenchNicFlipUnderlay.Transmit`, missing NIC detach in `BenchState.Dispose()`, and missing partial-init cleanup in `ClusterRoutingScaleBenchmark.Prepare()`.
+
+### R3-05/virtual-net — 2026-12-08T19:40Z [Verifying]
+
+Fixed Pass-1 Defects 1–3 (`NicFlipUnderlay` `NicStreamMask.All` unsubscribe, sink-first disposal + `_rxRefillLock` + TX `_disposed` cleanup, `VirtualHardwareNode.Dispose()` idempotent `DetachNic()`) with 3 new regression tests in `AuditRegressionTests.cs`. Returned to `auditor-hwnet` for Pass-2 verification.
+
+### R3-05/io-e2e — 2026-12-08T19:40Z [Verifying]
+
+Fixed Pass-1 Defect 4 (idempotent `BenchNicFlipUnderlay.Dispose()`, checked `AllocPacketBuffer`/`PostRxBuffer`/`Subscribe`/`GetNicInfo`, NIC detach in `BenchState.Dispose()`, partial-failure cleanup in `ClusterRoutingScaleBenchmark.Prepare()`). `14/14` tests pass (`840 ms`, `0` warnings/errors), `3/3` Release `1x -> 8x` scaling benchmarks PASS `<= 9.0x` across 2 runs. Returned to `auditor-hwnet` for Pass-2 verification.
+
+### R3-05/virtual-net — 2026-12-08T19:41Z [Verified]
+
+Pass-3 independent audit (`auditor-hwnet`) confirmed PASS (all Pass-1 Defects 1–3 + Pass-2 `Task.Run` cancellation flake in `AuditRegressionTests.cs` cleanly resolved, zero remaining defects).
+
+### R3-05/io-e2e — 2026-12-08T19:41Z [Verified]
+
+Pass-3 independent audit (`auditor-hwnet`) confirmed PASS (Pass-1 Defect 4 cleanly resolved, `14/14` tests passing, `3/3` Release `1x -> 8x` scaling benchmarks PASS `<= 9.0x`).
+
+### R3-05 — 2026-12-08T19:41Z [Verified]
+
+All `R3-05` sub-tasks verified PASS by independent auditor (`auditor-hwnet`). Running final full-solution format, Release build, test, and scaling gate before sealing `R3-05` and Ring `R3`.
+
+### R3-05 — 2026-12-08T19:43Z [Done]
+
+Sealed `R3-05` (`virtual-net`, `io-e2e`) and **Ring `R3` (`5/5` done; `4/6` rings complete)** after full-solution format (`0` issues), Release build (`31` projects, `0` warnings/errors), full-solution test (`458/458` passing), and `3/3` `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x`.
