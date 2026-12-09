@@ -106,7 +106,8 @@ public sealed class ReplicationManager
         ContentHash hash,
         int targetRf,
         IReadOnlyList<FlipSession> candidateSessions,
-        ulong leaseTicks = 60_000)
+        ulong leaseTicks = 60_000,
+        Func<FlipSession, ContentHash, int, ReadOnlyMemory<byte>>? pushPaymentTokenProvider = null)
     {
         ArgumentNullException.ThrowIfNull(candidateSessions);
         if (targetRf <= 1 || !_localNode.Store.TryGet(hash, out var obj))
@@ -125,7 +126,10 @@ public sealed class ReplicationManager
                 continue;
             }
 
-            var pushResult = await _localNode.PushBlockAsync(peer, obj, leaseTicks).ConfigureAwait(false);
+            var paymentToken = pushPaymentTokenProvider is not null
+                ? pushPaymentTokenProvider(peer, hash, obj.EnvelopeByteLength)
+                : ReadOnlyMemory<byte>.Empty;
+            var pushResult = await _localNode.PushBlockAsync(peer, obj, leaseTicks, paymentToken).ConfigureAwait(false);
             if (pushResult.Decision == QuotaDecisionKind.Allow &&
                 pushResult.Receipt is not null &&
                 TryRecordVerifiedReceipt(hash, peer.RemoteNodeId, pushResult.Receipt))
@@ -143,7 +147,8 @@ public sealed class ReplicationManager
     /// </summary>
     public async Task<int> AuditAndRepairAsync(
         IReadOnlyList<FlipSession> livePeerSessions,
-        ulong leaseTicks = 60_000)
+        ulong leaseTicks = 60_000,
+        Func<FlipSession, ContentHash, int, ReadOnlyMemory<byte>>? pushPaymentTokenProvider = null)
     {
         ArgumentNullException.ThrowIfNull(livePeerSessions);
         var now = _clock.NowTicks;
@@ -205,7 +210,7 @@ public sealed class ReplicationManager
             var before = GetVerifiedReplicaCount(blockHash);
             if (before < targetRf)
             {
-                var after = await ReplicateObjectAsync(blockHash, targetRf, livePeerSessions, leaseTicks).ConfigureAwait(false);
+                var after = await ReplicateObjectAsync(blockHash, targetRf, livePeerSessions, leaseTicks, pushPaymentTokenProvider).ConfigureAwait(false);
                 if (after > before)
                 {
                     repairedBlocks++;

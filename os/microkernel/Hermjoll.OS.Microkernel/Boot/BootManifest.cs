@@ -26,7 +26,8 @@ public enum BootDeviceGrants
     Pointer = 1 << 5,
     Imu = 1 << 6,
     Entropy = 1 << 7,
-    AllAllowed = Clock | LocalStorage | NetworkInterface | Display | Keyboard | Pointer | Imu | Entropy,
+    AudioDsp = 1 << 8,
+    AllAllowed = Clock | LocalStorage | NetworkInterface | Display | Keyboard | Pointer | Imu | Entropy | AudioDsp,
 }
 
 /// <summary>

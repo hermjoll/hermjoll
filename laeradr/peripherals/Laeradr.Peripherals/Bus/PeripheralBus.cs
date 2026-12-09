@@ -73,6 +73,7 @@ public sealed class PeripheralBus
     private readonly ActorDirectory _actors;
     private readonly ReplayRecorder _replayRecorder = new();
     private readonly ReplayPlayer? _replayPlayer;
+    private readonly bool _enableReplayRecording;
     private readonly Dictionary<uint, SinkMailbox> _sinks = [];
     private readonly List<DelayedPeripheralCommand> _delayedCommands = [];
     private readonly Dictionary<ushort, ulong> _edgeIoSequences = [];
@@ -80,13 +81,15 @@ public sealed class PeripheralBus
     public PeripheralBus(
         ChipSimulator simulator,
         ReplayLog? replayInput = null,
-        ushort directoryEdgeTileId = 0)
+        ushort directoryEdgeTileId = 0,
+        bool enableReplayRecording = true)
         : this(
             simulator?.Actors ?? throw new ArgumentNullException(nameof(simulator)),
             simulator.ClockActor,
             simulator.Router.FaultInjector,
             replayInput,
-            directoryEdgeTileId)
+            directoryEdgeTileId,
+            enableReplayRecording)
     {
         Simulator = simulator;
     }
@@ -96,7 +99,8 @@ public sealed class PeripheralBus
         ClockEdgeActor clockActor,
         IFaultInjector? faultInjector = null,
         ReplayLog? replayInput = null,
-        ushort directoryEdgeTileId = 0)
+        ushort directoryEdgeTileId = 0,
+        bool enableReplayRecording = true)
     {
         ArgumentNullException.ThrowIfNull(actorDirectory);
         ArgumentNullException.ThrowIfNull(clockActor);
@@ -105,6 +109,7 @@ public sealed class PeripheralBus
         Clock = clockActor;
         FaultInjector = faultInjector ?? NullFaultInjector.Instance;
         _replayPlayer = replayInput is not null ? new ReplayPlayer(replayInput) : null;
+        _enableReplayRecording = enableReplayRecording;
         Buffers = new BufferCapTable();
         Directory = new DeviceDirectoryEdgeActor(_actors, clockActor, directoryEdgeTileId, actorDirectoryLock: _busLock);
         Directory.AttachEventDelivery(DeliverPushedEvent);
@@ -271,9 +276,12 @@ public sealed class PeripheralBus
         if (FaultInjector.ShouldFailIo(edgeTileId, reqSeq, out var injectedError))
         {
             var failResponse = EdgeIoResponse.Fail(injectedError);
-            lock (_busLock)
+            if (_enableReplayRecording)
             {
-                _replayRecorder.RecordIoReply(edgeTileId, reqSeq, ReadOnlySpan<byte>.Empty, succeeded: false, errorCode: injectedError);
+                lock (_busLock)
+                {
+                    _replayRecorder.RecordIoReply(edgeTileId, reqSeq, ReadOnlySpan<byte>.Empty, succeeded: false, errorCode: injectedError);
+                }
             }
 
             return failResponse;
@@ -299,9 +307,12 @@ public sealed class PeripheralBus
             response = liveResponse;
         }
 
-        lock (_busLock)
+        if (_enableReplayRecording)
         {
-            _replayRecorder.RecordIoReply(edgeTileId, reqSeq, response.PayloadBytes.Span, response.Succeeded, response.ErrorCode);
+            lock (_busLock)
+            {
+                _replayRecorder.RecordIoReply(edgeTileId, reqSeq, response.PayloadBytes.Span, response.Succeeded, response.ErrorCode);
+            }
         }
 
         return response;
@@ -573,20 +584,23 @@ public sealed class PeripheralBus
                 effectiveEvent = evt with { Payload = recorded.PayloadBytes };
             }
 
-            _replayRecorder.RecordIoReply(
-                effectiveEvent.EdgeTileId,
-                ioSeq,
-                effectiveEvent.Payload.Span,
-                succeeded: true,
-                errorCode: 0);
-
             var mergeSeq = mailbox.NextMergeSequence++;
-            var msgHash = ContentHash.ComputeSha256(effectiveEvent.Payload.Span);
-            _replayRecorder.RecordMergeChoice(
-                mailbox.ActorId,
-                mergeSeq,
-                effectiveEvent.SourceActorId,
-                msgHash);
+            if (_enableReplayRecording)
+            {
+                _replayRecorder.RecordIoReply(
+                    effectiveEvent.EdgeTileId,
+                    ioSeq,
+                    effectiveEvent.Payload.Span,
+                    succeeded: true,
+                    errorCode: 0);
+
+                var msgHash = ContentHash.ComputeSha256(effectiveEvent.Payload.Span);
+                _replayRecorder.RecordMergeChoice(
+                    mailbox.ActorId,
+                    mergeSeq,
+                    effectiveEvent.SourceActorId,
+                    msgHash);
+            }
 
             mailbox.Events.Enqueue(effectiveEvent);
             callback = mailbox.Callback;

@@ -415,7 +415,7 @@ public sealed class PaymentService
     {
         lock (_gate)
         {
-            if (!_channels.TryGetValue(channelId, out var ledger) || ledger.IsSettled)
+            if (!TryGetOrHydrateChannelLocked(channelId, out var ledger) || ledger.IsSettled)
             {
                 return PaymentResult.Fail<ulong>(PaymentErrorCodes.ChannelExpired);
             }
@@ -529,7 +529,7 @@ public sealed class PaymentService
             }
 
             // Validate channel state, currency, payee, expiry, and checked deposit headroom.
-            if (!_channels.TryGetValue(channelId, out var channel))
+            if (!TryGetOrHydrateChannelLocked(channelId, out var channel))
             {
                 return PaymentResult.Fail<PaymentVoucher>(PaymentErrorCodes.InvalidVoucherSig);
             }
@@ -610,7 +610,7 @@ public sealed class PaymentService
     {
         lock (_gate)
         {
-            if (_channels.TryGetValue(channelId, out var ch))
+            if (TryGetOrHydrateChannelLocked(channelId, out var ch))
             {
                 payeePrincipalId = ch.Payee;
                 return true;
@@ -618,6 +618,24 @@ public sealed class PaymentService
 
             payeePrincipalId = PrincipalId.Zero;
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Non-mutating pre-admission validation of an inbound PaymentVoucher (verifies channel hydration,
+    /// expiry, strict monotonicity, headroom, PriceQuote binding, and PQ signature without advancing
+    /// the provider's accepted sequence number).
+    /// </summary>
+    public PaymentResult<ulong> ValidateVoucher(
+        PaymentVoucher voucher,
+        PriceQuote? expectedQuote = null,
+        ulong expectedMinDeltaMicrounits = 0)
+    {
+        ArgumentNullException.ThrowIfNull(voucher);
+        var now = _clock.NowTicks;
+        lock (_gate)
+        {
+            return ValidateVoucherLocked(voucher, expectedQuote, expectedMinDeltaMicrounits, now, out _);
         }
     }
 
@@ -647,63 +665,20 @@ public sealed class PaymentService
         ulong expectedMinDeltaMicrounits = 0)
     {
         ArgumentNullException.ThrowIfNull(voucher);
-        if (((ushort)voucher.Flags & ~AllowedVoucherFlagsMask) != 0)
-        {
-            return PaymentResult.Fail<ulong>(PaymentErrorCodes.InvalidVoucherSig);
-        }
-
         var now = _clock.NowTicks;
 
         lock (_gate)
         {
-            if (!_channels.TryGetValue(voucher.ChannelId, out var channel))
+            var validation = ValidateVoucherLocked(voucher, expectedQuote, expectedMinDeltaMicrounits, now, out var channel);
+            if (!validation.Succeeded)
             {
-                return PaymentResult.Fail<ulong>(PaymentErrorCodes.InvalidVoucherSig);
+                return validation;
             }
 
-            if (channel.IsSettled || now > channel.ExpiryTicks || voucher.IssuedTicks > channel.ExpiryTicks)
-            {
-                return PaymentResult.Fail<ulong>(PaymentErrorCodes.ChannelExpired);
-            }
-
-            if (voucher.Seq <= channel.LastAcceptedSeq || voucher.CumulativeMicrounits <= channel.LastAcceptedCumulative)
-            {
-                return PaymentResult.Fail<ulong>(PaymentErrorCodes.VoucherReplay);
-            }
-
-            if (voucher.CumulativeMicrounits > channel.DepositMicrounits)
-            {
-                return PaymentResult.Fail<ulong>(PaymentErrorCodes.InsufficientChannelFunds);
-            }
-
-            var delta = voucher.CumulativeMicrounits - channel.LastAcceptedCumulative;
-            if (expectedQuote is not null)
-            {
-                if (now > expectedQuote.ValidUntilTicks ||
-                    expectedQuote.CurrencyId != channel.CurrencyId ||
-                    expectedQuote.ProviderPrincipalId != channel.Payee ||
-                    voucher.QuoteHash != expectedQuote.ComputeQuoteHash() ||
-                    delta < expectedMinDeltaMicrounits ||
-                    !_identityService.VerifyPrincipalSignature(expectedQuote.ProviderPrincipalId, expectedQuote.SigAlg, expectedQuote.ComputeSigningDigest(), expectedQuote.Signature.Span, now))
-                {
-                    return PaymentResult.Fail<ulong>(PaymentErrorCodes.QuoteExpiredOrInvalid);
-                }
-            }
-            else if (delta < expectedMinDeltaMicrounits)
-            {
-                return PaymentResult.Fail<ulong>(PaymentErrorCodes.QuoteExpiredOrInvalid);
-            }
-
-            var digest = voucher.ComputeSigningDigest();
-            if (!_identityService.VerifyPrincipalSignature(channel.Payer, voucher.SigAlg, digest, voucher.Signature.Span, nowTicks: voucher.IssuedTicks))
-            {
-                return PaymentResult.Fail<ulong>(PaymentErrorCodes.InvalidVoucherSig);
-            }
-
-            channel.LastAcceptedSeq = voucher.Seq;
+            channel!.LastAcceptedSeq = voucher.Seq;
             channel.LastAcceptedCumulative = voucher.CumulativeMicrounits;
             channel.LatestAcceptedVoucher = voucher;
-            return PaymentResult.Ok(delta);
+            return validation;
         }
     }
 
@@ -716,7 +691,7 @@ public sealed class PaymentService
         var now = _clock.NowTicks;
         lock (_gate)
         {
-            if (!_channels.TryGetValue(channelId, out var channel))
+            if (!TryGetOrHydrateChannelLocked(channelId, out var channel))
             {
                 return PaymentResult.Fail<SettlementReceipt>(PaymentErrorCodes.SettlementFailed);
             }
@@ -763,7 +738,7 @@ public sealed class PaymentService
         var now = _clock.NowTicks;
         lock (_gate)
         {
-            if (!_channels.TryGetValue(channelId, out var channel))
+            if (!TryGetOrHydrateChannelLocked(channelId, out var channel))
             {
                 return PaymentResult.Fail<SettlementReceipt>(PaymentErrorCodes.SettlementFailed);
             }
@@ -894,6 +869,104 @@ public sealed class PaymentService
                 channelsBuilder.ToImmutable(),
                 descriptor));
         }
+    }
+
+    private bool TryGetOrHydrateChannelLocked(ChannelId channelId, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ChannelLedger? ledger)
+    {
+        if (_channels.TryGetValue(channelId, out ledger))
+        {
+            if (_settlementAdapter.TryGetChannel(channelId, out var remoteState) && remoteState is not null)
+            {
+                if (remoteState.DepositMicrounits > ledger.DepositMicrounits)
+                {
+                    ledger.DepositMicrounits = remoteState.DepositMicrounits;
+                }
+
+                if (remoteState.IsSettling || remoteState.IsFinalized)
+                {
+                    ledger.IsSettled = true;
+                    ledger.SettledMicrounits = remoteState.SettledMicrounits;
+                }
+            }
+
+            return true;
+        }
+
+        if (_settlementAdapter.TryGetChannel(channelId, out var state) && state is not null)
+        {
+            ledger = new ChannelLedger(state);
+            if (state.IsSettling || state.IsFinalized)
+            {
+                ledger.IsSettled = true;
+                ledger.SettledMicrounits = state.SettledMicrounits;
+            }
+
+            _channels[channelId] = ledger;
+            return true;
+        }
+
+        ledger = null;
+        return false;
+    }
+
+    private PaymentResult<ulong> ValidateVoucherLocked(
+        PaymentVoucher voucher,
+        PriceQuote? expectedQuote,
+        ulong expectedMinDeltaMicrounits,
+        ulong now,
+        out ChannelLedger? channel)
+    {
+        channel = null;
+        if (((ushort)voucher.Flags & ~AllowedVoucherFlagsMask) != 0)
+        {
+            return PaymentResult.Fail<ulong>(PaymentErrorCodes.InvalidVoucherSig);
+        }
+
+        if (!TryGetOrHydrateChannelLocked(voucher.ChannelId, out channel))
+        {
+            return PaymentResult.Fail<ulong>(PaymentErrorCodes.InvalidVoucherSig);
+        }
+
+        if (channel.IsSettled || now > channel.ExpiryTicks || voucher.IssuedTicks > channel.ExpiryTicks)
+        {
+            return PaymentResult.Fail<ulong>(PaymentErrorCodes.ChannelExpired);
+        }
+
+        if (voucher.Seq <= channel.LastAcceptedSeq || voucher.CumulativeMicrounits <= channel.LastAcceptedCumulative)
+        {
+            return PaymentResult.Fail<ulong>(PaymentErrorCodes.VoucherReplay);
+        }
+
+        if (voucher.CumulativeMicrounits > channel.DepositMicrounits)
+        {
+            return PaymentResult.Fail<ulong>(PaymentErrorCodes.InsufficientChannelFunds);
+        }
+
+        var delta = voucher.CumulativeMicrounits - channel.LastAcceptedCumulative;
+        if (expectedQuote is not null)
+        {
+            if (now > expectedQuote.ValidUntilTicks ||
+                expectedQuote.CurrencyId != channel.CurrencyId ||
+                expectedQuote.ProviderPrincipalId != channel.Payee ||
+                voucher.QuoteHash != expectedQuote.ComputeQuoteHash() ||
+                delta < expectedMinDeltaMicrounits ||
+                !_identityService.VerifyPrincipalSignature(expectedQuote.ProviderPrincipalId, expectedQuote.SigAlg, expectedQuote.ComputeSigningDigest(), expectedQuote.Signature.Span, now))
+            {
+                return PaymentResult.Fail<ulong>(PaymentErrorCodes.QuoteExpiredOrInvalid);
+            }
+        }
+        else if (delta < expectedMinDeltaMicrounits)
+        {
+            return PaymentResult.Fail<ulong>(PaymentErrorCodes.QuoteExpiredOrInvalid);
+        }
+
+        var digest = voucher.ComputeSigningDigest();
+        if (!_identityService.VerifyPrincipalSignature(channel.Payer, voucher.SigAlg, digest, voucher.Signature.Span, nowTicks: voucher.IssuedTicks))
+        {
+            return PaymentResult.Fail<ulong>(PaymentErrorCodes.InvalidVoucherSig);
+        }
+
+        return PaymentResult.Ok(delta);
     }
 
     private static ImmutableArray<Caveat> BuildCaveats(

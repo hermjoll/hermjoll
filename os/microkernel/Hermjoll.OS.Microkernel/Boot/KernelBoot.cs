@@ -99,6 +99,7 @@ public static class KernelBoot
     public const string FlipRouterServiceName = "FlipRouter";
     public const string IdentityServiceName = "IdentityService";
     public const string PaymentServiceName = "PaymentService";
+    public const string AudioServiceName = "AudioService";
     public const string WorkspaceCompositorServiceName = "WorkspaceCompositor";
 
     public static KernelResult<BootResult> Boot(
@@ -512,6 +513,13 @@ public static class KernelBoot
             && entCap.TryAttenuate(CapPermissions.Send | CapPermissions.Read, out var attenEnt))
         {
             caps.Add(OsCap.FromHardware(attenEnt, OsResourceKind.Device, "Entropy"));
+        }
+
+        if ((entry.DeviceGrantsMask & BootDeviceGrants.AudioDsp) != 0
+            && claimedDevices.TryGetValue((DeviceKind.AudioDsp, InputSubKind.None), out var audioCap)
+            && audioCap.TryAttenuate(CapPermissions.Send | CapPermissions.Receive | CapPermissions.Read | CapPermissions.Write, out var attenAudio))
+        {
+            caps.Add(OsCap.FromHardware(attenAudio, OsResourceKind.Device, "AudioDsp"));
         }
 
         // Wire topological inter-service attenuated capabilities per SPEC-HERMJOLLOS-MICROKERNEL-ABI Stage 2.

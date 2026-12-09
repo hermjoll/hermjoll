@@ -78,7 +78,8 @@ public sealed class TieredRegionStore
         INetworkClock? clock = null,
         IPersistenceFaultInjector? faultInjector = null,
         string? signedRootJournalPath = null,
-        Func<ContentHash, CancellationToken, Task<HermjollObject?>>? customT3Fetcher = null)
+        Func<ContentHash, CancellationToken, Task<HermjollObject?>>? customT3Fetcher = null,
+        Func<FlipSession, ContentHash, ReadOnlyMemory<byte>>? fetchPaymentTokenProvider = null)
     {
         ArgumentNullException.ThrowIfNull(t2Store);
 
@@ -88,6 +89,7 @@ public sealed class TieredRegionStore
         _replicationManager = replicationManager
             ?? (networkNode is not null ? new ReplicationManager(networkNode, resolvedPinSet, clock) : null);
         _customT3Fetcher = customT3Fetcher;
+        FetchPaymentTokenProvider = fetchPaymentTokenProvider;
         _faultInjector = faultInjector ?? NullPersistenceFaultInjector.Instance;
         _signedRootJournalPath = signedRootJournalPath;
 
@@ -121,6 +123,8 @@ public sealed class TieredRegionStore
     public FlipPeerNode? NetworkNode => _networkNode;
 
     public ReplicationManager? ReplicationManager => _replicationManager;
+
+    public Func<FlipSession, ContentHash, ReadOnlyMemory<byte>>? FetchPaymentTokenProvider { get; set; }
 
     public long T2CorruptionDetectedCount => Interlocked.Read(ref _t2CorruptionDetectedCount);
 
@@ -695,7 +699,8 @@ public sealed class TieredRegionStore
         int targetRf,
         IReadOnlyList<FlipSession> candidateSessions,
         SigningKeyPair? ownerKey = null,
-        ulong leaseTicks = 60_000)
+        ulong leaseTicks = 60_000,
+        Func<FlipSession, ContentHash, int, ReadOnlyMemory<byte>>? pushPaymentTokenProvider = null)
     {
         ArgumentNullException.ThrowIfNull(blockHashes);
         ArgumentNullException.ThrowIfNull(candidateSessions);
@@ -722,7 +727,8 @@ public sealed class TieredRegionStore
                 blockHashes[i],
                 targetRf,
                 candidateSessions,
-                leaseTicks).ConfigureAwait(false);
+                leaseTicks,
+                pushPaymentTokenProvider).ConfigureAwait(false);
             if (rf >= targetRf)
             {
                 replicatedCount++;
@@ -965,7 +971,11 @@ public sealed class TieredRegionStore
                 Interlocked.Increment(ref _t3DirectFetchCount);
                 try
                 {
-                    var candidate = await _networkNode.GetBlockAsync(sessions[i], hash).ConfigureAwait(false);
+                    var tokenProvider = FetchPaymentTokenProvider;
+                    var paymentToken = tokenProvider is not null
+                        ? tokenProvider(sessions[i], hash)
+                        : ReadOnlyMemory<byte>.Empty;
+                    var candidate = await _networkNode.GetBlockAsync(sessions[i], hash, paymentToken: paymentToken).ConfigureAwait(false);
                     if (candidate is not null
                         && TryVerifyIntegrity(candidate, hash)
                         && TryDecryptOrAuthorize(candidate, readCap, out var verified))

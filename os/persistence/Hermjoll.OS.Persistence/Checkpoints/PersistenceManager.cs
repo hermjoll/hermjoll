@@ -728,10 +728,23 @@ public sealed class PersistenceManager
     /// (FreezeCompartment -> serialize &amp; encrypt ONLY dirty regions -> ResumeCompartment ->
     /// pin-first atomic PQ-signed SignedRoot + HSRJ commit -> truncate covered HDLT delta entries).
     /// </summary>
-    public async Task<PersistenceResult<CheckpointCommitResult>> TriggerCheckpointAsync(
+    public Task<PersistenceResult<CheckpointCommitResult>> TriggerCheckpointAsync(
         ulong compartmentId,
         bool replicateToT3 = false,
         IReadOnlyList<FlipSession>? replicationPeers = null,
+        CancellationToken cancellationToken = default) =>
+        TriggerCheckpointAsync(
+            compartmentId,
+            replicateToT3,
+            replicationPeers,
+            pushPaymentTokenProvider: null,
+            cancellationToken);
+
+    public async Task<PersistenceResult<CheckpointCommitResult>> TriggerCheckpointAsync(
+        ulong compartmentId,
+        bool replicateToT3,
+        IReadOnlyList<FlipSession>? replicationPeers,
+        Func<FlipSession, ContentHash, int, ReadOnlyMemory<byte>>? pushPaymentTokenProvider,
         CancellationToken cancellationToken = default)
     {
         var result = ExecuteCheckpointCore(
@@ -752,7 +765,12 @@ public sealed class PersistenceManager
         {
             cancellationToken.ThrowIfCancellationRequested();
             var rf = Math.Max(2, maxTargetRf);
-            await _store.ReplicateToPeersAsync(blocksToReplicate, rf, replicationPeers, ownerSigner).ConfigureAwait(false);
+            await _store.ReplicateToPeersAsync(
+                blocksToReplicate,
+                rf,
+                replicationPeers,
+                ownerSigner,
+                pushPaymentTokenProvider: pushPaymentTokenProvider).ConfigureAwait(false);
         }
 
         return result;

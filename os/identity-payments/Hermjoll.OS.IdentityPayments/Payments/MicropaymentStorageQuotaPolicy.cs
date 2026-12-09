@@ -86,6 +86,71 @@ public sealed class MicropaymentStorageQuotaPolicy : IStorageQuotaPolicy
         }
     }
 
+    public QuotaDecision PrecheckPush(
+        NodeId peerNodeId,
+        ContentHash contentHash,
+        int byteSize,
+        ulong requestedLeaseTicks,
+        ReadOnlySpan<byte> paymentToken = default,
+        long inFlightReservedBytes = 0)
+    {
+        if (byteSize < 0 || inFlightReservedBytes < 0)
+        {
+            return new QuotaDecision(QuotaDecisionKind.Unauthorized);
+        }
+
+        lock (_gate)
+        {
+            var used = _usedBytesByPeer.GetValueOrDefault(peerNodeId);
+            if (inFlightReservedBytes > _maxBytesPerPeer ||
+                byteSize > _maxBytesPerPeer - inFlightReservedBytes ||
+                used > _maxBytesPerPeer - inFlightReservedBytes - byteSize)
+            {
+                return new QuotaDecision(QuotaDecisionKind.QuotaExceeded);
+            }
+        }
+
+        var grantedLease = requestedLeaseTicks == 0
+            ? _maxLeaseTicks
+            : Math.Min(requestedLeaseTicks, _maxLeaseTicks);
+
+        // 1. Short-circuit zero-fee shared-Domain peering without mutating accounting counters.
+        if (_domainPeering is not null &&
+            TryResolvePeerPrincipal(peerNodeId, out var peerPrincipal) &&
+            _domainPeering.TryFindSharedPeeringDomain(_providerPrincipalId, peerPrincipal, out _, out var policy) &&
+            policy == PeeringPolicy.FreeWithinDomain)
+        {
+            return new QuotaDecision(QuotaDecisionKind.Allow, grantedLease);
+        }
+
+        // 2. Otherwise verify the canonical "HVCH" PaymentVoucher non-destructively BEFORE allocating reassembly state.
+        if (paymentToken.IsEmpty)
+        {
+            return new QuotaDecision(QuotaDecisionKind.PaymentRequired);
+        }
+
+        if (!StoragePinQuote.TryComputeCostForQuantity((ulong)byteSize, out var requiredCost))
+        {
+            return new QuotaDecision(QuotaDecisionKind.PaymentRequired);
+        }
+
+        if (!PaymentVoucher.TryDecode(paymentToken, out var voucher, out _) ||
+            !_paymentService.TryGetChannelPayee(voucher.ChannelId, out var payee) ||
+            payee != _providerPrincipalId)
+        {
+            return new QuotaDecision(QuotaDecisionKind.PaymentRequired);
+        }
+
+        var validation = _paymentService.ValidateVoucher(voucher, StoragePinQuote, requiredCost);
+        if (!validation.Succeeded)
+        {
+            return new QuotaDecision(QuotaDecisionKind.PaymentRequired);
+        }
+
+        _ = contentHash;
+        return new QuotaDecision(QuotaDecisionKind.Allow, grantedLease);
+    }
+
     public QuotaDecision AdmitPush(
         NodeId peerNodeId,
         ContentHash contentHash,
@@ -101,7 +166,7 @@ public sealed class MicropaymentStorageQuotaPolicy : IStorageQuotaPolicy
         lock (_gate)
         {
             var used = _usedBytesByPeer.GetValueOrDefault(peerNodeId);
-            if (used + byteSize > _maxBytesPerPeer)
+            if (byteSize > _maxBytesPerPeer || used > _maxBytesPerPeer - byteSize)
             {
                 return new QuotaDecision(QuotaDecisionKind.QuotaExceeded);
             }
@@ -112,8 +177,8 @@ public sealed class MicropaymentStorageQuotaPolicy : IStorageQuotaPolicy
             : Math.Min(requestedLeaseTicks, _maxLeaseTicks);
 
         // 1. Check zero-fee shared-Domain peering policy via IdentityService MembershipCerts.
-        if (TryResolvePeerPrincipal(peerNodeId, out var peerPrincipal) &&
-            _domainPeering is not null &&
+        if (_domainPeering is not null &&
+            TryResolvePeerPrincipal(peerNodeId, out var peerPrincipal) &&
             _domainPeering.TryFindSharedPeeringDomain(_providerPrincipalId, peerPrincipal, out var sharedDomainId, out var policy) &&
             policy == PeeringPolicy.FreeWithinDomain)
         {
@@ -165,8 +230,8 @@ public sealed class MicropaymentStorageQuotaPolicy : IStorageQuotaPolicy
             return new QuotaDecision(QuotaDecisionKind.Unauthorized);
         }
 
-        if (TryResolvePeerPrincipal(peerNodeId, out var peerPrincipal) &&
-            _domainPeering is not null &&
+        if (_domainPeering is not null &&
+            TryResolvePeerPrincipal(peerNodeId, out var peerPrincipal) &&
             _domainPeering.TryFindSharedPeeringDomain(_providerPrincipalId, peerPrincipal, out var sharedDomainId, out var policy) &&
             policy == PeeringPolicy.FreeWithinDomain)
         {

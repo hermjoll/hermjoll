@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <TieredCompilation>false</TieredCompilation>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\peripherals\audio\Laeradr.Peripherals.Audio\Laeradr.Peripherals.Audio.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
+    <ProjectReference Include="..\..\..\network\cache-engine\Hermjoll.Network.CacheEngine\Hermjoll.Network.CacheEngine.csproj" />
+    <ProjectReference Include="..\..\..\os\identity-payments\Hermjoll.OS.IdentityPayments\Hermjoll.OS.IdentityPayments.csproj" />
+    <ProjectReference Include="..\..\..\os\microkernel\Hermjoll.OS.Microkernel\Hermjoll.OS.Microkernel.csproj" />
+    <ProjectReference Include="..\..\..\os\persistence\Hermjoll.OS.Persistence\Hermjoll.OS.Persistence.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\compiler\Verdandi.Compiler\Verdandi.Compiler.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\frontend\Verdandi.Frontend\Verdandi.Frontend.csproj" />
+  </ItemGroup>
+</Project>

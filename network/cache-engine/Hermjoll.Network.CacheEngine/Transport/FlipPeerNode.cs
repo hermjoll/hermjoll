@@ -47,6 +47,8 @@ public sealed record FlipPeerConfig(
 /// </summary>
 public sealed class FlipPeerNode : IDisposable
 {
+    public const int MaxPaymentTokenBytes = 8192;
+
     private const ushort FlagResponse = 1 << 0;
     private const int HandshakeFragHeaderSize = 13; // msgId(8) + fragIdx(2) + fragCount(2) + fragCookieLen(1)
     private const int BlockFragHeaderSize = 16;     // transferId(8) + fragIdx(2) + fragCount(2) + totalBytes(4)
@@ -98,6 +100,8 @@ public sealed class FlipPeerNode : IDisposable
 
         public required TaskCompletionSource<HermjollObject?> Completion { get; init; }
 
+        public ReadOnlyMemory<byte> PaymentToken { get; init; }
+
         public long LastActivityMs;
         public int Retries;
     }
@@ -110,9 +114,13 @@ public sealed class FlipPeerNode : IDisposable
 
         public required NodeId PeerNodeId { get; init; }
 
+        public required int DeclaredTotalBytes { get; init; }
+
         public required ulong RequestedLeaseTicks { get; init; }
 
         public required BlockReassembler Reassembler { get; init; }
+
+        public ReadOnlyMemory<byte> PaymentToken { get; init; }
 
         public long LastActivityMs;
     }
@@ -160,6 +168,7 @@ public sealed class FlipPeerNode : IDisposable
     private readonly HandshakeCookieService _cookieService;
     private readonly IStorageQuotaPolicy _quotaPolicy;
     private readonly SignedRootTable _signedRoots;
+    private readonly Lock _quotaCommitGate = new();
     private readonly Lock _gate = new();
 
     private readonly Dictionary<ulong, FlipSession> _sessionsByLocalId = [];
@@ -176,6 +185,8 @@ public sealed class FlipPeerNode : IDisposable
 
     private readonly Dictionary<ulong, OutboundBlockTransfer> _outboundBlockTransfers = [];
     private readonly Dictionary<(ulong LocalSessionId, ulong TransferId), InboundPushTransfer> _inboundPushTransfers = [];
+    private readonly Dictionary<NodeId, long> _inFlightPushBytesByPeer = [];
+    private readonly Dictionary<(ulong LocalSessionId, ulong TransferId), (ContentHash Hash, long AdmittedAtMs)> _admittedFetchLeases = [];
     private readonly Dictionary<(ulong SessionId, ulong TransferId), EarlyPushFragmentBuffer> _earlyPushFragments = [];
     private readonly Dictionary<ulong, TaskCompletionSource<PushBlockResult>> _pushWaiters = [];
     private readonly Dictionary<ulong, TaskCompletionSource<uint>> _haveWaiters = [];
@@ -449,9 +460,18 @@ public sealed class FlipPeerNode : IDisposable
         return tcs.Task;
     }
 
-    public Task<HermjollObject?> GetBlockAsync(FlipSession session, ContentHash hash, ulong initialFragMask = 0)
+    public Task<HermjollObject?> GetBlockAsync(
+        FlipSession session,
+        ContentHash hash,
+        ulong initialFragMask = 0,
+        ReadOnlyMemory<byte> paymentToken = default)
     {
         ArgumentNullException.ThrowIfNull(session);
+        if (paymentToken.Length > MaxPaymentTokenBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(paymentToken), $"Payment token exceeds maximum wire length ({MaxPaymentTokenBytes} bytes).");
+        }
+
         var transferId = NextId();
         var maxFragPayload = ComputeMaxBlockFragmentPayload();
         var reassembler = new BlockReassembler(transferId, hash, maxFragPayload);
@@ -465,6 +485,7 @@ public sealed class FlipPeerNode : IDisposable
             Reassembler = reassembler,
             MaxFragPayload = maxFragPayload,
             Completion = tcs,
+            PaymentToken = paymentToken.IsEmpty ? ReadOnlyMemory<byte>.Empty : paymentToken.ToArray(),
             LastActivityMs = _clock.NowMilliseconds,
         };
 
@@ -480,14 +501,35 @@ public sealed class FlipPeerNode : IDisposable
             Interlocked.Increment(ref _outboundGetBlockCount);
         }
 
-        SendGetBlockFrame(session, transferId, hash, (ushort)maxFragPayload, initialFragMask);
+        try
+        {
+            SendGetBlockFrame(session, transferId, hash, (ushort)maxFragPayload, initialFragMask, transfer.PaymentToken.Span);
+        }
+        catch
+        {
+            lock (_gate)
+            {
+                _outboundBlockTransfers.Remove(transferId);
+            }
+
+            throw;
+        }
+
         return tcs.Task;
     }
 
-    public Task<PushBlockResult> PushBlockAsync(FlipSession session, HermjollObject obj, ulong requestedLeaseTicks = 60_000)
+    public Task<PushBlockResult> PushBlockAsync(
+        FlipSession session,
+        HermjollObject obj,
+        ulong requestedLeaseTicks = 60_000,
+        ReadOnlyMemory<byte> paymentToken = default)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(obj);
+        if (paymentToken.Length > MaxPaymentTokenBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(paymentToken), $"Payment token exceeds maximum wire length ({MaxPaymentTokenBytes} bytes).");
+        }
 
         var transferId = NextId();
         var maxFragPayload = ComputeMaxBlockFragmentPayload();
@@ -498,21 +540,39 @@ public sealed class FlipPeerNode : IDisposable
             _pushWaiters[transferId] = tcs;
         }
 
-        // Send PushBlock offer + immediately follow with fragments.
-        var offer = new byte[8 + ContentHash.ByteLength + 1 + 4 + 8 + 2];
+        // Send PushBlock offer (+ optional trailing payment token) + immediately follow with fragments.
+        var baseLen = 8 + ContentHash.ByteLength + 1 + 4 + 8 + 2;
+        var offer = new byte[paymentToken.IsEmpty ? baseLen : baseLen + 2 + paymentToken.Length];
         BinaryPrimitives.WriteUInt64LittleEndian(offer.AsSpan(0, 8), transferId);
         obj.Hash.WriteTo(offer.AsSpan(8, ContentHash.ByteLength));
         offer[40] = (byte)obj.Header.Kind;
         BinaryPrimitives.WriteUInt32LittleEndian(offer.AsSpan(41, 4), (uint)obj.EnvelopeByteLength);
         BinaryPrimitives.WriteUInt64LittleEndian(offer.AsSpan(45, 8), requestedLeaseTicks);
         BinaryPrimitives.WriteUInt16LittleEndian(offer.AsSpan(53, 2), (ushort)maxFragPayload);
-
-        SendSessionFrames(session, [new InnerFrame(InnerFrameType.PushBlock, 0, offer)]);
-
-        var frags = BlockFragmenter.Fragment(transferId, obj.RawEnvelope, maxFragPayload);
-        for (var i = 0; i < frags.Length; i++)
+        if (!paymentToken.IsEmpty)
         {
-            SendSessionFrames(session, [BuildBlockFragFrame(frags[i])]);
+            BinaryPrimitives.WriteUInt16LittleEndian(offer.AsSpan(55, 2), (ushort)paymentToken.Length);
+            paymentToken.Span.CopyTo(offer.AsSpan(57));
+        }
+
+        try
+        {
+            SendSessionFrames(session, [new InnerFrame(InnerFrameType.PushBlock, 0, offer)]);
+
+            var frags = BlockFragmenter.Fragment(transferId, obj.RawEnvelope, maxFragPayload);
+            for (var i = 0; i < frags.Length; i++)
+            {
+                SendSessionFrames(session, [BuildBlockFragFrame(frags[i])]);
+            }
+        }
+        catch
+        {
+            lock (_gate)
+            {
+                _pushWaiters.Remove(transferId);
+            }
+
+            throw;
         }
 
         return tcs.Task;
@@ -790,7 +850,8 @@ public sealed class FlipPeerNode : IDisposable
                 transfer.TransferId,
                 transfer.Hash,
                 (ushort)transfer.MaxFragPayload,
-                transfer.Reassembler.ReceivedMask);
+                transfer.Reassembler.ReceivedMask,
+                transfer.PaymentToken.Span);
         }
 
         for (var i = 0; i < expiredActors.Count; i++)
@@ -1482,17 +1543,70 @@ public sealed class FlipPeerNode : IDisposable
         var maxFragBytes = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(payload[40..42]), 256, ComputeMaxBlockFragmentPayload());
         var receivedMask = BinaryPrimitives.ReadUInt64LittleEndian(payload[42..50]);
 
+        ReadOnlySpan<byte> paymentToken = default;
+        if (payload.Length > 50)
+        {
+            if (payload.Length < 52)
+            {
+                return;
+            }
+
+            var tokenLen = BinaryPrimitives.ReadUInt16LittleEndian(payload[50..52]);
+            if (tokenLen > MaxPaymentTokenBytes || payload.Length != 52 + tokenLen)
+            {
+                SendBlockSack(session, transferId, 0, BlockSackStatus.Busy);
+                return;
+            }
+
+            paymentToken = payload.Slice(52, tokenLen);
+        }
+
         if (!_store.TryGet(hash, out var obj))
         {
             SendBlockSack(session, transferId, 0, BlockSackStatus.NotFound);
             return;
         }
 
-        var quotaDecision = _quotaPolicy.AdmitFetch(session.RemoteNodeId, hash, obj.EnvelopeByteLength);
-        if (!quotaDecision.IsAllowed)
+        var fetchKey = (session.LocalSessionId, transferId);
+        var nowMs = _clock.NowMilliseconds;
+        var alreadyAdmitted = false;
+        if (receivedMask != 0)
         {
-            SendBlockSack(session, transferId, 0, BlockSackStatus.Busy);
-            return;
+            lock (_gate)
+            {
+                if (_admittedFetchLeases.TryGetValue(fetchKey, out var lease) &&
+                    lease.Hash == hash &&
+                    nowMs - lease.AdmittedAtMs < StaleFragmentTimeoutMs)
+                {
+                    _admittedFetchLeases[fetchKey] = (hash, nowMs);
+                    alreadyAdmitted = true;
+                }
+            }
+        }
+
+        if (!alreadyAdmitted)
+        {
+            var quotaDecision = _quotaPolicy.AdmitFetch(session.RemoteNodeId, hash, obj.EnvelopeByteLength, paymentToken);
+            if (!quotaDecision.IsAllowed)
+            {
+                SendBlockSack(session, transferId, 0, BlockSackStatus.Busy);
+                return;
+            }
+
+            var maxLeases = Math.Max(8, _config.MaxConcurrentTransfers * 2);
+            lock (_gate)
+            {
+                if (!_admittedFetchLeases.ContainsKey(fetchKey) && _admittedFetchLeases.Count >= maxLeases)
+                {
+                    ExpireStaleAdmittedFetchLeasesLocked(nowMs);
+                    if (_admittedFetchLeases.Count >= maxLeases)
+                    {
+                        EvictOldestAdmittedFetchLeaseLocked();
+                    }
+                }
+
+                _admittedFetchLeases[fetchKey] = (hash, nowMs);
+            }
         }
 
         var fragments = BlockFragmenter.Fragment(transferId, obj.RawEnvelope, maxFragBytes);
@@ -1614,19 +1728,67 @@ public sealed class FlipPeerNode : IDisposable
     private bool ProcessInboundPushFragment(FlipSession session, InboundPushTransfer inboundPush, BlockFragment frag)
     {
         var pushKey = (session.LocalSessionId, inboundPush.TransferId);
+
+        // Enforce declared total size BEFORE allocating reassembly buffer inside BlockReassembler!
+        if (frag.TotalBytes != (uint)inboundPush.DeclaredTotalBytes)
+        {
+            bool released;
+            lock (_gate)
+            {
+                released = ReleaseInboundPushLocked(pushKey, inboundPush);
+            }
+
+            if (released)
+            {
+                SendPushBlockResp(session, inboundPush.TransferId, QuotaDecisionKind.Unauthorized, receipt: null);
+            }
+
+            return true;
+        }
+
         var status = inboundPush.Reassembler.AddFragment(frag);
         if (status == BlockSackStatus.CompleteVerified && inboundPush.Reassembler.VerifiedObject is { } verifiedObj)
         {
-            lock (_gate)
+            if (verifiedObj.EnvelopeByteLength != inboundPush.DeclaredTotalBytes)
             {
-                _inboundPushTransfers.Remove(pushKey);
+                bool released;
+                lock (_gate)
+                {
+                    released = ReleaseInboundPushLocked(pushKey, inboundPush);
+                }
+
+                if (released)
+                {
+                    SendPushBlockResp(session, inboundPush.TransferId, QuotaDecisionKind.Unauthorized, receipt: null);
+                }
+
+                return true;
             }
 
-            var decision = _quotaPolicy.AdmitPush(
-                inboundPush.PeerNodeId,
-                verifiedObj.Hash,
-                verifiedObj.EnvelopeByteLength,
-                inboundPush.RequestedLeaseTicks);
+            QuotaDecision decision;
+            lock (_quotaCommitGate)
+            {
+                lock (_gate)
+                {
+                    if (!ReleaseInboundPushLocked(pushKey, inboundPush))
+                    {
+                        return true;
+                    }
+                }
+
+                decision = _quotaPolicy.AdmitPush(
+                    inboundPush.PeerNodeId,
+                    verifiedObj.Hash,
+                    verifiedObj.EnvelopeByteLength,
+                    inboundPush.RequestedLeaseTicks,
+                    inboundPush.PaymentToken.Span);
+
+                if (decision.IsAllowed)
+                {
+                    _store.Put(verifiedObj);
+                    _quotaPolicy.RecordStored(inboundPush.PeerNodeId, verifiedObj.EnvelopeByteLength);
+                }
+            }
 
             if (!decision.IsAllowed)
             {
@@ -1634,8 +1796,6 @@ public sealed class FlipPeerNode : IDisposable
                 return true;
             }
 
-            _store.Put(verifiedObj);
-            _quotaPolicy.RecordStored(inboundPush.PeerNodeId, verifiedObj.EnvelopeByteLength);
             var receipt = StorageReceipt.CreateSigned(
                 verifiedObj.Hash,
                 _identity,
@@ -1648,14 +1808,19 @@ public sealed class FlipPeerNode : IDisposable
 
         if (status == BlockSackStatus.HashMismatch)
         {
-            Interlocked.Increment(ref _hashMismatchSacksSent);
+            bool released;
             lock (_gate)
             {
-                _inboundPushTransfers.Remove(pushKey);
+                released = ReleaseInboundPushLocked(pushKey, inboundPush);
             }
 
-            SendBlockSack(session, inboundPush.TransferId, inboundPush.Reassembler.ReceivedMask, BlockSackStatus.HashMismatch);
-            SendPushBlockResp(session, inboundPush.TransferId, QuotaDecisionKind.Unauthorized, receipt: null);
+            if (released)
+            {
+                Interlocked.Increment(ref _hashMismatchSacksSent);
+                SendBlockSack(session, inboundPush.TransferId, inboundPush.Reassembler.ReceivedMask, BlockSackStatus.HashMismatch);
+                SendPushBlockResp(session, inboundPush.TransferId, QuotaDecisionKind.Unauthorized, receipt: null);
+            }
+
             return true;
         }
 
@@ -1674,11 +1839,21 @@ public sealed class FlipPeerNode : IDisposable
 
         if (status == BlockSackStatus.HashMismatch)
         {
+            lock (_gate)
+            {
+                _admittedFetchLeases.Remove((session.LocalSessionId, transferId));
+            }
+
             Interlocked.Increment(ref _hashMismatchSacksReceived);
             session.Congestion.OnLossOrTimeout();
         }
         else if (status == BlockSackStatus.CompleteVerified)
         {
+            lock (_gate)
+            {
+                _admittedFetchLeases.Remove((session.LocalSessionId, transferId));
+            }
+
             session.Congestion.OnAck();
         }
         else if (status is BlockSackStatus.NotFound or BlockSackStatus.Busy)
@@ -1724,50 +1899,110 @@ public sealed class FlipPeerNode : IDisposable
         }
 
         var totalBytes = (int)rawTotalBytes;
-        var decision = _quotaPolicy.AdmitPush(session.RemoteNodeId, hash, totalBytes, leaseTicks);
-        if (!decision.IsAllowed)
+        ReadOnlySpan<byte> paymentToken = default;
+        if (payload.Length > 55)
         {
-            lock (_gate)
+            if (payload.Length < 57)
             {
-                _earlyPushFragments.Remove(earlyKey);
+                lock (_gate)
+                {
+                    _earlyPushFragments.Remove(earlyKey);
+                }
+
+                SendPushBlockResp(session, transferId, QuotaDecisionKind.Unauthorized, receipt: null);
+                return;
             }
 
-            SendPushBlockResp(session, transferId, decision.Kind, receipt: null);
-            return;
+            var tokenLen = BinaryPrimitives.ReadUInt16LittleEndian(payload[55..57]);
+            if (tokenLen > MaxPaymentTokenBytes || payload.Length != 57 + tokenLen)
+            {
+                lock (_gate)
+                {
+                    _earlyPushFragments.Remove(earlyKey);
+                }
+
+                SendPushBlockResp(session, transferId, QuotaDecisionKind.Unauthorized, receipt: null);
+                return;
+            }
+
+            paymentToken = payload.Slice(57, tokenLen);
         }
 
         var nowMs = _clock.NowMilliseconds;
-        var inboundPush = new InboundPushTransfer
-        {
-            TransferId = transferId,
-            Hash = hash,
-            PeerNodeId = session.RemoteNodeId,
-            RequestedLeaseTicks = leaseTicks,
-            Reassembler = new BlockReassembler(transferId, hash, maxFragPayload),
-            LastActivityMs = nowMs,
-        };
-
-        EarlyPushFragmentBuffer? earlyBuf = null;
         var pushKey = (session.LocalSessionId, transferId);
-        lock (_gate)
+        InboundPushTransfer? inboundPush = null;
+        EarlyPushFragmentBuffer? earlyBuf = null;
+        QuotaDecisionKind? immediateReject = null;
+
+        lock (_quotaCommitGate)
         {
-            if (!_inboundPushTransfers.ContainsKey(pushKey) &&
-                _inboundPushTransfers.Count >= _config.MaxConcurrentTransfers)
+            long inFlightPeerBytes;
+            lock (_gate)
             {
-                ExpireStaleInboundPushTransfersLocked(nowMs);
-                if (_inboundPushTransfers.Count >= _config.MaxConcurrentTransfers)
+                if (_inboundPushTransfers.ContainsKey(pushKey))
                 {
-                    _earlyPushFragments.Remove(earlyKey);
-                    SendPushBlockResp(session, transferId, QuotaDecisionKind.RateLimited, receipt: null);
                     return;
                 }
+
+                ExpireStaleInboundPushTransfersLocked(nowMs);
+                inFlightPeerBytes = _inFlightPushBytesByPeer.GetValueOrDefault(session.RemoteNodeId);
             }
 
-            _inboundPushTransfers[pushKey] = inboundPush;
-            _earlyPushFragments.Remove(earlyKey, out earlyBuf);
+            // Non-mutating pre-admission check runs for EVERY offer (empty or paid) BEFORE allocating reassembly state!
+            var precheck = _quotaPolicy.PrecheckPush(
+                session.RemoteNodeId,
+                hash,
+                totalBytes,
+                leaseTicks,
+                paymentToken,
+                inFlightPeerBytes);
+
+            if (!precheck.IsAllowed)
+            {
+                lock (_gate)
+                {
+                    _earlyPushFragments.Remove(earlyKey);
+                }
+
+                immediateReject = precheck.Kind;
+            }
+            else
+            {
+                lock (_gate)
+                {
+                    if (_inboundPushTransfers.Count >= _config.MaxConcurrentTransfers)
+                    {
+                        _earlyPushFragments.Remove(earlyKey);
+                        immediateReject = QuotaDecisionKind.RateLimited;
+                    }
+                    else
+                    {
+                        inboundPush = new InboundPushTransfer
+                        {
+                            TransferId = transferId,
+                            Hash = hash,
+                            PeerNodeId = session.RemoteNodeId,
+                            DeclaredTotalBytes = totalBytes,
+                            RequestedLeaseTicks = leaseTicks,
+                            Reassembler = new BlockReassembler(transferId, hash, maxFragPayload),
+                            PaymentToken = paymentToken.IsEmpty ? ReadOnlyMemory<byte>.Empty : paymentToken.ToArray(),
+                            LastActivityMs = nowMs,
+                        };
+                        _inboundPushTransfers[pushKey] = inboundPush;
+                        _inFlightPushBytesByPeer[session.RemoteNodeId] = checked(_inFlightPushBytesByPeer.GetValueOrDefault(session.RemoteNodeId) + totalBytes);
+                        _earlyPushFragments.Remove(earlyKey, out earlyBuf);
+                    }
+                }
+            }
         }
 
-        if (earlyBuf is not null)
+        if (immediateReject.HasValue)
+        {
+            SendPushBlockResp(session, transferId, immediateReject.Value, receipt: null);
+            return;
+        }
+
+        if (inboundPush is not null && earlyBuf is not null)
         {
             for (var i = 0; i < earlyBuf.Fragments.Count; i++)
             {
@@ -2269,13 +2504,25 @@ public sealed class FlipPeerNode : IDisposable
         SendSessionFrames(session, [new InnerFrame(InnerFrameType.ActorNotHere, 0, buf)]);
     }
 
-    private void SendGetBlockFrame(FlipSession session, ulong transferId, ContentHash hash, ushort maxFragBytes, ulong initialMask)
+    private void SendGetBlockFrame(
+        FlipSession session,
+        ulong transferId,
+        ContentHash hash,
+        ushort maxFragBytes,
+        ulong initialMask,
+        ReadOnlySpan<byte> paymentToken = default)
     {
-        var buf = new byte[50];
+        var buf = new byte[paymentToken.IsEmpty ? 50 : 52 + paymentToken.Length];
         BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0, 8), transferId);
         hash.WriteTo(buf.AsSpan(8, ContentHash.ByteLength));
         BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(40, 2), maxFragBytes);
         BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(42, 8), initialMask);
+        if (!paymentToken.IsEmpty)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(50, 2), (ushort)paymentToken.Length);
+            paymentToken.CopyTo(buf.AsSpan(52));
+        }
+
         SendSessionFrames(session, [new InnerFrame(InnerFrameType.GetBlock, 0, buf)]);
     }
 
@@ -2383,6 +2630,77 @@ public sealed class FlipPeerNode : IDisposable
         ExpireStaleHandshakeFragmentsLocked(nowMs);
         ExpireStaleInboundPushTransfersLocked(nowMs);
         ExpireStaleEarlyPushFragmentsLocked(nowMs);
+        ExpireStaleAdmittedFetchLeasesLocked(nowMs);
+    }
+
+    private bool ReleaseInboundPushLocked((ulong LocalSessionId, ulong TransferId) pushKey, InboundPushTransfer expected)
+    {
+        if (!_inboundPushTransfers.TryGetValue(pushKey, out var current) || !ReferenceEquals(current, expected))
+        {
+            return false;
+        }
+
+        _inboundPushTransfers.Remove(pushKey);
+        if (_inFlightPushBytesByPeer.TryGetValue(expected.PeerNodeId, out var reserved))
+        {
+            var next = reserved - expected.DeclaredTotalBytes;
+            if (next <= 0)
+            {
+                _inFlightPushBytesByPeer.Remove(expected.PeerNodeId);
+            }
+            else
+            {
+                _inFlightPushBytesByPeer[expected.PeerNodeId] = next;
+            }
+        }
+
+        return true;
+    }
+
+    private void ExpireStaleAdmittedFetchLeasesLocked(long nowMs)
+    {
+        if (_admittedFetchLeases.Count == 0)
+        {
+            return;
+        }
+
+        List<(ulong, ulong)>? expired = null;
+        foreach (var (key, value) in _admittedFetchLeases)
+        {
+            if (nowMs - value.AdmittedAtMs >= StaleFragmentTimeoutMs)
+            {
+                (expired ??= []).Add(key);
+            }
+        }
+
+        if (expired is not null)
+        {
+            for (var i = 0; i < expired.Count; i++)
+            {
+                _admittedFetchLeases.Remove(expired[i]);
+            }
+        }
+    }
+
+    private void EvictOldestAdmittedFetchLeaseLocked()
+    {
+        var hasOldest = false;
+        (ulong, ulong) oldestKey = default;
+        var oldestMs = long.MaxValue;
+        foreach (var (key, value) in _admittedFetchLeases)
+        {
+            if (!hasOldest || value.AdmittedAtMs < oldestMs)
+            {
+                hasOldest = true;
+                oldestKey = key;
+                oldestMs = value.AdmittedAtMs;
+            }
+        }
+
+        if (hasOldest)
+        {
+            _admittedFetchLeases.Remove(oldestKey);
+        }
     }
 
     private void ExpireStaleHandshakeFragmentsLocked(long nowMs)
@@ -2417,12 +2735,12 @@ public sealed class FlipPeerNode : IDisposable
             return;
         }
 
-        List<(ulong, ulong)>? expired = null;
+        List<((ulong, ulong) Key, InboundPushTransfer Transfer)>? expired = null;
         foreach (var (key, value) in _inboundPushTransfers)
         {
             if (nowMs - value.LastActivityMs >= StaleFragmentTimeoutMs)
             {
-                (expired ??= []).Add(key);
+                (expired ??= []).Add((key, value));
             }
         }
 
@@ -2430,7 +2748,7 @@ public sealed class FlipPeerNode : IDisposable
         {
             for (var i = 0; i < expired.Count; i++)
             {
-                _inboundPushTransfers.Remove(expired[i]);
+                ReleaseInboundPushLocked(expired[i].Key, expired[i].Transfer);
             }
         }
     }

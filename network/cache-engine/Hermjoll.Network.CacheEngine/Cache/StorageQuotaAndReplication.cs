@@ -27,6 +27,20 @@ public readonly record struct QuotaDecision(QuotaDecisionKind Kind, ulong Grante
 /// </summary>
 public interface IStorageQuotaPolicy
 {
+    /// <summary>
+    /// Non-mutating pre-admission check evaluated when a remote peer offers a PushBlock before
+    /// allocating reassembly state. MUST NOT advance voucher sequence numbers, deduct balances,
+    /// or increment domain accounting bytes; commit-time admission always runs via <see cref="AdmitPush"/>.
+    /// </summary>
+    QuotaDecision PrecheckPush(
+        NodeId peerNodeId,
+        ContentHash contentHash,
+        int byteSize,
+        ulong requestedLeaseTicks,
+        ReadOnlySpan<byte> paymentToken = default,
+        long inFlightReservedBytes = 0) =>
+        AdmitPush(peerNodeId, contentHash, byteSize, requestedLeaseTicks, paymentToken);
+
     QuotaDecision AdmitPush(
         NodeId peerNodeId,
         ContentHash contentHash,
@@ -80,13 +94,34 @@ public sealed class DefaultStorageQuotaPolicy : IStorageQuotaPolicy
         _clock = clock ?? SystemNetworkClock.Instance;
     }
 
+    public QuotaDecision PrecheckPush(
+        NodeId peerNodeId,
+        ContentHash contentHash,
+        int byteSize,
+        ulong requestedLeaseTicks,
+        ReadOnlySpan<byte> paymentToken = default,
+        long inFlightReservedBytes = 0) =>
+        CheckPushQuota(peerNodeId, byteSize, requestedLeaseTicks, inFlightReservedBytes);
+
     public QuotaDecision AdmitPush(
         NodeId peerNodeId,
         ContentHash contentHash,
         int byteSize,
         ulong requestedLeaseTicks,
-        ReadOnlySpan<byte> paymentToken = default)
+        ReadOnlySpan<byte> paymentToken = default) =>
+        CheckPushQuota(peerNodeId, byteSize, requestedLeaseTicks, inFlightReservedBytes: 0);
+
+    private QuotaDecision CheckPushQuota(
+        NodeId peerNodeId,
+        int byteSize,
+        ulong requestedLeaseTicks,
+        long inFlightReservedBytes)
     {
+        if (byteSize < 0 || inFlightReservedBytes < 0)
+        {
+            return new QuotaDecision(QuotaDecisionKind.Unauthorized);
+        }
+
         if (_allowList is not null && !_allowList.Contains(peerNodeId))
         {
             return new QuotaDecision(QuotaDecisionKind.Unauthorized);
@@ -95,7 +130,9 @@ public sealed class DefaultStorageQuotaPolicy : IStorageQuotaPolicy
         var account = GetAccount(peerNodeId);
         lock (account)
         {
-            if (account.UsedBytes + byteSize > _maxBytesPerPeer)
+            if (inFlightReservedBytes > _maxBytesPerPeer ||
+                byteSize > _maxBytesPerPeer - inFlightReservedBytes ||
+                account.UsedBytes > _maxBytesPerPeer - inFlightReservedBytes - byteSize)
             {
                 return new QuotaDecision(QuotaDecisionKind.QuotaExceeded);
             }

@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using Hermjoll.OS.Microkernel.Capabilities;
 
 namespace Hermjoll.OS.IdentityPayments.Payments;
@@ -41,10 +42,71 @@ public static class PaymentOpcodes
 /// </summary>
 public static class CurrencyIds
 {
-    public const uint DomainCredit = 0x0000_0001u;
+    /// <summary>
+    /// Default abstract/reciprocal energy credit (<c>1 microunit = 1 μJ</c>, SPEC-HERMJOLLOS-MICROPAYMENTS Section 1).
+    /// </summary>
+    public const uint EnergyCredit = 0x0000_0001u;
+    public const uint DomainCredit = EnergyCredit;
     public const uint MicroUsd = 0x0000_0002u;
     public const uint Millisat = 0x0000_0003u;
     public const uint CustomDomainScopedBase = 0x8000_0000u;
+
+    private static readonly (decimal Divisor, string Unit)[] EnergySiUnits =
+    [
+        (1_000m, "mJ"),
+        (1_000_000m, "J"),
+        (1_000_000_000m, "kJ"),
+        (1_000_000_000_000m, "MJ"),
+        (1_000_000_000_000_000m, "GJ"),
+    ];
+
+    /// <summary>
+    /// Formats an exact unsigned integer <see cref="EnergyCredit"/> balance (<c>1 microunit = 1 μJ</c>)
+    /// using SI prefixes (<c>μJ</c>, <c>mJ</c>, <c>J</c>, <c>kJ</c>, <c>MJ</c>, <c>GJ</c>)
+    /// with automatic promotion across rounding boundaries (e.g., <c>999_995 μJ</c> -> <c>"1 J"</c>)
+    /// per SPEC-HERMJOLLOS-MICROPAYMENTS Section 1.
+    /// </summary>
+    public static string FormatEnergyMicroJoules(ulong microJoules, bool includePositiveSign = false)
+    {
+        var prefix = includePositiveSign && microJoules > 0 ? "+" : string.Empty;
+        if (microJoules < 1_000UL)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{prefix}{microJoules} μJ");
+        }
+
+        var idx = microJoules switch
+        {
+            < 1_000_000UL => 0,
+            < 1_000_000_000UL => 1,
+            < 1_000_000_000_000UL => 2,
+            < 1_000_000_000_000_000UL => 3,
+            _ => 4,
+        };
+
+        var scaled = Math.Round(microJoules / EnergySiUnits[idx].Divisor, 2, MidpointRounding.AwayFromZero);
+        while (scaled >= 1_000m && idx + 1 < EnergySiUnits.Length)
+        {
+            idx++;
+            scaled = Math.Round(microJoules / EnergySiUnits[idx].Divisor, 2, MidpointRounding.AwayFromZero);
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"{prefix}{scaled:0.##} {EnergySiUnits[idx].Unit}");
+    }
+
+    /// <summary>
+    /// Formats a signed integer <see cref="EnergyCredit"/> delta or balance (<c>1 microunit = 1 μJ</c>),
+    /// handling negative values including <see cref="long.MinValue"/> without overflow.
+    /// </summary>
+    public static string FormatEnergyMicroJoules(long signedMicroJoules, bool includePositiveSign = false)
+    {
+        if (signedMicroJoules < 0)
+        {
+            var magnitude = unchecked((ulong)(-(signedMicroJoules + 1))) + 1UL;
+            return "-" + FormatEnergyMicroJoules(magnitude, includePositiveSign: false);
+        }
+
+        return FormatEnergyMicroJoules((ulong)signedMicroJoules, includePositiveSign);
+    }
 }
 
 /// <summary>
