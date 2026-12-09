@@ -149,14 +149,44 @@ On reboot after an abrupt power cut:
   - `T0 <-> T1` region table lookup & dirty-bit tracking: **`O(1)`**.
   - `T2` GC & `PinSet` verification: **`O(live_blocks)`** iterative traversal (zero recursive stack overflow).
 
+---
+
+### 6. Offline Eventual Consistency, Anti-Entropy Sync & Tiered Convergence
+
+When network connectivity (`T3`) is cut off for minutes, hours, or weeks, every Hermjoll node continues operating locally over `T0`–`T2` (`FreshnessMode.CacheOnly` / `StaleWhileRevalidate`) and converges cleanly upon reconnection without silent data loss through three coordinated layers:
+
+#### 6.1 Background Anti-Entropy Reconciliation (`RootSync`)
+
+- **Merkle Search Tree (MST) Root Index:** Each `Persona` and `Domain` maintains a deterministic, content-addressed **Merkle Search Tree** indexing `(namespace_hash -> latest_signed_root_hash[])` for all shared workspaces, journals, and vaults.
+- **Reconnection sync (`O(log N + diff)`):** When two devices or `Domain` peers reconnect over authenticated FLIP (`R3-02`), they exchange top-level MST root hashes inside `SessionData`. Equal subtrees are skipped in 0 RTT; differing subtrees walk down in `O(log N + diff)` to discover every `SignedRoot` created while offline, then pull missing `SignedRoot`s and `HermjollObject` blocks through the existing singleflight `TieredCacheEngine`.
+- **Capabilities & Micropayments across partitions:** `CapToken`s remain usable offline within their bounded `NotAfter` leases (`revocation_epoch` bumps propagate via `RootSync` on reconnect), and pre-funded `PaymentChannel`s continue accepting monotonic `PaymentVoucher`s up to `channel_deposit` with batch settlement on reconnect.
+
+#### 6.2 Three-Tier Convergence Strategy
+
+Upon ingesting a concurrent remote `SignedRoot` head (`prev_hashes` divergent from local head), `PersistenceManager` and object-type handlers apply the highest applicable convergence tier before ever interrupting the user:
+
+| Tier | Applicable Object Types | Convergence Rule | User Friction |
+|---|---|---|---|
+| **Tier 1 — Automatic CRDT Merge** | **Journal Channels & Threads** (causal DAG of immutable entries), **Notes / Tags / PetnameBook / Multi-Item Clipboard / Contacts / Directory** (OR-Set / causal-append), and **WYSIWYG rich-text documents** (sequence CRDT such as Fugue/RGA). | Deterministically merges both causal heads into a converged multi-parent `SignedRoot` (`prev_hashes = [head_A, head_B]`) using pure commutative/associative CRDT semantics. | **Zero** — converges silently in background. |
+| **Tier 2 — Semantic Structural 3-Way Merge** | **Verdandi Code (`Code` pane)** and structured object trees (`StructNode`s / ASTs). | Performs 3-way structural merge against the lowest common ancestor (`LCA`) in the immutable Merkle DAG: edits to disjoint functions/nodes auto-merge cleanly; concurrent edits to the *same* node trigger a side-by-side semantic merge prompt in the compartment's Notification Drawer. | **Minimal** — only on true same-node overlap. |
+| **Tier 3 — Explicit Fork Preservation (`ERR(ForkConflict)`)** | Opaque live compartment `RegionImage` state and conflicting security/administrative transitions (e.g., concurrent `Persona` key or ownership changes). | Durably preserves **both** causal `SignedRoot` heads in `SignedRootTable` (`R3-04` / `R4-03`), surfaces `ERR(ForkConflict)` + a soft bloomy attention glow in the compartment's Notification Drawer (`R5-01`), and resolves cleanly via `ResolveForkMergeAsync` once the user chooses or merges. | **Explicit & safe** — zero silent last-write-wins loss. |
+
+#### 6.3 Delay-Tolerant Encrypted Outbox / Mailbox (Offline Messaging & Introductions)
+
+- If a recipient `Persona` is offline when a sender transmits a direct message, Journal invite, or `IntroductionVouch` (`R4-01 / identity-spec`), the sender's node:
+  1. Persists the signed, end-to-end encrypted envelope (`ReadCap` + recipient `X25519 + ML-KEM-768` key wrap) in a durable local **Outbox** (`T2`), and
+  2. Optionally replicates the opaque ciphertext envelope to the recipient's advertised `RF = k` **`Domain` / Peer Mailbox Pinners** (compensated via `R4-04` `PaymentVoucher` or zero-fee within a shared `Domain`) with a bounded `NotAfter` TTL.
+- When the recipient reconnects — even if the original sender has since gone offline — `RootSync` / mailbox pull delivers every queued message in causal order with zero plaintext visibility to intermediate pinners.
+
 ## Invariants & Verification Criteria
 
 1. **Power-loss crash consistency (all phases):** Injecting an abrupt power cut at any byte boundary during Phase 1, Phase 2, or `HDLT` append MUST NEVER corrupt the compartment; reboot MUST recover cleanly to either the exact prior checkpoint or the exact new checkpoint (plus any complete committed `HDLT` entries) with bit-identical state.
 2. **Incremental `O(dirty)` checkpointing:** Modifying 1 region inside a compartment with `N` total regions MUST serialize only 1 new `RegionImage` block and reuse `N - 1` existing `ContentHash`es identically.
 3. **Zero-plaintext `T2`/`T3` confidentiality:** Inspecting raw `T2` disk files or `T3` FLIP packets for a `ReadCap`-encrypted compartment MUST reveal zero plaintext `NodeSlot` or application string bytes.
 4. **Automatic self-healing on `T2` corruption:** Flipping 1 byte in a local `T2` `RegionImage` block when a `T3` peer holds a valid replica MUST detect `HashMismatch`, discard the corrupt local block, fetch the verified replica from `T3`, and complete the `RegionFault` transparently.
-5. **Non-destructive Undo & fork preservation:** Restoring checkpoint `S1` from `S3` MUST produce a new causal revision `S4` without destroying `S2`/`S3`; concurrent offline edits on two nodes MUST surface `ERR(ForkConflict)` / dual `SignedRoot` heads rather than silent last-write-wins loss.
-6. **Negative controls (for `R4-03` & `R4-05`):**
+5. **Non-destructive Undo & fork preservation:** Restoring checkpoint `S1` from `S3` MUST produce a new causal revision `S4` without destroying `S2`/`S3`; concurrent offline edits on two nodes MUST surface `ERR(ForkConflict)` / dual `SignedRoot` heads rather than silent last-write-wins loss (or converge deterministically into a multi-parent `SignedRoot` for Tier-1 CRDT / disjoint Tier-2 structural types).
+6. **Offline partition convergence & delay-tolerant delivery (`R4-05` / `R5-02`):** Partitioning two nodes for an extended period while both create Journal entries, Petnames, or Compartment checkpoints, then healing the partition, MUST discover all divergent roots via `RootSync` in `O(log N + diff)`, auto-converge Tier-1 CRDT types identically on both peers, preserve Tier-3 forks without data loss, and deliver queued Outbox/Mailbox encrypted envelopes once the recipient reconnects.
+7. **Negative controls (for `R4-03` & `R4-05`):**
    - Corrupting a `T2` block with no `T3` replica -> `ERR(RegionFaultFailed)` (never silently loads corrupt `NodeSlot`s).
    - Truncating the tail of the `HDLT` journal mid-record -> torn tail ignored safely; earlier valid records replayed deterministically.
    - Pinning beyond compartment `QuotaBytes` -> `ERR(StorageQuotaExceeded)`.
@@ -164,4 +194,4 @@ On reboot after an abrupt power cut:
 
 ## Open Questions
 
-*(All `R4-01 / persistence-spec` architectural decisions — epoch-coordinated per-compartment copy-on-write checkpoints with automatic immutable versioning/Undo and optional workspace barriers, unified `RegionImage` `T0`–`T3` demand-paging over `R3-02` `TieredCacheEngine`/`PinSet`, and immutable Merkle DAG + two-phase atomic `SignedRoot` commit + bounded `(MergeChoice, IoReply)` delta-log crash recovery — were approved and accepted by the human architect on 2026-12-08.)*
+*(All `R4-01 / persistence-spec` architectural decisions — epoch-coordinated per-compartment copy-on-write checkpoints with automatic immutable versioning/Undo and optional workspace barriers, unified `RegionImage` `T0`–`T3` demand-paging over `R3-02` `TieredCacheEngine`/`PinSet`, immutable Merkle DAG + two-phase atomic `SignedRoot` commit + bounded `(MergeChoice, IoReply)` delta-log crash recovery, and Section 6 offline eventual consistency with `RootSync` MST anti-entropy, 3-tier CRDT/structural/fork convergence, and delay-tolerant encrypted Outbox/Mailbox delivery — were approved and accepted by the human architect.)*
