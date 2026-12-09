@@ -23,7 +23,7 @@ Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Spec
 - [[Specs/Laeradr/isa-encoding|Binary ISA Encoding, Net Templates & Container Format]] (`R2-01 / isa-encoding` — `Accepted`)
 - [[Specs/Laeradr/tile-and-interconnect|Tile Pipeline, Local Memory, Spilling & Interconnect Scheduler]] (`R2-01 / tile-arch` — `Accepted`)
 - [[Specs/Laeradr/observability-and-io|Deterministic Replay, Profiling & Edge-Tile I/O Boundary]] (`R2-01 / debug-spec` — `Accepted`)
-- [[Specs/Hardware/README|Hardware Device Interfaces]] — Edge-tile capability/hot-plug model, custom RGBA display framebuffer, keyboard/pointer/6-axis IMU, and protocol-agnostic NIC (`R3-01` — `Accepted`)
+- [[Specs/Hardware/README|Hardware Device Interfaces]] — Edge-tile capability/hot-plug model, custom RGBA display framebuffer, keyboard/pointer/6-axis IMU, protocol-agnostic NIC (`R3-01` — `Accepted`), and [[Specs/Hardware/audio-dsp-interface|Audio DSP peripheral]] (`R3-06` — `Accepted`)
 
 ## Implementation & Verification Roadmap
 
@@ -31,4 +31,5 @@ Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Spec
 - `R2-04` — Tiled chip simulator with interconnect, spilling, and deterministic replay
 - `R2-05` — Differential verification against the [[Specs/Verdandi|Verdandi]] reference interpreter
 - `R3-03` — Cross-platform Avalonia simulator workbench and simulated peripherals (framebuffer display, keyboard, mouse, accelerometers, simulated + real IP NIC)
+- `R3-06` / `R3-07` — Audio DSP edge-tile peripheral spec and simulated multi-stream mixer + programmatic UI audio stream tap
 - *Future hardware rings:* FPGA RTL implementation -> custom ASIC -> custom main board with peripherals

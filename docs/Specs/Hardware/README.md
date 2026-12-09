@@ -26,6 +26,8 @@ Related: [[Specs/Laeradr]] · [[Specs/Laeradr/observability-and-io|Laeradr Edge-
    - Per-unit hot-pluggable logical devices (`Keyboard`, `Pointer`, `Imu`), USB HID Usage IDs + modifiers + optional UTF-8 codepoint, switchable Absolute/Relative pointer with coalesced motion and lossless discrete buttons/keys, and AR-ready unified 6-axis `Imu` with axis-presence flags (`IMU_HAS_LINEAR_ACCEL`, `IMU_HAS_ANGULAR_VEL`, reserved magnetometer), co-latched SI `f32` `(ax, ay, az)` m/s² + `(gx, gy, gz)` rad/s (`0..1000 Hz`, coalesce-to-latest + `SampleNow`).
 4. [[Specs/Hardware/network-interface|Protocol-Agnostic Network Interface (NIC) Contract]] (`R3-01 / nic-spec` — `Accepted`)
    - Protocol-agnostic 64-bit-addressed L2-style frames (`1500..9000 B` MTU, FLIP `0x88F0` tag), linear `BufferCap` TX handoff + pre-posted `BufferCap` RX pool + `<= 64 B` inline fast path, and dual-mode simulator backing (local virtual switch + host UDP/IP encapsulation).
+5. [[Specs/Hardware/audio-dsp-interface|Audio DSP Edge-Tile Peripheral Interface (Multi-Stream Mixing & UI Tap)]] (`R3-06` — `Accepted`)
+   - `DeviceKind = 0x0007`, canonical planar IEEE 754 `f32` (`48 kHz` / `128`-frame quantum, optional `PCM16`/`PCM24`), acyclic `M -> N` routing matrix with ramped gain/pan/3D spatial panner + optional BIBO-validated per-bus EQ/dynamics + mandatory output safety soft-limiter, capability-gated `AudioTapCap` (`BufferCap` raw taps + `56 B` inline metering/16-band spectrum events), and dual-mode headless Virtual Clock + optional Avalonia host audio bridge (`R3-07`).
 
 ## Architectural Through-Line
 

@@ -9,19 +9,17 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 10 Complete (`R4-03` & `R4-04` Done — `20/26` Done)
+Current wave: Wave 11 Complete (`R3-06` Done — `21/26` Done)
 
 ## Status
 
-### Wave 10 Complete — `R4-03` & `R4-04` Sealed (`20/26` Done; Audio DSP `R3-06`/`R3-07` Added)
+### Wave 11 Complete — `R3-06` Sealed (`21/26` Done; `R3-07` & `R5-01` Ready)
 
-- **Sealed (`R4-03` — Transparent Caching & Orthogonal Persistence Manager):**
-  - `R4-03` (`Done`): Implemented `ChipMem/` (`T0 <-> T1` `RegionImage` demand paging & `HotChip` pinning), `DiskNet/` (`TieredRegionStore`, `ReadCap` encryption, `T2` bit-flip self-healing from `T3`), and `Checkpoints/` (`"HCHK"` incremental copy-on-write checkpoints, `CreateWorkspaceBarrier`, `"HDLT"` CRC-32C delta recovery, non-destructive Undo, fork merge, and capability-gated `0x0300..0x0306` ABI) (`30/30` tests, `94.11%` line / `85.01%` branch coverage, `4/4` Release `1x -> 8x` benchmarks PASS `<= 9.0x`, passed 2-pass `auditor-persist` audit with 9 defects fixed).
-- **Sealed (`R4-04` — Identity Management & Micropayment Capability Services):**
-  - `R4-04` (`Done`): Implemented `Identity/` (hierarchical `Domain`, transferable `Persona`, 3-tier PQ keys, `PersonaKeyResetCert`, `GF(256)` Shamir + `X25519+ML-KEM-768` recovery, RFC 9106 Argon2id local vault gate, Introduction Protocol, Zooko-safe Petnames) and `Payments/` (`"HQUO"`/`"HVCH"` PQ vouchers, atomic `BudgetCap` + `Membrane` revocation, escrowed `DisputeChannel` settlement, `MicropaymentStorageQuotaPolicy` over `IStorageQuotaPolicy`) (`29/29` tests, `97.34%` line / `90.89%` branch coverage, `4/4` Release `1x -> 8x` benchmarks PASS `<= 9.0x`, passed 2-pass `auditor-idpay` audit with 10 defects fixed).
-- **Added Hardware Scope (`R3-06` & `R3-07`):** Added Audio DSP peripheral design (`R3-06`, Ready) and simulated Audio DSP implementation (`R3-07`, funneling cleanly into `R4-05` -> `R5-02`) for multi-stream input/output audio mixing and programmatic UI buffer/stream access.
-- **Full-solution gate:** `556/556` tests passing across `40` projects (`0` warnings/errors, `dotnet format` clean). Ready next: **`R3-06`** (Audio DSP spec -> unblocks `R3-07` -> `R4-05`) and **`R5-01`** (HermjollOS 3D UX specifications).
-- **Rings sealed (`3/6`, `20/26` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`5/7`, `R3-06`/`R3-07` added), `R4` (`4/5`).
+- **Sealed (`R3-06` — Audio DSP Edge-Tile Peripheral Specification):**
+  - `R3-06` (`Done`): Accepted `docs/Specs/Hardware/audio-dsp-interface.md` (`DeviceKind = 0x0007`, command range `0x0400..0x04FF`): canonical planar IEEE 754 `f32` (`48 kHz` / `128`-frame quantum, optional `PCM16`/`PCM24`) with 64-byte `BufferCap` alignment, ingress `NaN`/`±Inf`/subnormal sanitization, non-blocking XRun isolation, strictly acyclic `M -> N` routing (`Input / Capture -> MixBus* -> Output`, depth `<= 4`) with ramped gain/pan/3D spatial panner + optional BIBO-validated per-bus EQ/dynamics + mandatory output safety soft-limiter, capability-gated `AudioTapCap` (both `BufferCap` raw frame taps and `56 B` inline metering/16-band spectrum events), and dual-mode `R3-07` simulator backing (`VirtualAudioClockBackend` + optional Avalonia `HostAudioBridgeBackend`). Unblocked `R3-07`.
+- **Previously sealed (`R4-03` & `R4-04`):** `556/556` tests passing across `40` projects (`0` warnings/errors, `dotnet format` clean, `48/48` Release `1x -> 8x` scaling benchmarks PASS).
+- **Ready next:** **`R3-07`** (simulated Audio DSP peripheral -> unblocks `R4-05`) and **`R5-01`** (HermjollOS 3D UX Gallery specifications).
+- **Rings sealed (`3/6`, `21/26` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`6/7`), `R4` (`4/5`).
 
 ## Rings
 
@@ -51,7 +49,7 @@ Current wave: Wave 10 Complete (`R4-03` & `R4-04` Done — `20/26` Done)
 | 4 | R2-03 | Done: Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 4 | R2-04 | Done: Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
 | 4 | R3-04 | Done: Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
-| 4 | R3-06 | Design Audio DSP edge-tile peripheral (multi-stream input/output mixing and programmatic UI buffer/stream access) | M | no | R3-01 | `docs/Specs/Hardware/audio-dsp-interface.md` |
+| 4 | R3-06 | Done: Design Audio DSP edge-tile peripheral (multi-stream input/output mixing and programmatic UI buffer/stream access) | M | no | R3-01 | `docs/Specs/Hardware/audio-dsp-interface.md` |
 | 4 | R4-01 | Done: Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
 | 5 | R2-05 | Done: Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
 | 5 | R3-03 | Done: Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, 6-axis IMU, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
@@ -131,9 +129,9 @@ Current wave: Wave 10 Complete (`R4-03` & `R4-04` Done — `20/26` Done)
 | R3-04 | net-bench | Done: Verify network partition/corruption tests and 1x->8x scaling benchmarks | cache-mgr | `benchmarks/network-cache/` |
 | R3-05 | virtual-net | Done: Build deterministic multi-node virtual IP testbed over simulated NICs | none | `tests/hardware-network/virtual-net/` |
 | R3-05 | io-e2e | Done: Verify end-to-end display/input/NIC and content-addressed fetch on chip simulator | virtual-net | `tests/hardware-network/e2e/`, `benchmarks/hardware-network/` |
-| R3-06 | dsp-cap-stream | Decide capability-gated Audio DSP BufferCap stream model, sample formats, and clock/latency contract | none | `docs/Specs/Hardware/audio-dsp-interface.md` |
-| R3-06 | dsp-mixer-graph | Decide multi-input to multi-output DSP routing, gain/pan/spatial mixing graph, and deterministic replay | dsp-cap-stream | `docs/Specs/Hardware/audio-dsp-interface.md` |
-| R3-06 | dsp-ui-tap | Decide programmatic UI/compartment audio buffer tap, metering, and hot-plug endpoint lifecycle | dsp-mixer-graph | `docs/Specs/Hardware/audio-dsp-interface.md` |
+| R3-06 | dsp-cap-stream | Done: Decide capability-gated Audio DSP BufferCap stream model, sample formats, and clock/latency contract | none | `docs/Specs/Hardware/audio-dsp-interface.md` |
+| R3-06 | dsp-mixer-graph | Done: Decide multi-input to multi-output DSP routing, gain/pan/spatial mixing graph, and deterministic replay | dsp-cap-stream | `docs/Specs/Hardware/audio-dsp-interface.md` |
+| R3-06 | dsp-ui-tap | Done: Decide programmatic UI/compartment audio buffer tap, metering, and hot-plug endpoint lifecycle | dsp-mixer-graph | `docs/Specs/Hardware/audio-dsp-interface.md` |
 | R3-07 | dsp-core | Implement simulated Audio DSP edge-tile actor, PCM/float ring buffers, and clock-paced frame cadence | none | `laeradr/peripherals/audio/core/` |
 | R3-07 | dsp-mixer | Implement multi-stream audio routing/mixing graph and programmatic UI buffer/stream tap capabilities | dsp-core | `laeradr/peripherals/audio/mixer/` |
 | R3-07 | dsp-bench | Verify Audio DSP deterministic replay, hot-plug/capability tests, and 1x->8x scaling benchmarks | dsp-mixer | `laeradr/peripherals/audio/tests/`, `benchmarks/laeradr-audio/` |
@@ -860,3 +858,7 @@ Sealed `R4-03` (`chip-mem-tier`, `disk-net-tier`, `checkpoints`, `persist-bench`
 ### R4-04 — 2026-12-09T00:34Z [Done]
 
 Sealed `R4-04` (`identity-svc`, `payment-svc`, `idpay-bench`) after full-solution format (`0` issues), Release build (`40` projects, `0` warnings/errors), full-solution test (`556/556` passing, `97.34%` line / `90.89%` branch on `Hermjoll.OS.IdentityPayments`), and `4/4` `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x`. Together with `R4-03`, unblocked `R4-05`.
+
+### R3-06 — 2026-12-09T17:39Z [Done]
+
+Accepted the Audio DSP edge-tile peripheral specification (`docs/Specs/Hardware/audio-dsp-interface.md`, registered `DeviceKind = 0x0007` in `docs/Specs/Hardware/io-capability-model.md`, and linked in `docs/Specs/Hardware/README.md` and `docs/Specs/Laeradr.md`): canonical planar IEEE 754 `f32` at `48 kHz` default (`44.1 / 48 / 96 kHz` configurable) in `128`-frame quanta (`512 B/channel` = `8 x 64 B` `BufferCap`/`EXT_MEM` bursts) with optional `Pcm16Interleaved`/`Pcm24In32Interleaved` conversion, board `Clock` anchoring, ingress `NaN`/`±Inf`/subnormal sanitization, non-blocking XRun isolation, and attenuated node-scoped capabilities (`AudioDspCap`, `AudioInputCap`, `AudioCaptureCap`, `AudioTapCap`); strictly acyclic `M -> N` routing (`Input / Capture -> MixBus* -> Output`, depth `<= 4`) with linear gain-smoothing ramps, stereo & 3D spatial panner (`SetListenerPose` + `SetSpatialSource` tied to Gallery/AR 6-axis IMU), optional BIBO-validated per-bus biquad EQ/dynamics, mandatory output safety soft-limiter (`-0.5 dBFS` default), and canonical accumulation order for bit-exact `(MergeChoice, IoReply)` replay; capability-gated `AudioTapCap` supporting both zero-copy pre-posted `BufferCap` raw audio frame taps and `56 B` (`<= 64 B` inline fast-path) credit-gated `AudioMeterEvent` telemetry (coalesce-to-peak, RMS, clip/limiter flags, 16-band log spectrum), plus `DeviceDirectory` hot-unplug vs. onboard jack `EndpointConnected`/`EndpointDisconnected` lifecycle and dual-mode `R3-07` simulator backing (`VirtualAudioClockBackend` + optional Avalonia `HostAudioBridgeBackend`). Pure specification milestone (unit tests and `1x -> 8x` scaling benchmarks `n/a (pure specification milestone)`; negative controls defined for `R3-07` & `R4-05`; reviewed and approved by the human architect). Unblocked `R3-07`.

@@ -56,6 +56,7 @@ Every hardware peripheral is hosted by an **Edge I/O Tile** on the perimeter of 
 | `0x0004` | `NetworkInterface` | [[Specs/Hardware/network-interface|Network Interface]] (`R3-01 / nic-spec`) |
 | `0x0005` | `Entropy` | Reserved (`R4-01` / `R4-04`) |
 | `0x0006` | `LocalStorage` | Reserved (`R4-01` / `R4-03`) |
+| `0x0007` | `AudioDsp` | [[Specs/Hardware/audio-dsp-interface|Audio DSP Interface]] (`R3-06`) |
 | `0x8000..0xFFFF` | Vendor / Test Devices | Custom simulator or FPGA test peripherals |
 
 ### 2. Capability Permissions & Revocation for Edge I/O Tiles
