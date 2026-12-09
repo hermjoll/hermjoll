@@ -9,16 +9,18 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 9 Complete (`R4-02` Done — `18/24` Done)
+Current wave: Wave 10 Complete (`R4-03` & `R4-04` Done — `20/24` Done)
 
 ## Status
 
-### Wave 9 Complete — `R4-02` Sealed (`18/24` Done)
+### Wave 10 Complete — `R4-03` & `R4-04` Sealed (`20/24` Done)
 
-- **Sealed (`R4-02` — HermjollOS Capability Microkernel & Isolated Execution Runtime):**
-  - `R4-02` (`Done`): Implemented verified `"HBMF"` `BootManifest` boot sequence, unified 3-layer `OsCap` capability table (`HardwareCap`/`ReadCap`/`CapToken` `"HCAP"`/chained `Caveat`s/transitive `Membrane` + `RevokeHandle`/`CapBridge`), `CompartmentManager` + hierarchical conservative `BudgetSlice` scheduler + Erlang/OTP supervision + `LogStream`/`InspectPort`/`CodeUpgrade`, `38/38` unit/security-invariant tests (`94.80%` line / `88.15%` branch coverage, `496/496` full-solution tests across 34 projects, `0` warnings/errors, `dotnet format` clean), and `4/4` separate-tree `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x` (`os/microkernel/`, `benchmarks/os-microkernel/`). Passed 3-pass independent security & systems V-model audit (`auditor-kernel`, 10 Pass-1 + 1 residual Stage-2 rollback defects resolved with `AuditRegressionTests.cs`). Unblocked `R4-03` and `R4-04` in parallel.
-- **Next Ready:** `R4-03` (Transparent caching & orthogonal persistence), `R4-04` (Identity & micropayment services), and `R5-01` (HermjollOS 3D UX specifications).
-- **Rings sealed (`4/6`, `18/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`5/5`); `R4` (`2/5`).
+- **Sealed (`R4-03` — Transparent Caching & Orthogonal Persistence Manager):**
+  - `R4-03` (`Done`): Implemented `ChipMem/` (`T0 <-> T1` `RegionImage` demand paging & `HotChip` pinning), `DiskNet/` (`TieredRegionStore`, `ReadCap` encryption, `T2` bit-flip self-healing from `T3`), and `Checkpoints/` (`"HCHK"` incremental copy-on-write checkpoints, `CreateWorkspaceBarrier`, `"HDLT"` CRC-32C delta recovery, non-destructive Undo, fork merge, and capability-gated `0x0300..0x0306` ABI) (`30/30` tests, `94.11%` line / `85.01%` branch coverage, `4/4` Release `1x -> 8x` benchmarks PASS `<= 9.0x`, passed 2-pass `auditor-persist` audit with 9 defects fixed).
+- **Sealed (`R4-04` — Identity Management & Micropayment Capability Services):**
+  - `R4-04` (`Done`): Implemented `Identity/` (hierarchical `Domain`, transferable `Persona`, 3-tier PQ keys, `PersonaKeyResetCert`, `GF(256)` Shamir + `X25519+ML-KEM-768` recovery, RFC 9106 Argon2id local vault gate, Introduction Protocol, Zooko-safe Petnames) and `Payments/` (`"HQUO"`/`"HVCH"` PQ vouchers, atomic `BudgetCap` + `Membrane` revocation, escrowed `DisputeChannel` settlement, `MicropaymentStorageQuotaPolicy` over `IStorageQuotaPolicy`) (`29/29` tests, `97.34%` line / `90.89%` branch coverage, `4/4` Release `1x -> 8x` benchmarks PASS `<= 9.0x`, passed 2-pass `auditor-idpay` audit with 10 defects fixed).
+- **Full-solution gate:** `556/556` tests passing across `40` projects (`0` warnings/errors, `dotnet format` clean). Unblocked **`R4-05`** (closes Ring `R4`) alongside **`R5-01`**.
+- **Rings sealed (`4/6`, `20/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`5/5`); `R4` (`4/5`).
 
 ## Rings
 
@@ -54,8 +56,8 @@ Current wave: Wave 9 Complete (`R4-02` Done — `18/24` Done)
 | 5 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
 | 6 | R3-05 | Done: Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R2-05, R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
 | 7 | R4-02 | Done: Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
-| 8 | R4-03 | Build transparent caching and orthogonal persistence manager (network->disk->memory->chip) | L | yes | R4-02 | `os/persistence/`, `benchmarks/os-persistence/` |
-| 8 | R4-04 | Build identity management and micropayment capability services | M | yes | R4-02 | `os/identity-payments/`, `benchmarks/os-identity-payments/` |
+| 8 | R4-03 | Done: Build transparent caching and orthogonal persistence manager (network->disk->memory->chip) | L | yes | R4-02 | `os/persistence/`, `benchmarks/os-persistence/` |
+| 8 | R4-04 | Done: Build identity management and micropayment capability services | M | yes | R4-02 | `os/identity-payments/`, `benchmarks/os-identity-payments/` |
 | 9 | R4-05 | End-to-end headless HermjollOS integration, security invariant, and fault-recovery suite | M | yes | R4-03, R4-04 | `tests/os-integration/`, `benchmarks/os-integration/` |
 | 10 | R5-02 | Build HermjollOS 3D spatial workspace compositor, input router, and interactive shell | L | yes | R4-05, R5-01 | `os/ux-shell/`, `benchmarks/os-ux-shell/` |
 | 11 | R5-03 | Full-stack Hermjoll system showcase, acceptance suite, and Obsidian architecture guide | M | no | R5-02 | `tests/system-acceptance/`, `docs/Specs/Architecture-Overview.md` |
@@ -135,13 +137,13 @@ Current wave: Wave 9 Complete (`R4-02` Done — `18/24` Done)
 | R4-02 | cap-table | Done: Implement linear/attenuated capability table and authorization verifier | boot | `os/microkernel/capabilities/` |
 | R4-02 | isolation | Done: Implement isolated actor/domain lifecycle, IPC, and resource quotas | cap-table | `os/microkernel/isolation/` |
 | R4-02 | kernel-bench | Done: Verify microkernel security invariants and 1x->8x scaling benchmarks | isolation | `benchmarks/os-microkernel/` |
-| R4-03 | chip-mem-tier | Implement chip-SRAM <-> host-memory transparent region paging and pinning | none | `os/persistence/chip-mem/` |
-| R4-03 | disk-net-tier | Implement memory <-> local-disk <-> IP-network content-addressed cache promotion/eviction | chip-mem-tier | `os/persistence/disk-net/` |
-| R4-03 | checkpoints | Implement atomic orthogonal persistence snapshots and crash-consistent recovery | disk-net-tier | `os/persistence/checkpoints/` |
-| R4-03 | persist-bench | Verify power-loss replay invariants and 1x->8x scaling benchmarks | checkpoints | `benchmarks/os-persistence/` |
-| R4-04 | identity-svc | Implement cryptographic identity store, signing capabilities, and delegation | none | `os/identity-payments/identity/` |
-| R4-04 | payment-svc | Implement micropayment ledger, metering hooks, and peer settlement service | identity-svc | `os/identity-payments/payments/` |
-| R4-04 | idpay-bench | Verify cryptographic/accounting invariants and 1x->8x scaling benchmarks | payment-svc | `benchmarks/os-identity-payments/` |
+| R4-03 | chip-mem-tier | Done: Implement chip-SRAM <-> host-memory transparent region paging and pinning | none | `os/persistence/chip-mem/` |
+| R4-03 | disk-net-tier | Done: Implement memory <-> local-disk <-> IP-network content-addressed cache promotion/eviction | chip-mem-tier | `os/persistence/disk-net/` |
+| R4-03 | checkpoints | Done: Implement atomic orthogonal persistence snapshots and crash-consistent recovery | disk-net-tier | `os/persistence/checkpoints/` |
+| R4-03 | persist-bench | Done: Verify power-loss replay invariants and 1x->8x scaling benchmarks | checkpoints | `benchmarks/os-persistence/` |
+| R4-04 | identity-svc | Done: Implement cryptographic identity store, signing capabilities, and delegation | none | `os/identity-payments/identity/` |
+| R4-04 | payment-svc | Done: Implement micropayment ledger, metering hooks, and peer settlement service | identity-svc | `os/identity-payments/payments/` |
+| R4-04 | idpay-bench | Done: Verify cryptographic/accounting invariants and 1x->8x scaling benchmarks | payment-svc | `benchmarks/os-identity-payments/` |
 | R4-05 | multi-node-os | Boot multi-node HermjollOS cluster on simulated chips over virtual IP | none | `tests/os-integration/cluster/` |
 | R4-05 | security-audit | Run capability confinement, persistence recovery, and micropayment fault suites | multi-node-os | `tests/os-integration/security/`, `benchmarks/os-integration/` |
 | R5-01 | ux-principles | Decide HermjollOS UX philosophy, information architecture, and mental model | none | `docs/Specs/UX/ux-principles.md` |
@@ -231,6 +233,14 @@ Accepted the complete HermjollOS core architecture specifications in the Obsidia
 ### R4-02 — 2026-12-08T22:01Z
 
 Implemented the C# 15 / .NET 11 HermjollOS capability microkernel and isolated execution runtime (`os/microkernel/Hermjoll.OS.Microkernel/`: `Boot/` verified `"HBMF"` `BootManifest` codec + `BootTrustAnchor` PQ `SignedRoot` verification + anti-rollback + `IsaValidator` check + 5-stage `KernelBoot` + `IKernelFaultInjector`; `Capabilities/` unified 3-layer `OsCap` [`HardwareCap`/`ReadCap`/`CapToken` `"HCAP"` PQ delegation chain up to 16 hops] + all 8 fail-closed `Caveat` kinds with chained ancestor `CaveatSegment` two-phase commit + `O(1)` `CapabilityTable` + parent-chained transitive `Membrane`/`RevokeHandle` + `CapBridge` + zero-secret `InspectCap` `CapDescriptor`; `Isolation/` 40-byte `BudgetSlice` with strict `UncommittedAvailable` conservation & monotonic priority/tile-mask + `CompartmentManager` ABI `0x0100..0x0107` backed by `Laeradr.Simulator.ChipSimulator` + `O(1)` 3-priority `HierarchicalScheduler` [`RealtimeUi`/`Interactive`/`Background`] + Erlang/OTP `Supervisor` [`OneForOne`/`Escalate`/`FreezeForDebug`/`TerminateSilent`] + credit-gated `LogStream`, read-only `InspectPort`, and `IsaValidator`-gated `CodeUpgradePort` with 1-step rollback), test suite (`os/microkernel/Hermjoll.OS.Microkernel.Tests/`), and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/os-microkernel/Hermjoll.OS.Microkernel.Benchmarks/`), wired into `Hermjoll.slnx`, `tooling/scripts/verify.sh`, and `.github/workflows/ci.yml` (`38/38` microkernel tests passing / `496/496` full-solution tests across `34` projects, `94.80%` line / `88.15%` branch coverage on `Hermjoll.OS.Microkernel`, `0` warnings / `0` errors, `dotnet format --verify-no-changes` clean; `1x -> 8x` Release scaling: `os-microkernel-cap-table-auth` `7.94x` work / `8.01x` alloc, `os-microkernel-token-chain-verify` `8.10x` work / `8.00x` alloc, `os-microkernel-compartment-lifecycle` `8.27x` work / `8.09x` alloc, `os-microkernel-scheduler-dispatch` `7.92x` work / `7.96x` alloc — all PASS `<= 9.0x`). Independent 3-pass security & systems audit (`auditor-kernel`) caught and resolved 11 real security/isolation/concurrency defects (chained `CaveatSegment` preventing stateful caveat reset on `Attenuate`, parent-chained `Membrane` & caretaker `RevokeHandle` + partial-insert cleanup, fail-closed `CapToken.Verify` for direct `OsCap.FromToken`, `BudgetSlice` `UncommittedAvailable` & `Available.StepsPerEpoch` conservation across tree depth, non-root `SpawnCompartment` `InitialCapHandles` POLA enforcement + `targetCompartmentId`/`RestartPolicy`/`LogRingCapacityBytes` checks, atomic caretaker+`CapBridge` two-phase commit, `KernelBoot` non-colliding actor ID + Stage-1 `entryIndex` bounds + deferred `ClaimHardwareDevices` guaranteeing zero leaked device claims on Stage 1/2 failure + unconditional `signedRootObj` hash check + duplicate service-name rejection, `preferredTileId >= _chipTileCount` guard + scheduler re-routing after `AdjustBudget`, `CodeUpgradePort` `FrozenFault`/`MaxNodeSlots`/`ContentHash` + `TriggerFault(0)` guard + `OneForOne` secondary-actor cleanup, and acyclic `Lock` synchronization + saturating `LogStream.GrantCredits` + `Caveat.CreateRaw` & `CapToken.Verify` holder/expiry tightening) with dedicated regression tests in `AuditRegressionTests.cs`. Unblocked `R4-03` and `R4-04` in parallel.
+
+### R4-03 — 2026-12-09T00:34Z
+
+Implemented the C# 15 / .NET 11 HermjollOS transparent 4-tier caching and orthogonal persistence manager (`os/persistence/Hermjoll.OS.Persistence/`: `ChipMem/` `"HRGN"` zero-fixup `RegionImage` codec + `ChipMemPager` `T0 <-> T1` demand paging, `O(1)` dirty-bit tracking, `HotChip` pinning, cancellation-safe 3-state CAS fault waiter queue, and `InjectT0SramPressure`; `DiskNet/` Castagnoli `Crc32C` + `TieredRegionStore` bridging `TieredCacheEngine`/`DiskContentStore`/`PinSet`/`SignedRootTable`/`FlipPeerNode` with `ReadCap` ChaCha20-Poly1305 zero-plaintext confidentiality, `QuotaBytes`, strict `CacheOnly`, and automatic `T2` bit-flip self-healing from `T3`; `Checkpoints/` 176-byte `"HCHK"` `CheckpointSnapshot` + sealed key-bag + `"HDLT"` CRC-32C delta journal with torn-tail recovery & sequence-floor seeding + `PersistenceManager` ABI `0x0300..0x0306` with revocable/attenuatable `PersistenceCapability`, `O(dirty)` two-phase copy-on-write checkpoints, encrypted `CreateWorkspaceBarrier`, non-destructive Undo, durable fork preservation & verified `ResolveForkMergeAsync`, and deterministic `RecoverAfterPowerLossAsync`), test suite (`Hermjoll.OS.Persistence.Tests`), and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/os-persistence/Hermjoll.OS.Persistence.Benchmarks/`), wired into `Hermjoll.slnx`, `verify.sh`, and CI (`30/30` tests passing, `94.11%` line / `85.01%` branch coverage, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `os-persist-t0-t1-paging` `8.85x` work / `6.36x` alloc, `os-persist-incremental-checkpoint` `7.92x` work / `7.86x` alloc, `os-persist-delta-journal-recovery` `8.44x` work / `8.43x` alloc, `os-persist-pinset-gc-and-undo` `8.09x` work / `8.08x` alloc — all PASS `<= 9.0x`). Independent 2-pass audit (`auditor-persist`) caught and resolved 9 real crash-consistency/security/concurrency/scaling defects (non-destructive dirty `T0` spill & checkpoint dirty preservation, SHA-256 integrity vs. `ReadCap` auth separation + pin/quota self-heal preservation, `DeltaJournal` sequence floor across reboot & locked `ReadAndRecover`, pin-first Phase-2 commit & recovery re-pinning, `0x0300..0x0306` capability enforcement, signer/namespace binding + durable remote fork heads + delta-before-`T0` recovery + verified merge, canceled-waiter region deadlock fix, encrypted workspace `InFlightMessages`, and deferred-GC retention unpin outside lock + redesigned `os-persist-incremental-checkpoint`) with `AuditRegressionTests.cs`.
+
+### R4-04 — 2026-12-09T00:34Z
+
+Implemented the C# 15 / .NET 11 HermjollOS cryptographic identity management and micropayment capability services (`os/identity-payments/Hermjoll.OS.IdentityPayments/`: `Identity/` immutable 32-byte self-certifying `PrincipalId` + Zooko-safe base32 fingerprint, hierarchical `Domain` [`max_depth = 16`] + single-owner transferable `Persona` [`OwnershipTransferCert` & multi-`Domain` `MembershipCert`s], 3-tier PQ-agile key hierarchy [`Ed25519`/`ML-DSA-65`/`Hybrid Ed25519 + ML-DSA-65`] with historical non-revoked `SigningSubkeyCert` retention, owned-`Persona` `PersonaKeyResetCert`, `GF(256)` Shamir `M-of-N` + `X25519 + ML-KEM-768` guardian recovery with cancelable time-locks, RFC 9106 Argon2id + ChaCha20-Poly1305 `LocalVaultGate` [`Locked`/`Unlocked` + zeroization + multi-user isolation], capability-enforced Introduction Protocol [`ContactCap`/`CommentCap`, shared-`Domain` `AutoIntroPolicy`, mutual-contact vouching], and 4-layer Zooko-safe `DisplayIdentity` inside `IdentityService` ABI `0x0200..0x020A`; `Payments/` `"HQUO"` `PriceQuote` & `"HVCH"` `PaymentVoucher` canonical PQ codecs, `ISettlementAdapter` [`InMemorySettlementAdapter` with escrowed dispute window & `FinalizeChannel` + `DomainCreditSettlementAdapter`], `PaymentService` ABI `0x0400..0x0405` with atomic `BudgetCap`/`ConfirmAboveMicrounits`/`Membrane` revocation & ancestor budget clamping, and concrete `MicropaymentStorageQuotaPolicy : IStorageQuotaPolicy`), test suite (`Hermjoll.OS.IdentityPayments.Tests`), and separate-tree `1x -> 8x` Release scaling benchmarks (`benchmarks/os-identity-payments/Hermjoll.OS.IdentityPayments.Benchmarks/`), wired into `Hermjoll.slnx`, `verify.sh`, and CI (`29/29` tests passing / `556/556` full-solution tests across `40` projects, `97.34%` line / `90.89%` branch coverage, `0` warnings / `0` errors; `1x -> 8x` Release scaling: `os-idpay-principal-and-petname-lookup` `8.22x` work / `8.00x` alloc, `os-idpay-cert-chain-verify` `8.06x` work / `8.00x` alloc, `os-idpay-voucher-spend-accept` `8.13x` work / `7.97x` alloc, `os-idpay-channel-batch-settle` `8.33x` work / `8.00x` alloc — all PASS `<= 9.0x`). Independent 2-pass cryptographic & accounting audit (`auditor-idpay`) caught and resolved 10 real defects (multi-user vault isolation across all privileged opcodes, authoritative `tracking.Grant` + `RevocationEpoch` + symmetric auto-intro revocation, escrowed settlement during dispute window + departmental dispute totals, 3-tier `PrincipalId` binding + post-rotation device revocation + active `TryGetPrincipalByDeviceNodeId`, historical `SigningSubkeyCert` retention for `IssuedTicks` settlement, unknown `PaymentVoucherFlags`/`ProviderPrincipalId`/`Seq`/`ExpiryTicks` & `MicropaymentStorageQuotaPolicy` payee binding, fail-closed ownership transfer rotation & `TransferAccept` consistency, `LocalVaultGate` TOCTOU & Argon2id bounds, `HybridKemKeyPair`/`IdentityCertificates` exception/canonical/overflow hardening, and `QueryLedgerAndBudget` ancestor clamping + `MaxDelegationDepth = 16`) with `AuditRegressionTests.cs`. Together with `R4-03`, unblocked `R4-05`.
 
 ## Task status log
 
@@ -705,3 +715,139 @@ All 4 `R4-02` sub-tasks verified PASS by independent security & systems auditor 
 ### R4-02 — 2026-12-08T22:01Z [Done]
 
 Sealed `R4-02` (`boot`, `cap-table`, `isolation`, `kernel-bench`) after full-solution format (`0` issues), Release build (`34` projects, `0` warnings/errors), full-solution test (`496/496` passing, `94.80%` line / `88.15%` branch on `Hermjoll.OS.Microkernel`), and `4/4` `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x`. Unblocked `R4-03` and `R4-04` in parallel.
+
+### R4-03/chip-mem-tier — 2026-12-08T23:45Z [Active]
+
+Scaffolded `os/persistence/Hermjoll.OS.Persistence`, `Hermjoll.OS.Persistence.Tests`, and `benchmarks/os-persistence/Hermjoll.OS.Persistence.Benchmarks`, wired into `Hermjoll.slnx`, `verify.sh`, and CI. Dispatched `worker-persist` to implement `T0`–`T3` transparent `RegionImage` paging, `"HCHK"` checkpoints, `"HDLT"` delta recovery, Undo/forks, tests, and `1x -> 8x` benchmarks.
+
+### R4-04/identity-svc — 2026-12-08T23:45Z [Active]
+
+Scaffolded `os/identity-payments/Hermjoll.OS.IdentityPayments`, `Hermjoll.OS.IdentityPayments.Tests`, and `benchmarks/os-identity-payments/Hermjoll.OS.IdentityPayments.Benchmarks`, wired into `Hermjoll.slnx`, `verify.sh`, and CI. Dispatched `worker-idpay` to implement hierarchical `Domain` + transferable `Persona`, 3-tier PQ keys + Argon2id vault gate + Introduction Protocol + Petnames, PQ payment channels + `"HQUO"`/`"HVCH"` vouchers + `IStorageQuotaPolicy` hooks + `ISettlementAdapter`, tests, and `1x -> 8x` benchmarks.
+
+### R4-04/identity-svc — 2026-12-09T00:09Z [Verifying]
+
+Implemented `Identity/` (`IdentityErrorCodes.cs`, `PrincipalId.cs`, `IdentityCertificates.cs`, `LocalVaultGate.cs`, `IdentityService.cs`) with hierarchical `Domain` + dual-signed transferable `Persona`, 3-tier PQ keys (`Ed25519`/`ML-DSA-65`/`Hybrid`), `PersonaKeyResetCert`, `GF(256)` Shamir `M-of-N` + `X25519+ML-KEM-768` recovery, RFC 9106 Argon2id local vault gate, Introduction Protocol, and Zooko-safe `DisplayIdentity`. Handed off to independent `auditor-idpay`.
+
+### R4-04/payment-svc — 2026-12-09T00:09Z [Verifying]
+
+Implemented `Payments/` (`PaymentErrorCodes.cs`, `PaymentProtocolCodec.cs`, `ISettlementAdapter.cs`, `PaymentService.cs`, `MicropaymentStorageQuotaPolicy.cs`) with `"HQUO"`/`"HVCH"` PQ codecs, atomic `BudgetCap` + `ConfirmAboveMicrounits` + `Membrane` revocation, `InMemorySettlementAdapter`/`DomainCreditSettlementAdapter` with stale-close dispute resolution, and `R3-04` `IStorageQuotaPolicy` integration. Handed off to independent `auditor-idpay`.
+
+### R4-04/idpay-bench — 2026-12-09T00:09Z [Verifying]
+
+Implemented `20/20` tests (`97.69%` line / `91.38%` branch coverage, `0` warnings/errors) and `4/4` separate-tree `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x` across 2 runs. Handed off to independent `auditor-idpay`.
+
+### R4-03/chip-mem-tier — 2026-12-09T00:12Z [Verifying]
+
+Implemented `ChipMem/` (`PersistenceErrorCodes.cs`, `RegionImageCodec.cs`, `ChipMemPager.cs`) with `T0 <-> T1` demand paging, `O(1)` dirty-bit tracking & LRU spill, `HotChip` pinning, and `InjectT0SramPressure`. Handed off to independent `auditor-persist`.
+
+### R4-03/disk-net-tier — 2026-12-09T00:12Z [Verifying]
+
+Implemented `DiskNet/` (`Crc32C.cs`, `TieredRegionStore.cs`) bridging `TieredCacheEngine`, `DiskContentStore`, `PinSet`, fork-preserving `SignedRootTable` + `"HSRJ"` journal, `FlipPeerNode`/`ReplicationManager`, `ReadCap` encryption, `QuotaBytes`, and automatic `T2` bit-flip self-healing from `T3`. Handed off to independent `auditor-persist`.
+
+### R4-03/checkpoints — 2026-12-09T00:12Z [Verifying]
+
+Implemented `Checkpoints/` (`CheckpointSnapshot.cs`, `DeltaJournal.cs`, `PersistenceManager.cs`) with 176-byte `"HCHK"` codec, `"HDLT"` CRC-32C delta journal with torn-tail recovery, `O(dirty)` two-phase checkpoints, `CreateWorkspaceBarrier`, non-destructive Undo, fork merge, and deterministic power-loss recovery. Handed off to independent `auditor-persist`.
+
+### R4-03/persist-bench — 2026-12-09T00:12Z [Verifying]
+
+Implemented `22/22` tests (`93.96%` line / `86.26%` branch coverage, `0` warnings/errors) and `4/4` separate-tree `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x` across 2 runs. Handed off to independent `auditor-persist`.
+
+### R4-04/identity-svc — 2026-12-09T00:14Z [Active]
+
+Returned from Pass-1 independent cryptographic audit (`auditor-idpay`) for Defects 1, 2, 4, 5, 7, 8, 9: enforce `record.VaultOwner == owner` on all privileged opcodes + unlock gate on `DeclineIntroduction`/`SetSelfClaimName`, validate `tracking.Grant` authoritatively + `RevocationEpoch` + dual-side auto-intro membranes + active membership check, enforce `PrincipalId` binding & post-rotation device revocation & active device check in `TryGetPrincipalByDeviceNodeId`, retain non-revoked historical `SigningSubkeyCert`s for voucher settlement at `IssuedTicks`, fail-closed `ApplyOwnershipTransfer` rotated key & `TransferAccept` consistency, `LocalVaultGate` TOCTOU & Argon2id bounds, and `HybridKemKeyPair`/`IdentityCertificates` exception/canonical/overflow hardening.
+
+### R4-04/payment-svc — 2026-12-09T00:14Z [Active]
+
+Returned from Pass-1 independent accounting audit (`auditor-idpay`) for Defects 3, 5, 6, 10: escrow unsettled refund in `ch.LockedBalance` during dispute window (`FinalizeChannel` after window) + `DomainCreditSettlementAdapter.DisputeChannel` departmental totals + `<=` replay check + overflow guard, verify vouchers at `IssuedTicks` against historical subkeys, validate unknown `PaymentVoucherFlags`, `expectedQuote.ProviderPrincipalId == channel.Payee`, `voucher.Seq > 0`, `IssuedTicks <= ExpiryTicks`, and `MicropaymentStorageQuotaPolicy` provider/payee binding, plus `QueryLedgerAndBudget` ancestor clamping & `MaxDelegationDepth = 16`.
+
+### R4-04/idpay-bench — 2026-12-09T00:14Z [Active]
+
+Returned to add `AuditRegressionTests.cs` covering all 10 Pass-1 audit defects and re-verify `>= 92%` line / `>= 85%` branch coverage + `4/4` Release `1x -> 8x` scaling benchmarks `<= 9.0x`.
+
+### R4-03/chip-mem-tier — 2026-12-09T00:19Z [Active]
+
+Returned from Pass-1 independent audit (`auditor-persist`) for Defects 1, 7, 9: preserve checkpoint-dirty state across `T0` spills + rollback on failed `spillSink` + no `T1` alias poisoning, fix canceled-waiter `_activeStalledFaults` leak & permanent region deadlock in `HandleRegionFaultAsync`, and widen `T0UsedSlots` arithmetic to `ulong`.
+
+### R4-03/disk-net-tier — 2026-12-09T00:19Z [Active]
+
+Returned from Pass-1 independent audit (`auditor-persist`) for Defects 2, 4: separate integrity verification from `ReadCap` authorization so wrong/missing `ReadCap` never deletes valid `T2` blocks, enforce `CacheOnly`, preserve pin/quota invariants on self-heal + try all `T3` replicas, and validate `SignedRoot` before writing to `T2Store`.
+
+### R4-03/checkpoints — 2026-12-09T00:19Z [Active]
+
+Returned from Pass-1 independent audit (`auditor-persist`) for Defects 3, 4, 5, 6, 8, 9: `DeltaJournal.SeedSequenceFloor` + disk hydration + atomic `ReadAndRecover`, Phase-2 pin-before-`"HSRJ"` & recovery re-pinning, capability-checked `0x0300..0x0306` ABI permissions, signer/namespace binding in `IngestRemoteSignedRoot` & recovery + durable remote fork heads + delta verify before `T0` apply + `ResolveForkMerge` validation, encrypted `InFlightMessages` in `CreateWorkspaceBarrier`, and non-GC retention unpin outside `_gate` + `UInt128` overflow guard.
+
+### R4-03/persist-bench — 2026-12-09T00:19Z [Active]
+
+Returned to redesign `os-persist-incremental-checkpoint` without `O(1)` overhead masking, fix `DiskNetConfidentialityAndSelfHealTests`/`EdgeCasesAndBranchCoverageTests` assertions, add `AuditRegressionTests.cs` for all 9 defects, and re-verify coverage & `4/4` `1x -> 8x` benchmarks `<= 9.0x`.
+
+### R4-04/identity-svc — 2026-12-09T00:22Z [Verifying]
+
+Fixed Pass-1 Defects 1, 2, 4, 5, 7, 8, 9 (vault owner checks on all privileged opcodes, authoritative `tracking.Grant` + `RevocationEpoch` + dual-side auto-intro membranes, `PrincipalId` binding + post-rotation device revocation + active `TryGetPrincipalByDeviceNodeId`, historical non-revoked `SigningSubkeyCert` retention, fail-closed `ApplyOwnershipTransfer` & `TransferAccept`, `LocalVaultGate` TOCTOU & Argon2id bounds, `HybridKemKeyPair`/`IdentityCertificates` exception/canonical/overflow hardening). Returned to `auditor-idpay` for Pass-2 verification.
+
+### R4-04/payment-svc — 2026-12-09T00:22Z [Verifying]
+
+Fixed Pass-1 Defects 3, 5, 6, 10 (escrowed settlement refund in `ch.LockedBalance` + `FinalizeChannel` + `DomainCreditSettlementAdapter` departmental dispute totals, `IssuedTicks` voucher verification against historical subkeys, unknown `PaymentVoucherFlags`/`ProviderPrincipalId`/`Seq`/`ExpiryTicks` & `MicropaymentStorageQuotaPolicy` payee binding, ancestor budget clamping & `MaxDelegationDepth = 16`). Returned to `auditor-idpay` for Pass-2 verification.
+
+### R4-04/idpay-bench — 2026-12-09T00:22Z [Verifying]
+
+Added 9 regression tests in `AuditRegressionTests.cs` (`29/29` tests passing, `97.34%` line / `90.89%` branch coverage, `0` warnings/errors, `4/4` Release `1x -> 8x` scaling benchmarks PASS `<= 9.0x` across 2 runs). Returned to `auditor-idpay` for Pass-2 verification.
+
+### R4-04/identity-svc — 2026-12-09T00:23Z [Verified]
+
+Pass-2 independent cryptographic audit (`auditor-idpay`) confirmed PASS (all identity, local vault, 3-tier cert chain, historical subkey, ownership transfer, and codec defects cleanly resolved; zero remaining defects).
+
+### R4-04/payment-svc — 2026-12-09T00:23Z [Verified]
+
+Pass-2 independent accounting audit (`auditor-idpay`) confirmed PASS (escrowed dispute settlement, `IssuedTicks` verification, unknown flags/payee guards, `MicropaymentStorageQuotaPolicy` binding, ancestor budget clamping & depth cap; acyclic lock graph verified).
+
+### R4-04/idpay-bench — 2026-12-09T00:23Z [Verified]
+
+Pass-2 independent audit (`auditor-idpay`) confirmed PASS (`29/29` tests passing, `97.34%` line / `90.89%` branch coverage, `4/4` Release `1x -> 8x` scaling benchmarks PASS `<= 9.0x`).
+
+### R4-04 — 2026-12-09T00:23Z [Verified]
+
+All 3 `R4-04` sub-tasks verified PASS by independent cryptographic & accounting auditor (`auditor-idpay`, 10 defects resolved with regression tests). Queued for batched Wave 10 full-solution seal with `R4-03`.
+
+### R4-03/chip-mem-tier — 2026-12-09T00:29Z [Verifying]
+
+Fixed Pass-1 Defects 1, 7, 9 (non-destructive spill capture + preserved checkpoint-dirty state until Phase-2 commit + no `T1` alias poisoning, atomic `RegionFaultWaiter.State` handoff preventing canceled-waiter leak/deadlock, `ulong` slot arithmetic). Returned to `auditor-persist` for Pass-2 verification.
+
+### R4-03/disk-net-tier — 2026-12-09T00:29Z [Verifying]
+
+Fixed Pass-1 Defects 2, 4 (separated SHA-256 integrity vs. `ReadCap` authorization so wrong/missing `ReadCap` never deletes intact `T2` blocks, strict `CacheOnly`, multi-replica `T3` fetch, preserved pin/quota state on self-heal, validated `SignedRoot` before `T2Store.Put`). Returned to `auditor-persist` for Pass-2 verification.
+
+### R4-03/checkpoints — 2026-12-09T00:29Z [Verifying]
+
+Fixed Pass-1 Defects 3, 4, 5, 6, 8, 9 (`DeltaJournal.SeedSequenceFloor` + hydration + locked `ReadAndRecover`, Phase-2 pin-before-`"HSRJ"` & recovery re-pinning, revocable/attenuatable `PersistenceCapability` + `DispatchAbiCommandAsync` for `0x0300..0x0306`, signer/namespace binding + durable remote fork heads + delta verify before `T0` apply + `ResolveForkMergeAsync`, encrypted `InFlightMessages`, deferred non-GC retention unpinning outside `_gate` + `UInt128` overflow guard). Returned to `auditor-persist` for Pass-2 verification.
+
+### R4-03/persist-bench — 2026-12-09T00:29Z [Verifying]
+
+Added `AuditRegressionTests.cs` (`30/30` tests passing, `94.11%` line / `85.01%` branch coverage, `0` warnings/errors) and redesigned `os-persist-incremental-checkpoint` (`128 -> 1024`, `8.19x–8.33x` work / `7.86x–7.88x` alloc; `4/4` benchmarks PASS `<= 9.0x` across 2 runs). Returned to `auditor-persist` for Pass-2 verification.
+
+### R4-03/chip-mem-tier — 2026-12-09T00:30Z [Verified]
+
+Pass-2 independent audit (`auditor-persist`) confirmed PASS (non-destructive spill capture + preserved checkpoint-dirty state, cancellation-safe 3-state CAS fault waiter queue, widened `ulong` slot arithmetic).
+
+### R4-03/disk-net-tier — 2026-12-09T00:30Z [Verified]
+
+Pass-2 independent audit (`auditor-persist`) confirmed PASS (SHA-256 integrity vs. `ReadCap` auth separation, strict `CacheOnly`, multi-replica `T3` fetch, pin/quota self-heal preservation, pre-write `SignedRoot` validation).
+
+### R4-03/checkpoints — 2026-12-09T00:30Z [Verified]
+
+Pass-2 independent audit (`auditor-persist`) confirmed PASS (`DeltaJournal` sequence floor & locked `ReadAndRecover`, pin-first Phase-2 commit & recovery re-pin, capability-enforced `0x0300..0x0306` ABI, signer binding + durable remote forks + verified `ResolveForkMergeAsync`, encrypted `InFlightMessages`, deferred-GC retention unpinning).
+
+### R4-03/persist-bench — 2026-12-09T00:30Z [Verified]
+
+Pass-2 independent audit (`auditor-persist`) confirmed PASS (`30/30` tests passing, `94.11%` line / `85.01%` branch coverage, `4/4` Release `1x -> 8x` scaling benchmarks PASS `<= 9.0x` with genuine `size`-proportional scaling).
+
+### R4-03 — 2026-12-09T00:30Z [Verified]
+
+All 4 `R4-03` sub-tasks verified PASS by independent persistence & crash-recovery auditor (`auditor-persist`, 9 defects resolved with regression tests). Running final full-solution seal gate with `R4-04`.
+
+### R4-03 — 2026-12-09T00:34Z [Done]
+
+Sealed `R4-03` (`chip-mem-tier`, `disk-net-tier`, `checkpoints`, `persist-bench`) after full-solution format (`0` issues), Release build (`40` projects, `0` warnings/errors), full-solution test (`556/556` passing, `94.11%` line / `85.01%` branch on `Hermjoll.OS.Persistence`), and `4/4` `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x`.
+
+### R4-04 — 2026-12-09T00:34Z [Done]
+
+Sealed `R4-04` (`identity-svc`, `payment-svc`, `idpay-bench`) after full-solution format (`0` issues), Release build (`40` projects, `0` warnings/errors), full-solution test (`556/556` passing, `97.34%` line / `90.89%` branch on `Hermjoll.OS.IdentityPayments`), and `4/4` `1x -> 8x` Release scaling benchmarks PASS `<= 9.0x`. Together with `R4-03`, unblocked `R4-05`.

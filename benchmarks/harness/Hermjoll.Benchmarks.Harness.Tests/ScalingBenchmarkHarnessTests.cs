@@ -148,7 +148,7 @@ public sealed class ScalingBenchmarkHarnessTests
     [Fact]
     public void Run_preserves_allocation_accounting_under_NoGCRegion_and_uses_median_of_3_for_transient_work_noise()
     {
-        var linearAlloc = new LinearAllocBenchmark(baseSize: 4_096);
+        var linearAlloc = new LinearAllocBenchmark(baseSize: 32);
         var linearAllocResult = ScalingBenchmarkRunner.Run(linearAlloc);
         Assert.True(linearAllocResult.Passed, linearAllocResult.FailureReason);
         Assert.InRange(linearAllocResult.AllocRatio, 7.5, 8.5);
@@ -215,18 +215,23 @@ public sealed class ScalingBenchmarkHarnessTests
 
     private sealed class LinearAllocBenchmark(int baseSize) : IScalingBenchmark
     {
-        public ScalingBenchmarkSpec Spec { get; } = new("linear-alloc", baseSize, WarmupIterations: 2, MeasuredIterations: 5);
+        public ScalingBenchmarkSpec Spec { get; } = new("linear-alloc", baseSize, WarmupIterations: 4, MeasuredIterations: 9);
 
         public object? Prepare(int size) => null;
 
         public long Run(int size, object? state)
         {
-            var data = new int[size];
-            long acc = 0;
-            for (var i = 0; i < data.Length; i++)
+            long acc = 0x1234;
+            for (var c = 0; c < size; c++)
             {
-                data[i] = i * 3;
-                acc += data[i];
+                // Keep each chunk below .NET's 85,000-byte LOH threshold so 1x and 8x both allocate on SOH.
+                var data = new int[512];
+                for (var i = 0; i < data.Length; i++)
+                {
+                    var v = ((c * 512) + i) * 31;
+                    data[i] = v;
+                    acc = (acc * 17L) ^ v;
+                }
             }
 
             return acc;

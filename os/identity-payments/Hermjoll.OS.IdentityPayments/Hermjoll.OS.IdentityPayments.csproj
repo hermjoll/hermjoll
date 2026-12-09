@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Hermjoll.OS.IdentityPayments</AssemblyName>
+    <RootNamespace>Hermjoll.OS.IdentityPayments</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\..\..\network\cache-engine\Hermjoll.Network.CacheEngine\Hermjoll.Network.CacheEngine.csproj" />
+    <ProjectReference Include="..\..\microkernel\Hermjoll.OS.Microkernel\Hermjoll.OS.Microkernel.csproj" />
+  </ItemGroup>
+</Project>
