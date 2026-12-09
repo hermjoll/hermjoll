@@ -5,6 +5,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Laeradr.Peripherals.Audio" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
     <ProjectReference Include="..\..\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
   </ItemGroup>

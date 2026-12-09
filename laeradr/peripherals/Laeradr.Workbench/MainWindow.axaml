@@ -119,6 +119,37 @@
             </StackPanel>
           </Border>
 
+          <!-- Audio DSP Inspector (Multi-Stream Mixer & UI Tap) -->
+          <Border Background="#1E222A" CornerRadius="6" Padding="10">
+            <StackPanel Spacing="6">
+              <TextBlock Text="Audio DSP Inspector (Tap &amp; 16-Band Meter)" FontWeight="SemiBold" Foreground="#98C379" />
+              <TextBlock Text="{Binding AudioBackendMode, StringFormat='Backend: {0}'}" FontSize="11" Foreground="#ABB2BF" />
+              <TextBlock Text="{Binding AudioMeterReadout}" FontSize="11" Foreground="#61AFEF" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding AudioWaveformReadout}" FontSize="11" Foreground="#E5C07B" TextWrapping="Wrap" />
+              <ItemsControl ItemsSource="{Binding AudioSpectrumBands}" Height="36">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <UniformGrid Columns="16" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="local:SpectrumBandItem">
+                    <Border Background="#61AFEF"
+                            Height="{Binding BarHeight}"
+                            VerticalAlignment="Bottom"
+                            CornerRadius="2"
+                            Margin="1,0" />
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+              <WrapPanel Orientation="Horizontal">
+                <Button Content="Step Quantum" Click="OnStepAudioQuantumClick" Margin="0,2,6,2" />
+                <Button Content="Toggle Host Bridge" Click="OnToggleHostAudioBridgeClick" Margin="0,2,6,2" />
+                <Button Content="Plug / Unplug DAC" Click="OnToggleAudioEndpointClick" Margin="0,2,0,2" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
           <!-- DeviceDirectory & Hot-Plug Controls -->
           <Border Background="#1E222A" CornerRadius="6" Padding="10">
             <StackPanel Spacing="6">

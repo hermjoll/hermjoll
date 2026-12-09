@@ -40,6 +40,7 @@ public enum DeviceKind
     NetworkInterface = 0x0004,
     Entropy = 0x0005,
     LocalStorage = 0x0006,
+    AudioDsp = 0x0007,
     VendorTestBase = 0x8000,
 }
 

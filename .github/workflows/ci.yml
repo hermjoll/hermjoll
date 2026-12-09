@@ -71,6 +71,8 @@ jobs:
             --configuration Release --no-build
           dotnet run --project benchmarks/laeradr-peripherals/Laeradr.Peripherals.Benchmarks/Laeradr.Peripherals.Benchmarks.csproj \
             --configuration Release --no-build
+          dotnet run --project benchmarks/laeradr-audio/Laeradr.Peripherals.Audio.Benchmarks/Laeradr.Peripherals.Audio.Benchmarks.csproj \
+            --configuration Release --no-build
           dotnet run --project benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/Hermjoll.Network.CacheEngine.Benchmarks.csproj \
             --configuration Release --no-build
           dotnet run --project benchmarks/hardware-network/Hermjoll.HardwareNetwork.Benchmarks/Hermjoll.HardwareNetwork.Benchmarks.csproj \

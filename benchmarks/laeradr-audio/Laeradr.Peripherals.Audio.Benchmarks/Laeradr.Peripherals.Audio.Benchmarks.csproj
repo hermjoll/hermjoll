@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Laeradr.Peripherals.Audio.Benchmarks</AssemblyName>
+    <RootNamespace>Laeradr.Peripherals.Audio.Benchmarks</RootNamespace>
+    <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\peripherals\audio\Laeradr.Peripherals.Audio\Laeradr.Peripherals.Audio.csproj" />
+    <ProjectReference Include="..\..\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>

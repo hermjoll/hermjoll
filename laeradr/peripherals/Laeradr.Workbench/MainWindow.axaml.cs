@@ -214,6 +214,12 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private void OnTogglePartitionClick(object? sender, RoutedEventArgs e) => _viewModel.ToggleSwitchPartition();
 
+    private void OnStepAudioQuantumClick(object? sender, RoutedEventArgs e) => _viewModel.StepAudioQuantum();
+
+    private void OnToggleHostAudioBridgeClick(object? sender, RoutedEventArgs e) => _viewModel.ToggleHostAudioBridge();
+
+    private void OnToggleAudioEndpointClick(object? sender, RoutedEventArgs e) => _viewModel.ToggleAudioOutputEndpoint();
+
     private void OnAttachImuClick(object? sender, RoutedEventArgs e) => _viewModel.AttachExtraImu();
 
     private void OnAttachKeyboardClick(object? sender, RoutedEventArgs e) => _viewModel.AttachExtraKeyboard();

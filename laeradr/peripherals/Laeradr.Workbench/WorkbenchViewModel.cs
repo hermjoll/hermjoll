@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -7,6 +8,8 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using Laeradr.Isa.Codec;
 using Laeradr.Isa.Model;
+using Laeradr.Peripherals.Audio.Core;
+using Laeradr.Peripherals.Audio.Mixer;
 using Laeradr.Peripherals.Bus;
 using Laeradr.Peripherals.Display;
 using Laeradr.Peripherals.Input;
@@ -15,6 +18,11 @@ using Laeradr.Simulator;
 using Laeradr.Simulator.Tile;
 
 namespace Laeradr.Workbench;
+
+internal sealed record SpectrumBandItem(int Index, double NormalizedLevel, double BarHeight)
+{
+    public string Label => string.Create(CultureInfo.InvariantCulture, $"B{Index}");
+}
 
 internal sealed record TileHeatmapItem(
     ushort TileId,
@@ -45,8 +53,19 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
     private readonly CapabilityToken _imuCap;
     private readonly CapabilityToken _primaryNicCap;
     private readonly CapabilityToken _peerNicCap;
+    private readonly CapabilityToken _audioDspCap;
+    private readonly AudioInputCap _audioDemoInputCap;
+    private readonly AudioTapCap _audioMasterTapCap;
+    private readonly BufferCap _audioInputBuffer;
+    private readonly BufferCap _audioTapBuffer;
     private readonly BufferCap _primaryTxBuffer;
     private readonly BufferCap _peerRxBuffer;
+    private ulong _audioDemoPhase;
+    private ulong _audioQuantaProcessed;
+    private string _audioMeterReadout = "Peak L/R: -inf / -inf dBFS | RMS: -inf";
+    private string _audioWaveformReadout = "Tap waveform: idle";
+    private bool _isHostAudioBridgeEnabled;
+    private bool _isAudioOutputConnected = true;
 
     private BufferCap _activeFramebuffer;
     private UdpEncapBackend? _udpBackendA;
@@ -142,6 +161,15 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
             VirtualSwitch,
             edgeTileId: 1,
             name: "PeerNic1");
+        AudioVirtualBackend = new VirtualAudioClockBackend();
+        AudioHostBridge = new HostAudioBridgeBackend(AudioVirtualBackend);
+        AudioDsp = new AudioDspEdgeActor(
+            Bus.Directory.AllocatePeripheralActorId(),
+            Bus.Buffers,
+            Bus.Clock,
+            AudioHostBridge,
+            edgeTileId: 0,
+            name: "AudioDsp0");
 
         var dispDesc = Bus.AttachPeripheral(Display);
         var kbdDesc = Bus.AttachPeripheral(Keyboard);
@@ -149,6 +177,7 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
         var imuDesc = Bus.AttachPeripheral(Imu);
         var nic0Desc = Bus.AttachPeripheral(PrimaryNic);
         var nic1Desc = Bus.AttachPeripheral(PeerNic);
+        var audioDesc = Bus.AttachPeripheral(AudioDsp);
 
         _displayCap = ClaimCapability(dispDesc.DeviceId);
         _keyboardCap = ClaimCapability(kbdDesc.DeviceId);
@@ -156,6 +185,7 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
         _imuCap = ClaimCapability(imuDesc.DeviceId);
         _primaryNicCap = ClaimCapability(nic0Desc.DeviceId);
         _peerNicCap = ClaimCapability(nic1Desc.DeviceId);
+        _audioDspCap = ClaimCapability(audioDesc.DeviceId);
 
         // Subscribe to all peripheral streams with generous credit windows.
         SubscribeDevice(_displayCap, DisplayStreamMask.All, 128);
@@ -164,6 +194,45 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
         SubscribeDevice(_imuCap, ImuStreamMask.Samples, 128);
         SubscribeDevice(_primaryNicCap, NicStreamMask.All, 128);
         SubscribeDevice(_peerNicCap, NicStreamMask.All, 128);
+        SubscribeDevice(_audioDspCap, AudioStreamMask.Metering | AudioStreamMask.EndpointEvents | AudioStreamMask.XRunTelemetry, 256);
+
+        // Initialize Audio DSP graph: InputStream -> OutputBus + PostLimiter TapNode
+        var outNodeResp = Bus.Send(
+            _audioDspCap,
+            AudioDspCommand.CreateNode,
+            payload: new CreateNodeRequest(AudioNodeKind.OutputBus, 2, SampleFormat.Float32Planar, VirtualAudioClockBackend.DefaultOutputEndpointId).Encode());
+        AudioNodeInfo.TryDecode(outNodeResp.PayloadBytes.Span, out var outNodeInfo);
+
+        var inNodeResp = Bus.Send(
+            _audioDspCap,
+            AudioDspCommand.CreateNode,
+            payload: new CreateNodeRequest(AudioNodeKind.InputStream, 2, SampleFormat.Float32Planar).Encode());
+        AudioNodeInfo.TryDecode(inNodeResp.PayloadBytes.Span, out var inNodeInfo);
+
+        var tapNodeResp = Bus.Send(
+            _audioDspCap,
+            AudioDspCommand.CreateNode,
+            payload: new CreateNodeRequest(AudioNodeKind.TapNode, 2, SampleFormat.Float32Planar, outNodeInfo.NodeId, TapPoint.PostLimiter).Encode());
+        AudioNodeInfo.TryDecode(tapNodeResp.PayloadBytes.Span, out var tapNodeInfo);
+
+        Bus.Send(
+            _audioDspCap,
+            AudioDspCommand.SetRoute,
+            payload: new SetRouteRequest(inNodeInfo.NodeId, outNodeInfo.NodeId, GainLinear: 0.7f, Pan: 0.0f, RampFrames: 0).Encode());
+
+        _audioDemoInputCap = new AudioInputCap(Bus, AudioDsp, _audioDspCap, inNodeInfo.NodeId, inNodeInfo.Generation);
+        _audioMasterTapCap = new AudioTapCap(Bus, AudioDsp, _audioDspCap, tapNodeInfo.NodeId, tapNodeInfo.Generation, allowRawBuffers: true);
+        _audioMasterTapCap.ConfigureMetering(intervalQuanta: 1, includeSpectrum: true);
+
+        var inBufResp = _audioDemoInputCap.AllocAudioBuffer(AudioDsp.QuantumFrames, 2, SampleFormat.Float32Planar);
+        BufferCap.TryReadFrom(inBufResp.PayloadBytes.Span, out _audioInputBuffer);
+        var tapBufResp = _audioMasterTapCap.AllocAudioBuffer(AudioDsp.QuantumFrames, 2, SampleFormat.Float32Planar);
+        BufferCap.TryReadFrom(tapBufResp.PayloadBytes.Span, out _audioTapBuffer);
+
+        for (var i = 0; i < AudioDspConstants.SpectrumBandCount; i++)
+        {
+            AudioSpectrumBands.Add(new SpectrumBandItem(i, 0.0, 2.0));
+        }
 
         // Configure 6-axis IMU to 60 Hz default simulator rate.
         Bus.Send(
@@ -203,9 +272,49 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public NicEdgeActor PeerNic { get; }
 
+    public VirtualAudioClockBackend AudioVirtualBackend { get; }
+
+    public HostAudioBridgeBackend AudioHostBridge { get; }
+
+    public AudioDspEdgeActor AudioDsp { get; }
+
     public ObservableCollection<DeviceDescriptor> Devices { get; } = [];
 
     public ObservableCollection<TileHeatmapItem> TileHeatmap { get; } = [];
+
+    public ObservableCollection<SpectrumBandItem> AudioSpectrumBands { get; } = [];
+
+    public ulong AudioQuantaProcessed
+    {
+        get => _audioQuantaProcessed;
+        private set => SetField(ref _audioQuantaProcessed, value);
+    }
+
+    public string AudioMeterReadout
+    {
+        get => _audioMeterReadout;
+        private set => SetField(ref _audioMeterReadout, value);
+    }
+
+    public string AudioWaveformReadout
+    {
+        get => _audioWaveformReadout;
+        private set => SetField(ref _audioWaveformReadout, value);
+    }
+
+    public bool IsHostAudioBridgeEnabled
+    {
+        get => _isHostAudioBridgeEnabled;
+        private set => SetField(ref _isHostAudioBridgeEnabled, value);
+    }
+
+    public bool IsAudioOutputConnected
+    {
+        get => _isAudioOutputConnected;
+        private set => SetField(ref _isAudioOutputConnected, value);
+    }
+
+    public string AudioBackendMode => _isHostAudioBridgeEnabled ? "HostAudioBridge (Live Ring)" : "VirtualClock (Headless)";
 
     public uint DisplayWidth => Display.ActiveMode.Width;
 
@@ -838,6 +947,83 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
         NicDroppedFrames = pStats.TxDropped + peerStats.RxDroppedNoCredit + peerStats.RxDroppedNoBuffer;
     }
 
+    public void StepAudioQuantum(float frequencyHz = 440.0f)
+    {
+        var frames = AudioDsp.QuantumFrames;
+        var sr = AudioDsp.SampleRateHz;
+
+        if (Bus.Buffers.TryGetComputeSpan(_audioInputBuffer, requireWrite: true, out var inSpan, out _))
+        {
+            AudioSampleConverter.TryComputeBufferLayout(frames, 2, SampleFormat.Float32Planar, out var stride, out _);
+            var strideInt = (int)stride;
+            for (var f = 0; f < frames; f++)
+            {
+                var phase = 2.0 * Math.PI * frequencyHz * (_audioDemoPhase + (ulong)f) / sr;
+                var sample = (float)(Math.Sin(phase) * 0.6);
+                BinaryPrimitives.WriteSingleLittleEndian(inSpan.Slice(f * 4, 4), sample);
+                BinaryPrimitives.WriteSingleLittleEndian(inSpan.Slice(strideInt + (f * 4), 4), sample);
+            }
+
+            _audioDemoPhase += frames;
+        }
+
+        _audioDemoInputCap.SubmitInputBuffer(_audioInputBuffer, frames, 2, SampleFormat.Float32Planar);
+        var tapResp = _audioMasterTapCap.PostTapBuffer(_audioTapBuffer, frames, 2, SampleFormat.Float32Planar);
+        HardwarePromise<AudioBufferResult>? tapPromise = null;
+        if (tapResp.Succeeded)
+        {
+            AudioDsp.TryGetBufferPromise(tapResp.ScalarResult, out tapPromise);
+        }
+
+        ReplenishCreditsIfLow(_audioDspCap, AudioDsp.Subscription, AudioStreamMask.All);
+        AudioDsp.ProcessQuantum();
+        AudioQuantaProcessed = AudioDsp.StatsSnapshot.QuantaProcessed;
+
+        if (tapPromise is not null
+            && tapPromise.IsCompleted
+            && tapPromise.Succeeded
+            && Bus.Buffers.TryGetComputeSpan(_audioTapBuffer, requireWrite: false, out var tapSpan, out _))
+        {
+            var minS = 0.0f;
+            var maxS = 0.0f;
+            for (var f = 0; f < frames; f++)
+            {
+                var s = BinaryPrimitives.ReadSingleLittleEndian(tapSpan.Slice(f * 4, 4));
+                if (s < minS)
+                {
+                    minS = s;
+                }
+
+                if (s > maxS)
+                {
+                    maxS = s;
+                }
+            }
+
+            AudioWaveformReadout = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Tap q={AudioQuantaProcessed}: [{minS:F3}, {maxS:F3}] ({frames} frames)");
+        }
+    }
+
+    public void ToggleHostAudioBridge()
+    {
+        AudioHostBridge.IsLiveHostBridgeEnabled = !AudioHostBridge.IsLiveHostBridgeEnabled;
+        IsHostAudioBridgeEnabled = AudioHostBridge.IsLiveHostBridgeEnabled;
+        OnPropertyChanged(nameof(AudioBackendMode));
+        StatusMessage = $"Audio backend switched to {AudioBackendMode}";
+    }
+
+    public void ToggleAudioOutputEndpoint()
+    {
+        var nextConnected = !_isAudioOutputConnected;
+        AudioDsp.NotifyEndpointConnectionChanged(VirtualAudioClockBackend.DefaultOutputEndpointId, nextConnected);
+        IsAudioOutputConnected = nextConnected;
+        StatusMessage = nextConnected
+            ? "Audio output endpoint VirtualDAC0 connected"
+            : "Audio output endpoint VirtualDAC0 unplugged (DSP clock continues silently)";
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -943,6 +1129,33 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
             var rx = RxBufferFrameEvent.Decode(evt.Payload.Span);
             Bus.Send(_udpNicBCap, NicCommandIds.PostRxBuffer, payload: rx.Buffer.ToBytes());
             _uiDispatcher(RefreshNicStats);
+        }
+        else if (evt.SourceActorId == AudioDsp.ActorId && evt.EventTag == AudioEventTag.AudioMeterEvent)
+        {
+            if (AudioMeterEvent.TryDecode(evt.Payload.Span, out var meter))
+            {
+                _uiDispatcher(() => ApplyAudioMeterEvent(meter));
+            }
+        }
+    }
+
+    private void ApplyAudioMeterEvent(in AudioMeterEvent meter)
+    {
+        var peakL = meter.PeakLTenthsMilli / 10_000.0;
+        var peakR = meter.PeakRTenthsMilli / 10_000.0;
+        var rmsL = meter.RmsLTenthsMilli / 10_000.0;
+        AudioMeterReadout = string.Create(
+            CultureInfo.InvariantCulture,
+            $"Peak L/R: {peakL:F3} / {peakR:F3} | RMS: {rmsL:F3} | Flags: {meter.ClipAndFlags}");
+
+        if (meter.ClipAndFlags.HasFlag(AudioMeterFlags.SpectrumValid))
+        {
+            var bands = meter.SpectrumBands.AsReadOnlySpan();
+            for (var i = 0; i < AudioDspConstants.SpectrumBandCount && i < AudioSpectrumBands.Count; i++)
+            {
+                var norm = bands[i] / 255.0;
+                AudioSpectrumBands[i] = new SpectrumBandItem(i, norm, 2.0 + (norm * 30.0));
+            }
         }
     }
 

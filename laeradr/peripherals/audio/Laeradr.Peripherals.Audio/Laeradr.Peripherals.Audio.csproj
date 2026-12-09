@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Laeradr.Peripherals.Audio</AssemblyName>
+    <RootNamespace>Laeradr.Peripherals.Audio</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\..\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
+    <ProjectReference Include="..\..\..\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
+  </ItemGroup>
+</Project>
