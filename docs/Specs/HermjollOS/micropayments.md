@@ -35,10 +35,19 @@ Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/HermjollOS
 
 ## Detailed Specification
 
-### 1. Currency & Settlement Abstraction (`CurrencyId` & `ISettlementAdapter`)
+### 1. Currency, Energy-Unit UI Representation & Settlement Abstraction (`CurrencyId` & `ISettlementAdapter`)
 
-- **`CurrencyId` (`u32`):** Identifies the unit of account and settlement rail (e.g., `0x0000_0001 = DomainCredit`, `0x0000_0002 = MicroUsd`, `0x0000_0003 = Millisat`, `0x8000_0000.. = Custom/Domain-Scoped`).
-- All quantities are exact unsigned 64-bit integer **`microunits`** (`u64`) — **never floating-point** — eliminating rounding drift and cross-platform determinism hazards!
+- **`CurrencyId` (`u32`):** Identifies the unit of account and settlement rail (e.g., `0x0000_0001 = EnergyCredit` [default abstract/reciprocal energy credit, **`1 microunit = 1 μJ`**], `0x0000_0002 = MicroUsd`, `0x0000_0003 = Millisat`, `0x8000_0000.. = Custom/Domain-Scoped`).
+- All underlying protocol quantities are exact unsigned 64-bit integer **`microunits`** (`u64`) — **never floating-point** — eliminating rounding drift and cross-platform determinism hazards.
+- **Default UI Representation — Micro-Joules (`μJ`) & SI Scaling (`R5-01 / cap-ux`):**
+  - Purely for human-legible UI representation (while underlying protocol math stays abstract integer `u64`), HermjollOS defaults to an **energy-based unit** where **`1 microunit = 1 μJ` (micro-Joule)**:
+    - `u64.MaxValue ≈ 1.84 × 10¹⁹ μJ ≈ 5.12 × 10⁶ kWh` — huge headroom with zero overflow, while the smallest billable quanta (`1 KiB-hour` storage, `1,000` rewrite steps) sit cleanly at `1–10 μJ`.
+    - Gallery UI elements (Persona Picker, message thread Persona identifiers, `PriceQuote` previews, Notification Drawer approvals) auto-scale using standard SI prefixes: **`μJ`**, **`mJ`**, **`J`**, **`kJ`**, **`MJ`**, **`GJ`** (e.g., `Personal — Gordon · +42.8 kJ`, `Quote: 250 mJ / 64 KiB`), with signed `+`/`-` indicators for reciprocal mutual-credit / `DomainCredit` balances.
+  - **Physically Grounded Non-Binding Reference Rates (`1 kWh = 3.6 MJ`):**
+    - **Storage Pinning (`StoragePinEpoch`):** `4 μJ / KiB-hour` (`~4.2 J / GiB-hour`, `~3.0 kJ / GiB-month`).
+    - **WAN Bandwidth / Relay (`BandwidthBlock`):** `250 mJ` (`250,000 μJ`) per `64 KiB` block (`~4.1 kJ / GiB`; `10 mJ` LAN; `0 J` inside `FreeWithinDomain`).
+    - **Remote Compute (`ComputeSteps`):** `5 mJ` (`5,000 μJ`) per `1,000,000` Laeradr rewrite steps.
+    - **Reciprocal Hosting Credit:** Nodes advertise their own signed `PriceQuote` (defaulting `1:1` reciprocal to the reference rates above, adjustable for battery vs. mains power), so a node donating spare disk/relay capacity naturally earns energy credits offsetting its own remote backups and WAN fetches.
 - **`ISettlementAdapter` (pluggable settlement backend):**
   - `OpenChannel(payer_principal, payee_principal, currency_id, deposit_microunits, expiry_ticks) -> ChannelId`
   - `TopUpChannel(channel_id, additional_microunits) -> new_deposit_microunits`
@@ -169,4 +178,4 @@ In `R3-02` `caching-semantics.md` and `R3-04` `ReplicationManager`, peer storage
 
 ## Open Questions
 
-*(All `R4-01 / payments-spec` architectural decisions — currency-agnostic PQ-signed bidirectional Payment Channels with `O(1)` monotonic cumulative `PaymentVoucher`s over pluggable `ISettlementAdapter` rails, explicit capability-scoped `BudgetCap` caveats + signed `PriceQuote` metering integrated with `R3-02` `IStorageQuotaPolicy`/`StorageReceipt`, and bounded-deposit periodic batch settlement with stale-close dispute protection & zero-fee `Domain` peering — were approved and accepted by the human architect on 2026-12-08.)*
+*(All `R4-01 / payments-spec` architectural decisions — currency-agnostic PQ-signed bidirectional Payment Channels with `O(1)` monotonic cumulative `PaymentVoucher`s over pluggable `ISettlementAdapter` rails, micro-Joule `μJ`–`GJ` energy-based UI representation with physically grounded reference debit & reciprocal hosting-credit rates, explicit capability-scoped `BudgetCap` caveats + signed `PriceQuote` metering integrated with `R3-02` `IStorageQuotaPolicy`/`StorageReceipt`, and bounded-deposit periodic batch settlement with stale-close dispute protection & zero-fee `Domain` peering — were approved and accepted by the human architect.)*

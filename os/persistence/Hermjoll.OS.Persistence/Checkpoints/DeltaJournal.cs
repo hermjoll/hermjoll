@@ -53,13 +53,14 @@ public sealed class DeltaJournal
     public const int MaxSinglePayloadBytes = 1024 * 1024;
     private const int FixedBodyHeaderBytes = 4 + 8 + 8; // magic(4) + compartment_id(8) + log_seq(8) = 20
     private const int RecordFramingOverhead = 4 + 4; // len(4) + crc32c(4)
+    private const int InMemorySlabSize = 16 * 1024; // Strictly below .NET's 85,000-byte LOH threshold.
     private static ReadOnlySpan<byte> Magic => "HDLT"u8;
 
     private readonly Lock _gate = new();
     private readonly string? _journalPath;
     private readonly IPersistenceFaultInjector _faultInjector;
     private readonly Dictionary<ulong, ulong> _lastSeqByCompartment = [];
-    private byte[] _inMemoryBuffer = [];
+    private readonly List<byte[]> _inMemorySlabs = [];
     private int _inMemoryLength;
     private long _currentBytes;
 
@@ -241,80 +242,91 @@ public sealed class DeltaJournal
         // so concurrent Append* calls can never race with torn-tail truncation!
         lock (_gate)
         {
-            var rawBytes = ReadAllRawBytesLocked();
-            var lastSeqByComp = new Dictionary<ulong, ulong>();
-            var validOffset = 0;
-
-            while (validOffset < rawBytes.Length)
+            var rentedRaw = RentRawBytesLocked(out var rawLength);
+            try
             {
-                if (rawBytes.Length - validOffset < 4)
+                var rawSpan = rentedRaw.AsSpan(0, rawLength);
+                var lastSeqByComp = new Dictionary<ulong, ulong>();
+                var validOffset = 0;
+
+                while (validOffset < rawLength)
                 {
-                    // Torn tail before even length prefix finished writing.
-                    tornTailBytes = rawBytes.Length - validOffset;
-                    break;
+                    if (rawLength - validOffset < 4)
+                    {
+                        // Torn tail before even length prefix finished writing.
+                        tornTailBytes = rawLength - validOffset;
+                        break;
+                    }
+
+                    var bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(rawSpan.Slice(validOffset, 4));
+                    if (bodyLen < FixedBodyHeaderBytes + 1 || bodyLen > FixedBodyHeaderBytes + MaxSinglePayloadBytes)
+                    {
+                        return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    var totalRecordLen = checked((int)bodyLen + RecordFramingOverhead);
+                    if (validOffset + totalRecordLen > rawLength)
+                    {
+                        // Partial record at tail (abrupt power cut mid-HDLT write) -> safe torn-tail truncation!
+                        tornTailBytes = rawLength - validOffset;
+                        break;
+                    }
+
+                    var recordSpan = rawSpan.Slice(validOffset, totalRecordLen);
+                    if (!recordSpan[4..8].SequenceEqual(Magic))
+                    {
+                        return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    var expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(recordSpan[(totalRecordLen - 4)..totalRecordLen]);
+                    var computedCrc = Crc32C.Compute(recordSpan[..(totalRecordLen - 4)]);
+                    if (expectedCrc != computedCrc)
+                    {
+                        return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    var compId = BinaryPrimitives.ReadUInt64LittleEndian(recordSpan[8..16]);
+                    var logSeq = BinaryPrimitives.ReadUInt64LittleEndian(recordSpan[16..24]);
+                    if (logSeq == 0)
+                    {
+                        return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    if (lastSeqByComp.TryGetValue(compId, out var prevSeq) && logSeq <= prevSeq)
+                    {
+                        return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    var payloadSpan = recordSpan.Slice(24, (int)bodyLen - FixedBodyHeaderBytes);
+                    if (!TryDecodeEntryPayload(compId, logSeq, payloadSpan, out var decodedRecord))
+                    {
+                        return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    lastSeqByComp[compId] = logSeq;
+                    parsedAll.Add(decodedRecord);
+                    validOffset += totalRecordLen;
                 }
 
-                var bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(rawBytes.AsSpan(validOffset, 4));
-                if (bodyLen < FixedBodyHeaderBytes + 1 || bodyLen > FixedBodyHeaderBytes + MaxSinglePayloadBytes)
+                if (truncateTornTail && tornTailBytes > 0)
                 {
-                    return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    TruncateRawLengthLocked(validOffset);
                 }
 
-                var totalRecordLen = checked((int)bodyLen + RecordFramingOverhead);
-                if (validOffset + totalRecordLen > rawBytes.Length)
+                // Preserve any higher seeded sequence floor (e.g. after checkpoint TruncateUpTo + reboot).
+                foreach (var (cid, seq) in lastSeqByComp)
                 {
-                    // Partial record at tail (abrupt power cut mid-HDLT write) -> safe torn-tail truncation!
-                    tornTailBytes = rawBytes.Length - validOffset;
-                    break;
+                    if (!_lastSeqByCompartment.TryGetValue(cid, out var existingFloor) || seq > existingFloor)
+                    {
+                        _lastSeqByCompartment[cid] = seq;
+                    }
                 }
-
-                var recordSpan = rawBytes.AsSpan(validOffset, totalRecordLen);
-                if (!recordSpan[4..8].SequenceEqual(Magic))
-                {
-                    return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
-                }
-
-                var expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(recordSpan[(totalRecordLen - 4)..totalRecordLen]);
-                var computedCrc = Crc32C.Compute(recordSpan[..(totalRecordLen - 4)]);
-                if (expectedCrc != computedCrc)
-                {
-                    return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
-                }
-
-                var compId = BinaryPrimitives.ReadUInt64LittleEndian(recordSpan[8..16]);
-                var logSeq = BinaryPrimitives.ReadUInt64LittleEndian(recordSpan[16..24]);
-                if (logSeq == 0)
-                {
-                    return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
-                }
-
-                if (lastSeqByComp.TryGetValue(compId, out var prevSeq) && logSeq <= prevSeq)
-                {
-                    return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
-                }
-
-                var payloadSpan = recordSpan.Slice(24, (int)bodyLen - FixedBodyHeaderBytes);
-                if (!TryDecodeEntryPayload(compId, logSeq, payloadSpan, out var decodedRecord))
-                {
-                    return PersistenceResult.Fail<DeltaRecoveryResult>(PersistenceErrorCodes.DeltaLogCorrupted);
-                }
-
-                lastSeqByComp[compId] = logSeq;
-                parsedAll.Add(decodedRecord);
-                validOffset += totalRecordLen;
             }
-
-            if (truncateTornTail && tornTailBytes > 0)
+            finally
             {
-                TruncateRawLengthLocked(validOffset);
-            }
-
-            // Preserve any higher seeded sequence floor (e.g. after checkpoint TruncateUpTo + reboot).
-            foreach (var (cid, seq) in lastSeqByComp)
-            {
-                if (!_lastSeqByCompartment.TryGetValue(cid, out var existingFloor) || seq > existingFloor)
+                if (rentedRaw.Length > 0)
                 {
-                    _lastSeqByCompartment[cid] = seq;
+                    ArrayPool<byte>.Shared.Return(rentedRaw);
                 }
             }
         }
@@ -371,61 +383,82 @@ public sealed class DeltaJournal
     {
         lock (_gate)
         {
-            var rawBytes = ReadAllRawBytesLocked();
-            if (rawBytes.Length == 0)
+            var rentedRaw = RentRawBytesLocked(out var rawLength);
+            if (rawLength == 0)
             {
                 return PersistenceResult.Ok(0);
             }
 
-            using var kept = new MemoryStream(rawBytes.Length);
-            var offset = 0;
-            var removedCount = 0;
-
-            while (offset + 4 <= rawBytes.Length)
+            byte[]? rentedKept = null;
+            try
             {
-                var bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(rawBytes.AsSpan(offset, 4));
-                if (bodyLen < FixedBodyHeaderBytes + 1 || bodyLen > FixedBodyHeaderBytes + MaxSinglePayloadBytes)
+                var rawSpan = rentedRaw.AsSpan(0, rawLength);
+                var keptLength = 0;
+                var offset = 0;
+                var removedCount = 0;
+
+                while (offset + 4 <= rawLength)
                 {
-                    return PersistenceResult.Fail<int>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    var bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(rawSpan.Slice(offset, 4));
+                    if (bodyLen < FixedBodyHeaderBytes + 1 || bodyLen > FixedBodyHeaderBytes + MaxSinglePayloadBytes)
+                    {
+                        return PersistenceResult.Fail<int>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    var totalLen = checked((int)bodyLen + RecordFramingOverhead);
+                    if (offset + totalLen > rawLength)
+                    {
+                        // Stop cleanly at torn tail.
+                        break;
+                    }
+
+                    var recordSpan = rawSpan.Slice(offset, totalLen);
+                    if (!recordSpan[4..8].SequenceEqual(Magic))
+                    {
+                        return PersistenceResult.Fail<int>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    var expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(recordSpan[(totalLen - 4)..totalLen]);
+                    if (expectedCrc != Crc32C.Compute(recordSpan[..(totalLen - 4)]))
+                    {
+                        return PersistenceResult.Fail<int>(PersistenceErrorCodes.DeltaLogCorrupted);
+                    }
+
+                    var recCompId = BinaryPrimitives.ReadUInt64LittleEndian(recordSpan[8..16]);
+                    var recSeq = BinaryPrimitives.ReadUInt64LittleEndian(recordSpan[16..24]);
+
+                    if (recCompId == compartmentId && recSeq <= anchorSeq)
+                    {
+                        removedCount++;
+                    }
+                    else
+                    {
+                        rentedKept ??= ArrayPool<byte>.Shared.Rent(rawLength);
+                        recordSpan.CopyTo(rentedKept.AsSpan(keptLength, totalLen));
+                        keptLength += totalLen;
+                    }
+
+                    offset += totalLen;
                 }
 
-                var totalLen = checked((int)bodyLen + RecordFramingOverhead);
-                if (offset + totalLen > rawBytes.Length)
-                {
-                    // Stop cleanly at torn tail.
-                    break;
-                }
-
-                var recordSpan = rawBytes.AsSpan(offset, totalLen);
-                if (!recordSpan[4..8].SequenceEqual(Magic))
-                {
-                    return PersistenceResult.Fail<int>(PersistenceErrorCodes.DeltaLogCorrupted);
-                }
-
-                var expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(recordSpan[(totalLen - 4)..totalLen]);
-                if (expectedCrc != Crc32C.Compute(recordSpan[..(totalLen - 4)]))
-                {
-                    return PersistenceResult.Fail<int>(PersistenceErrorCodes.DeltaLogCorrupted);
-                }
-
-                var recCompId = BinaryPrimitives.ReadUInt64LittleEndian(recordSpan[8..16]);
-                var recSeq = BinaryPrimitives.ReadUInt64LittleEndian(recordSpan[16..24]);
-
-                if (recCompId == compartmentId && recSeq <= anchorSeq)
-                {
-                    removedCount++;
-                }
-                else
-                {
-                    kept.Write(recordSpan);
-                }
-
-                offset += totalLen;
+                ReadOnlySpan<byte> rewritten = keptLength == 0
+                    ? ReadOnlySpan<byte>.Empty
+                    : rentedKept.AsSpan(0, keptLength);
+                ReplaceRawBytesAtomicallyLocked(rewritten);
+                return PersistenceResult.Ok(removedCount);
             }
+            finally
+            {
+                if (rentedKept is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedKept);
+                }
 
-            var rewritten = kept.ToArray();
-            ReplaceRawBytesAtomicallyLocked(rewritten);
-            return PersistenceResult.Ok(removedCount);
+                if (rentedRaw.Length > 0)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedRaw);
+                }
+            }
         }
     }
 
@@ -653,20 +686,23 @@ public sealed class DeltaJournal
     {
         if (string.IsNullOrWhiteSpace(_journalPath))
         {
-            var required = checked(_inMemoryLength + data.Length);
-            if (required > _inMemoryBuffer.Length)
+            var remaining = data;
+            while (!remaining.IsEmpty)
             {
-                var nextCap = _inMemoryBuffer.Length == 0 ? 4096 : _inMemoryBuffer.Length * 2;
-                while (nextCap < required)
+                var slabIndex = _inMemoryLength / InMemorySlabSize;
+                var slabOffset = _inMemoryLength % InMemorySlabSize;
+                if (slabIndex >= _inMemorySlabs.Count)
                 {
-                    nextCap *= 2;
+                    _inMemorySlabs.Add(new byte[InMemorySlabSize]);
                 }
 
-                Array.Resize(ref _inMemoryBuffer, nextCap);
+                var slab = _inMemorySlabs[slabIndex];
+                var toCopy = Math.Min(remaining.Length, InMemorySlabSize - slabOffset);
+                remaining[..toCopy].CopyTo(slab.AsSpan(slabOffset, toCopy));
+                _inMemoryLength = checked(_inMemoryLength + toCopy);
+                remaining = remaining[toCopy..];
             }
 
-            data.CopyTo(_inMemoryBuffer.AsSpan(_inMemoryLength));
-            _inMemoryLength = required;
             _currentBytes = _inMemoryLength;
             return;
         }
@@ -677,14 +713,79 @@ public sealed class DeltaJournal
         _currentBytes = fs.Length;
     }
 
+    private byte[] RentRawBytesLocked(out int length)
+    {
+        if (string.IsNullOrWhiteSpace(_journalPath))
+        {
+            length = _inMemoryLength;
+            if (length == 0)
+            {
+                return [];
+            }
+
+            var rented = ArrayPool<byte>.Shared.Rent(length);
+            CopyInMemorySlabsTo(rented.AsSpan(0, length));
+            return rented;
+        }
+
+        if (!File.Exists(_journalPath))
+        {
+            length = 0;
+            return [];
+        }
+
+        using var fs = new FileStream(_journalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        length = checked((int)fs.Length);
+        if (length == 0)
+        {
+            return [];
+        }
+
+        var diskRented = ArrayPool<byte>.Shared.Rent(length);
+        var readTotal = 0;
+        while (readTotal < length)
+        {
+            var n = fs.Read(diskRented, readTotal, length - readTotal);
+            if (n <= 0)
+            {
+                break;
+            }
+
+            readTotal += n;
+        }
+
+        length = readTotal;
+        return diskRented;
+    }
+
     private byte[] ReadAllRawBytesLocked()
     {
         if (string.IsNullOrWhiteSpace(_journalPath))
         {
-            return _inMemoryLength == 0 ? [] : _inMemoryBuffer.AsSpan(0, _inMemoryLength).ToArray();
+            if (_inMemoryLength == 0)
+            {
+                return [];
+            }
+
+            var copy = new byte[_inMemoryLength];
+            CopyInMemorySlabsTo(copy);
+            return copy;
         }
 
         return File.Exists(_journalPath) ? File.ReadAllBytes(_journalPath) : [];
+    }
+
+    private void CopyInMemorySlabsTo(Span<byte> destination)
+    {
+        var remaining = destination.Length;
+        var dstOffset = 0;
+        for (var i = 0; i < _inMemorySlabs.Count && remaining > 0; i++)
+        {
+            var toCopy = Math.Min(remaining, InMemorySlabSize);
+            _inMemorySlabs[i].AsSpan(0, toCopy).CopyTo(destination.Slice(dstOffset, toCopy));
+            dstOffset += toCopy;
+            remaining -= toCopy;
+        }
     }
 
     private void TruncateRawLengthLocked(int validLength)
@@ -694,6 +795,11 @@ public sealed class DeltaJournal
             if (validLength < _inMemoryLength)
             {
                 _inMemoryLength = validLength;
+                var neededSlabs = (_inMemoryLength + InMemorySlabSize - 1) / InMemorySlabSize;
+                if (_inMemorySlabs.Count > neededSlabs)
+                {
+                    _inMemorySlabs.RemoveRange(neededSlabs, _inMemorySlabs.Count - neededSlabs);
+                }
             }
 
             _currentBytes = _inMemoryLength;
@@ -713,14 +819,17 @@ public sealed class DeltaJournal
     {
         if (string.IsNullOrWhiteSpace(_journalPath))
         {
-            if (content.Length > _inMemoryBuffer.Length)
+            _inMemoryLength = 0;
+            _inMemorySlabs.Clear();
+            if (!content.IsEmpty)
             {
-                _inMemoryBuffer = new byte[Math.Max(4096, content.Length)];
+                AppendRawBytesLocked(content);
+            }
+            else
+            {
+                _currentBytes = 0;
             }
 
-            content.CopyTo(_inMemoryBuffer);
-            _inMemoryLength = content.Length;
-            _currentBytes = _inMemoryLength;
             return;
         }
 

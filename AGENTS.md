@@ -38,3 +38,6 @@ Per `docs/Specs/Decisions/bootstrapping-stack.md`:
 5. **Keep the live DAG healthy:**
    - Update `## Status`, node prefixes, and `## Completion log` (with UTC timestamp, test/coverage/scaling results, and notable fixes) on every transition.
    - After any edit to `docs/plan_dag.md`, validate zero structural problems via the live viewer (`http://127.0.0.1:4317/api/state` -> `problems: []`) and audit semantic dependencies.
+6. **Always monitor CI after pushing:**
+   - After every `git push` to `main`, locate the triggered GitHub Actions CI run (`gh run list --commit <sha>`) and watch it to completion (`gh run watch <run-id> --exit-status`).
+   - Do not consider a push or milestone seal finished until CI reports `success`; if CI fails, immediately inspect `--log-failed`, diagnose the root cause, fix it cleanly, push, and confirm a green CI run.
