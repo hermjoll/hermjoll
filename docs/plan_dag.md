@@ -9,18 +9,19 @@ Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 10 Complete (`R4-03` & `R4-04` Done — `20/24` Done)
+Current wave: Wave 10 Complete (`R4-03` & `R4-04` Done — `20/26` Done)
 
 ## Status
 
-### Wave 10 Complete — `R4-03` & `R4-04` Sealed (`20/24` Done)
+### Wave 10 Complete — `R4-03` & `R4-04` Sealed (`20/26` Done; Audio DSP `R3-06`/`R3-07` Added)
 
 - **Sealed (`R4-03` — Transparent Caching & Orthogonal Persistence Manager):**
   - `R4-03` (`Done`): Implemented `ChipMem/` (`T0 <-> T1` `RegionImage` demand paging & `HotChip` pinning), `DiskNet/` (`TieredRegionStore`, `ReadCap` encryption, `T2` bit-flip self-healing from `T3`), and `Checkpoints/` (`"HCHK"` incremental copy-on-write checkpoints, `CreateWorkspaceBarrier`, `"HDLT"` CRC-32C delta recovery, non-destructive Undo, fork merge, and capability-gated `0x0300..0x0306` ABI) (`30/30` tests, `94.11%` line / `85.01%` branch coverage, `4/4` Release `1x -> 8x` benchmarks PASS `<= 9.0x`, passed 2-pass `auditor-persist` audit with 9 defects fixed).
 - **Sealed (`R4-04` — Identity Management & Micropayment Capability Services):**
   - `R4-04` (`Done`): Implemented `Identity/` (hierarchical `Domain`, transferable `Persona`, 3-tier PQ keys, `PersonaKeyResetCert`, `GF(256)` Shamir + `X25519+ML-KEM-768` recovery, RFC 9106 Argon2id local vault gate, Introduction Protocol, Zooko-safe Petnames) and `Payments/` (`"HQUO"`/`"HVCH"` PQ vouchers, atomic `BudgetCap` + `Membrane` revocation, escrowed `DisputeChannel` settlement, `MicropaymentStorageQuotaPolicy` over `IStorageQuotaPolicy`) (`29/29` tests, `97.34%` line / `90.89%` branch coverage, `4/4` Release `1x -> 8x` benchmarks PASS `<= 9.0x`, passed 2-pass `auditor-idpay` audit with 10 defects fixed).
-- **Full-solution gate:** `556/556` tests passing across `40` projects (`0` warnings/errors, `dotnet format` clean). Unblocked **`R4-05`** (closes Ring `R4`) alongside **`R5-01`**.
-- **Rings sealed (`4/6`, `20/24` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`5/5`); `R4` (`4/5`).
+- **Added Hardware Scope (`R3-06` & `R3-07`):** Added Audio DSP peripheral design (`R3-06`, Ready) and simulated Audio DSP implementation (`R3-07`, funneling cleanly into `R4-05` -> `R5-02`) for multi-stream input/output audio mixing and programmatic UI buffer/stream access.
+- **Full-solution gate:** `556/556` tests passing across `40` projects (`0` warnings/errors, `dotnet format` clean). Ready next: **`R3-06`** (Audio DSP spec -> unblocks `R3-07` -> `R4-05`) and **`R5-01`** (HermjollOS 3D UX specifications).
+- **Rings sealed (`3/6`, `20/26` Done):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`); `R3` (`5/7`, `R3-06`/`R3-07` added), `R4` (`4/5`).
 
 ## Rings
 
@@ -50,15 +51,17 @@ Current wave: Wave 10 Complete (`R4-03` & `R4-04` Done — `20/24` Done)
 | 4 | R2-03 | Done: Build Verdandi-to-Laeradr compiler: linearization, region partitioning, and ISA codegen | L | yes | R1-03, R2-02 | `verdandi/compiler/`, `benchmarks/verdandi-compiler/` |
 | 4 | R2-04 | Done: Build Laeradr tiled chip simulator with interconnect, spilling, and replay | L | yes | R2-02 | `laeradr/simulator/`, `benchmarks/laeradr-simulator/` |
 | 4 | R3-04 | Done: Build prototype IP networking and content-addressed caching engine | L | yes | R2-02, R3-02 | `network/cache-engine/`, `benchmarks/network-cache/` |
+| 4 | R3-06 | Design Audio DSP edge-tile peripheral (multi-stream input/output mixing and programmatic UI buffer/stream access) | M | no | R3-01 | `docs/Specs/Hardware/audio-dsp-interface.md` |
 | 4 | R4-01 | Done: Design HermjollOS capability microkernel, transparent caching hierarchy, identity, and micropayments | L | yes | R3-01, R3-02 | `docs/Specs/HermjollOS/` |
 | 5 | R2-05 | Done: Differential verification: Verdandi interpreter vs compiled ISA programs on chip simulator | M | yes | R2-03, R2-04 | `tests/differential/`, `benchmarks/end-to-end-sim/` |
 | 5 | R3-03 | Done: Build cross-platform Avalonia simulator workbench and simulated peripherals (display, input, 6-axis IMU, dual-mode NIC) | M | no | R2-04, R3-01 | `laeradr/peripherals/`, `benchmarks/laeradr-peripherals/` |
 | 5 | R5-01 | Design HermjollOS UX, 3D spatial workspace model, and interaction semantics | L | yes | R4-01 | `docs/Specs/UX/` |
 | 6 | R3-05 | Done: Integrate simulated NIC with content-addressed network caching and hardware I/O suite | M | no | R2-05, R3-03, R3-04 | `tests/hardware-network/`, `benchmarks/hardware-network/` |
+| 6 | R3-07 | Build simulated Audio DSP peripheral, multi-stream mixer, and programmatic UI audio stream tap | M | no | R3-03, R3-06 | `laeradr/peripherals/audio/`, `benchmarks/laeradr-audio/` |
 | 7 | R4-02 | Done: Build HermjollOS capability microkernel and isolated execution runtime | L | yes | R3-05, R4-01 | `os/microkernel/`, `benchmarks/os-microkernel/` |
 | 8 | R4-03 | Done: Build transparent caching and orthogonal persistence manager (network->disk->memory->chip) | L | yes | R4-02 | `os/persistence/`, `benchmarks/os-persistence/` |
 | 8 | R4-04 | Done: Build identity management and micropayment capability services | M | yes | R4-02 | `os/identity-payments/`, `benchmarks/os-identity-payments/` |
-| 9 | R4-05 | End-to-end headless HermjollOS integration, security invariant, and fault-recovery suite | M | yes | R4-03, R4-04 | `tests/os-integration/`, `benchmarks/os-integration/` |
+| 9 | R4-05 | End-to-end headless HermjollOS integration, security invariant, and fault-recovery suite | M | yes | R3-07, R4-03, R4-04 | `tests/os-integration/`, `benchmarks/os-integration/` |
 | 10 | R5-02 | Build HermjollOS 3D spatial workspace compositor, input router, and interactive shell | L | yes | R4-05, R5-01 | `os/ux-shell/`, `benchmarks/os-ux-shell/` |
 | 11 | R5-03 | Full-stack Hermjoll system showcase, acceptance suite, and Obsidian architecture guide | M | no | R5-02 | `tests/system-acceptance/`, `docs/Specs/Architecture-Overview.md` |
 
@@ -128,6 +131,12 @@ Current wave: Wave 10 Complete (`R4-03` & `R4-04` Done — `20/24` Done)
 | R3-04 | net-bench | Done: Verify network partition/corruption tests and 1x->8x scaling benchmarks | cache-mgr | `benchmarks/network-cache/` |
 | R3-05 | virtual-net | Done: Build deterministic multi-node virtual IP testbed over simulated NICs | none | `tests/hardware-network/virtual-net/` |
 | R3-05 | io-e2e | Done: Verify end-to-end display/input/NIC and content-addressed fetch on chip simulator | virtual-net | `tests/hardware-network/e2e/`, `benchmarks/hardware-network/` |
+| R3-06 | dsp-cap-stream | Decide capability-gated Audio DSP BufferCap stream model, sample formats, and clock/latency contract | none | `docs/Specs/Hardware/audio-dsp-interface.md` |
+| R3-06 | dsp-mixer-graph | Decide multi-input to multi-output DSP routing, gain/pan/spatial mixing graph, and deterministic replay | dsp-cap-stream | `docs/Specs/Hardware/audio-dsp-interface.md` |
+| R3-06 | dsp-ui-tap | Decide programmatic UI/compartment audio buffer tap, metering, and hot-plug endpoint lifecycle | dsp-mixer-graph | `docs/Specs/Hardware/audio-dsp-interface.md` |
+| R3-07 | dsp-core | Implement simulated Audio DSP edge-tile actor, PCM/float ring buffers, and clock-paced frame cadence | none | `laeradr/peripherals/audio/core/` |
+| R3-07 | dsp-mixer | Implement multi-stream audio routing/mixing graph and programmatic UI buffer/stream tap capabilities | dsp-core | `laeradr/peripherals/audio/mixer/` |
+| R3-07 | dsp-bench | Verify Audio DSP deterministic replay, hot-plug/capability tests, and 1x->8x scaling benchmarks | dsp-mixer | `laeradr/peripherals/audio/tests/`, `benchmarks/laeradr-audio/` |
 | R4-01 | cap-model | Done: Decide object-capability representation, attenuation, delegation, and revocation | none | `docs/Specs/HermjollOS/capability-model.md` |
 | R4-01 | kernel-abi | Done: Decide microkernel boot sequence, scheduling, and actor/process isolation ABI | cap-model | `docs/Specs/HermjollOS/microkernel-abi.md` |
 | R4-01 | persistence-spec | Done: Decide transparent caching and orthogonal persistence across network->disk->memory->chip | kernel-abi | `docs/Specs/HermjollOS/orthogonal-persistence.md` |
