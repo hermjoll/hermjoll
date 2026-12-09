@@ -1,7 +1,7 @@
 ---
 id: MOC-HERMJOLLOS
 title: HermjollOS Microkernel & Spatial UX
-status: Stub
+status: Accepted
 date: 2026-12-01
 dag_item: R0-02
 tags:
@@ -26,7 +26,7 @@ Related: [[The Hermjoll Project]] · [[Specs/README|Spec Conventions]] · [[Spec
 
 ## Specifications (`R3-02`, `R4-01`, `R5-01`)
 
-Normative networking, caching, capability, microkernel, persistence, identity, and micropayment specifications are accepted (`R3-02`, `R4-01`), while 3D UX specifications remain planned for `R5-01` in [[plan_dag]]:
+Normative networking, caching, capability, microkernel, persistence, identity, micropayment, and 3D UX & Gallery specifications are accepted (`R3-02`, `R4-01`, `R5-01`) in [[plan_dag]]:
 
 - [[Specs/Network/README|FLIP-Inspired Networking & Content-Addressed Caching]] — Content addressing, FLIP/UDP transport & PQ security, and multi-tier cache semantics (`R3-02` — `Accepted`)
 - [[Specs/HermjollOS/README|HermjollOS Core Architecture Index]] (`R4-01` — `Accepted`):
@@ -35,7 +35,13 @@ Normative networking, caching, capability, microkernel, persistence, identity, a
   - [[Specs/HermjollOS/orthogonal-persistence|Transparent Caching & Orthogonal Persistence]] — Unified `T0`–`T3` `RegionImage` paging, copy-on-write checkpoints, and power-loss recovery (`R4-01 / persistence-spec` — `Accepted`)
   - [[Specs/HermjollOS/identity|Cryptographic Identity]] — Hierarchical `Domain` + transferable `Persona`, 3-tier PQ keys, local Argon2id vault gate, Introduction Protocol, and Petnames (`R4-01 / identity-spec` — `Accepted`)
   - [[Specs/HermjollOS/micropayments|Micropayments]] — Currency-agnostic PQ payment channels, `BudgetCap` metering, and pluggable `ISettlementAdapter` (`R4-01 / payments-spec` — `Accepted`)
-- `docs/Specs/UX/` — UX principles, 3D spatial workspace model, input grammar, capability UX, and rendering pipeline (`R5-01`)
+- [[Specs/UX/README|HermjollOS 3D Spatial UX & Gallery Index]] (`R5-01` — `Accepted`):
+  - [[Specs/UX/ux-principles|UX Philosophy & Information Architecture]] — Non-overlapping Gallery invariants, zero focus stealing, universal companion tools (`Log`/`Code`/`History`/`Notes`), BeOS-style metadata query, and core system apps (`R5-01 / ux-principles` — `Accepted`)
+  - [[Specs/UX/spatial-workspaces|3D Spatial Workspaces & Gallery Geometry]] — Curved 180° multi-row Gallery, multi-Gallery switching, 4-layer Z hierarchy, AR/Phone projections, and automatic Audio DSP 3D spatial binding (`R5-01 / spatial-model` — `Accepted`)
+  - [[Specs/UX/interaction-grammar|Multi-Modal 3D Interaction Grammar]] — Unified raycast `InputRouter`, `InputLockGuard`, dual scrolling/FrameMaker semantic styles + zero-reflow Structure Overlay, tabbed Journal/Mesh, rich two-phase typed drag-and-drop, and accessibility (`R5-01 / input-interaction` — `Accepted`)
+  - [[Specs/UX/live-coding-and-debugging|Live Coding, Forking, PRs & Debugging]] — Smalltalk-style content-addressed browser separating Viewer Code (`Directory` forks, CoW preview, capability-gated PRs) from sandboxed Document Code (live interactive diagrams), with live `FreezeForDebug` debugging & Undo (`R5-01` — `Accepted`)
+  - [[Specs/UX/capability-and-identity-ux|Capability, Identity & Micropayment UX]] — Pre-3D Vault Unlock gate, Persona visibility/input/audio filter, omnipresent `EnergyCredit` (`μJ`–`GJ`) balances, Attenuation Card, and Notification Drawer approvals (`R5-01 / cap-ux` — `Accepted`)
+  - [[Specs/UX/rendering-pipeline|3D Scene Graph, SurfaceCap & HVGF Typography]] — Pure-software `RGBA8888` compositor + `H3DC` v1 `SubmitCommandList` hook, retained 2D `SurfaceCap` command lists, and `HVGF` MSDF typography with v1 Bidi & Arabic shaping (`R5-01 / render-spec` — `Accepted`)
 
 ## Implementation & Verification Roadmap
 

@@ -43,11 +43,12 @@ Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/HermjollOS
   - Purely for human-legible UI representation (while underlying protocol math stays abstract integer `u64`), HermjollOS defaults to an **energy-based unit** where **`1 microunit = 1 μJ` (micro-Joule)**:
     - `u64.MaxValue ≈ 1.84 × 10¹⁹ μJ ≈ 5.12 × 10⁶ kWh` — huge headroom with zero overflow, while the smallest billable quanta (`1 KiB-hour` storage, `1,000` rewrite steps) sit cleanly at `1–10 μJ`.
     - Gallery UI elements (Persona Picker, message thread Persona identifiers, `PriceQuote` previews, Notification Drawer approvals) auto-scale using standard SI prefixes: **`μJ`**, **`mJ`**, **`J`**, **`kJ`**, **`MJ`**, **`GJ`** (e.g., `Personal — Gordon · +42.8 kJ`, `Quote: 250 mJ / 64 KiB`), with signed `+`/`-` indicators for reciprocal mutual-credit / `DomainCredit` balances.
-  - **Physically Grounded Non-Binding Reference Rates (`1 kWh = 3.6 MJ`):**
-    - **Storage Pinning (`StoragePinEpoch`):** `4 μJ / KiB-hour` (`~4.2 J / GiB-hour`, `~3.0 kJ / GiB-month`).
+  - **Notional Reciprocal Baseline Rates (`1 kWh = 3.6 MJ`):**
+    - **Notional Content Viewing (`ContentViewing`, automatic after `5 s` grace period):** `100 μJ / second` (`360 mJ / hour`) while the compartment is focused, debiting the reader's Persona and crediting the creator's Persona without approval prompts; stops automatically and grays out the compartment after `3 min` unfocused ([[Specs/UX/capability-and-identity-ux|Capability & Identity UX]] §4). Creators may publish a signed `"HQUO"` fee/rate **above** this system baseline, which requires explicit Notification Drawer approval.
+    - **Provable Storage Credit & Rate (`StoragePinEpoch`):** `4 μJ / KiB-hour` (`~4.2 J / GiB-hour`, `~3.0 kJ / GiB-month`).
     - **WAN Bandwidth / Relay (`BandwidthBlock`):** `250 mJ` (`250,000 μJ`) per `64 KiB` block (`~4.1 kJ / GiB`; `10 mJ` LAN; `0 J` inside `FreeWithinDomain`).
-    - **Remote Compute (`ComputeSteps`):** `5 mJ` (`5,000 μJ`) per `1,000,000` Laeradr rewrite steps.
-    - **Reciprocal Hosting Credit:** Nodes advertise their own signed `PriceQuote` (defaulting `1:1` reciprocal to the reference rates above, adjustable for battery vs. mains power), so a node donating spare disk/relay capacity naturally earns energy credits offsetting its own remote backups and WAN fetches.
+    - **Provable Compute Credit & Rate (`ComputeSteps`):** `5 mJ` (`5,000 μJ`) per `1,000,000` Laeradr rewrite steps.
+    - **System-Set Reciprocal Credit:** Nodes providing provable storage (`StorageReceipt` leases) or provable compute (`ExecutionReceipt`s) to the network automatically earn notional `EnergyCredit` at these system-set `1:1` reciprocal rates (adjustable via signed `PriceQuote` for battery vs. mains power), naturally offsetting everyday reading, remote backups, and WAN fetches.
 - **`ISettlementAdapter` (pluggable settlement backend):**
   - `OpenChannel(payer_principal, payee_principal, currency_id, deposit_microunits, expiry_ticks) -> ChannelId`
   - `TopUpChannel(channel_id, additional_microunits) -> new_deposit_microunits`
@@ -70,7 +71,7 @@ Published by a provider (`CacheDaemon` / `FlipRouter` / remote `CompartmentManag
 |---:|---|---|---|
 | `0` | `magic` | `[u8; 4]` | `"HQUO"` (`0x48, 0x51, 0x55, 0x4F`) |
 | `4` | `version` | `u16` | `1` |
-| `6` | `resource_kind` | `u16` | `1 = StoragePinEpoch`, `2 = BandwidthBlock`, `3 = ComputeSteps` |
+| `6` | `resource_kind` | `u16` | `1 = StoragePinEpoch`, `2 = BandwidthBlock`, `3 = ComputeSteps`, `4 = ContentViewing` |
 | `8` | `provider_principal_id` | `[u8; 32]` | Provider's `PrincipalId` (`R4-01 / identity-spec`) |
 | `40` | `currency_id` | `u32` | Unit of account |
 | `44` | `unit_size` | `u32` | Metering quantum (e.g., `65536` bytes per block, `1_000_000` rewrite steps, or `1 KiB-hour` storage) |

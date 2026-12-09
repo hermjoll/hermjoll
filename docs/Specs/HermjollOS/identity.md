@@ -131,8 +131,9 @@ To eliminate unsolicited global spam and unwanted annotations without a central 
 
 #### 3.1 Three Ways to Obtain a `ContactCap` / `CommentCap`
 
-1. **Direct Grant (Out-of-Band / QR / Shared Link):**
-   - `Bob` directly mints an attenuated, revocable `CapToken` (`ContactCap` or `CommentCap`, with optional `RateLimit` and `NotAfter` caveats) and hands it to `Alice`.
+1. **Direct Grant & Offline Nonce-Passphrase Introduction (Out-of-Band / Verbal / QR / Link):**
+   - `Bob` either directly hands an attenuated, revocable `CapToken` (`ContactCap` or `CommentCap`, with optional `RateLimit` and `NotAfter` caveats) to `Alice`, **or** generates a **single-use, time-bounded human-pronounceable nonce passphrase** (`OfflineIntroToken`, backed by a 128-bit cryptographic nonce, optionally QR/NFC-encoded) and shares it out-of-band (in person, by phone, or on paper).
+   - When `Alice` enters the passphrase, both peers authenticate via a salted PAKE/commitment handshake over `X25519 + ML-KEM-768` (queuing cleanly via the delay-tolerant Outbox/Mailbox from [[Specs/HermjollOS/orthogonal-persistence|Orthogonal Persistence]] §6 if either side is temporarily offline), verify each other's 3-tier PQ `Persona` certificates, exchange reciprocal `ContactCap`/`CommentCap` capabilities, and immediately burn the single-use nonce so it cannot be replayed.
 2. **Shared-`Domain` Auto-Introduction (`AutoIntroPolicy`):**
    - A `Domain` (e.g., a company or household) may set `AutoIntroPolicy = AllowMembersToContact` (or scoped to a sub-domain).
    - When `Alice` holds a valid `MembershipCert(D, Alice)` and `Bob` holds `MembershipCert(D, Bob)`, `Alice` presents her `MembershipCert` to `Bob`'s `IdentityService` (over authenticated FLIP), which verifies both memberships against `D`'s `SignedRoot` and automatically mints a scoped `ContactCap` for `Alice`.
