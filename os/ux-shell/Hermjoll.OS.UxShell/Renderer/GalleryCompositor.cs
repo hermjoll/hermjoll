@@ -25,7 +25,8 @@ public sealed record CompositorFrameContext(
     RectF? ActiveDragGhostBounds = null,
     ulong? FocusedCompartmentId = null,
     float HorizontalFovDeg = 120f,
-    ulong? FocusedTransientSheetId = null);
+    ulong? FocusedTransientSheetId = null,
+    JulianDate? CurrentUtcJulianDate = null);
 
 /// <summary>
 /// Deterministic frame rendering telemetry and verifiable layer Z-order trace returned by GalleryCompositor.
@@ -578,6 +579,21 @@ public sealed class GalleryCompositor
         EmitHudCenteredLabel("<", leftPill, fontSizePx: 18f, theme.PrimaryTextRgba);
         EmitHudCenteredLabel(">", rightPill, fontSizePx: 18f, theme.PrimaryTextRgba);
         EmitHudCenteredLabel(sceneGraph.State.Name, switcherPill, fontSizePx: 12f, theme.PrimaryTextRgba);
+
+        if (context.CurrentUtcJulianDate is JulianDate utcJd)
+        {
+            var clockPill = Input.InputRouter.ComputeUtcClockPillRect(targetW);
+            if (clockPill.Width > 0f)
+            {
+                Span<char> clockBuf = stackalloc char[48];
+                if (CalendarFormatters.TryFormat(utcJd, sceneGraph.State.CalendarDisplay, clockBuf, out var clockChars))
+                {
+                    EmitHudPill(clockPill, cornerRadius: 12f, theme, hudShadow);
+                    EmitHudCenteredLabel(clockBuf[..clockChars], clockPill, fontSizePx: 11f, theme.PrimaryTextRgba);
+                }
+            }
+        }
+
         _drawOrderScratch.Add("L3:ViewportHud");
 
         if (context.VirtualKeyboardVisible)
@@ -1239,6 +1255,11 @@ public sealed class GalleryCompositor
         hc.Add(context.FocusedCompartmentId);
         hc.Add(context.FocusedTransientSheetId);
         hc.Add(context.HorizontalFovDeg);
+        if (context.CurrentUtcJulianDate is JulianDate hashJd)
+        {
+            hc.Add(hashJd.JulianDayNumber);
+            hc.Add(hashJd.DayFractionNs / JulianDate.NanosecondsPerSecond);
+        }
         if (context.GuideOverlays is { Count: > 0 } overlays)
         {
             hc.Add(overlays.Count);
@@ -1257,6 +1278,7 @@ public sealed class GalleryCompositor
     {
         var hc = new HashCode();
         hc.Add(state.CameraYOffsetMeters);
+        hc.Add(state.CalendarDisplay);
         hc.Add(state.Compartments.Count);
         foreach (var node in state.Compartments.Values)
         {
@@ -1412,9 +1434,12 @@ public sealed class GalleryCompositor
         _h3dc.AddDrawRoundedRectOutline(rect, cornerRadius, thickness: 1f, theme.BorderRgba);
     }
 
-    private void EmitHudCenteredLabel(string text, RectF box, float fontSizePx, uint rgba)
+    private void EmitHudCenteredLabel(string text, RectF box, float fontSizePx, uint rgba) =>
+        EmitHudCenteredLabel(text.AsSpan(), box, fontSizePx, rgba);
+
+    private void EmitHudCenteredLabel(ReadOnlySpan<char> text, RectF box, float fontSizePx, uint rgba)
     {
-        if (string.IsNullOrEmpty(text) || box.Width <= 4f || box.Height <= 4f)
+        if (text.IsEmpty || box.Width <= 4f || box.Height <= 4f)
         {
             return;
         }
@@ -1425,7 +1450,7 @@ public sealed class GalleryCompositor
         var capHeightPx = capMetric.MaxY > 0 ? capMetric.MaxY * scale : font.Header.Ascender * scale * 0.7f;
         var baselineY = box.Y + (box.Height * 0.5f) + (capHeightPx * 0.5f);
 
-        var maxChars = Math.Min(text.Length, 24);
+        var maxChars = Math.Min(text.Length, 40);
         var totalAdv = 0f;
         for (var i = 0; i < maxChars; i++)
         {

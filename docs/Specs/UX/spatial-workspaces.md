@@ -97,6 +97,13 @@ HermjollOS's Gallery Compositor and Audio Service collaborate directly with `Aud
 3. **Persona-filter audio coupling:** Toggling a `Persona` **off** in the Persona Picker not only fades out and disables input on that Persona's compartments, it also smoothly ramps their Audio DSP routes to **muted** (`SetRoute(..., muted: 1, ramp_frames: 64)`) unless the user explicitly **pins** a compartment's audio (e.g., background music player).
 4. **Off-axis attention audio cue:** When an off-screen compartment triggers an attention glow at the left or right viewport edge, an optional subtle spatialized audio chime (configurable/mutable in Accessibility & System Status) plays at that compartment's azimuth to reinforce directional awareness without stealing focus.
 
+### 7. Canonical Julian Date Timekeeping & Calendar Display
+
+All HermjollOS wall-clock timestamps use **Julian Date** (`julian_day_number: i64` + `day_fraction_ns: u64` since noon UTC) sourced from the capability-gated board `Clock` edge actor (`actorId = 1`, [[Specs/Laeradr/observability-and-io|Laeradr Observability & I/O]]):
+
+- **Pluggable UX calendar projections (`CalendarDisplayKind`):** Underlying timestamps remain strictly Julian Date UTC, while the UX projects them into the user's preferred calendar — starting with **Proleptic Gregorian UTC** (`YYYY-MM-DD HH:MM:SS UTC`), **Decimal Julian Date** (`JD 246xxxx.xxxxx`), and combined display, with extensible slots for additional calendars (e.g., Julian, Hebrew, Hijri, ISO Week) and optional local timezone display offsets.
+- **Always-legible UTC readout:** Both the default **`System Status`** compartment and a compact top-left Layer 3 **UTC Clock HUD pill** display the current UTC time; clicking the HUD pill cycles the active calendar projection without stealing keyboard focus.
+
 ## Invariants & Verification Criteria
 
 1. **Zero slot overlap & spatial-stability invariant:** For every committed `GalleryState`, no two `Layer 1` slots intersect (`Area(slot_i ∩ slot_j) == 0`), compartments retain their exact sparse `(row, col_index)` positions without auto-packing, any neighbor transiently displaced during a drag snaps back to its exact original slot if the final drop does not impinge on it, and opening a `Notes` companion pane never mutates any neighbor's slot coordinates.

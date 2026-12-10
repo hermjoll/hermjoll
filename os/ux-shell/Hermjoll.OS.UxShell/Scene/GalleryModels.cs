@@ -5,6 +5,7 @@ using Hermjoll.OS.IdentityPayments.Payments;
 using Hermjoll.OS.Microkernel.Capabilities;
 using Laeradr.Isa.Model;
 using Laeradr.Peripherals.Bus;
+using Laeradr.Simulator.Observability;
 
 namespace Hermjoll.OS.UxShell.Scene;
 
@@ -1070,6 +1071,8 @@ public sealed class GalleryState
 
     public DeviceProfile DeviceProfile { get; set; } = DeviceProfile.Desktop;
 
+    public CalendarDisplayKind CalendarDisplay { get; set; } = CalendarDisplayKind.ProlepticGregorianUtc;
+
     public bool PhoneOverviewMode { get; set; }
 
     public ulong? ActivePhoneCompartmentId { get; set; }
@@ -1112,6 +1115,7 @@ public sealed class GalleryState
             CameraFovDeg = CameraFovDeg,
             CameraYOffsetMeters = CameraYOffsetMeters,
             DeviceProfile = DeviceProfile,
+            CalendarDisplay = CalendarDisplay,
             PhoneOverviewMode = PhoneOverviewMode,
             ActivePhoneCompartmentId = ActivePhoneCompartmentId,
             IsRemoteAttached = IsRemoteAttached,

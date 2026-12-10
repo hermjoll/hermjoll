@@ -10,6 +10,7 @@ using Laeradr.Peripherals.Audio.Mixer;
 using Laeradr.Peripherals.Bus;
 using Laeradr.Peripherals.Display;
 using Laeradr.Peripherals.Input;
+using Laeradr.Simulator.Observability;
 
 namespace Hermjoll.OS.UxShell.Shell;
 
@@ -158,6 +159,10 @@ public sealed class HermjollUxShell
 
     public SystemStatusApp SystemStatus { get; }
 
+    public ClockEdgeActor? Clock { get; set; }
+
+    public bool ShowUtcClockHud { get; set; }
+
     public GuideApp Guide { get; }
 
     public JournalAndMeshApp JournalAndMesh { get; }
@@ -218,7 +223,8 @@ public sealed class HermjollUxShell
             GuideOverlays: GuideOverlayCap.ActiveOverlays,
             FocusedCompartmentId: Focus.FocusedTarget.Kind == FocusTargetKind.Compartment ? Focus.FocusedTarget.TargetId : null,
             HorizontalFovDeg: SceneGraph.State.CameraFovDeg,
-            FocusedTransientSheetId: Focus.FocusedTarget.Kind == FocusTargetKind.TransientSheet ? Focus.FocusedTarget.TargetId : null);
+            FocusedTransientSheetId: Focus.FocusedTarget.Kind == FocusTargetKind.TransientSheet ? Focus.FocusedTarget.TargetId : null,
+            CurrentUtcJulianDate: ShowUtcClockHud && Clock is not null ? Clock.ReadUtcJulianDate().UtcJulianDate : null);
 
         return Compositor.RenderFrame(SceneGraph, context, Display, BufferTable, triggerVBlank);
     }

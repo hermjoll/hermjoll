@@ -31,6 +31,7 @@ using Laeradr.Peripherals.Display;
 using Laeradr.Peripherals.Input;
 using Laeradr.Peripherals.Nic;
 using Laeradr.Simulator;
+using Laeradr.Simulator.Observability;
 using Laeradr.Simulator.Tile;
 using Verdandi.Compiler;
 
@@ -102,6 +103,8 @@ public sealed class HermjollOsHostSession : IDisposable
     private float _dragGrabOffsetThetaDeg;
     private float _dragGrabOffsetYMeters;
     private GallerySlot _dragLastSlot;
+    private long _lastRenderedUtcJdn;
+    private ulong _lastRenderedUtcWholeSec;
     private int _disposed;
 
     public HermjollOsHostSession(HermjollOsHostOptions? options = null)
@@ -207,6 +210,9 @@ public sealed class HermjollOsHostSession : IDisposable
                     MeshWidth: Options.MeshWidth,
                     MeshHeight: Options.MeshHeight));
             Bus = new PeripheralBus(Chip, directoryEdgeTileId: 0, enableReplayRecording: false);
+            Bus.Clock.SetUtcSource(
+                static () => JulianDate.FromDateTimeOffset(DateTimeOffset.UtcNow),
+                ClockStatus.RtcValid | ClockStatus.HostBacked);
 
             Display = new DisplayEdgeActor(
                 Bus.Directory.AllocatePeripheralActorId(),
@@ -513,6 +519,8 @@ public sealed class HermjollOsHostSession : IDisposable
                 paymentService: Payments,
                 persistenceManager: Persistence,
                 compartmentManager: Microkernel);
+            Shell.Clock = Bus.Clock;
+            Shell.ShowUtcClockHud = true;
 
             // Seed initial EnergyCredit balances and register all Personal Domain Personas in PersonaPicker.
             Shell.RoyaltyEngine.SetInitialBalance(DefaultPersonaId, 250_000L);
@@ -943,6 +951,20 @@ public sealed class HermjollOsHostSession : IDisposable
 
                 if (steppedCycles > 0)
                 {
+                    _surfacesDirty = true;
+                    _frameDirty = true;
+                }
+            }
+
+            // Repaint once per whole UTC second so the 3D UTC Clock HUD & System Status stay live.
+            if (Shell.VaultGate.IsUnlocked)
+            {
+                var utcNow = Bus.Clock.ReadUtcJulianDate().UtcJulianDate;
+                var wholeSec = utcNow.DayFractionNs / JulianDate.NanosecondsPerSecond;
+                if (utcNow.JulianDayNumber != _lastRenderedUtcJdn || wholeSec != _lastRenderedUtcWholeSec)
+                {
+                    _lastRenderedUtcJdn = utcNow.JulianDayNumber;
+                    _lastRenderedUtcWholeSec = wholeSec;
                     _surfacesDirty = true;
                     _frameDirty = true;
                 }
@@ -1801,6 +1823,12 @@ public sealed class HermjollOsHostSession : IDisposable
                                 CycleGalleryLocked();
                                 LastControlActionSummary = $"Switched to {Shell.GalleryRegistry.ActiveGallery.Name}.";
                                 break;
+                            case HudControlKind.UtcClockPill:
+                                Shell.SceneGraph.State.CalendarDisplay = CalendarFormatters.NextDisplayKind(Shell.SceneGraph.State.CalendarDisplay);
+                                Shell.SceneGraph.State.Revision++;
+                                _surfacesDirty = true;
+                                LastControlActionSummary = $"Clock calendar: {CalendarFormatters.GetDisplayName(Shell.SceneGraph.State.CalendarDisplay)}.";
+                                break;
                         }
 
                         break;
@@ -2620,8 +2648,14 @@ public sealed class HermjollOsHostSession : IDisposable
         if (state.Compartments.TryGetValue(_systemStatusCompartmentId, out var sysNode))
         {
             var totalOps = GetTotalChipInteractionsLocked();
+            var utcReading = Bus.Clock.ReadUtcJulianDate();
+            var utcJd = utcReading.UtcJulianDate;
+            _lastRenderedUtcJdn = utcJd.JulianDayNumber;
+            _lastRenderedUtcWholeSec = utcJd.DayFractionNs / JulianDate.NanosecondsPerSecond;
+            var utcFormatted = CalendarFormatters.Format(utcJd, state.CalendarDisplay);
             var lines = new List<string>
             {
+                $"UTC:      {utcFormatted}",
                 $"Machine:  {MachineDomainLabel}",
                 $"Personal: {DomainLabel} ({activePersonaCount}/{personaRows.Length} active)",
                 $"UDP:      {LocalUdpEndPoint}",

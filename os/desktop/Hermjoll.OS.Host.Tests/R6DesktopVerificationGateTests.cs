@@ -321,7 +321,7 @@ public sealed class R6DesktopVerificationGateTests
 
         // 1. Curved 3D drop shadows on live host compositor:
         //    - Every visible curved compartment emits 1 curved shadow strip + 1 curved surface strip = 2x DrawTexturedTriangles.
-        //    - Only the 3 Layer 3 HUD pills use flat DrawDropShadowQuad (zero flat shadows for curved compartments!).
+        //    - Only the 4 Layer 3 HUD pills (left, right, switcher, UTC clock) use flat DrawDropShadowQuad!
         var texturedLight = 0;
         var flatShadowLight = 0;
         var roundedRectLight = 0;
@@ -342,8 +342,8 @@ public sealed class R6DesktopVerificationGateTests
         }
 
         Assert.Equal(visibleCount * 2, texturedLight);
-        Assert.Equal(3, flatShadowLight);
-        Assert.True(roundedRectLight >= 3);
+        Assert.Equal(4, flatShadowLight);
+        Assert.True(roundedRectLight >= 4);
 
         // HighContrast theme suppresses curved drop shadows cleanly (exactly 1x DrawTexturedTriangles per visible compartment!).
         session.SetTheme(ThemeTokenSet.HighContrast);
@@ -1220,6 +1220,55 @@ public sealed class R6DesktopVerificationGateTests
         }
 
         return changed;
+    }
+
+    [Fact]
+    public void LiveJulianDateUtcClock_RendersTopLeftHudPill_AndCyclesCalendarDisplayModesOnClick()
+    {
+        var port = AllocateFreeLoopbackPort();
+        using var session = new HermjollOsHostSession(new HermjollOsHostOptions(
+            MachineName: "ClockCheck",
+            ListenAddress: IPAddress.Loopback,
+            ListenPort: port,
+            AutoDiscoverLocalhostPorts: false,
+            StartLocked: false,
+            DisplayWidth: 1280,
+            DisplayHeight: 720));
+
+        // 1. Live board ClockEdgeActor serves calibrated host-backed UTC Julian Date.
+        var fixedJd = Laeradr.Simulator.Observability.JulianDate.FromProlepticGregorianUtc(2026, 12, 10, 22, 33, 27);
+        session.Bus.Clock.SetUtcSource(
+            () => fixedJd,
+            Laeradr.Simulator.Observability.ClockStatus.RtcValid | Laeradr.Simulator.Observability.ClockStatus.HostBacked);
+        session.RenderNow();
+
+        Assert.Equal(Laeradr.Simulator.Observability.CalendarDisplayKind.ProlepticGregorianUtc, session.Shell.SceneGraph.State.CalendarDisplay);
+        var clockPill = InputRouter.ComputeUtcClockPillRect(1280);
+        Assert.True(clockPill.Width >= 180f);
+
+        // Verify top-left UTC Clock HUD pill contains visible rendered glyph ink on the live framebuffer!
+        session.Display.CopyFrontBufferSnapshot(out var mode, out var fbGreg);
+        var inkGreg = CountNonBackgroundPixels(fbGreg, (int)mode.StrideBytes, clockPill, ThemeTokenSet.LightAtelier.TactileButtonRgba);
+        Assert.True(inkGreg > 50, $"Expected live UTC clock text inside top-left HUD pill, found only {inkGreg} ink px.");
+
+        // 2. Clicking the top-left UTC Clock HUD pill cycles: ProlepticGregorianUtc -> JulianDateDecimal -> Combined -> ProlepticGregorianUtc!
+        var clickX = (clockPill.X + (clockPill.Width * 0.5f)) / mode.Width;
+        var clickY = (clockPill.Y + (clockPill.Height * 0.5f)) / mode.Height;
+
+        var hit1 = session.HandlePointerClick(clickX, clickY);
+        Assert.True(hit1.Hit);
+        Assert.Equal(HudControlKind.UtcClockPill, hit1.HudControl);
+        Assert.Equal(Laeradr.Simulator.Observability.CalendarDisplayKind.JulianDateDecimal, session.Shell.SceneGraph.State.CalendarDisplay);
+        session.Display.CopyFrontBufferSnapshot(out _, out var fbJd);
+        Assert.NotEqual(fbGreg, fbJd);
+
+        var hit2 = session.HandlePointerClick(clickX, clickY);
+        Assert.Equal(HudControlKind.UtcClockPill, hit2.HudControl);
+        Assert.Equal(Laeradr.Simulator.Observability.CalendarDisplayKind.ProlepticGregorianWithJulianDate, session.Shell.SceneGraph.State.CalendarDisplay);
+
+        var hit3 = session.HandlePointerClick(clickX, clickY);
+        Assert.Equal(HudControlKind.UtcClockPill, hit3.HudControl);
+        Assert.Equal(Laeradr.Simulator.Observability.CalendarDisplayKind.ProlepticGregorianUtc, session.Shell.SceneGraph.State.CalendarDisplay);
     }
 
     private static int AllocateFreeLoopbackPort()

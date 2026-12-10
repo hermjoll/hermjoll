@@ -41,7 +41,7 @@ Every hardware peripheral is hosted by an **Edge I/O Tile** on the perimeter of 
 | `actorId` | Role | Initial Generation | Notes |
 |---|---|---|---|
 | `0` | **`DeviceDirectory`** | `1` | Board-level hardware manifest & single-claim initial `CAP` dispenser. Boot root receives the sole `CAP(target=0, gen=1, perms=Send \| Read \| Admin \| Attenuate)`. |
-| `1` | **`Clock`** | `1` | Board-level monotonic oscillator (`ClockEdgeActor`, sealed in `R2-04`). Also listed in `DeviceDirectory` manifest. |
+| `1` | **`Clock`** | `1` | Board-level monotonic oscillator & Julian Date UTC RTC (`ClockEdgeActor`, sealed in `R2-04`, extended with `GetUtcJulianDate` / `SetUtcCalibration`). Also listed in `DeviceDirectory` manifest. |
 | `2 .. 65535` | **Board Peripherals** | `1` | Dynamically assigned by the board / simulator manifest (display, keyboard/mouse/accelerometer, NICs, entropy, local non-volatile cache). Software MUST discover these via `DeviceDirectory` rather than hardcoding IDs. |
 | `>= 65536` | **Software Actors** | `1` | Dynamically allocated by HermjollOS (`CompartmentManager`, `R4-01`). |
 

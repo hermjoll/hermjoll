@@ -16,6 +16,7 @@ public enum HudControlKind
     StructureOverlayButton = 4,
     VirtualKeyboard = 5,
     VaultUnlockCard = 6,
+    UtcClockPill = 7,
 }
 
 /// <summary>
@@ -120,6 +121,21 @@ public sealed class InputRouter
     }
 
     /// <summary>
+    /// Computes the canonical Layer 3 top-left UTC Clock HUD pill bounds, or an empty rect on narrow viewports
+    /// (&lt; 600 px) where it is hidden to preserve space for the Gallery Switcher pill.
+    /// </summary>
+    public static RectF ComputeUtcClockPillRect(int viewportWidth)
+    {
+        if (viewportWidth < 600)
+        {
+            return default;
+        }
+
+        var width = MathF.Min(206f, (viewportWidth * 0.5f) - 106f);
+        return width >= 100f ? new RectF(12f, 8f, width, 24f) : default;
+    }
+
+    /// <summary>
     /// Strict front-to-back raycast hit test across all four Z-depth layers.
     /// Compartments owned by disabled Personas (filtered off in Persona Picker) are strictly skipped.
     /// When <paramref name="horizontalFovDeg"/> is <c>null</c>, uses <see cref="GalleryState.CameraFovDeg"/>
@@ -194,6 +210,12 @@ public sealed class InputRouter
         if (switcher.Contains(screenX, screenY))
         {
             return new RaycastHit(true, ZLayer.ViewportHudLayer, 0, screenX - switcher.X, screenY - switcher.Y, 0.05f, HudControlKind.GallerySwitcher);
+        }
+
+        var utcClockPill = ComputeUtcClockPillRect(viewportWidth);
+        if (utcClockPill.Width > 0f && utcClockPill.Contains(screenX, screenY))
+        {
+            return new RaycastHit(true, ZLayer.ViewportHudLayer, 0, screenX - utcClockPill.X, screenY - utcClockPill.Y, 0.05f, HudControlKind.UtcClockPill);
         }
 
         var structureBtn = new RectF(viewportWidth - 130f, 8f, 110f, 24f);

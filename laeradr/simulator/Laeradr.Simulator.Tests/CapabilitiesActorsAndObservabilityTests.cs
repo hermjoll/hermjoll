@@ -306,4 +306,95 @@ public sealed class CapabilitiesActorsAndObservabilityTests
         faults.DelayIo(0, 5, 3);
         Assert.Equal(3, faults.GetIoDelaySteps(0, 5));
     }
+
+    [Fact]
+    public void JulianDate_ExactConversions_CalendarFormatting_AndClockEdgeActorRtcCalibration()
+    {
+        // 1. Canonical astronomical anchors: J2000.0, Unix Epoch, noon/midnight split, and JDN 0 (-4713-11-24T12:00:00Z).
+        Assert.Equal(2_451_545.0, JulianDate.J2000.ToDecimalJulianDate(), precision: 9);
+        Assert.Equal(2_440_587.5, JulianDate.UnixEpoch.ToDecimalJulianDate(), precision: 9);
+        Assert.Equal(0L, JulianDate.UnixEpoch.ToUnixNanoseconds());
+        Assert.Equal(0L, JulianDate.UnixEpoch.ToUnixMilliseconds());
+        Assert.Equal(JulianDate.UnixEpoch, JulianDate.FromUnixNanoseconds(0));
+        Assert.Equal(JulianDate.UnixEpoch, JulianDate.FromUnixMilliseconds(0));
+
+        var j2000Greg = JulianDate.J2000.ToProlepticGregorianUtc();
+        Assert.Equal(new ProlepticGregorianDateTime(2000, 1, 1, 12, 0, 0, 0), j2000Greg);
+        Assert.Equal(JulianDate.J2000, JulianDate.FromProlepticGregorianUtc(2000, 1, 1, 12, 0, 0));
+
+        var jdnZero = new JulianDate(0L, 0UL);
+        Assert.Equal(new ProlepticGregorianDateTime(-4713, 11, 24, 12, 0, 0, 0), jdnZero.ToProlepticGregorianUtc());
+        Assert.Equal(jdnZero, JulianDate.FromProlepticGregorianUtc(-4713, 11, 24, 12, 0, 0));
+
+        // 2. Round-trip across both pre-noon (00:00..11:59) and post-noon (12:00..23:59) UTC + leap years!
+        var samples = new[]
+        {
+            new DateTimeOffset(1969, 12, 31, 23, 59, 59, TimeSpan.Zero),
+            new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            new DateTimeOffset(1970, 1, 1, 6, 30, 15, TimeSpan.Zero),
+            new DateTimeOffset(1970, 1, 1, 12, 0, 0, TimeSpan.Zero),
+            new DateTimeOffset(2000, 2, 29, 0, 0, 0, TimeSpan.Zero),
+            new DateTimeOffset(2024, 2, 29, 23, 59, 59, TimeSpan.Zero),
+            new DateTimeOffset(2026, 12, 10, 22, 33, 27, TimeSpan.Zero),
+        };
+        foreach (var dto in samples)
+        {
+            var jd = JulianDate.FromDateTimeOffset(dto);
+            Assert.Equal(dto, jd.ToDateTimeOffset());
+            var pg = jd.ToProlepticGregorianUtc();
+            Assert.Equal(dto.Year, pg.Year);
+            Assert.Equal(dto.Month, pg.Month);
+            Assert.Equal(dto.Day, pg.Day);
+            Assert.Equal(dto.Hour, pg.Hour);
+            Assert.Equal(dto.Minute, pg.Minute);
+            Assert.Equal(dto.Second, pg.Second);
+            Assert.Equal(jd, JulianDate.FromProlepticGregorianUtc(pg.Year, pg.Month, pg.Day, pg.Hour, pg.Minute, pg.Second, pg.Nanosecond));
+        }
+
+        // Exact day-boundary nanosecond addition (forward & backward).
+        var dec10 = JulianDate.FromProlepticGregorianUtc(2026, 12, 10, 22, 33, 27);
+        Assert.Equal(2_461_385L, dec10.JulianDayNumber);
+        Assert.Equal("2026-12-10 22:33:27 UTC", CalendarFormatters.Format(dec10, CalendarDisplayKind.ProlepticGregorianUtc));
+        Assert.StartsWith("JD 2461385.43989", CalendarFormatters.Format(dec10, CalendarDisplayKind.JulianDateDecimal), StringComparison.Ordinal);
+        Assert.Equal("22:33:27Z | JD 2461385.43989", CalendarFormatters.Format(dec10, CalendarDisplayKind.ProlepticGregorianWithJulianDate));
+
+        var plusOneDay = dec10.AddNanoseconds((long)JulianDate.NanosecondsPerDay);
+        Assert.Equal(dec10.JulianDayNumber + 1, plusOneDay.JulianDayNumber);
+        Assert.Equal(dec10.DayFractionNs, plusOneDay.DayFractionNs);
+        Assert.Equal(dec10, plusOneDay.AddNanoseconds(-(long)JulianDate.NanosecondsPerDay));
+
+        // Negative controls: non-leap Feb 29 (1900), Feb 30, Apr 31, NaN decimal JD.
+        Assert.Throws<ArgumentOutOfRangeException>(() => JulianDate.FromProlepticGregorianUtc(1900, 2, 29));
+        Assert.Throws<ArgumentOutOfRangeException>(() => JulianDate.FromProlepticGregorianUtc(2026, 2, 30));
+        Assert.Throws<ArgumentOutOfRangeException>(() => JulianDate.FromProlepticGregorianUtc(2026, 4, 31));
+        Assert.Throws<ArgumentOutOfRangeException>(() => JulianDate.FromDecimalJulianDate(double.NaN));
+
+        // 3. ClockEdgeActor GetUtcJulianDate & SetUtcCalibration wire protocol + negative controls!
+        var fixedJd = dec10;
+        var clock = new ClockEdgeActor(actorId: 1, edgeTileId: 0, utcSource: () => fixedJd, initialStatus: ClockStatus.RtcValid | ClockStatus.HostBacked);
+        var getResp = clock.HandleMessage(new EdgeIoRequest(1, 0, 1, 0, (ulong)ClockCommand.GetUtcJulianDate, 0, ReadOnlyMemory<byte>.Empty));
+        Assert.True(getResp.Succeeded);
+        Assert.True(JulianDateClockReading.TryDecode(getResp.PayloadBytes.Span, out var reading));
+        Assert.Equal(fixedJd, reading.UtcJulianDate);
+        Assert.True(reading.Status.HasFlag(ClockStatus.RtcValid | ClockStatus.HostBacked));
+
+        // Apply +5 second calibration with +12 ppm slew.
+        var calReq = new UtcCalibrationRequest(5_000_000_000L, 12, ClockStatus.RtcValid | ClockStatus.NetworkSynced).Encode();
+        var calResp = clock.HandleMessage(new EdgeIoRequest(1, 0, 2, 0, (ulong)ClockCommand.SetUtcCalibration, 0, calReq));
+        Assert.True(calResp.Succeeded);
+        Assert.True(JulianDateClockReading.TryDecode(calResp.PayloadBytes.Span, out var calReading));
+        Assert.Equal(fixedJd.AddNanoseconds(5_000_000_000L), calReading.UtcJulianDate);
+        Assert.Equal(12, clock.SlewPpm);
+        Assert.True(calReading.Status.HasFlag(ClockStatus.NetworkSynced));
+
+        // Negative controls: out-of-range slew (> 500 ppm) and truncated payload MUST fail closed.
+        var badSlew = new UtcCalibrationRequest(0, 999, ClockStatus.RtcValid).Encode();
+        var badSlewResp = clock.HandleMessage(new EdgeIoRequest(1, 0, 3, 0, (ulong)ClockCommand.SetUtcCalibration, 0, badSlew));
+        Assert.False(badSlewResp.Succeeded);
+        Assert.Equal(ErrCodes.ContractViolation, badSlewResp.ErrorCode);
+
+        var shortResp = clock.HandleMessage(new EdgeIoRequest(1, 0, 4, 0, (ulong)ClockCommand.SetUtcCalibration, 0, new byte[4]));
+        Assert.False(shortResp.Succeeded);
+        Assert.Equal(ErrCodes.ContractViolation, shortResp.ErrorCode);
+    }
 }
