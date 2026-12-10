@@ -105,6 +105,24 @@ Backed by `PaymentService` (`R4-04`, [[Specs/HermjollOS/micropayments|Micropayme
    - The `Directory` object binds directly to `IMetadataQueryView` with an explicit top-level scope selector (**`Personal`** -> **`Domain / Sub-Domain`** -> **`Global`**) and facet filters over the standardized **`DirectoryKind` ontology** ([[Specs/UX/ux-principles|UX Principles]] §4.6: `Utility & Tool`, `Journal & Channel`, `Hypertext Mesh`, `Media & Stream`, `Asset & Data`, `Service & Host`, `Domain & Community`, plus Domain-defined sub-types).
    - Every entry displays its publisher Persona (Petname + `EnergyCredit` balance), optional `"HQUO"` rate hint (for metered services/hosts), signed `.lbc` `CodeBundle` / `SignedRoot` verification badge, and—when instantiating an interactive utility or subscribing to a remote service—a capability summary rendered via the **Capability Attenuation Card** before minting access.
 
+### 6. Machine Administrator Capability Set (`MachineAdminCapSet`), Local `System Log` & `TransientOverlayCap`
+
+Machine-wide governance follows the exact same object-capability discipline as user objects—no ambient `root` user or global privilege ring exists:
+
+1. **First-Boot `MachineAdminCapSet` Provisioning & Delegation:**
+   - During initial machine provisioning (first boot), `KernelBoot` mints a composable **`MachineAdminCapSet`** delegated exclusively to the initial machine-owner `Persona`:
+     - **`MachineConfigCap`:** Configure machine-level properties (display modes/DPI, default Audio DSP rate/quantum/endpoints, FLIP/NAT network settings, `T2` disk cache budgets, idle vault lock timeout, power policies).
+     - **`SystemCodeAdminCap` / `TcbUpgradeCap`:** Inspect, edit, debug, preview, and hot-swap system services and the microkernel TCB ([[Specs/UX/live-coding-and-debugging|Live Coding & Debugging]] §6).
+     - **`SystemLogAdminCap`:** Configure machine log retention, filtering levels, and export.
+   - Any subset of `MachineAdminCapSet` may be delegated to another `Persona` (e.g., delegating `MachineConfigCap` to a household admin, or delegating `SystemCodeAdminCap` narrowed to `AudioService` only) through the standard **Capability Attenuation Card** wrapped in a revocable **`Membrane`**.
+2. **Machine-Wide `System Log` Pane (`SystemLogReadCap`):**
+   - Every local authenticated user on the machine receives a read-only **`SystemLogReadCap`** powering the **`System Log`** pane (reachable from `System Status` or as its own sheet/compartment).
+   - Aggregates verified boot events, `DeviceDirectory` hot-plug/detach records, FLIP networking & NAT relay status, `T0`–`T3` checkpoint/self-heal events, Audio DSP XRuns, and compartment fault summaries, searchable/sortable/filterable via `IMetadataQueryView`.
+   - **Privacy invariant:** `SystemLogReadCap` NEVER exposes vault secrets, private key material, `ReadCap` keys, or private user compartment payloads.
+3. **Exclusive `TransientOverlayCap` for `Guide`:**
+   - The compositor mints a single attenuated **`TransientOverlayCap`** granted **exclusively** to the built-in **`Guide`** (*System Documentation & Interactive Tutorial*) compartment, authorizing non-focus-stealing coach-marks and callouts on `TransientSheetLayer`.
+   - Regular user/third-party apps NEVER receive `TransientOverlayCap`; users may revoke or suspend `Guide`'s `TransientOverlayCap` at any time; and `VaultUnlock` + `CapabilityAttenuationCard` always suppress or render strictly above `TransientOverlayCap` overlays to guarantee zero phishing/spoofing risk.
+
 ## Invariants & Verification Criteria
 
 1. **Pre-unlock zero disclosure:** While `IdentityService` is `Locked`, the rendered framebuffer contains strictly the blank-space Vault Unlock card—zero compartment titles, zero Persona balances, zero notifications, and zero Audio DSP playback output.
@@ -116,6 +134,8 @@ Backed by `PaymentService` (`R4-04`, [[Specs/HermjollOS/micropayments|Micropayme
    - Triggering a creator rate above the system baseline (or `ConfirmAboveMicrounits` payment prompt) while typing in another compartment MUST slide open only the requesting compartment's Notification Drawer + attention glow without stealing a single keystroke, and MUST debit `0 μJ` above baseline until explicitly approved.
    - Closing a remote-content compartment within the initial grace period (`< 5 s`) MUST incur `0 μJ`; leaving a metered compartment unfocused past the idle timeout (`> 3 min`) MUST automatically stop metering and gray out the compartment until refocused.
    - Reusing an already-redeemed or expired offline introduction nonce passphrase MUST fail closed without issuing any `ContactCap` or `CommentCap`.
+   - Attempting to place a `TransientSheetLayer` overlay from a compartment lacking `TransientOverlayCap` MUST be rejected with `ERR(PermissionDenied)`; active `VaultUnlock` or `CapabilityAttenuationCard` sheets MUST suppress/occlude any `TransientOverlayCap` overlay.
+   - Attempting to modify machine-level settings or hot-swap system/TCB code from a `Persona` lacking the corresponding capability in `MachineAdminCapSet` MUST fail with `ERR(PermissionDenied)`.
    - Clicking **Revoke Membrane** on an active share MUST immediately sever the recipient's `OsCap` across IPC, persistence, payment, and Audio DSP (`ERR(Revoked)`).
 
 ## Open Questions

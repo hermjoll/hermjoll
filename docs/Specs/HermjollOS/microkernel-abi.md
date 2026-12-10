@@ -174,6 +174,12 @@ Every `SpawnCompartment` returns three **separately delegatable, attenuatable** 
 3. **`CodeUpgrade` (`upgrade_cap`):**
    - Authorizes `UpgradeCode(new_code_bundle_hash)` and `RollbackCode()` against the compartment's immutable content-addressed version history (`R3-02` `CodeBundle` DAG), enabling Smalltalk/Unison-style live code editing with instant undo/rollback!
 
+#### 4.4 Machine Administrator Capabilities (`MachineAdminCapSet`), System Log & Watchdog Hot-Swap
+
+1. **First-Boot `MachineAdminCapSet`:** During initial machine provisioning, `KernelBoot` mints a composable, delegatable administrator bundle handed exclusively to the initial machine-owner `Persona` (`MachineConfigCap`, `SystemCodeAdminCap` / `TcbUpgradeCap`, and `SystemLogAdminCap`), which may be narrowed per subsystem and delegated via revocable `Membrane`s ([[Specs/UX/capability-and-identity-ux|Capability & Identity UX]] §6).
+2. **Machine-Wide `SystemLog` (`SystemLogReadCap`):** Local authenticated users on the machine receive an attenuated read-only `SystemLogReadCap` aggregating verified boot, `DeviceDirectory` hot-plug, FLIP networking, persistence checkpoint, Audio DSP XRun, and compartment fault events with secrets and private compartment payloads strictly redacted.
+3. **System Module & TCB Hot-Swap Safety:** User-space system services support live `CodeUpgradePort` hot-swaps guarded by a `15`-second dead-man's-switch watchdog auto-rollback; core TCB upgrades require Vault re-authentication, nested virtual-chip preview verification (`TcbPreviewSandbox`), and A/B `BootManifest` (`Slot A` <-> `Slot B`) warm-quiesce handoff with hardware/boot watchdog rollback ([[Specs/UX/live-coding-and-debugging|Live Coding & Debugging]] §6).
+
 ---
 
 ### 5. Standardized `KernelError` Codes (`0x8240..0x827F`)

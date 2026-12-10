@@ -42,8 +42,9 @@ WorldRoot
  │         └── NotificationDrawerSurface (sliding clip within frame bounds)
  ├── TransientSheetLayer (Layer 2; overlays allowed to occlude Layer 1 without bumping slots)
  │    ├── DockedNotesSheetNode[] (beside-parent slide-out Notes panes)
- │    ├── ModalSheetNode[] (Log, Code, History/Undo, ForkMerge)
- │    ├── CapabilityAttenuationCardNode?
+ │    ├── ModalSheetNode[] (Log, Code, History/Undo, ForkMerge, SystemLog)
+ │    ├── GuideOverlayNode? (TransientOverlayCap coach-marks; strictly below Attenuation Card & suppressed during VaultUnlock)
+ │    ├── CapabilityAttenuationCardNode? (strictly top of Layer 2; non-spoofable)
  │    └── ActiveDragGhostNode?
  └── ViewportHudLayer (Layer 3; screen-space overlay)
       ├── EdgeAttentionBloom (left/right viewport edge glow)

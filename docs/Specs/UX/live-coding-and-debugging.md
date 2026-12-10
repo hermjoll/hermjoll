@@ -26,14 +26,15 @@ Related: [[Specs/UX/README|UX Spec Index]] · [[Specs/UX/ux-principles|UX Princi
 
 ## Normative Specification
 
-### 1. Two Distinct Live Code Scopes
+### 1. Three Distinct Live Code Scopes
 
-Opening the **`Code`** transient modal sheet (Layer 2) on any compartment presents an explicit top-level scope switch separating two strictly isolated code domains:
+Opening the **`Code`** transient modal sheet (Layer 2) on any compartment (or on a system service from `System Status`) presents an explicit top-level scope switch separating strictly isolated code domains:
 
 | Scope Tab | What It Edits | Backing Capability Boundary | Typical Examples |
 |---|---|---|---|
 | **Viewer Code** (`Compartment`) | The Verdandi `CodeBundle` implementing the viewing compartment itself (originally sourced from the **`Directory`**). | Runs with the compartment's own attenuated `OsCap` table; upgraded atomically via `CodeUpgradePort` (`R4-02`). | Adding a custom sort column to `Journal`, tweaking keyboard shortcuts, customizing an Audio DSP visualizer layout. |
 | **Document Code** (`Document`) | Live, dynamic Verdandi actors/expressions embedded as semantic nodes (`LiveCodeBlock`) inside the currently open document or Journal entry. | Runs in a **strictly sandboxed child actor/sub-compartment** holding **zero ambient capabilities** (only explicit pure inputs, local draw `SurfaceCap` sub-region, optional parameter sliders, and any capability explicitly granted by the user via the Attenuation Card!). | Tweakable math/physics diagrams, animated illustrations, live data charts, reactive tables, interactive musical/DSP patches embedded in an article. |
+| **System & TCB Code** *(visible only when holding `SystemCodeAdminCap` / `TcbUpgradeCap`)* | Hot-swappable HermjollOS system modules (`GalleryCompositor`, `InputRouter`, `AudioService`, `PersistenceManager`, `IdentityService`, `PaymentService`, `FlipRouter`) all the way down to and including the microkernel **TCB** (`CapabilityTable`, `CompartmentManager`, `KernelBoot`). | Governed by **`SystemCodeAdminCap`** / **`TcbUpgradeCap`** inside `MachineAdminCapSet` (held initially only by the machine-owner `Persona` provisioned at first boot, explicitly delegatable and attenuatable per subsystem via revocable `Membrane`s; TCB commits require Vault re-authentication). | Customizing the 3D Gallery compositor, tuning scheduler budgets, patching `CapabilityTable` or `FlipRouter` invariants, debugging hardware peripheral drivers. |
 
 - **Security invariant (Document-to-Viewer isolation):** Opening a remote Journal entry containing live Document Code can **never** read the viewer's `Contacts`, `Persona` keys, `BudgetCap`, or private `Notes`, nor escape its bounded compute `BudgetSlice` (`R4-02`)—untrusted remote documents execute with strict compute-step/memory limits and zero external capabilities unless the reader explicitly grants one.
 
@@ -94,14 +95,29 @@ Debugging works identically for **both Viewer Code and Document Code**, unifying
    - **Edit & Continue (Preview):** Patch a buggy function in-place inside the debugger and re-run from the checkpoint.
    - **Time-Travel Undo:** Because every state mutation is backed by orthogonal persistence (`"HCHK"` + `"HDLT"`), clicking **`Undo`** inside the debugger (or scrubbing the `History` sheet) cleanly restores the pre-fault state—both for Viewer state and Document state!
 
+### 6. Hot-Swappable System Modules, Safe System/TCB Sandboxes & Watchdog Rollback
+
+Every system code module in HermjollOS is designed to be **hot-swappable** without sacrificing safety or risking self-lockout:
+
+1. **User-Space System Modules (`GalleryCompositor`, `InputRouter`, `AudioService`, `PersistenceManager`, `IdentityService`, `PaymentService`, `FlipRouter`):**
+   - **CoW Preview Sandbox:** Editing any user-space system module spawns an isolated **Preview instance** bound to Copy-on-Write (`"HCHK"`) snapshots and virtualized capabilities (for example, a modified `GalleryCompositor` renders safely inside a `PixelSurfaceCap` preview compartment—a live nested Gallery-in-a-Compartment!).
+   - **Live Hot-Swap + Dead-Man's-Switch Watchdog:** Clicking **`Commit`** hot-swaps the live system module via `CodeUpgradePort` (`R4-02`) and starts a **`15`-second Watchdog confirmation timer** (*"Keep System Module Upgrade?"*). If the upgraded compositor, input router, or service faults—or if the user cannot confirm within `15 s`—the kernel **automatically rolls back** to the prior known-good revision so a broken UX/input edit can never lock you out of the machine.
+2. **Core Microkernel TCB (`CapabilityTable`, `CompartmentManager`, `KernelBoot`):**
+   - **Nested Virtual-Chip Sandbox (`TcbPreviewSandbox`):** Because Hermjoll runs on the deterministic Laeradr chip simulator (`R2-04`) with virtual peripherals (`R3-03`/`R3-07`) and `VirtualOsNode` (`R4-05`), candidate TCB edits boot and execute live inside a **nested virtual chip compartment** against a CoW machine snapshot. The administrator can attach breakpoints (`FreezeForDebug`), step through TCB transitions, run invariant checks, and inspect its virtual `DisplayEdgeActor` output before touching the host TCB.
+   - **Vault-Authenticated A/B Warm-Quiesce Commit:** Committing a verified TCB edit requires explicit local Vault re-authentication (`IdentityService`), writes the new signed `.lbc` image to the inactive A/B `BootManifest` slot (`Slot A` known-good <-> `Slot B` candidate), checkpoints active compartments (`"HCHK"`), performs a fast warm-quiesce handoff restoring live state from memory, and arms a **hardware/boot watchdog** that automatically reverts to `Slot A` if health checks or user confirmation fail.
+   - *(Implementation staging: hot-swappable user-space system modules + Preview Sandbox + Watchdog Rollback land in `R5-02`; full nested virtual-chip `TcbPreviewSandbox` + A/B warm-quiesce swap are exercised end-to-end in `R5-03`.)*
+
 ## Invariants & Verification Criteria
 
 1. **Zero ambient escalation for embedded Document Code:** A `LiveCodeBlock` embedded inside a document MUST execute in a sandboxed child actor with empty initial capability table (only explicit pure inputs, bounded `BudgetSlice`, and clipped `SurfaceCap` sub-region); attempting to access parent viewer `OsCap`s MUST fail with `ERR(PermissionDenied)` / `ERR(InvalidHandle)`.
-2. **CoW Preview non-corruption:** Mutating state or triggering a runtime trap inside a `Preview` revision MUST leave the live compartment's committed `"HCHK"` persistence root and external capabilities 100% untouched.
-3. **Upstream PR permission gate:** Attempting to send a Pull Request to an unintroduced external upstream publisher without a `ContactCap` / `CommentCap` MUST route through the Introduction Protocol rather than delivering unsolicited messages.
-4. **Negative controls (for `R5-02` & `R5-03`):**
+2. **CoW Preview non-corruption:** Mutating state or triggering a runtime trap inside a `Preview` revision (user, system, or `TcbPreviewSandbox`) MUST leave the live compartment/machine's committed `"HCHK"` persistence root and external capabilities 100% untouched.
+3. **System/TCB capability confinement & anti-lockout:** No `Persona` lacking `SystemCodeAdminCap` / `TcbUpgradeCap` may inspect/edit/hot-swap system or TCB modules; every live system-module hot-swap MUST auto-rollback cleanly if unconfirmed within the watchdog timeout or upon immediate trap.
+4. **Upstream PR permission gate:** Attempting to send a Pull Request to an unintroduced external upstream publisher without a `ContactCap` / `CommentCap` MUST route through the Introduction Protocol rather than delivering unsolicited messages.
+5. **Negative controls (for `R5-02` & `R5-03`):**
    - Embedding an infinite-loop or memory-exhausting Verdandi snippet inside a Document MUST exhaust only the document actor's bounded `BudgetSlice` and pause cleanly in `FreezeForDebug` with a Notification Drawer diagnostic—never freezing the viewer compartment or the Gallery compositor.
    - Committing a faulty Viewer Code upgrade that traps immediately MUST trigger `FreezeForDebug` and offer 1-click `Rollback` restoring the prior working revision with zero data loss.
+   - Attempting a system-module or TCB hot-swap without `SystemCodeAdminCap` / `TcbUpgradeCap` (or after its `Membrane` is revoked) MUST fail with `ERR(PermissionDenied)` / `ERR(Revoked)`.
+   - Hot-swapping a broken `GalleryCompositor` or `InputRouter` that stops responding MUST trigger the 15-second dead-man's-switch watchdog and automatically restore the prior working revision with zero data loss.
 
 ## Open Questions
 
