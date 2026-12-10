@@ -694,6 +694,59 @@ public sealed class MultiInstanceHostTests
         }
     }
 
+    [Fact]
+    public void InteractiveCompartmentDrag_DisplacesNeighbor_SnapsBackWhenUnimpinged_CancelsOnEsc_AndCommitsSlot()
+    {
+        var (portA, _) = AllocateTwoFreeLoopbackPorts();
+        using var host = new HermjollOsHostSession(new HermjollOsHostOptions(
+            MachineName: "DragCheck",
+            ListenAddress: IPAddress.Loopback,
+            ListenPort: portA,
+            AutoDiscoverLocalhostPorts: false,
+            StartLocked: false,
+            DisplayWidth: 1280,
+            DisplayHeight: 720));
+
+        var statusComp = host.Shell.SceneGraph.State.Compartments.Values.Single(c => c.Title == "System Status");
+        var journalComp = host.Shell.SceneGraph.State.Compartments.Values.Single(c => c.Title == "Journal & Mesh");
+        Assert.Equal(new GallerySlot(1, 0, 1, 1), statusComp.Slot);
+        Assert.Equal(new GallerySlot(1, 1, 1, 1), journalComp.Slot);
+
+        // 1. Grab System Status near center (non-button body) -> begins drag with zero jump!
+        Assert.True(host.TryBeginCompartmentDrag(0.50, 0.50));
+        Assert.True(host.Shell.SceneGraph.IsDraggingSlot);
+        Assert.Equal(statusComp.CompartmentId, host.Shell.SceneGraph.ActiveDragCompartmentId);
+        Assert.Equal(new GallerySlot(1, 0, 1, 1), statusComp.Slot);
+
+        // 2. Drag right onto Journal & Mesh's slot (Row 1, Col 1) -> displaces Journal & Mesh cleanly with zero overlap!
+        Assert.True(host.UpdateCompartmentDrag(0.78, 0.50));
+        Assert.Equal(new GallerySlot(1, 1, 1, 1), statusComp.Slot);
+        Assert.NotEqual(new GallerySlot(1, 1, 1, 1), journalComp.Slot);
+        Assert.True(host.Shell.SceneGraph.VerifyZeroSlotOverlap());
+
+        // 3. Drag up to empty slot (Row 0, Col 1) -> Journal & Mesh snaps right back to its remembered slot (Row 1, Col 1)!
+        Assert.True(host.UpdateCompartmentDrag(0.78, 0.22));
+        Assert.Equal(new GallerySlot(0, 1, 1, 1), statusComp.Slot);
+        Assert.Equal(new GallerySlot(1, 1, 1, 1), journalComp.Slot);
+        Assert.True(host.Shell.SceneGraph.VerifyZeroSlotOverlap());
+
+        // 4. Press Escape mid-drag -> cancels drag and restores System Status to (Row 1, Col 0)!
+        host.HandleKeyEvent(hidUsage: 0x29, KeyAction.Down, KeyModifiers.None);
+        Assert.False(host.Shell.SceneGraph.IsDraggingSlot);
+        Assert.Equal(new GallerySlot(1, 0, 1, 1), statusComp.Slot);
+        Assert.Equal(new GallerySlot(1, 1, 1, 1), journalComp.Slot);
+
+        // 5. Re-drag System Status to (Row 0, Col 1) and commit -> persists as new RememberedSlot!
+        Assert.True(host.TryBeginCompartmentDrag(0.50, 0.50));
+        Assert.True(host.UpdateCompartmentDrag(0.78, 0.22));
+        Assert.True(host.CommitCompartmentDrag());
+        Assert.False(host.Shell.SceneGraph.IsDraggingSlot);
+        Assert.Equal(new GallerySlot(0, 1, 1, 1), statusComp.Slot);
+        Assert.Equal(new GallerySlot(0, 1, 1, 1), statusComp.RememberedSlot);
+        Assert.Equal(new GallerySlot(1, 1, 1, 1), journalComp.RememberedSlot);
+        Assert.True(host.Shell.SceneGraph.VerifyZeroSlotOverlap());
+    }
+
     private static (int PortA, int PortB) AllocateTwoFreeLoopbackPorts()
     {
         using var sockA = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0));

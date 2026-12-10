@@ -27,6 +27,10 @@ internal sealed partial class MainWindow : Window, IDisposable
     private bool _isMiddleDragging;
     private double _lastMiddleDragX;
     private double _lastMiddleDragY;
+    private bool _isLeftPointerDown;
+    private bool _isDraggingCompartment;
+    private bool _leftDragAttempted;
+    private Point _leftPressImagePos;
     private int _pendingViewportWidth;
     private int _pendingViewportHeight;
     private bool _hasPendingViewportResize;
@@ -220,6 +224,20 @@ internal sealed partial class MainWindow : Window, IDisposable
             return;
         }
 
+        if (props.IsRightButtonPressed && _isDraggingCompartment)
+        {
+            _isDraggingCompartment = false;
+            _isLeftPointerDown = false;
+            _viewModel.CancelCompartmentDrag();
+            if (Equals(e.Pointer.Captured, ViewportHost))
+            {
+                e.Pointer.Capture(null);
+            }
+
+            e.Handled = true;
+            return;
+        }
+
         if (!props.IsLeftButtonPressed)
         {
             return;
@@ -231,25 +249,68 @@ internal sealed partial class MainWindow : Window, IDisposable
             return;
         }
 
-        var pos = e.GetPosition(FramebufferImage);
-        _viewModel.OnViewportClick(pos.X / bounds.Width, pos.Y / bounds.Height);
+        _isLeftPointerDown = true;
+        _isDraggingCompartment = false;
+        _leftDragAttempted = false;
+        _leftPressImagePos = e.GetPosition(FramebufferImage);
+        e.Pointer.Capture(ViewportHost);
+        e.Handled = true;
     }
 
     private void OnViewportPointerMoved(object? sender, PointerEventArgs e)
     {
-        if (!_isMiddleDragging)
+        if (_isMiddleDragging)
+        {
+            var currentPos = e.GetPosition(ViewportHost);
+            var deltaX = currentPos.X - _lastMiddleDragX;
+            var deltaY = currentPos.Y - _lastMiddleDragY;
+            _lastMiddleDragX = currentPos.X;
+            _lastMiddleDragY = currentPos.Y;
+            if (Math.Abs(deltaX) > 0.01 || Math.Abs(deltaY) > 0.01)
+            {
+                _viewModel.OnViewportMiddleDrag(deltaX, deltaY);
+            }
+
+            e.Handled = true;
+            return;
+        }
+
+        if (!_isLeftPointerDown)
         {
             return;
         }
 
-        var currentPos = e.GetPosition(ViewportHost);
-        var deltaX = currentPos.X - _lastMiddleDragX;
-        var deltaY = currentPos.Y - _lastMiddleDragY;
-        _lastMiddleDragX = currentPos.X;
-        _lastMiddleDragY = currentPos.Y;
-        if (Math.Abs(deltaX) > 0.01 || Math.Abs(deltaY) > 0.01)
+        var bounds = FramebufferImage.Bounds;
+        if (bounds.Width <= 0 || bounds.Height <= 0)
         {
-            _viewModel.OnViewportMiddleDrag(deltaX, deltaY);
+            return;
+        }
+
+        var imgPos = e.GetPosition(FramebufferImage);
+        if (!_isDraggingCompartment)
+        {
+            if (_leftDragAttempted)
+            {
+                return;
+            }
+
+            var dx = imgPos.X - _leftPressImagePos.X;
+            var dy = imgPos.Y - _leftPressImagePos.Y;
+            if ((dx * dx) + (dy * dy) >= 36.0) // 6 px drag threshold cleanly separates clicks from window drags!
+            {
+                _leftDragAttempted = true;
+                if (_viewModel.TryBeginCompartmentDrag(
+                        _leftPressImagePos.X / bounds.Width,
+                        _leftPressImagePos.Y / bounds.Height))
+                {
+                    _isDraggingCompartment = true;
+                    _viewModel.UpdateCompartmentDrag(imgPos.X / bounds.Width, imgPos.Y / bounds.Height);
+                }
+            }
+        }
+        else
+        {
+            _viewModel.UpdateCompartmentDrag(imgPos.X / bounds.Width, imgPos.Y / bounds.Height);
         }
 
         e.Handled = true;
@@ -257,18 +318,59 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private void OnViewportPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
-        if (!_isMiddleDragging)
+        if (_isMiddleDragging)
+        {
+            _isMiddleDragging = false;
+            if (Equals(e.Pointer.Captured, ViewportHost))
+            {
+                e.Pointer.Capture(null);
+            }
+
+            e.Handled = true;
+            return;
+        }
+
+        if (!_isLeftPointerDown)
         {
             return;
         }
 
-        _isMiddleDragging = false;
+        var wasDragging = _isDraggingCompartment;
+        _isLeftPointerDown = false;
+        _isDraggingCompartment = false;
+        _leftDragAttempted = false;
         if (Equals(e.Pointer.Captured, ViewportHost))
         {
             e.Pointer.Capture(null);
         }
 
+        if (wasDragging)
+        {
+            _viewModel.CommitCompartmentDrag();
+        }
+        else
+        {
+            var bounds = FramebufferImage.Bounds;
+            if (bounds.Width > 0 && bounds.Height > 0)
+            {
+                var pos = e.GetPosition(FramebufferImage);
+                _viewModel.OnViewportClick(pos.X / bounds.Width, pos.Y / bounds.Height);
+            }
+        }
+
         e.Handled = true;
+    }
+
+    private void OnViewportPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+    {
+        _isMiddleDragging = false;
+        _isLeftPointerDown = false;
+        _leftDragAttempted = false;
+        if (_isDraggingCompartment)
+        {
+            _isDraggingCompartment = false;
+            _viewModel.CancelCompartmentDrag();
+        }
     }
 
     private void OnViewportPointerWheelChanged(object? sender, PointerWheelEventArgs e) =>

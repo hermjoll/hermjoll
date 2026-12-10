@@ -58,6 +58,8 @@ public sealed class GallerySceneGraph
 
     public bool IsDraggingSlot => _activeDragCompartmentId.HasValue;
 
+    public ulong? ActiveDragCompartmentId => _activeDragCompartmentId;
+
     public void BindState(GalleryState state)
     {
         ArgumentNullException.ThrowIfNull(state);
@@ -401,6 +403,7 @@ public sealed class GallerySceneGraph
         }
 
         _activeDragCompartmentId = compartmentId;
+        State.Revision++;
         return UxResult.Ok();
     }
 
@@ -481,6 +484,73 @@ public sealed class GallerySceneGraph
         _dragBaselineSlots.Clear();
         _activeDragCompartmentId = null;
         State.Revision++;
+    }
+
+    /// <summary>
+    /// Intersects a 3D world ray from the viewer origin with the curved Gallery cylinder at
+    /// <see cref="GalleryState.CylinderRadiusMeters"/>, returning absolute world azimuth angle
+    /// and world Y height in meters.
+    /// </summary>
+    public bool TryIntersectCylinderRay(Ray3 ray, out float worldThetaDeg, out float worldYMeters)
+    {
+        var dx = ray.Direction.X;
+        var dy = ray.Direction.Y;
+        var dz = ray.Direction.Z;
+        var horizSq = (dx * dx) + (dz * dz);
+        if (!float.IsFinite(horizSq) || horizSq <= 1e-8f || dz >= -1e-4f)
+        {
+            worldThetaDeg = 0f;
+            worldYMeters = 0f;
+            return false;
+        }
+
+        var t = State.CylinderRadiusMeters / MathF.Sqrt(horizSq);
+        var hitX = ray.Origin.X + (dx * t);
+        var hitY = ray.Origin.Y + (dy * t);
+        var hitZ = ray.Origin.Z + (dz * t);
+        if (!float.IsFinite(hitX) || !float.IsFinite(hitY) || !float.IsFinite(hitZ))
+        {
+            worldThetaDeg = 0f;
+            worldYMeters = 0f;
+            return false;
+        }
+
+        var relThetaDeg = MathF.Atan2(hitX, -hitZ) * (180f / MathF.PI);
+        worldThetaDeg = State.YawOffsetDeg + relThetaDeg;
+        worldYMeters = hitY;
+        return true;
+    }
+
+    /// <summary>
+    /// Computes the target sparse <see cref="GallerySlot"/> for a dragged compartment given the current
+    /// ray-cylinder intersection and initial grab offset, guaranteeing zero jump on drag start and
+    /// smooth wrap-around across cylinder columns.
+    /// </summary>
+    public GallerySlot ComputeDragCandidateSlot(
+        ulong compartmentId,
+        float currentWorldThetaDeg,
+        float currentWorldYMeters,
+        float grabOffsetThetaDeg,
+        float grabOffsetYMeters)
+    {
+        var baseSlot = _dragBaselineSlots.TryGetValue(compartmentId, out var baseline)
+            ? baseline
+            : (State.Compartments.TryGetValue(compartmentId, out var node) ? node.RememberedSlot : new GallerySlot(0, 0, 1, 1));
+
+        var baseCenterCol = baseSlot.ColIndex + ((baseSlot.ColSpan - 1) * 0.5f);
+        var baseCenterTheta = baseCenterCol * State.SlotAngularWidthDeg;
+        var relDeltaTheta = NormalizeDegrees(currentWorldThetaDeg - grabOffsetThetaDeg - baseCenterTheta);
+        var desiredCenterTheta = baseCenterTheta + relDeltaTheta;
+        var targetCol = (int)MathF.Round((desiredCenterTheta / State.SlotAngularWidthDeg) - ((baseSlot.ColSpan - 1) * 0.5f));
+
+        var midRow = (State.RowCount - 1) * 0.5f;
+        var rowPitch = RowHeightMeters + RowGapMeters;
+        var desiredCenterY = currentWorldYMeters - grabOffsetYMeters;
+        var desiredCenterRow = midRow - ((desiredCenterY + State.CameraYOffsetMeters) / rowPitch);
+        var maxRow = Math.Max(0, State.RowCount - baseSlot.RowSpan);
+        var targetRow = Math.Clamp((int)MathF.Round(desiredCenterRow - ((baseSlot.RowSpan - 1) * 0.5f)), 0, maxRow);
+
+        return new GallerySlot(targetRow, targetCol, baseSlot.ColSpan, baseSlot.RowSpan);
     }
 
     /// <summary>
@@ -1218,7 +1288,7 @@ public sealed class GallerySceneGraph
         }
     }
 
-    private static float NormalizeDegrees(float deg)
+    public static float NormalizeDegrees(float deg)
     {
         var r = deg % 360f;
         if (r > 180f)

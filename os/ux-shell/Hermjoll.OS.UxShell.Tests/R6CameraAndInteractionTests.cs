@@ -678,4 +678,92 @@ public sealed class R6CameraAndInteractionTests
             closeRect.Y + (closeRect.Height * 0.5f)));
         Assert.False(TransientSheetChromeLayout.IsCloseButtonHit(sheet, 20f, 100f));
     }
+
+    [Fact]
+    public void StructureOverlay_RendersStrictlyOnFocusedCompartmentOnly()
+    {
+        var domain = MakePrincipal(PrincipalKind.Domain, 21);
+        var persona = MakePrincipal(PrincipalKind.Persona, 22);
+        var state = new GalleryState(1, "OverlayFocus") { CameraFovDeg = 84f };
+        var graph = new GallerySceneGraph(state);
+
+        static byte[] BuildSurfaceWithOverlayBox()
+        {
+            var sb = new SurfaceCommandBuilder();
+            sb.FillRect(8f, 8f, 380f, 220f, radius: 4f, rgba: 0xFFFDFCF9u);
+            sb.StructureOverlayBox(16f, 16f, 320f, 180f, 1, 1, "SemanticBlock");
+            return sb.ToArray();
+        }
+
+        var leftComp = new CompartmentNode(201, "Left", persona, domain, new GallerySlot(1, -1, 1, 1))
+        {
+            SurfaceCommandBytes = BuildSurfaceWithOverlayBox(),
+            SurfaceRevision = 1,
+        };
+        var centerComp = new CompartmentNode(202, "Center", persona, domain, new GallerySlot(1, 0, 1, 1))
+        {
+            SurfaceCommandBytes = BuildSurfaceWithOverlayBox(),
+            SurfaceRevision = 1,
+        };
+        Assert.True(graph.TryPlaceCompartment(leftComp, leftComp.Slot, allowDisplace: false).Succeeded);
+        Assert.True(graph.TryPlaceCompartment(centerComp, centerComp.Slot, allowDisplace: false).Succeeded);
+
+        var atlas = new HvgfGlyphAtlas(HvgfBuiltinFontBuilder.CreateDefaultFont());
+        var comp = new GalleryCompositor(atlas);
+        comp.PrepareViewport(800, 400);
+
+        // Baseline: Structure Overlay OFF, Center focused.
+        var baseCtx = new CompositorFrameContext(
+            VaultLockState.Unlocked,
+            ThemeTokenSet.LightAtelier,
+            new AccessibilitySettings(),
+            StructureOverlayActive: false,
+            FocusedCompartmentId: centerComp.CompartmentId,
+            HorizontalFovDeg: state.CameraFovDeg);
+        comp.RenderFrame(graph, baseCtx);
+        var basePixels = comp.BackBufferSpan.ToArray();
+
+        // Structure Overlay ON, Center focused -> Center pixels MUST change while Left compartment stays UNCHANGED!
+        comp.RenderFrame(graph, baseCtx with { StructureOverlayActive = true });
+        var centerOverlayPixels = comp.BackBufferSpan.ToArray();
+
+        // Sample a band across Center (x: 320..480, y: 150..250) and Left (x: 80..220, y: 150..250).
+        var stride = comp.StrideBytes;
+        static int CountChangedPixels(byte[] a, byte[] b, int strideBytes, int x0, int x1, int y0, int y1)
+        {
+            var changed = 0;
+            for (var y = y0; y < y1; y++)
+            {
+                var row = y * strideBytes;
+                for (var x = x0; x < x1; x++)
+                {
+                    var off = row + (x * 4);
+                    if (a[off] != b[off] || a[off + 1] != b[off + 1] || a[off + 2] != b[off + 2])
+                    {
+                        changed++;
+                    }
+                }
+            }
+
+            return changed;
+        }
+
+        var centerChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 320, 480, 150, 250);
+        var leftChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 80, 220, 150, 250);
+        Assert.True(centerChanged > 50, $"Expected focused Center compartment to draw Structure Overlay, changed={centerChanged} px.");
+        Assert.Equal(0, leftChanged);
+
+        // Switch focus to Left: now Left MUST draw its Structure Overlay while Center reverts to baseline!
+        var leftBaseCtx = baseCtx with { FocusedCompartmentId = leftComp.CompartmentId, StructureOverlayActive = false };
+        comp.RenderFrame(graph, leftBaseCtx);
+        var leftBasePixels = comp.BackBufferSpan.ToArray();
+
+        comp.RenderFrame(graph, leftBaseCtx with { StructureOverlayActive = true });
+        var leftOverlayPixels = comp.BackBufferSpan.ToArray();
+
+        var leftNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 80, 220, 150, 250);
+        var centerNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 320, 480, 150, 250);
+        Assert.True(leftNowChanged > 50, $"Expected newly-focused Left compartment to draw Structure Overlay, changed={leftNowChanged} px.");
+        Assert.Equal(0, centerNowChanged);
+    }
 }

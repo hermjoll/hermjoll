@@ -80,6 +80,7 @@
               PointerPressed="OnViewportPointerPressed"
               PointerMoved="OnViewportPointerMoved"
               PointerReleased="OnViewportPointerReleased"
+              PointerCaptureLost="OnViewportPointerCaptureLost"
               PointerWheelChanged="OnViewportPointerWheelChanged"
               KeyDown="OnViewportKeyDown"
               KeyUp="OnViewportKeyUp">

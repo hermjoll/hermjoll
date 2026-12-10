@@ -98,6 +98,10 @@ public sealed class HermjollOsHostSession : IDisposable
     private bool _surfacesDirty = true;
     private bool _frameDirty = true;
     private bool _diskDirty;
+    private ulong? _activeDragCompId;
+    private float _dragGrabOffsetThetaDeg;
+    private float _dragGrabOffsetYMeters;
+    private GallerySlot _dragLastSlot;
     private int _disposed;
 
     public HermjollOsHostSession(HermjollOsHostOptions? options = null)
@@ -876,6 +880,8 @@ public sealed class HermjollOsHostSession : IDisposable
                 return;
             }
 
+            Shell.SceneGraph.CancelSlotDrag();
+            _activeDragCompId = null;
             Shell.VaultGate.LockNow(
                 Shell.SceneGraph,
                 Shell.AudioDsp,
@@ -1856,6 +1862,227 @@ public sealed class HermjollOsHostSession : IDisposable
         return hit;
     }
 
+    /// <summary>
+    /// Attempts to begin an interactive 3D slot drag for the compartment under (<paramref name="normX"/>, <paramref name="normY"/>).
+    /// Returns <c>false</c> if the press landed on a clickable chrome pill / content button, on a Layer 2/3 overlay,
+    /// or while the Vault is locked.
+    /// </summary>
+    public bool TryBeginCompartmentDrag(double normX, double normY)
+    {
+        var started = false;
+        lock (_sessionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                !Shell.VaultGate.IsUnlocked ||
+                Shell.DragAndDrop.PendingAttenuation is not null ||
+                (Shell.SceneGraph.State.DeviceProfile == DeviceProfile.Phone && !Shell.SceneGraph.State.PhoneOverviewMode))
+            {
+                return false;
+            }
+
+            if (_activeDragCompId.HasValue)
+            {
+                Shell.SceneGraph.CancelSlotDrag();
+                _activeDragCompId = null;
+            }
+
+            var w = (int)Display.ActiveMode.Width;
+            var h = (int)Display.ActiveMode.Height;
+            var sx = (float)(Math.Clamp(normX, 0.0, 1.0) * w);
+            var sy = (float)(Math.Clamp(normY, 0.0, 1.0) * h);
+
+            var hit = Shell.InputRouter.HitTestScreenPoint(
+                Shell.SceneGraph,
+                sx,
+                sy,
+                w,
+                h,
+                Shell.VaultGate.LockState,
+                attenuationCardActive: false,
+                virtualKeyboardVisible: Shell.KeyboardController.IsVirtualKeyboardVisible);
+
+            if (!hit.Hit || hit.Layer != ZLayer.GalleryCylinderLayer ||
+                !Shell.SceneGraph.State.Compartments.TryGetValue(hit.TargetId, out var comp))
+            {
+                return false;
+            }
+
+            // Do not hijack clicks on interactive buttons, toggles, or companion-sheet chrome pills into window drags.
+            var ctrlHit = InputRouter.HitTestCompartmentControl(
+                comp,
+                hit.LocalU,
+                hit.LocalV,
+                CompartmentChromeLayout.DefaultHeaderHeightPx,
+                Shell.SceneGraph.State);
+            if (ctrlHit.Hit)
+            {
+                return false;
+            }
+
+            var ray = InputRouter.UnprojectScreenPoint(sx, sy, w, h, Shell.SceneGraph.State.CameraFovDeg);
+            if (!Shell.SceneGraph.TryIntersectCylinderRay(ray, out var worldThetaDeg, out var worldYMeters))
+            {
+                return false;
+            }
+
+            var geom = Shell.SceneGraph.ComputeSlotGeometry(comp, Shell.SceneGraph.State.CameraFovDeg * 0.5f);
+            _dragGrabOffsetThetaDeg = GallerySceneGraph.NormalizeDegrees(worldThetaDeg - geom.CenterThetaDeg);
+            _dragGrabOffsetYMeters = worldYMeters - geom.CenterYMeters;
+            _dragLastSlot = comp.Slot;
+
+            var begin = Shell.SceneGraph.BeginSlotDrag(comp.CompartmentId);
+            if (!begin.Succeeded)
+            {
+                return false;
+            }
+
+            _activeDragCompId = comp.CompartmentId;
+            Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, comp.CompartmentId));
+            LastControlActionSummary = $"Dragging {comp.Title} (Row {comp.Slot.Row}, Col {comp.Slot.ColIndex}) — drop to place, Esc/right-click to cancel.";
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
+            started = true;
+        }
+
+        if (started)
+        {
+            RaiseStateChanged();
+        }
+
+        return started;
+    }
+
+    /// <summary>
+    /// Updates an active 3D compartment slot drag preview as the pointer moves across the Gallery cylinder,
+    /// displacing only impinged neighbors and snapping previously displaced neighbors back to their remembered slots.
+    /// </summary>
+    public bool UpdateCompartmentDrag(double normX, double normY)
+    {
+        var moved = false;
+        lock (_sessionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !_activeDragCompId.HasValue || !Shell.VaultGate.IsUnlocked)
+            {
+                return false;
+            }
+
+            var dragId = _activeDragCompId.Value;
+            if (!Shell.SceneGraph.State.Compartments.TryGetValue(dragId, out var comp))
+            {
+                _activeDragCompId = null;
+                return false;
+            }
+
+            var w = (int)Display.ActiveMode.Width;
+            var h = (int)Display.ActiveMode.Height;
+            var sx = (float)(Math.Clamp(normX, 0.0, 1.0) * w);
+            var sy = (float)(Math.Clamp(normY, 0.0, 1.0) * h);
+            var ray = InputRouter.UnprojectScreenPoint(sx, sy, w, h, Shell.SceneGraph.State.CameraFovDeg);
+            if (!Shell.SceneGraph.TryIntersectCylinderRay(ray, out var worldThetaDeg, out var worldYMeters))
+            {
+                return false;
+            }
+
+            var candidate = Shell.SceneGraph.ComputeDragCandidateSlot(
+                dragId,
+                worldThetaDeg,
+                worldYMeters,
+                _dragGrabOffsetThetaDeg,
+                _dragGrabOffsetYMeters);
+            if (candidate == _dragLastSlot)
+            {
+                return false;
+            }
+
+            var preview = Shell.SceneGraph.UpdateSlotDragPreview(dragId, candidate);
+            if (!preview.Succeeded)
+            {
+                return false;
+            }
+
+            _dragLastSlot = candidate;
+            LastControlActionSummary = $"Dragging {comp.Title} -> Row {candidate.Row}, Col {candidate.ColIndex} (Esc/right-click to cancel).";
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
+            moved = true;
+        }
+
+        if (moved)
+        {
+            RaiseStateChanged();
+        }
+
+        return moved;
+    }
+
+    /// <summary>
+    /// Commits the active 3D compartment slot drag, persisting updated remembered slots.
+    /// </summary>
+    public bool CommitCompartmentDrag()
+    {
+        var committed = false;
+        lock (_sessionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !_activeDragCompId.HasValue)
+            {
+                return false;
+            }
+
+            var dragId = _activeDragCompId.Value;
+            _activeDragCompId = null;
+            var res = Shell.SceneGraph.CommitSlotDrag(dragId);
+            if (res.Succeeded && Shell.SceneGraph.State.Compartments.TryGetValue(dragId, out var comp))
+            {
+                LastControlActionSummary = $"Moved {comp.Title} to Row {comp.Slot.Row}, Col {comp.Slot.ColIndex}.";
+                _diskDirty = true;
+                committed = true;
+            }
+
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
+        }
+
+        if (committed)
+        {
+            RaiseStateChanged();
+        }
+
+        return committed;
+    }
+
+    /// <summary>
+    /// Cancels an active 3D compartment slot drag and snaps all windows back to their baseline remembered slots.
+    /// </summary>
+    public bool CancelCompartmentDrag()
+    {
+        var cancelled = false;
+        lock (_sessionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !_activeDragCompId.HasValue)
+            {
+                return false;
+            }
+
+            _activeDragCompId = null;
+            Shell.SceneGraph.CancelSlotDrag();
+            LastControlActionSummary = "Cancelled compartment drag (restored remembered slots).";
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
+            cancelled = true;
+        }
+
+        if (cancelled)
+        {
+            RaiseStateChanged();
+        }
+
+        return cancelled;
+    }
+
     public void HandlePointerWheel(double deltaX, double deltaY)
     {
         if (Volatile.Read(ref _disposed) != 0)
@@ -1936,6 +2163,13 @@ public sealed class HermjollOsHostSession : IDisposable
                 {
                     _lockedPassphraseBuffer.Append((char)codepoint);
                 }
+            }
+            else if (action == KeyAction.Down && hidUsage == 0x29 && _activeDragCompId.HasValue) // HID Escape -> cancel active compartment drag
+            {
+                _activeDragCompId = null;
+                Shell.SceneGraph.CancelSlotDrag();
+                LastControlActionSummary = "Cancelled compartment drag (restored remembered slots).";
+                shouldRaise = true;
             }
             else if (action == KeyAction.Down && hidUsage == 0x29 && Shell.SceneGraph.State.TransientSheets.Count > 0) // HID Escape -> close topmost companion sheet
             {

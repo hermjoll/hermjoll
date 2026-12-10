@@ -338,6 +338,44 @@ internal sealed class DesktopViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    public bool TryBeginCompartmentDrag(double normX, double normY)
+    {
+        var started = Session.TryBeginCompartmentDrag(normX, normY);
+        if (started && !string.IsNullOrWhiteSpace(Session.LastControlActionSummary))
+        {
+            StatusMessage = Session.LastControlActionSummary;
+            RefreshReadouts();
+        }
+
+        return started;
+    }
+
+    public void UpdateCompartmentDrag(double normX, double normY)
+    {
+        if (Session.UpdateCompartmentDrag(normX, normY) && !string.IsNullOrWhiteSpace(Session.LastControlActionSummary))
+        {
+            StatusMessage = Session.LastControlActionSummary;
+        }
+    }
+
+    public void CommitCompartmentDrag()
+    {
+        if (Session.CommitCompartmentDrag() && !string.IsNullOrWhiteSpace(Session.LastControlActionSummary))
+        {
+            StatusMessage = Session.LastControlActionSummary;
+            RefreshReadouts();
+        }
+    }
+
+    public void CancelCompartmentDrag()
+    {
+        if (Session.CancelCompartmentDrag() && !string.IsNullOrWhiteSpace(Session.LastControlActionSummary))
+        {
+            StatusMessage = Session.LastControlActionSummary;
+            RefreshReadouts();
+        }
+    }
+
     public void OnViewportWheel(double deltaX, double deltaY) => Session.HandlePointerWheel(deltaX, deltaY);
 
     public void OnViewportKey(ushort hidUsage, KeyAction action, KeyModifiers mods, uint codepoint = 0) =>

@@ -217,7 +217,8 @@ public sealed class HermjollUxShell
             AttenuationCardActive: DragAndDrop.PendingAttenuation is not null,
             GuideOverlays: GuideOverlayCap.ActiveOverlays,
             FocusedCompartmentId: Focus.FocusedTarget.Kind == FocusTargetKind.Compartment ? Focus.FocusedTarget.TargetId : null,
-            HorizontalFovDeg: SceneGraph.State.CameraFovDeg);
+            HorizontalFovDeg: SceneGraph.State.CameraFovDeg,
+            FocusedTransientSheetId: Focus.FocusedTarget.Kind == FocusTargetKind.TransientSheet ? Focus.FocusedTarget.TargetId : null);
 
         return Compositor.RenderFrame(SceneGraph, context, Display, BufferTable, triggerVBlank);
     }

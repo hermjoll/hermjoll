@@ -24,7 +24,8 @@ public sealed record CompositorFrameContext(
     IReadOnlyList<GuideOverlayItem>? GuideOverlays = null,
     RectF? ActiveDragGhostBounds = null,
     ulong? FocusedCompartmentId = null,
-    float HorizontalFovDeg = 120f);
+    float HorizontalFovDeg = 120f,
+    ulong? FocusedTransientSheetId = null);
 
 /// <summary>
 /// Deterministic frame rendering telemetry and verifiable layer Z-order trace returned by GalleryCompositor.
@@ -419,12 +420,14 @@ public sealed class GalleryCompositor
             }
 
             // Build or fetch cached 2D surface + unspoofable compositor chrome texture.
+            // Semantic / Structure Overlay is rendered strictly on the currently-focused window!
+            var isFocusedCompartment = context.FocusedCompartmentId == node.CompartmentId;
             var texId = PrepareCompartmentTexture(
                 node,
                 theme,
                 context.Accessibility,
-                context.StructureOverlayActive,
-                context.FocusedCompartmentId == node.CompartmentId,
+                context.StructureOverlayActive && isFocusedCompartment,
+                isFocusedCompartment,
                 bufferTable);
 
             if (sceneGraph.State.DeviceProfile == DeviceProfile.Phone && !sceneGraph.State.PhoneOverviewMode)
@@ -450,8 +453,13 @@ public sealed class GalleryCompositor
                 EmitCurvedCylinderStrip(sceneGraph.State, geom, targetW, targetH, focalLen, texId, effectiveAlpha);
             }
 
-            // Attention bloom around visible compartment border.
-            if (node.AttentionUrgency != AttentionUrgency.None && geom.IsPersonaEnabled)
+            // Attention bloom (or lifted drag accent halo) around visible compartment border.
+            if (sceneGraph.ActiveDragCompartmentId == node.CompartmentId)
+            {
+                var approxRect = ProjectSlotBoundingRect(sceneGraph.State, geom, targetW, targetH, focalLen);
+                _h3dc.AddDrawBloomGlowQuad(approxRect, 10f, 8f, theme.AccentRgba);
+            }
+            else if (node.AttentionUrgency != AttentionUrgency.None && geom.IsPersonaEnabled)
             {
                 var glowRgba = node.AttentionGlowOverrideRgba != 0
                     ? node.AttentionGlowOverrideRgba
@@ -489,7 +497,7 @@ public sealed class GalleryCompositor
                 wellRect,
                 theme,
                 context.Accessibility.TextScale,
-                context.StructureOverlayActive);
+                context.StructureOverlayActive && context.FocusedTransientSheetId == sheet.SheetId);
             if (sheetTexId >= 0)
             {
                 var sheetZ = MathF.Max(0.05f, 0.28f - (i * 0.002f));
@@ -1229,6 +1237,7 @@ public sealed class GalleryCompositor
         hc.Add(context.AttenuationCardBounds);
         hc.Add(context.ActiveDragGhostBounds);
         hc.Add(context.FocusedCompartmentId);
+        hc.Add(context.FocusedTransientSheetId);
         hc.Add(context.HorizontalFovDeg);
         if (context.GuideOverlays is { Count: > 0 } overlays)
         {
