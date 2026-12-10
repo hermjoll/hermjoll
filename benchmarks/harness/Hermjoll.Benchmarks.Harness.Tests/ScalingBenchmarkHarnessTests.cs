@@ -158,7 +158,8 @@ public sealed class ScalingBenchmarkHarnessTests
         Assert.False(quadAllocResult.Passed);
         Assert.Contains("allocation ratio", quadAllocResult.FailureReason, StringComparison.Ordinal);
 
-        // Transient single-trial spike (+80% -> ~14.4x work on trial 1 only, ~8x on trials 2 & 3)
+        // Transient single-trial spike (+50% -> ~12.0x work on trial 1 only, solidly above the 10.0x ceiling
+        // and comfortably below the 15.0x super-linear fast-fail cutoff; ~8x on trials 2 & 3)
         // must trigger 2-of-3 median confirmation and pass even under Coverlet instrumentation.
         var transient = new TransientSpikeBenchmark(baseSize: 80_000, spikeIterations: 5);
         var transientResult = ScalingBenchmarkRunner.Run(transient);
@@ -282,11 +283,11 @@ public sealed class ScalingBenchmarkHarnessTests
             if (size == Spec.ScaledSize)
             {
                 var call = Interlocked.Increment(ref _scaledCalls);
-                // After 2 warmup calls, stall during trial 1 (calls 3..7) by +80% (~14.4x work),
+                // After 2 warmup calls, stall during trial 1 (calls 3..7) by +50% (~12.0x work),
                 // then run normally on trials 2 & 3 (~8.0x work).
                 if (call > Spec.WarmupIterations && call <= Spec.WarmupIterations + spikeIterations)
                 {
-                    iterations = (int)(size * 1.80);
+                    iterations = (int)(size * 1.50);
                 }
             }
 
