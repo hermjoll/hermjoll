@@ -2007,6 +2007,36 @@ public static class HvgfTextLayoutEngine
     }
 
     /// <summary>
+    /// Computes the vertical <c>originY</c> argument for <see cref="LayoutSemanticBlocks"/> so that the
+    /// first line's visual cap-height is vertically centered inside <c>[boxY, boxY + boxHeight]</c>.
+    /// </summary>
+    public static float ComputeCenteredOriginY(HvgfFont font, float boxY, float boxHeight, float fontSizePx)
+    {
+        ArgumentNullException.ThrowIfNull(font);
+        var scale = fontSizePx / font.Header.UnitsPerEm;
+        var ascenderPx = font.Header.Ascender * scale;
+        var capMetric = font.GetMetric(font.LookupGlyph('H'));
+        var capHeightPx = capMetric.MaxY > 0 ? capMetric.MaxY * scale : ascenderPx * 0.7f;
+        var desiredBaselineY = boxY + (boxHeight * 0.5f) + (capHeightPx * 0.5f);
+        return desiredBaselineY - ascenderPx;
+    }
+
+    /// <summary>
+    /// Computes the vertical <c>originY</c> argument for <see cref="LayoutSemanticBlocks"/> so that the
+    /// first line's visual cap top sits at <paramref name="capTopY"/>.
+    /// </summary>
+    public static float ComputeTopAlignedOriginY(HvgfFont font, float capTopY, float fontSizePx)
+    {
+        ArgumentNullException.ThrowIfNull(font);
+        var scale = fontSizePx / font.Header.UnitsPerEm;
+        var ascenderPx = font.Header.Ascender * scale;
+        var capMetric = font.GetMetric(font.LookupGlyph('H'));
+        var capHeightPx = capMetric.MaxY > 0 ? capMetric.MaxY * scale : ascenderPx * 0.7f;
+        var desiredBaselineY = capTopY + capHeightPx;
+        return desiredBaselineY - ascenderPx;
+    }
+
+    /// <summary>
     /// Stage 5: Single-pass zero-churn layout producing positioned glyphs AND exact StructureOverlayBox side-table.
     /// <paramref name="structureOverlayActive"/> does NOT affect line breaking or any glyph (x, y) position,
     /// mathematically guaranteeing delta_x == 0 &amp;&amp; delta_y == 0!

@@ -674,20 +674,38 @@ public sealed class GalleryCompositor
         var scratch = _wellScratchBuffer.AsSpan(0, needed);
         scratch.Clear();
 
+        var font = _glyphAtlas.Font;
         var builder = new SurfaceCommandBuilder();
-        var titleBlocks = new SemanticTextBlock[]
-        {
-            new("HermjollOS Vault Locked", 1, 0, "Title"),
-            new("Enter passphrase in top bar or press Enter", 2, 1, "Prompt"),
-        };
-        var titleLayout = HvgfTextLayoutEngine.LayoutSemanticBlocks(
-            _glyphAtlas.Font, titleBlocks, originX: 20f, originY: 28f, maxWidthPx: cardW - 40f, fontSizePx: 15f);
-        AppendGlyphRun(builder, _glyphAtlas.Font.FontHash, 20f, 28f, 15f, theme.PrimaryTextRgba, titleLayout);
 
-        var btnBlocks = new SemanticTextBlock[] { new("Unlock Device Vault (Argon2id)", 3, 1, "Btn") };
+        // Title & prompt cleanly positioned in the top header area [0..70), well above the passphrase box at y=70.
+        var titleOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 18f, fontSizePx: 16f);
+        var titleBlocks = new SemanticTextBlock[] { new("HermjollOS Vault Locked", 1, 0, "Title") };
+        var titleLayout = HvgfTextLayoutEngine.LayoutSemanticBlocks(
+            font, titleBlocks, originX: 20f, originY: titleOriginY, maxWidthPx: cardW - 40f, fontSizePx: 16f);
+        AppendGlyphRun(builder, font.FontHash, 20f, titleOriginY, 16f, theme.PrimaryTextRgba, titleLayout);
+
+        var promptOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 42f, fontSizePx: 12.5f);
+        var promptBlocks = new SemanticTextBlock[] { new("Enter passphrase in top bar or press Enter", 2, 1, "Prompt") };
+        var promptLayout = HvgfTextLayoutEngine.LayoutSemanticBlocks(
+            font, promptBlocks, originX: 20f, originY: promptOriginY, maxWidthPx: cardW - 40f, fontSizePx: 12.5f);
+        AppendGlyphRun(builder, font.FontHash, 20f, promptOriginY, 12.5f, theme.SecondaryTextRgba, promptLayout);
+
+        // Subtle placeholder hint vertically centered inside the passphrase input well [20..cardW-20, 70..102].
+        var fieldOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: 70f, boxHeight: 32f, fontSizePx: 12.5f);
+        var fieldBlocks = new SemanticTextBlock[] { new("••••••••  (passphrase in top bar)", 3, 1, "InputHint") };
+        var fieldLayout = HvgfTextLayoutEngine.LayoutSemanticBlocks(
+            font, fieldBlocks, originX: 30f, originY: fieldOriginY, maxWidthPx: cardW - 60f, fontSizePx: 12.5f);
+        AppendGlyphRun(builder, font.FontHash, 30f, fieldOriginY, 12.5f, theme.SecondaryTextRgba, fieldLayout);
+
+        // Button label horizontally & vertically centered inside the Unlock button [20..cardW-20, 124..158].
+        var btnOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: 124f, boxHeight: 34f, fontSizePx: 13.5f);
+        var btnBlocks = new SemanticTextBlock[] { new("Unlock Device Vault (Argon2id)", 4, 1, "Btn") };
+        var btnMeasure = HvgfTextLayoutEngine.LayoutSemanticBlocks(
+            font, btnBlocks, originX: 0f, originY: btnOriginY, maxWidthPx: cardW - 40f, fontSizePx: 13.5f);
+        var btnTextX = MathF.Max(20f, 20f + ((cardW - 40f - btnMeasure.TotalWidth) * 0.5f));
         var btnLayout = HvgfTextLayoutEngine.LayoutSemanticBlocks(
-            _glyphAtlas.Font, btnBlocks, originX: 34f, originY: 146f, maxWidthPx: cardW - 68f, fontSizePx: 13f);
-        AppendGlyphRun(builder, _glyphAtlas.Font.FontHash, 34f, 146f, 13f, 0xFFFFFFFFu, btnLayout);
+            font, btnBlocks, originX: btnTextX, originY: btnOriginY, maxWidthPx: cardW - 40f, fontSizePx: 13.5f);
+        AppendGlyphRun(builder, font.FontHash, btnTextX, btnOriginY, 13.5f, 0xFFFFFFFFu, btnLayout);
 
         var ras = Surface2DRasterizer.Rasterize(
             builder.ToArray(),

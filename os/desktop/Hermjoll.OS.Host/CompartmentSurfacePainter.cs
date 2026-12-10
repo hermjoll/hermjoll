@@ -28,24 +28,26 @@ public static class CompartmentSurfacePainter
 
         var builder = new SurfaceCommandBuilder();
 
-        // Crisp tactile header card & divider across the 416x254 Content Well.
-        builder.NineSliceTactile(8f, 8f, 400f, 46f, TactileStyleToken.Badge, TactileState.None);
-        builder.StrokeLine(10f, 60f, 406f, 60f, 1.5f, theme.BorderRgba);
+        // Crisp tactile header card [8..56] & divider [y=62] across the 416x256 Content Well.
+        builder.NineSliceTactile(8f, 8f, 400f, 48f, TactileStyleToken.Badge, TactileState.None);
+        builder.StrokeLine(10f, 62f, 406f, 62f, 1.5f, theme.BorderRgba);
 
-        // Heading (18px) + Subtitle (12.5px).
+        // Heading (17px) + Subtitle (12px) strictly contained inside header badge [8..56].
         var headerBlocks = new SemanticTextBlock[]
         {
             new(Truncate(heading, 34), NodeKind: 1, Depth: 0, StructureLabel: "H1"),
         };
-        EmitTextBlocks(builder, font, headerBlocks, originX: 16f, originY: 28f, maxWidthPx: 384f, fontSizePx: 18f, theme.PrimaryTextRgba);
+        var headingOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 14f, fontSizePx: 17f);
+        EmitTextBlocks(builder, font, headerBlocks, originX: 16f, originY: headingOriginY, maxWidthPx: 384f, fontSizePx: 17f, theme.PrimaryTextRgba);
 
         var subBlocks = new SemanticTextBlock[]
         {
             new(Truncate(subtitle, 48), NodeKind: 2, Depth: 1, StructureLabel: "Meta"),
         };
-        EmitTextBlocks(builder, font, subBlocks, originX: 16f, originY: 46f, maxWidthPx: 384f, fontSizePx: 12.5f, theme.SecondaryTextRgba);
+        var subOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 36f, fontSizePx: 12f);
+        EmitTextBlocks(builder, font, subBlocks, originX: 16f, originY: subOriginY, maxWidthPx: 384f, fontSizePx: 12f, theme.SecondaryTextRgba);
 
-        // Body lines (14px Noto Sans).
+        // Body lines (13.5px Noto Sans) cleanly positioned between divider [y=62] and footer [y=218].
         var maxBodyLines = Math.Min(lines.Count, 7);
         if (maxBodyLines > 0)
         {
@@ -59,17 +61,19 @@ public static class CompartmentSurfacePainter
                     StructureLabel: "Line"));
             }
 
-            EmitTextBlocks(builder, font, bodyBlocks, originX: 16f, originY: 82f, maxWidthPx: 384f, fontSizePx: 14f, theme.PrimaryTextRgba);
+            var bodyOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 72f, fontSizePx: 13.5f);
+            EmitTextBlocks(builder, font, bodyBlocks, originX: 16f, originY: bodyOriginY, maxWidthPx: 384f, fontSizePx: 13.5f, theme.PrimaryTextRgba);
         }
 
         if (!string.IsNullOrWhiteSpace(footerBadge))
         {
-            builder.NineSliceTactile(8f, 220f, 400f, 26f, TactileStyleToken.Button, TactileState.Focused);
+            builder.NineSliceTactile(8f, 218f, 400f, 28f, TactileStyleToken.Button, TactileState.Focused);
             var footerBlocks = new SemanticTextBlock[]
             {
                 new(Truncate(footerBadge, 44), NodeKind: 4, Depth: 1, StructureLabel: "Action"),
             };
-            EmitTextBlocks(builder, font, footerBlocks, originX: 18f, originY: 238f, maxWidthPx: 380f, fontSizePx: 13f, theme.AccentRgba);
+            var footerOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: 218f, boxHeight: 28f, fontSizePx: 13f);
+            EmitTextBlocks(builder, font, footerBlocks, originX: 18f, originY: footerOriginY, maxWidthPx: 380f, fontSizePx: 13f, theme.AccentRgba);
         }
 
         if (attention != AttentionUrgency.None)

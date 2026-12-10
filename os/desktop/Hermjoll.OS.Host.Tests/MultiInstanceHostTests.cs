@@ -482,6 +482,128 @@ public sealed class MultiInstanceHostTests
         Assert.True(tileH.SampleCoverage(0.25f, 0.5f, 3.0f) > 0.1f);
     }
 
+    [Fact]
+    public void TextAlignment_VaultUnlockAndCompartmentCards_StayStrictlyInsideControlBounds()
+    {
+        var font = Hermjoll.OS.UxShell.Renderer.HvgfBuiltinFontBuilder.LoadNotoSans();
+        var theme = Hermjoll.OS.UxShell.Scene.ThemeTokenSet.LightAtelier;
+
+        // 1. Verify Pre-3D Vault Unlock card (1280x720 -> card at x=460..820, y=260..460):
+        //    - Header text sits cleanly above the white input box (y=330) with zero overlap onto row y=330.
+        //    - Button text sits vertically centered inside the amber button (y=384..418) with zero ink below y=418.
+        var (portA, _) = AllocateTwoFreeLoopbackPorts();
+        using var session = new HermjollOsHostSession(new HermjollOsHostOptions(
+            MachineName: "AlignCheck",
+            ListenAddress: IPAddress.Loopback,
+            ListenPort: portA,
+            AutoDiscoverLocalhostPorts: false,
+            StartLocked: true,
+            DisplayWidth: 1280,
+            DisplayHeight: 720));
+
+        Assert.True(session.LastFrameReport.RenderedVaultUnlockOnly);
+        var stride = (int)session.Display.ActiveMode.StrideBytes;
+        var fb = session.Display.FrontBufferSpan;
+
+        // Card top-left is (460, 260), button is [480..800, 384..418], input box top is y=330.
+        // Row y=328..330 (just above/at top border of white input box) must have zero prompt ink.
+        var whiteR = (byte)(theme.ContentWellRgba & 0xFF);
+        var whiteG = (byte)((theme.ContentWellRgba >> 8) & 0xFF);
+        var whiteB = (byte)((theme.ContentWellRgba >> 16) & 0xFF);
+        for (var x = 480; x < 800; x++)
+        {
+            var off = (330 * stride) + (x * 4);
+            Assert.Equal(whiteR, fb[off]);
+            Assert.Equal(whiteG, fb[off + 1]);
+            Assert.Equal(whiteB, fb[off + 2]);
+        }
+
+        // Amber button center band (y=394..408) must contain bright white button text pixels.
+        var whiteTextPixelsInsideButton = 0;
+        for (var y = 394; y <= 408; y++)
+        {
+            for (var x = 490; x < 790; x++)
+            {
+                var off = (y * stride) + (x * 4);
+                if (fb[off] > 235 && fb[off + 1] > 235 && fb[off + 2] > 235)
+                {
+                    whiteTextPixelsInsideButton++;
+                }
+            }
+        }
+
+        Assert.True(whiteTextPixelsInsideButton > 200, $"Expected crisp white text inside button, found {whiteTextPixelsInsideButton} px.");
+
+        // Row y=418..424 (immediately below button bottom) must match chrome surface with zero white button text bleed!
+        var chromeR = (byte)(theme.ChromeSurfaceRgba & 0xFF);
+        var chromeG = (byte)((theme.ChromeSurfaceRgba >> 8) & 0xFF);
+        var chromeB = (byte)((theme.ChromeSurfaceRgba >> 16) & 0xFF);
+        for (var y = 418; y <= 424; y++)
+        {
+            for (var x = 480; x < 800; x++)
+            {
+                var off = (y * stride) + (x * 4);
+                Assert.Equal(chromeR, fb[off]);
+                Assert.Equal(chromeG, fb[off + 1]);
+                Assert.Equal(chromeB, fb[off + 2]);
+            }
+        }
+
+        // 2. Verify CompartmentSurfacePainter card controls (416x256 Content Well):
+        //    - Header card [8..56] contains Heading + Subtitle cleanly above divider [y=62].
+        //    - Footer button [218..246] contains Footer label with zero ink below y=246.
+        var cmdBytes = CompartmentSurfacePainter.BuildCardSurface(
+            font,
+            theme,
+            "System Status",
+            "Alice (Personal) [Disk Boot #1]",
+            ["Line 1: pgy descenders check", "Line 2: second line"],
+            footerBadge: "Boot: Hybrid PQ Verified (pgy)");
+
+        var wellW = 416;
+        var wellH = 256;
+        var wellRgba = new byte[wellW * wellH * 4];
+        var bgR = (byte)(theme.ContentWellRgba & 0xFF);
+        var bgG = (byte)((theme.ContentWellRgba >> 8) & 0xFF);
+        var bgB = (byte)((theme.ContentWellRgba >> 16) & 0xFF);
+        for (var i = 0; i < wellRgba.Length; i += 4)
+        {
+            wellRgba[i] = bgR;
+            wellRgba[i + 1] = bgG;
+            wellRgba[i + 2] = bgB;
+            wellRgba[i + 3] = 255;
+        }
+
+        var atlas = new Hermjoll.OS.UxShell.Renderer.HvgfGlyphAtlas(font);
+        var res = Hermjoll.OS.UxShell.Renderer.Surface2DRasterizer.Rasterize(
+            cmdBytes, wellRgba, wellW, wellH, theme, atlas, 1f, drawStructureOverlay: false);
+        Assert.True(res.Succeeded);
+
+        // Gap rows y=57..60 (between header badge bottom y=56 and divider y=62) must stay clean background!
+        for (var y = 57; y <= 60; y++)
+        {
+            for (var x = 10; x < 406; x++)
+            {
+                var off = ((y * wellW) + x) * 4;
+                Assert.Equal(bgR, wellRgba[off]);
+                Assert.Equal(bgG, wellRgba[off + 1]);
+                Assert.Equal(bgB, wellRgba[off + 2]);
+            }
+        }
+
+        // Rows y=248..255 (strictly below footer button bottom y=246) must stay clean background (zero text overflow)!
+        for (var y = 248; y < wellH; y++)
+        {
+            for (var x = 10; x < 406; x++)
+            {
+                var off = ((y * wellW) + x) * 4;
+                Assert.Equal(bgR, wellRgba[off]);
+                Assert.Equal(bgG, wellRgba[off + 1]);
+                Assert.Equal(bgB, wellRgba[off + 2]);
+            }
+        }
+    }
+
     private static (int PortA, int PortB) AllocateTwoFreeLoopbackPorts()
     {
         using var sockA = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
