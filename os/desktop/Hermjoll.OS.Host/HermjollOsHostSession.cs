@@ -927,6 +927,18 @@ public sealed class HermjollOsHostSession : IDisposable
 
             if (matched is not null)
             {
+                // If the remote peer wins the deterministic initiator tie-break, give its incoming 1-RTT PQ handshake
+                // a brief grace window so both sides do not race simultaneous HandshakeInit packets.
+                if (!FlipNode.TryGetSession(matched.NodeId, out _) &&
+                    string.CompareOrdinal(FlipNodeId.ToString(), matched.NodeId.ToString()) > 0)
+                {
+                    for (var waitStep = 0; waitStep < 6 && !FlipNode.TryGetSession(matched.NodeId, out _); waitStep++)
+                    {
+                        FlipNode.Tick();
+                        await Task.Delay(40, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
                 var session = await EnsureFlipSessionAsync(matched, cancellationToken).ConfigureAwait(false);
                 if (session is not null)
                 {
@@ -967,7 +979,7 @@ public sealed class HermjollOsHostSession : IDisposable
         }
 
         var pingTask = FlipNode.PingAsync(session);
-        var rtt = await pingTask.WaitAsync(TimeSpan.FromSeconds(4), cancellationToken).ConfigureAwait(false);
+        var rtt = await WaitForFlipTaskAsync(pingTask, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
 
         _peers[peerNodeId] = peer with
         {
@@ -1008,14 +1020,13 @@ public sealed class HermjollOsHostSession : IDisposable
         // Cryptographically resolve peer's actor route via FLIP LOCATE -> HEREIS proof if not yet cached.
         if (!FlipNode.RouteTable.TryLookup(peer.ShellActorAddr, SystemNetworkClock.Instance.NowTicks, out _))
         {
-            _ = await FlipNode.LocateActorAsync(peer.ShellActorAddr, unicastHint: NicFlipUnderlay.FormatL2Endpoint(peer.HwAddr))
-                .WaitAsync(TimeSpan.FromSeconds(4), cancellationToken)
-                .ConfigureAwait(false);
+            var locateTask = FlipNode.LocateActorAsync(peer.ShellActorAddr, unicastHint: NicFlipUnderlay.FormatL2Endpoint(peer.HwAddr));
+            _ = await WaitForFlipTaskAsync(locateTask, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
         }
 
         var payload = EncodePeerAppChat(MachineName, messageText.Trim());
         var sendTask = FlipNode.SendActorMessageAsync(peer.ShellActorAddr, LocalShellActorAddr, payload);
-        var delivered = await sendTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+        var delivered = await WaitForFlipTaskAsync(sendTask, TimeSpan.FromSeconds(6), cancellationToken).ConfigureAwait(false);
 
         lock (_sessionLock)
         {
@@ -1084,9 +1095,8 @@ public sealed class HermjollOsHostSession : IDisposable
         SignedRoots.TryIngest(signedRoot, T2Store);
 
         // 2. Push content-addressed block over encrypted FLIP session and verify StorageReceipt.
-        var pushRes = await FlipNode.PushBlockAsync(session, noteObj, requestedLeaseTicks: 600_000)
-            .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
-            .ConfigureAwait(false);
+        var pushTask = FlipNode.PushBlockAsync(session, noteObj, requestedLeaseTicks: 600_000);
+        var pushRes = await WaitForFlipTaskAsync(pushTask, TimeSpan.FromSeconds(6), cancellationToken).ConfigureAwait(false);
 
         if (pushRes.Decision != QuotaDecisionKind.Allow)
         {
@@ -1096,15 +1106,13 @@ public sealed class HermjollOsHostSession : IDisposable
         // 3. Notify peer shell actor of the new verified HJOB note hash via cryptographic LOCATE -> HEREIS + ActorSend.
         if (!FlipNode.RouteTable.TryLookup(peer.ShellActorAddr, SystemNetworkClock.Instance.NowTicks, out _))
         {
-            _ = await FlipNode.LocateActorAsync(peer.ShellActorAddr, unicastHint: NicFlipUnderlay.FormatL2Endpoint(peer.HwAddr))
-                .WaitAsync(TimeSpan.FromSeconds(4), cancellationToken)
-                .ConfigureAwait(false);
+            var locateTask = FlipNode.LocateActorAsync(peer.ShellActorAddr, unicastHint: NicFlipUnderlay.FormatL2Endpoint(peer.HwAddr));
+            _ = await WaitForFlipTaskAsync(locateTask, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
         }
 
         var notifyPayload = EncodePeerAppSignedNote(MachineName, title.Trim(), noteObj.Hash);
-        var delivered = await FlipNode.SendActorMessageAsync(peer.ShellActorAddr, LocalShellActorAddr, notifyPayload)
-            .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
-            .ConfigureAwait(false);
+        var notifyTask = FlipNode.SendActorMessageAsync(peer.ShellActorAddr, LocalShellActorAddr, notifyPayload);
+        var delivered = await WaitForFlipTaskAsync(notifyTask, TimeSpan.FromSeconds(6), cancellationToken).ConfigureAwait(false);
 
         lock (_sessionLock)
         {
@@ -1968,9 +1976,8 @@ public sealed class HermjollOsHostSession : IDisposable
         }
 
         var endpoint = NicFlipUnderlay.FormatL2Endpoint(peer.HwAddr);
-        var session = await FlipNode.ConnectAsync(endpoint, expectedResponderNodeId: peer.NodeId)
-            .WaitAsync(TimeSpan.FromSeconds(4), cancellationToken)
-            .ConfigureAwait(false);
+        var connectTask = FlipNode.ConnectAsync(endpoint, expectedResponderNodeId: peer.NodeId);
+        var session = await WaitForFlipTaskAsync(connectTask, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
 
         _peers[peer.NodeId] = peer with
         {
@@ -1992,6 +1999,30 @@ public sealed class HermjollOsHostSession : IDisposable
 
         RaiseStateChanged();
         return session;
+    }
+
+    private async Task<T> WaitForFlipTaskAsync<T>(Task<T> task, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (!task.IsCompleted)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                throw new TimeoutException($"FLIP operation timed out after {timeout.TotalSeconds:F1} s.");
+            }
+
+            FlipNode.Tick();
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            var slice = remaining < TimeSpan.FromMilliseconds(50) ? remaining : TimeSpan.FromMilliseconds(50);
+            if (slice > TimeSpan.Zero)
+            {
+                var delayTask = Task.Delay(slice, cancellationToken);
+                _ = await Task.WhenAny(task, delayTask).ConfigureAwait(false);
+            }
+        }
+
+        return await task.ConfigureAwait(false);
     }
 
     private void MarkSurfacesDirty()
