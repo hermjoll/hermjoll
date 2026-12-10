@@ -8,6 +8,7 @@ using Hermjoll.OS.Persistence.Checkpoints;
 using Hermjoll.OS.UxShell.Input;
 using Hermjoll.OS.UxShell.Scene;
 using Laeradr.Isa.Model;
+using Laeradr.Peripherals.Audio.Mixer;
 using Laeradr.Peripherals.Bus;
 using Verdandi.Compiler;
 using Verdandi.Frontend;
@@ -324,6 +325,235 @@ public sealed class GuideApp : IMetadataQueryView
 
     public IReadOnlyList<MetadataItem> QueryItems(MetadataQuery query) =>
         MetadataQueryEngine.Execute(_chapters, query);
+}
+
+/// <summary>
+/// Deterministic display &amp; interaction row for one registered Persona inside the
+/// interactive Persona Picker compartment.
+/// </summary>
+public sealed record PersonaPickerRow(
+    PrincipalId PersonaId,
+    string Petname,
+    string DomainLabel,
+    long BalanceMicroJoules,
+    string FormattedBalance,
+    bool IsVisibleInGallery,
+    bool IsActiveCreationTarget,
+    int CompartmentCount);
+
+/// <summary>
+/// Built-in Core System Object #3: Interactive Persona Picker compartment state exposing
+/// deterministic ordered Persona rows (with live compartment counts and formatted μJ/mJ/J EnergyCredit balances),
+/// active creation-target Persona tracking, and live Gallery visibility/input/audio filtering.
+/// </summary>
+public sealed class PersonaPickerApp : IMetadataQueryView
+{
+    private readonly PersonaPickerController _controller;
+    private readonly FocusManager? _focusManager;
+    private PrincipalId _activeCreationPersonaId;
+
+    public PersonaPickerApp(
+        PersonaPickerController controller,
+        PrincipalId? initialActiveCreationPersonaId = null,
+        FocusManager? focusManager = null)
+    {
+        ArgumentNullException.ThrowIfNull(controller);
+        _controller = controller;
+        _focusManager = focusManager;
+
+        if (initialActiveCreationPersonaId is PrincipalId initial && !initial.IsZero)
+        {
+            _activeCreationPersonaId = initial;
+        }
+        else
+        {
+            var badges = controller.ListAllPersonaBadges();
+            if (badges.Length > 0)
+            {
+                var best = badges[0];
+                for (var i = 1; i < badges.Length; i++)
+                {
+                    if (CompareRowOrder(badges[i].Petname, badges[i].DomainLabel, badges[i].PersonaId, best.Petname, best.DomainLabel, best.PersonaId) < 0)
+                    {
+                        best = badges[i];
+                    }
+                }
+
+                _activeCreationPersonaId = best.PersonaId;
+            }
+        }
+    }
+
+    public PersonaPickerController Controller => _controller;
+
+    public PrincipalId ActiveCreationPersonaId => _activeCreationPersonaId;
+
+    /// <summary>
+    /// Tracks which Persona newly created compartments belong to.
+    /// </summary>
+    public void SetActiveCreationPersona(PrincipalId personaId)
+    {
+        if (personaId.IsZero)
+        {
+            throw new ArgumentException("Active creation PersonaId cannot be zero.", nameof(personaId));
+        }
+
+        _activeCreationPersonaId = personaId;
+    }
+
+    /// <summary>
+    /// Builds deterministic ordered rows for every registered Persona, including live compartment counts
+    /// and formatted signed EnergyCredit (<c>μJ</c>/<c>mJ</c>/<c>J</c>) balances.
+    /// </summary>
+    public ImmutableArray<PersonaPickerRow> BuildRows(
+        GalleryState galleryState,
+        Func<PrincipalId, long>? balanceLookup = null)
+    {
+        ArgumentNullException.ThrowIfNull(galleryState);
+
+        var compartmentCounts = new Dictionary<PrincipalId, int>();
+        foreach (var comp in galleryState.Compartments.Values)
+        {
+            compartmentCounts.TryGetValue(comp.OwningPersonaId, out var count);
+            compartmentCounts[comp.OwningPersonaId] = count + 1;
+        }
+
+        var badges = _controller.ListAllPersonaBadges();
+        var seen = new HashSet<PrincipalId>(badges.Length + compartmentCounts.Count);
+        var rows = new List<PersonaPickerRow>(badges.Length + compartmentCounts.Count);
+        for (var i = 0; i < badges.Length; i++)
+        {
+            var badge = badges[i];
+            if (!seen.Add(badge.PersonaId))
+            {
+                continue;
+            }
+
+            var balance = balanceLookup is not null ? balanceLookup(badge.PersonaId) : badge.SignedEnergyMicroJoules;
+            var formatted = CurrencyIds.FormatEnergyMicroJoules(balance, includePositiveSign: true);
+            rows.Add(new PersonaPickerRow(
+                PersonaId: badge.PersonaId,
+                Petname: badge.Petname,
+                DomainLabel: badge.DomainLabel,
+                BalanceMicroJoules: balance,
+                FormattedBalance: formatted,
+                IsVisibleInGallery: galleryState.IsPersonaEnabled(badge.PersonaId),
+                IsActiveCreationTarget: !_activeCreationPersonaId.IsZero && badge.PersonaId == _activeCreationPersonaId,
+                CompartmentCount: compartmentCounts.GetValueOrDefault(badge.PersonaId)));
+        }
+
+        // Also include any unregistered compartment-owning Persona (e.g., from HGAL restore or remote attach)
+        // via fallback badge so its compartments can always be inspected and filtered.
+        foreach (var (ownerId, count) in compartmentCounts)
+        {
+            if (ownerId.IsZero || !seen.Add(ownerId))
+            {
+                continue;
+            }
+
+            var fallback = _controller.BuildBadge(ownerId);
+            var balance = balanceLookup is not null ? balanceLookup(ownerId) : fallback.SignedEnergyMicroJoules;
+            var formatted = CurrencyIds.FormatEnergyMicroJoules(balance, includePositiveSign: true);
+            rows.Add(new PersonaPickerRow(
+                PersonaId: ownerId,
+                Petname: fallback.Petname,
+                DomainLabel: fallback.DomainLabel,
+                BalanceMicroJoules: balance,
+                FormattedBalance: formatted,
+                IsVisibleInGallery: galleryState.IsPersonaEnabled(ownerId),
+                IsActiveCreationTarget: !_activeCreationPersonaId.IsZero && ownerId == _activeCreationPersonaId,
+                CompartmentCount: count));
+        }
+
+        rows.Sort(static (a, b) => CompareRowOrder(a.Petname, a.DomainLabel, a.PersonaId, b.Petname, b.DomainLabel, b.PersonaId));
+
+        return [.. rows];
+    }
+
+    private static int CompareRowOrder(
+        string petA, string domA, PrincipalId idA,
+        string petB, string domB, PrincipalId idB)
+    {
+        var nameCmp = string.Compare(petA, petB, StringComparison.OrdinalIgnoreCase);
+        if (nameCmp != 0)
+        {
+            return nameCmp;
+        }
+
+        nameCmp = string.Compare(petA, petB, StringComparison.Ordinal);
+        if (nameCmp != 0)
+        {
+            return nameCmp;
+        }
+
+        var domainCmp = string.Compare(domA, domB, StringComparison.OrdinalIgnoreCase);
+        if (domainCmp != 0)
+        {
+            return domainCmp;
+        }
+
+        domainCmp = string.Compare(domA, domB, StringComparison.Ordinal);
+        if (domainCmp != 0)
+        {
+            return domainCmp;
+        }
+
+        return string.Compare(idA.ToString(), idB.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Toggles a Persona's live Gallery visibility On/Off via <see cref="GallerySceneGraph.SetPersonaVisibility"/>,
+    /// fading/blocking compartments, safely clearing focus when hidden, and muting/unmuting spatial Audio DSP routes.
+    /// Returns the new visibility state (<c>true</c> = visible, <c>false</c> = filtered off).
+    /// </summary>
+    public bool TogglePersonaVisibility(
+        PrincipalId personaId,
+        GallerySceneGraph sceneGraph,
+        AudioDspEdgeActor? audioDsp = null,
+        FocusManager? focusManager = null)
+    {
+        ArgumentNullException.ThrowIfNull(sceneGraph);
+        if (personaId.IsZero)
+        {
+            throw new ArgumentException("PersonaId cannot be zero.", nameof(personaId));
+        }
+
+        var nextVisible = !sceneGraph.State.IsPersonaEnabled(personaId);
+        sceneGraph.SetPersonaVisibility(personaId, nextVisible, audioDsp);
+        if (!nextVisible)
+        {
+            (focusManager ?? _focusManager)?.OnPersonaFilteredOff(personaId, sceneGraph.State);
+        }
+
+        return nextVisible;
+    }
+
+    public IReadOnlyList<MetadataItem> QueryItems(MetadataQuery query)
+    {
+        var badges = _controller.ListAllPersonaBadges();
+        var items = new List<MetadataItem>(badges.Length);
+        for (var i = 0; i < badges.Length; i++)
+        {
+            var b = badges[i];
+            var isActiveTarget = !_activeCreationPersonaId.IsZero && b.PersonaId == _activeCreationPersonaId;
+            var attrs = ImmutableDictionary<string, string>.Empty
+                .Add("energy_balance", b.FormattedEnergyBalance)
+                .Add("domain_label", b.DomainLabel)
+                .Add("active_creation_target", isActiveTarget ? "true" : "false");
+            items.Add(new MetadataItem(
+                b.PersonaId.ToString(),
+                b.CompactDisplayText,
+                "hermjoll/identity/persona",
+                b.PersonaId,
+                b.OwningDomainId,
+                0,
+                string.IsNullOrEmpty(b.DomainLabel) ? ["persona"] : ["persona", b.DomainLabel],
+                b.CompactDisplayText,
+                attrs));
+        }
+
+        return MetadataQueryEngine.Execute(items, query);
+    }
 }
 
 /// <summary>

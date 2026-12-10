@@ -69,6 +69,7 @@ public sealed class HermjollUxShell
         InputRouter = new InputRouter(Focus, LockGuard);
         KeyboardController = new KeyboardAndVirtualInputController(Focus);
         DragAndDrop = new TypedDragAndDropBroker();
+        PersonaPickerApp = new PersonaPickerApp(PersonaPicker, primaryPersonaId, Focus);
 
         SystemLog = new SystemLogService();
         DefaultSystemLogReadCap = new SystemLogReadCap(primaryPersonaId);
@@ -140,6 +141,8 @@ public sealed class HermjollUxShell
     public AttentionRoyaltyEngine RoyaltyEngine { get; }
 
     public PersonaPickerController PersonaPicker { get; }
+
+    public PersonaPickerApp PersonaPickerApp { get; }
 
     public CapabilityAttenuationController AttenuationController { get; }
 
@@ -213,7 +216,8 @@ public sealed class HermjollUxShell
             VirtualKeyboardVisible: KeyboardController.IsVirtualKeyboardVisible,
             AttenuationCardActive: DragAndDrop.PendingAttenuation is not null,
             GuideOverlays: GuideOverlayCap.ActiveOverlays,
-            FocusedCompartmentId: Focus.FocusedTarget.Kind == FocusTargetKind.Compartment ? Focus.FocusedTarget.TargetId : null);
+            FocusedCompartmentId: Focus.FocusedTarget.Kind == FocusTargetKind.Compartment ? Focus.FocusedTarget.TargetId : null,
+            HorizontalFovDeg: SceneGraph.State.CameraFovDeg);
 
         return Compositor.RenderFrame(SceneGraph, context, Display, BufferTable, triggerVBlank);
     }

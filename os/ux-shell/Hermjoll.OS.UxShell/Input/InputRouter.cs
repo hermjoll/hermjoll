@@ -35,6 +35,12 @@ public readonly record struct RaycastHit(
 }
 
 /// <summary>
+/// Result of hit-testing local 2D compartment coordinates (<c>LocalU</c>, <c>LocalV</c>)
+/// against the unspoofable Compositor Chrome header and Content Well declarative controls.
+/// </summary>
+public readonly record struct CompartmentControlHit(bool Hit, CompartmentControlRegion Control);
+
+/// <summary>
 /// Outcome of dispatching a pointer click/tap through the trusted InputRouter.
 /// </summary>
 public readonly record struct PointerDispatchResult(
@@ -116,6 +122,8 @@ public sealed class InputRouter
     /// <summary>
     /// Strict front-to-back raycast hit test across all four Z-depth layers.
     /// Compartments owned by disabled Personas (filtered off in Persona Picker) are strictly skipped.
+    /// When <paramref name="horizontalFovDeg"/> is <c>null</c>, uses <see cref="GalleryState.CameraFovDeg"/>
+    /// so raycasting matches the active compositor zoom framing exactly.
     /// </summary>
     public RaycastHit HitTestScreenPoint(
         GallerySceneGraph sceneGraph,
@@ -127,13 +135,17 @@ public sealed class InputRouter
         bool attenuationCardActive = false,
         RectF? attenuationCardBounds = null,
         bool virtualKeyboardVisible = false,
-        float horizontalFovDeg = 100f)
+        float? horizontalFovDeg = null)
     {
         ArgumentNullException.ThrowIfNull(sceneGraph);
         if (viewportWidth <= 0 || viewportHeight <= 0 || !float.IsFinite(screenX) || !float.IsFinite(screenY))
         {
             return RaycastHit.Miss;
         }
+
+        var effectiveFovDeg = horizontalFovDeg is float explicitFov && float.IsFinite(explicitFov)
+            ? explicitFov
+            : sceneGraph.State.CameraFovDeg;
 
         // Pre-3D Vault Lock isolation: ONLY the centered Vault Unlock card can be hit!
         if (vaultLockState == VaultLockState.Locked)
@@ -234,8 +246,8 @@ public sealed class InputRouter
         }
         else
         {
-            var ray = UnprojectScreenPoint(screenX, screenY, viewportWidth, viewportHeight, horizontalFovDeg);
-            var cylHit = HitTestGalleryCylinderRay(sceneGraph, ray, horizontalFovDeg * 0.5f);
+            var ray = UnprojectScreenPoint(screenX, screenY, viewportWidth, viewportHeight, effectiveFovDeg);
+            var cylHit = HitTestGalleryCylinderRay(sceneGraph, ray, effectiveFovDeg * 0.5f);
             if (cylHit.Hit)
             {
                 return cylHit;
@@ -245,7 +257,7 @@ public sealed class InputRouter
         // LAYER 0: RealWorldAnchorLayer (AR pass-through only, unobstructed behind Gallery cylinder).
         if (sceneGraph.State.DeviceProfile == DeviceProfile.ArPassThrough)
         {
-            var halfFovRad = Math.Clamp(horizontalFovDeg * 0.5f, 15f, 89f) * (MathF.PI / 180f);
+            var halfFovRad = Math.Clamp(effectiveFovDeg * 0.5f, 15f, 89f) * (MathF.PI / 180f);
             var focalLen = (viewportWidth * 0.5f) / MathF.Tan(halfFovRad);
             foreach (var anchor in sceneGraph.State.WorldAnchors.Values)
             {
@@ -314,14 +326,18 @@ public sealed class InputRouter
         var hitPt = ray.PointAt(t);
         var relThetaDeg = MathF.Atan2(hitPt.X, -hitPt.Z) * (180f / MathF.PI);
 
+        var safeHalfFov = float.IsFinite(visibleHalfFovDeg)
+            ? Math.Clamp(visibleHalfFovDeg, 15f, 90f)
+            : GalleryState.DefaultCameraFovDeg * 0.5f;
+
         if (!ReferenceEquals(_cachedVisibleState, state) ||
             _cachedVisibleRevision != state.Revision ||
-            MathF.Abs(_cachedVisibleFovDeg - visibleHalfFovDeg) > 1e-4f)
+            MathF.Abs(_cachedVisibleFovDeg - safeHalfFov) > 1e-4f)
         {
-            sceneGraph.CollectVisibleNodes(_visibleScratch, visibleHalfFovDeg);
+            sceneGraph.CollectVisibleNodes(_visibleScratch, safeHalfFov);
             _cachedVisibleState = state;
             _cachedVisibleRevision = state.Revision;
-            _cachedVisibleFovDeg = visibleHalfFovDeg;
+            _cachedVisibleFovDeg = safeHalfFov;
         }
         for (var i = 0; i < _visibleScratch.Count; i++)
         {
@@ -360,6 +376,130 @@ public sealed class InputRouter
     }
 
     /// <summary>
+    /// Hit-tests local 2D compartment pixel coordinates (<paramref name="localU"/>, <paramref name="localV"/>)
+    /// against unspoofable Compositor Chrome header triggers first, then against <see cref="CompartmentNode.InteractiveControls"/>
+    /// inside the clipped Content Well in reverse paint order (topmost control wins).
+    /// Returns a miss if the compartment's owning Persona is filtered off in <paramref name="galleryState"/>.
+    /// </summary>
+    public static CompartmentControlHit HitTestCompartmentControl(
+        CompartmentNode node,
+        float localU,
+        float localV,
+        int headerHeightPx = 22,
+        GalleryState? galleryState = null)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        if (!float.IsFinite(localU) ||
+            !float.IsFinite(localV) ||
+            headerHeightPx < 0 ||
+            localU < 0f ||
+            localV < 0f ||
+            localU > node.SurfaceWidthPx ||
+            localV > node.SurfaceHeightPx)
+        {
+            return default;
+        }
+
+        if (galleryState is not null && !galleryState.IsPersonaEnabled(node.OwningPersonaId))
+        {
+            return default;
+        }
+
+        var (texW, texH) = CompartmentChromeLayout.ComputeClampedTextureSize(node.SurfaceWidthPx, node.SurfaceHeightPx);
+        var scaleX = texW / MathF.Max(1f, node.SurfaceWidthPx);
+        var scaleY = texH / MathF.Max(1f, node.SurfaceHeightPx);
+        var texU = localU * scaleX;
+        var texV = localV * scaleY;
+
+        // 1. Unspoofable Compositor Chrome header strip [0..headerHeightPx]: NEVER falls through to Content Well!
+        if (texV <= headerHeightPx)
+        {
+            var chrome = CompartmentChromeLayout.ComputeHeaderMetrics(texW, texH, headerHeightPx);
+            if (chrome.PersonaBadge.Contains(texU, texV))
+            {
+                return new CompartmentControlHit(
+                    true,
+                    new CompartmentControlRegion(
+                        "chrome:persona",
+                        CompartmentControlKind.ChromePersonaBadge,
+                        chrome.PersonaBadge,
+                        "Persona",
+                        node.OwningPersonaId.ToString()));
+            }
+
+            if (chrome.HasHistory && chrome.HistoryPill.Contains(texU, texV))
+            {
+                return new CompartmentControlHit(true, new CompartmentControlRegion("chrome:history", CompartmentControlKind.ChromeHistoryTrigger, chrome.HistoryPill, "History"));
+            }
+
+            if (chrome.HasCode && chrome.CodePill.Contains(texU, texV))
+            {
+                return new CompartmentControlHit(true, new CompartmentControlRegion("chrome:code", CompartmentControlKind.ChromeCodeTrigger, chrome.CodePill, "Code"));
+            }
+
+            if (chrome.HasLog && chrome.LogPill.Contains(texU, texV))
+            {
+                return new CompartmentControlHit(true, new CompartmentControlRegion("chrome:log", CompartmentControlKind.ChromeLogTrigger, chrome.LogPill, "Log"));
+            }
+
+            if (chrome.HasNotes && chrome.NotesPill.Contains(texU, texV))
+            {
+                return new CompartmentControlHit(true, new CompartmentControlRegion("chrome:notes", CompartmentControlKind.ChromeNotesTrigger, chrome.NotesPill, "Notes"));
+            }
+
+            return default;
+        }
+
+        // 2. Content Well local coordinates [2..texW-2, headerHeightPx..texH-2].
+        var wellX = texU - 2f;
+        var wellY = texV - headerHeightPx;
+        var wellW = MathF.Max(0f, texW - 4f);
+        var wellH = MathF.Max(0f, texH - headerHeightPx - 2f);
+        if (wellX < 0f || wellY < 0f || wellX > wellW || wellY > wellH)
+        {
+            return default;
+        }
+
+        // Reverse paint order so topmost registered non-privileged Content Well control wins.
+        // Strictly allowlist non-chrome kinds and reject "chrome:"-prefixed IDs or non-finite bounds to prevent spoofing!
+        var controls = node.InteractiveControls;
+        for (var i = controls.Length - 1; i >= 0; i--)
+        {
+            var ctrl = controls[i];
+            if (!IsAllowedContentWellControlKind(ctrl.Kind))
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(ctrl.ControlId) ||
+                ctrl.ControlId.StartsWith("chrome:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var b = ctrl.LocalBounds;
+            if (!float.IsFinite(b.X) || !float.IsFinite(b.Y) || !float.IsFinite(b.Width) || !float.IsFinite(b.Height) ||
+                b.IsEmpty)
+            {
+                continue;
+            }
+
+            if (b.Contains(wellX, wellY))
+            {
+                return new CompartmentControlHit(true, ctrl);
+            }
+        }
+
+        return default;
+    }
+
+    private static bool IsAllowedContentWellControlKind(CompartmentControlKind kind) =>
+        kind is CompartmentControlKind.Button
+            or CompartmentControlKind.Tab
+            or CompartmentControlKind.Toggle
+            or CompartmentControlKind.TextField;
+
+    /// <summary>
     /// Dispatches a pointer click/tap, enforcing InputLockGuard (Invariant U3), VaultLocked isolation,
     /// Persona filter non-interactivity, and explicit focus transfer (Invariant U2).
     /// </summary>
@@ -373,7 +513,8 @@ public sealed class InputRouter
         VaultLockState vaultLockState = VaultLockState.Unlocked,
         bool attenuationCardActive = false,
         RectF? attenuationCardBounds = null,
-        bool virtualKeyboardVisible = false)
+        bool virtualKeyboardVisible = false,
+        float? horizontalFovDeg = null)
     {
         ArgumentNullException.ThrowIfNull(sceneGraph);
 
@@ -392,7 +533,8 @@ public sealed class InputRouter
             vaultLockState,
             attenuationCardActive,
             attenuationCardBounds,
-            virtualKeyboardVisible);
+            virtualKeyboardVisible,
+            horizontalFovDeg);
 
         if (!hit.Hit)
         {

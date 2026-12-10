@@ -396,6 +396,136 @@ public sealed record NotificationAlert(
     ContentHash? RelatedHash = null);
 
 /// <summary>
+/// Semantic kind of an interactive 2D control region exposed inside a 3D compartment's
+/// Compositor Chrome header or Content Well.
+/// </summary>
+public enum CompartmentControlKind
+{
+    None = 0,
+    Button = 1,
+    Tab = 2,
+    Toggle = 3,
+    TextField = 4,
+    ChromePersonaBadge = 5,
+    ChromeNotesTrigger = 6,
+    ChromeLogTrigger = 7,
+    ChromeCodeTrigger = 8,
+    ChromeHistoryTrigger = 9,
+}
+
+/// <summary>
+/// Declarative local-coordinate interactive control region registered by a compartment app
+/// (or synthesized for unspoofable Compositor Chrome header triggers).
+/// </summary>
+public readonly record struct CompartmentControlRegion(
+    string ControlId,
+    CompartmentControlKind Kind,
+    RectF LocalBounds,
+    string Label,
+    string? Payload = null);
+
+/// <summary>
+/// Computed canonical Compositor Chrome header pill layout shared between <c>GalleryCompositor</c>
+/// (rendering) and <c>InputRouter.HitTestCompartmentControl</c> (hit-testing) for guaranteed 1:1 parity.
+/// </summary>
+public readonly record struct ChromeHeaderMetrics(
+    int TextureWidth,
+    int TextureHeight,
+    int HeaderHeight,
+    bool FullLabels,
+    bool CompactLabels,
+    RectF PersonaBadge,
+    bool HasNotes,
+    RectF NotesPill,
+    bool HasLog,
+    RectF LogPill,
+    bool HasCode,
+    RectF CodePill,
+    bool HasHistory,
+    RectF HistoryPill);
+
+/// <summary>
+/// Single canonical geometry source of truth for unspoofable Compositor Chrome header bounds and
+/// surface texture clamping across renderer and input hit-testing.
+/// </summary>
+public static class CompartmentChromeLayout
+{
+    public const int DefaultHeaderHeightPx = 22;
+    public const int MinTextureWidthPx = 64;
+    public const int MaxTextureWidthPx = 560;
+    public const int MinTextureHeightPx = 48;
+    public const int MaxTextureHeightPx = 374;
+
+    public static (int TexWidth, int TexHeight) ComputeClampedTextureSize(int surfaceWidthPx, int surfaceHeightPx) =>
+        (Math.Clamp(surfaceWidthPx, MinTextureWidthPx, MaxTextureWidthPx),
+         Math.Clamp(surfaceHeightPx, MinTextureHeightPx, MaxTextureHeightPx));
+
+    public static ChromeHeaderMetrics ComputeHeaderMetrics(int texWidth, int texHeight, int headerHeight = DefaultHeaderHeightPx)
+    {
+        var fullLabels = texWidth >= 260;
+        var compactLabels = !fullLabels && texWidth >= 120;
+        var pillH = MathF.Max(8f, headerHeight - 8f);
+        var pillY = 4f;
+        var personaBadge = new RectF(7f, pillY, 18f, pillH);
+
+        RectF notes = default, log = default, code = default, history = default;
+        bool hasNotes = false, hasLog = false, hasCode = false, hasHistory = false;
+
+        var cursorRight = texWidth - 8f;
+        for (var idx = 3; idx >= 0; idx--)
+        {
+            var pillW = fullLabels
+                ? (idx switch { 0 => 38f, 1 => 28f, 2 => 34f, _ => 44f })
+                : 15f;
+            var bx = cursorRight - pillW;
+            if (bx <= 30f)
+            {
+                break;
+            }
+
+            var rect = new RectF(bx, pillY, pillW, pillH);
+            switch (idx)
+            {
+                case 0:
+                    notes = rect;
+                    hasNotes = true;
+                    break;
+                case 1:
+                    log = rect;
+                    hasLog = true;
+                    break;
+                case 2:
+                    code = rect;
+                    hasCode = true;
+                    break;
+                default:
+                    history = rect;
+                    hasHistory = true;
+                    break;
+            }
+
+            cursorRight = bx - 4f;
+        }
+
+        return new ChromeHeaderMetrics(
+            texWidth,
+            texHeight,
+            headerHeight,
+            fullLabels,
+            compactLabels,
+            personaBadge,
+            hasNotes,
+            notes,
+            hasLog,
+            log,
+            hasCode,
+            code,
+            hasHistory,
+            history);
+    }
+}
+
+/// <summary>
 /// Browser-style tab hosted inside a compartment viewer (e.g., Journal / Hypertext Mesh).
 /// </summary>
 public sealed class CompartmentTab
@@ -455,6 +585,14 @@ public sealed class CompartmentTab
         _forwardHistory.RemoveAt(_forwardHistory.Count - 1);
         return true;
     }
+
+    public CompartmentTab DeepClone()
+    {
+        var clone = new CompartmentTab(TabId, Title, CurrentTarget);
+        clone._backHistory.AddRange(_backHistory);
+        clone._forwardHistory.AddRange(_forwardHistory);
+        return clone;
+    }
 }
 
 /// <summary>
@@ -465,6 +603,7 @@ public sealed class CompartmentNode
     private readonly List<CompartmentTab> _tabs = [];
     private readonly List<NotificationAlert> _notifications = [];
     private readonly List<string> _privateNotes = [];
+    private ImmutableArray<CompartmentControlRegion> _interactiveControls = [];
 
     public CompartmentNode(
         ulong compartmentId,
@@ -554,6 +693,16 @@ public sealed class CompartmentNode
 
     public int ActiveTabIndex { get; set; }
 
+    /// <summary>
+    /// Declarative local-coordinate interactive controls exposed inside this compartment's Content Well
+    /// in paint order (hit-tested in reverse paint order so topmost control wins).
+    /// </summary>
+    public ImmutableArray<CompartmentControlRegion> InteractiveControls
+    {
+        get => _interactiveControls;
+        set => _interactiveControls = value.IsDefault ? [] : value;
+    }
+
     public IReadOnlyList<CompartmentTab> Tabs => _tabs;
 
     public IReadOnlyList<NotificationAlert> Notifications => _notifications;
@@ -606,6 +755,53 @@ public sealed class CompartmentNode
         ArgumentNullException.ThrowIfNull(noteText);
         _privateNotes.Add(noteText);
     }
+
+    public CompartmentNode DeepClone()
+    {
+        var clone = new CompartmentNode(
+            CompartmentId,
+            Title,
+            OwningPersonaId,
+            OwningDomainId,
+            Slot,
+            AppKind,
+            SurfaceWidthPx,
+            SurfaceHeightPx)
+        {
+            RememberedSlot = RememberedSlot,
+            SurfaceRevision = SurfaceRevision,
+            SurfaceCommandBytes = SurfaceCommandBytes.IsEmpty ? ReadOnlyMemory<byte>.Empty : SurfaceCommandBytes.ToArray(),
+            PixelSurfaceCap = PixelSurfaceCap,
+            PixelSurfaceStrideBytes = PixelSurfaceStrideBytes,
+            NotificationDrawerOpen = NotificationDrawerOpen,
+            AttentionUrgency = AttentionUrgency,
+            AttentionGlowOverrideRgba = AttentionGlowOverrideRgba,
+            IsIdleGrayedOut = IsIdleGrayedOut,
+            MigrationState = MigrationState,
+            RemoteHostNodeId = RemoteHostNodeId,
+            IsPinnedToHost = IsPinnedToHost,
+            AudioInputNodeId = AudioInputNodeId,
+            AudioDestinationNodeId = AudioDestinationNodeId,
+            IsAudioPinned = IsAudioPinned,
+            StereoBypassRequested = StereoBypassRequested,
+            LastAudioMutedState = LastAudioMutedState,
+            CodeBundleHash = CodeBundleHash,
+            UpstreamPublisherPersonaId = UpstreamPublisherPersonaId,
+            IsContentRemotePublished = IsContentRemotePublished,
+            ContentCreatorPersonaId = ContentCreatorPersonaId,
+            ActiveTabIndex = ActiveTabIndex,
+            InteractiveControls = _interactiveControls,
+        };
+
+        for (var i = 0; i < _tabs.Count; i++)
+        {
+            clone._tabs.Add(_tabs[i].DeepClone());
+        }
+
+        clone._notifications.AddRange(_notifications);
+        clone._privateNotes.AddRange(_privateNotes);
+        return clone;
+    }
 }
 
 /// <summary>
@@ -643,6 +839,11 @@ public sealed class WorldAnchorNode
     public string NoteText { get; set; }
 
     public ReadOnlyMemory<byte> SurfaceCommandBytes { get; set; } = ReadOnlyMemory<byte>.Empty;
+
+    public WorldAnchorNode DeepClone() => new(AnchorId, Title, WorldPosition, OwningPersonaId, BillboardMode, NoteText)
+    {
+        SurfaceCommandBytes = SurfaceCommandBytes.IsEmpty ? ReadOnlyMemory<byte>.Empty : SurfaceCommandBytes.ToArray(),
+    };
 }
 
 /// <summary>
@@ -685,6 +886,13 @@ public sealed class TransientSheetNode
     public bool HasUncommittedCodeEdits { get; set; }
 
     public string BodyContent { get; set; } = string.Empty;
+
+    public TransientSheetNode DeepClone() => new(SheetId, Kind, ParentCompartmentId, Title, Placement, ScreenBounds)
+    {
+        IsVisible = IsVisible,
+        HasUncommittedCodeEdits = HasUncommittedCodeEdits,
+        BodyContent = BodyContent,
+    };
 }
 
 /// <summary>
@@ -706,6 +914,9 @@ public sealed class GalleryState
     public const int DefaultRowCount = 3;
     public const float DefaultCylinderRadiusMeters = 1.8f;
     public const float DefaultSlotAngularWidthDeg = 36f;
+    public const float DefaultCameraFovDeg = 76f;
+    public const float MinCameraFovDeg = 42f;
+    public const float MaxCameraFovDeg = 118f;
 
     private readonly Dictionary<ulong, CompartmentNode> _compartments = [];
     private readonly Dictionary<ulong, WorldAnchorNode> _worldAnchors = [];
@@ -715,6 +926,7 @@ public sealed class GalleryState
     private int _rowCount;
     private float _cylinderRadiusMeters;
     private float _slotAngularWidthDeg;
+    private float _cameraFovDeg = DefaultCameraFovDeg;
 
     public GalleryState(
         ulong galleryId,
@@ -779,6 +991,22 @@ public sealed class GalleryState
 
     public float YawOffsetDeg { get; set; }
 
+    /// <summary>
+    /// Active horizontal camera field of view in degrees, clamped to
+    /// [<see cref="MinCameraFovDeg"/>, <see cref="MaxCameraFovDeg"/>].
+    /// </summary>
+    public float CameraFovDeg
+    {
+        get => _cameraFovDeg;
+        set
+        {
+            if (float.IsFinite(value))
+            {
+                _cameraFovDeg = Math.Clamp(value, MinCameraFovDeg, MaxCameraFovDeg);
+            }
+        }
+    }
+
     public DeviceProfile DeviceProfile { get; set; } = DeviceProfile.Desktop;
 
     public bool PhoneOverviewMode { get; set; }
@@ -813,6 +1041,43 @@ public sealed class GalleryState
         }
 
         Revision++;
+    }
+
+    public GalleryState DeepClone()
+    {
+        var clone = new GalleryState(GalleryId, Name, RowCount, CylinderRadiusMeters, SlotAngularWidthDeg)
+        {
+            YawOffsetDeg = YawOffsetDeg,
+            CameraFovDeg = CameraFovDeg,
+            DeviceProfile = DeviceProfile,
+            PhoneOverviewMode = PhoneOverviewMode,
+            ActivePhoneCompartmentId = ActivePhoneCompartmentId,
+            IsRemoteAttached = IsRemoteAttached,
+            RemoteHostNodeId = RemoteHostNodeId,
+        };
+
+        foreach (var disabled in _disabledPersonas)
+        {
+            clone._disabledPersonas.Add(disabled);
+        }
+
+        foreach (var kv in _compartments)
+        {
+            clone._compartments[kv.Key] = kv.Value.DeepClone();
+        }
+
+        foreach (var kv in _worldAnchors)
+        {
+            clone._worldAnchors[kv.Key] = kv.Value.DeepClone();
+        }
+
+        for (var i = 0; i < _transientSheets.Count; i++)
+        {
+            clone._transientSheets.Add(_transientSheets[i].DeepClone());
+        }
+
+        clone.Revision = Revision;
+        return clone;
     }
 
     internal void AddCompartmentInternal(CompartmentNode node)
@@ -988,6 +1253,7 @@ public sealed class GalleryRegistry
                 SurfaceCommandBytes = src.SurfaceCommandBytes,
                 CodeBundleHash = src.CodeBundleHash,
                 UpstreamPublisherPersonaId = src.UpstreamPublisherPersonaId,
+                InteractiveControls = src.InteractiveControls,
             };
             gallery.AddCompartmentInternal(clone);
         }

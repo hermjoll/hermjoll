@@ -1216,7 +1216,10 @@ public static class HvgfTextLayoutEngine
         R,
         AL,
         EN,
+        ES,
+        ET,
         AN,
+        CS,
         NSM,
         WS,
         ON,
@@ -1429,7 +1432,9 @@ public static class HvgfTextLayoutEngine
                 }
             }
 
-            // Weak & neutral resolution (W1..W7 + N1..N2 + I1..I2).
+            // Weak & neutral resolution (UAX #9 W1..W7 + N1..N2 + I1..I2).
+            // W1: Examine each nonspacing mark (NSM) and change its type to that of the previous character
+            // (or sos at the start of an isolate run).
             for (var i = 0; i < n; i++)
             {
                 if (classes[i] == BidiClass.NSM)
@@ -1440,20 +1445,40 @@ public static class HvgfTextLayoutEngine
                 }
             }
 
-            var lastStrong = baseDirection == BidiDirection.RightToLeft ? BidiClass.R : BidiClass.L;
+            // W2: Search backward from each EN within its isolate run to the first strong type (R, L, AL, or sos).
+            // If AL, change EN to AN. Track isolate scopes on a small stack so AL inside RLI..PDI never leaks out.
+            Span<BidiClass> strongStack = stackalloc BidiClass[128];
+            strongStack[0] = baseDirection == BidiDirection.RightToLeft ? BidiClass.R : BidiClass.L;
+            var strongTop = 0;
             for (var i = 0; i < n; i++)
             {
                 var c = classes[i];
-                if (c is BidiClass.L or BidiClass.R or BidiClass.AL)
+                if (c is BidiClass.LRI or BidiClass.RLI or BidiClass.FSI)
                 {
-                    lastStrong = c;
+                    if (strongTop + 1 < strongStack.Length)
+                    {
+                        var innerLevel = i + 1 < n ? levels[i + 1] : levels[i];
+                        strongStack[++strongTop] = (innerLevel & 1) == 1 ? BidiClass.R : BidiClass.L;
+                    }
                 }
-                else if (c == BidiClass.EN && lastStrong == BidiClass.AL)
+                else if (c == BidiClass.PDI)
+                {
+                    if (strongTop > 0)
+                    {
+                        strongTop--;
+                    }
+                }
+                else if (c is BidiClass.L or BidiClass.R or BidiClass.AL)
+                {
+                    strongStack[strongTop] = c;
+                }
+                else if (c == BidiClass.EN && strongStack[strongTop] == BidiClass.AL)
                 {
                     classes[i] = BidiClass.AN;
                 }
             }
 
+            // W3: Change all ALs to R.
             for (var i = 0; i < n; i++)
             {
                 if (classes[i] == BidiClass.AL)
@@ -1462,17 +1487,130 @@ public static class HvgfTextLayoutEngine
                 }
             }
 
-            // Neutral/whitespace resolution between strong runs.
+            // W4: Single European separator (ES) between two ENs becomes EN; single common separator (CS: '.', ':', '/', ',')
+            // between two numbers of the same type (EN..EN or AN..AN) becomes that number type.
+            for (var i = 1; i + 1 < n; i++)
+            {
+                var c = classes[i];
+                if (c == BidiClass.ES)
+                {
+                    if (levels[i - 1] == levels[i] && levels[i + 1] == levels[i] &&
+                        classes[i - 1] == BidiClass.EN && classes[i + 1] == BidiClass.EN)
+                    {
+                        classes[i] = BidiClass.EN;
+                    }
+                }
+                else if (c == BidiClass.CS)
+                {
+                    if (levels[i - 1] == levels[i] && levels[i + 1] == levels[i])
+                    {
+                        if (classes[i - 1] == BidiClass.EN && classes[i + 1] == BidiClass.EN)
+                        {
+                            classes[i] = BidiClass.EN;
+                        }
+                        else if (classes[i - 1] == BidiClass.AN && classes[i + 1] == BidiClass.AN)
+                        {
+                            classes[i] = BidiClass.AN;
+                        }
+                    }
+                }
+            }
+
+            // W5: Sequences of European terminators (ET) adjacent to EN (at the same level) become EN.
+            for (var i = 0; i < n; i++)
+            {
+                if (classes[i] != BidiClass.ET)
+                {
+                    continue;
+                }
+
+                var runEnd = i;
+                while (runEnd + 1 < n && classes[runEnd + 1] == BidiClass.ET && levels[runEnd + 1] == levels[i])
+                {
+                    runEnd++;
+                }
+
+                var prevIsEn = i > 0 && levels[i - 1] == levels[i] && classes[i - 1] == BidiClass.EN;
+                var nextIsEn = runEnd + 1 < n && levels[runEnd + 1] == levels[i] && classes[runEnd + 1] == BidiClass.EN;
+                if (prevIsEn || nextIsEn)
+                {
+                    for (var k = i; k <= runEnd; k++)
+                    {
+                        classes[k] = BidiClass.EN;
+                    }
+                }
+
+                i = runEnd;
+            }
+
+            // W6: Remaining separators (ES, CS) and terminators (ET) become Other Neutral (ON).
+            for (var i = 0; i < n; i++)
+            {
+                if (classes[i] is BidiClass.ES or BidiClass.CS or BidiClass.ET)
+                {
+                    classes[i] = BidiClass.ON;
+                }
+            }
+
+            // W7: Search backward from each EN within its isolate run to the first strong type (R, L, or sos).
+            // If L, change EN to L so LTR numbers and numeric runs like "127.0.0.1:4318" stay strictly LTR (level 0).
+            strongStack[0] = baseDirection == BidiDirection.RightToLeft ? BidiClass.R : BidiClass.L;
+            strongTop = 0;
+            for (var i = 0; i < n; i++)
+            {
+                var c = classes[i];
+                if (c is BidiClass.LRI or BidiClass.RLI or BidiClass.FSI)
+                {
+                    if (strongTop + 1 < strongStack.Length)
+                    {
+                        var innerLevel = i + 1 < n ? levels[i + 1] : levels[i];
+                        strongStack[++strongTop] = (innerLevel & 1) == 1 ? BidiClass.R : BidiClass.L;
+                    }
+                }
+                else if (c == BidiClass.PDI)
+                {
+                    if (strongTop > 0)
+                    {
+                        strongTop--;
+                    }
+                }
+                else if (c is BidiClass.L or BidiClass.R)
+                {
+                    strongStack[strongTop] = c;
+                }
+                else if (c == BidiClass.EN && strongStack[strongTop] == BidiClass.L)
+                {
+                    classes[i] = BidiClass.L;
+                }
+            }
+
+            // N1 / N2: O(n) contiguous neutral & whitespace run resolution between strong runs at the same level.
             var classSlice = classes[..n];
+            var levelSlice = levels[..n];
             for (var i = 0; i < n; i++)
             {
                 if (classes[i] is BidiClass.WS or BidiClass.ON)
                 {
-                    var prevDir = FindAdjacentStrong(classSlice, i, -1, levels[i]);
-                    var nextDir = FindAdjacentStrong(classSlice, i, +1, levels[i]);
-                    classes[i] = prevDir == nextDir
+                    var runLevel = levels[i];
+                    var runEnd = i;
+                    while (runEnd + 1 < n &&
+                           levels[runEnd + 1] == runLevel &&
+                           classes[runEnd + 1] is BidiClass.WS or BidiClass.ON)
+                    {
+                        runEnd++;
+                    }
+
+                    var prevDir = FindAdjacentStrong(classSlice, levelSlice, i, -1, runLevel);
+                    var nextDir = FindAdjacentStrong(classSlice, levelSlice, runEnd, +1, runLevel);
+                    var resolved = prevDir == nextDir
                         ? prevDir
-                        : ((levels[i] & 1) == 1 ? BidiClass.R : BidiClass.L);
+                        : ((runLevel & 1) == 1 ? BidiClass.R : BidiClass.L);
+                    for (var k = i; k <= runEnd; k++)
+                    {
+                        classes[k] = resolved;
+                    }
+
+                    i = runEnd;
                 }
             }
 
@@ -2432,6 +2570,9 @@ public static class HvgfTextLayoutEngine
         Fsi => BidiClass.FSI,
         Pdi => BidiClass.PDI,
         >= '0' and <= '9' => BidiClass.EN,
+        '+' or '-' => BidiClass.ES,
+        '.' or ',' or ':' or '/' => BidiClass.CS,
+        '#' or '$' or '%' or '\u00B0' or '\u20AC' or '\u00A3' or '\u00A5' => BidiClass.ET,
         >= 0x0660 and <= 0x0669 => BidiClass.AN,
         >= 0x0600 and <= 0x06FF when !IsExtendOrSpacingMark(cp) => BidiClass.AL,
         >= 0x0590 and <= 0x05FF when !IsExtendOrSpacingMark(cp) => BidiClass.R,
@@ -2440,6 +2581,8 @@ public static class HvgfTextLayoutEngine
         >= 'A' and <= 'Z' => BidiClass.L,
         >= 'a' and <= 'z' => BidiClass.L,
         >= 0x00C0 and <= 0x024F => BidiClass.L,
+        >= 0x0370 and <= 0x03FF => BidiClass.L,
+        >= 0x0400 and <= 0x04FF => BidiClass.L,
         _ => BidiClass.ON,
     };
 
@@ -2485,16 +2628,23 @@ public static class HvgfTextLayoutEngine
         return false;
     }
 
-    private static BidiClass FindAdjacentStrong(ReadOnlySpan<BidiClass> classes, int index, int step, byte level)
+    private static BidiClass FindAdjacentStrong(
+        ReadOnlySpan<BidiClass> classes, ReadOnlySpan<byte> levels, int index, int step, byte level)
     {
         for (var i = index + step; i >= 0 && i < classes.Length; i += step)
         {
+            if (levels[i] != level)
+            {
+                break;
+            }
+
             var c = classes[i];
             if (c is BidiClass.L or BidiClass.R)
             {
                 return c;
             }
 
+            // Per UAX #9 N1: AN and any EN surviving W7 (i.e. preceded by R) act as R for neutral resolution.
             if (c is BidiClass.EN or BidiClass.AN)
             {
                 return BidiClass.R;

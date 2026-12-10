@@ -768,9 +768,22 @@ public static class Surface2DRasterizer
         return UxResult.Ok(boxes.ToImmutable());
     }
 
+    /// <summary>
+    /// Exact analytical signed distance to an axis-aligned rounded box centered at (<paramref name="cx"/>, <paramref name="cy"/>)
+    /// with inner half-extents (<paramref name="innerW"/>, <paramref name="innerH"/>) and corner <paramref name="radius"/>.
+    /// Negative inside, 0 on boundary, positive outside.
+    /// </summary>
+    internal static float SdRoundedBox(float px, float py, float cx, float cy, float innerW, float innerH, float radius)
+    {
+        var qx = MathF.Abs(px - cx) - innerW;
+        var qy = MathF.Abs(py - cy) - innerH;
+        var ox = MathF.Max(qx, 0f);
+        var oy = MathF.Max(qy, 0f);
+        return MathF.Min(MathF.Max(qx, qy), 0f) + MathF.Sqrt((ox * ox) + (oy * oy)) - radius;
+    }
+
     internal static void DrawFilledRect(Span<byte> target, int w, int h, RectF rect, float radius, uint rgba, RectF clip)
     {
-        _ = radius;
         var clipped = rect.Intersect(clip);
         if (clipped.IsEmpty)
         {
@@ -781,6 +794,10 @@ public static class Surface2DRasterizer
         var y0 = Math.Clamp((int)MathF.Floor(clipped.Y), 0, h);
         var x1 = Math.Clamp((int)MathF.Ceiling(clipped.Right), 0, w);
         var y1 = Math.Clamp((int)MathF.Ceiling(clipped.Bottom), 0, h);
+        if (x0 >= x1 || y0 >= y1)
+        {
+            return;
+        }
 
         var sr = (byte)(rgba & 0xFF);
         var sg = (byte)((rgba >> 8) & 0xFF);
@@ -791,23 +808,274 @@ public static class Surface2DRasterizer
             return;
         }
 
+        var effRadius = MathF.Min(MathF.Max(0f, radius), MathF.Min(rect.Width, rect.Height) * 0.5f);
+        if (effRadius <= 0.01f)
+        {
+            for (var y = y0; y < y1; y++)
+            {
+                var rowOff = y * w * 4;
+                for (var x = x0; x < x1; x++)
+                {
+                    BlendPixel(target, rowOff + (x * 4), sr, sg, sb, sa);
+                }
+            }
+
+            return;
+        }
+
+        var cx = rect.X + (rect.Width * 0.5f);
+        var cy = rect.Y + (rect.Height * 0.5f);
+        var innerW = MathF.Max(0f, (rect.Width * 0.5f) - effRadius);
+        var innerH = MathF.Max(0f, (rect.Height * 0.5f) - effRadius);
+
+        // Fast solid interior column bounds for the middle vertical band (|py - cy| <= innerH).
+        var solidMidX0 = Math.Clamp((int)MathF.Ceiling(rect.X), x0, x1);
+        var solidMidX1 = Math.Clamp((int)MathF.Floor(rect.Right), x0, x1);
+        var innerBandX0 = Math.Clamp((int)MathF.Ceiling(cx - innerW), x0, x1);
+        var innerBandX1 = Math.Clamp((int)MathF.Floor(cx + innerW), x0, x1);
+
         for (var y = y0; y < y1; y++)
         {
+            var py = y + 0.5f;
+            var qy = MathF.Abs(py - cy) - innerH;
             var rowOff = y * w * 4;
-            for (var x = x0; x < x1; x++)
+
+            if (qy <= 0f)
             {
-                BlendPixel(target, rowOff + (x * 4), sr, sg, sb, sa);
+                // Middle straight-sided vertical band: no corner arcs -> zero Sqrt!
+                for (var x = x0; x < solidMidX0; x++)
+                {
+                    var sd = MathF.Abs((x + 0.5f) - cx) - (innerW + effRadius);
+                    var cov = Math.Clamp(0.5f - sd, 0f, 1f);
+                    if (cov > 0f)
+                    {
+                        BlendPixel(target, rowOff + (x * 4), sr, sg, sb, (byte)Math.Clamp((int)MathF.Round(sa * cov), 0, 255));
+                    }
+                }
+
+                for (var x = solidMidX0; x < solidMidX1; x++)
+                {
+                    BlendPixel(target, rowOff + (x * 4), sr, sg, sb, sa);
+                }
+
+                for (var x = Math.Max(solidMidX1, solidMidX0); x < x1; x++)
+                {
+                    var sd = MathF.Abs((x + 0.5f) - cx) - (innerW + effRadius);
+                    var cov = Math.Clamp(0.5f - sd, 0f, 1f);
+                    if (cov > 0f)
+                    {
+                        BlendPixel(target, rowOff + (x * 4), sr, sg, sb, (byte)Math.Clamp((int)MathF.Round(sa * cov), 0, 255));
+                    }
+                }
+
+                continue;
+            }
+
+            // Top/bottom corner bands: left corner arc -> straight middle span -> right corner arc.
+            for (var x = x0; x < innerBandX0; x++)
+            {
+                var sd = SdRoundedBox(x + 0.5f, py, cx, cy, innerW, innerH, effRadius);
+                var cov = Math.Clamp(0.5f - sd, 0f, 1f);
+                if (cov > 0f)
+                {
+                    BlendPixel(target, rowOff + (x * 4), sr, sg, sb, (byte)Math.Clamp((int)MathF.Round(sa * cov), 0, 255));
+                }
+            }
+
+            var straightSd = qy - effRadius;
+            var straightCov = Math.Clamp(0.5f - straightSd, 0f, 1f);
+            if (straightCov > 0f && innerBandX0 < innerBandX1)
+            {
+                var spanA = straightCov >= 0.999f ? sa : (byte)Math.Clamp((int)MathF.Round(sa * straightCov), 0, 255);
+                for (var x = innerBandX0; x < innerBandX1; x++)
+                {
+                    BlendPixel(target, rowOff + (x * 4), sr, sg, sb, spanA);
+                }
+            }
+
+            for (var x = Math.Max(innerBandX1, innerBandX0); x < x1; x++)
+            {
+                var sd = SdRoundedBox(x + 0.5f, py, cx, cy, innerW, innerH, effRadius);
+                var cov = Math.Clamp(0.5f - sd, 0f, 1f);
+                if (cov > 0f)
+                {
+                    BlendPixel(target, rowOff + (x * 4), sr, sg, sb, (byte)Math.Clamp((int)MathF.Round(sa * cov), 0, 255));
+                }
             }
         }
     }
 
-    internal static void DrawRectOutline(Span<byte> target, int w, int h, RectF rect, float thickness, uint rgba, RectF clip)
+    internal static void DrawRectOutline(
+        Span<byte> target, int w, int h, RectF rect, float thickness, uint rgba, RectF clip, float radius = 0f)
     {
         var t = MathF.Max(1f, thickness);
-        DrawFilledRect(target, w, h, new RectF(rect.X, rect.Y, rect.Width, t), 0f, rgba, clip);
-        DrawFilledRect(target, w, h, new RectF(rect.X, rect.Bottom - t, rect.Width, t), 0f, rgba, clip);
-        DrawFilledRect(target, w, h, new RectF(rect.X, rect.Y, t, rect.Height), 0f, rgba, clip);
-        DrawFilledRect(target, w, h, new RectF(rect.Right - t, rect.Y, t, rect.Height), 0f, rgba, clip);
+        var effRadius = MathF.Min(MathF.Max(0f, radius), MathF.Min(rect.Width, rect.Height) * 0.5f);
+        if (effRadius <= 0.01f)
+        {
+            DrawFilledRect(target, w, h, new RectF(rect.X, rect.Y, rect.Width, t), 0f, rgba, clip);
+            DrawFilledRect(target, w, h, new RectF(rect.X, rect.Bottom - t, rect.Width, t), 0f, rgba, clip);
+            DrawFilledRect(target, w, h, new RectF(rect.X, rect.Y, t, rect.Height), 0f, rgba, clip);
+            DrawFilledRect(target, w, h, new RectF(rect.Right - t, rect.Y, t, rect.Height), 0f, rgba, clip);
+            return;
+        }
+
+        var clipped = rect.Intersect(clip);
+        if (clipped.IsEmpty)
+        {
+            return;
+        }
+
+        var x0 = Math.Clamp((int)MathF.Floor(clipped.X), 0, w);
+        var y0 = Math.Clamp((int)MathF.Floor(clipped.Y), 0, h);
+        var x1 = Math.Clamp((int)MathF.Ceiling(clipped.Right), 0, w);
+        var y1 = Math.Clamp((int)MathF.Ceiling(clipped.Bottom), 0, h);
+        if (x0 >= x1 || y0 >= y1)
+        {
+            return;
+        }
+
+        var sr = (byte)(rgba & 0xFF);
+        var sg = (byte)((rgba >> 8) & 0xFF);
+        var sb = (byte)((rgba >> 16) & 0xFF);
+        var sa = (byte)((rgba >> 24) & 0xFF);
+        if (sa == 0)
+        {
+            return;
+        }
+
+        var cx = rect.X + (rect.Width * 0.5f);
+        var cy = rect.Y + (rect.Height * 0.5f);
+        var innerW = MathF.Max(0f, (rect.Width * 0.5f) - effRadius);
+        var innerH = MathF.Max(0f, (rect.Height * 0.5f) - effRadius);
+
+        // Skip hollow center scanlines where both horizontal and vertical distance exceed stroke thickness.
+        var holeX0 = Math.Clamp((int)MathF.Ceiling(rect.X + t + 1f), x0, x1);
+        var holeX1 = Math.Clamp((int)MathF.Floor(rect.Right - t - 1f), x0, x1);
+        var holeY0 = rect.Y + MathF.Max(effRadius, t + 1f);
+        var holeY1 = rect.Bottom - MathF.Max(effRadius, t + 1f);
+
+        for (var y = y0; y < y1; y++)
+        {
+            var py = y + 0.5f;
+            var rowOff = y * w * 4;
+            var skipHole = py > holeY0 && py < holeY1 && holeX0 < holeX1;
+
+            if (skipHole)
+            {
+                for (var x = x0; x < holeX0; x++)
+                {
+                    var sd = SdRoundedBox(x + 0.5f, py, cx, cy, innerW, innerH, effRadius);
+                    var cov = MathF.Min(Math.Clamp(0.5f - sd, 0f, 1f), Math.Clamp(0.5f + sd + t, 0f, 1f));
+                    if (cov > 0f)
+                    {
+                        BlendPixel(target, rowOff + (x * 4), sr, sg, sb, (byte)Math.Clamp((int)MathF.Round(sa * cov), 0, 255));
+                    }
+                }
+
+                for (var x = holeX1; x < x1; x++)
+                {
+                    var sd = SdRoundedBox(x + 0.5f, py, cx, cy, innerW, innerH, effRadius);
+                    var cov = MathF.Min(Math.Clamp(0.5f - sd, 0f, 1f), Math.Clamp(0.5f + sd + t, 0f, 1f));
+                    if (cov > 0f)
+                    {
+                        BlendPixel(target, rowOff + (x * 4), sr, sg, sb, (byte)Math.Clamp((int)MathF.Round(sa * cov), 0, 255));
+                    }
+                }
+            }
+            else
+            {
+                for (var x = x0; x < x1; x++)
+                {
+                    var sd = SdRoundedBox(x + 0.5f, py, cx, cy, innerW, innerH, effRadius);
+                    var cov = MathF.Min(Math.Clamp(0.5f - sd, 0f, 1f), Math.Clamp(0.5f + sd + t, 0f, 1f));
+                    if (cov > 0f)
+                    {
+                        BlendPixel(target, rowOff + (x * 4), sr, sg, sb, (byte)Math.Clamp((int)MathF.Round(sa * cov), 0, 255));
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Applies an analytical 1 px anti-aliased rounded-corner silhouette alpha mask to an RGBA surface buffer,
+    /// zeroing pixels outside <paramref name="cardRect"/> and softening the 1 px rounded boundary.
+    /// </summary>
+    internal static void ApplyRoundedCornerMask(Span<byte> target, int w, int h, RectF cardRect, float radius)
+    {
+        if (w <= 0 || h <= 0 || target.Length < (long)w * h * 4)
+        {
+            return;
+        }
+
+        if (!float.IsFinite(cardRect.X) || !float.IsFinite(cardRect.Y) ||
+            !float.IsFinite(cardRect.Width) || !float.IsFinite(cardRect.Height) ||
+            cardRect.Width <= 0f || cardRect.Height <= 0f)
+        {
+            target.Slice(0, w * h * 4).Clear();
+            return;
+        }
+
+        var safeRadius = float.IsFinite(radius) ? MathF.Max(0f, radius) : 0f;
+        var effRadius = MathF.Min(safeRadius, MathF.Min(cardRect.Width, cardRect.Height) * 0.5f);
+        var cx = cardRect.X + (cardRect.Width * 0.5f);
+        var cy = cardRect.Y + (cardRect.Height * 0.5f);
+        var innerW = MathF.Max(0f, (cardRect.Width * 0.5f) - effRadius);
+        var innerH = MathF.Max(0f, (cardRect.Height * 0.5f) - effRadius);
+
+        // Zero outer gutter outside cardRect and mask rounded corner zones.
+        var minInnerX = Math.Clamp((int)MathF.Ceiling(cx - innerW), 0, w);
+        var maxInnerX = Math.Clamp((int)MathF.Floor(cx + innerW), 0, w);
+        var minInnerY = Math.Clamp((int)MathF.Ceiling(cy - innerH), 0, h);
+        var maxInnerY = Math.Clamp((int)MathF.Floor(cy + innerH), 0, h);
+
+        for (var y = 0; y < h; y++)
+        {
+            var py = y + 0.5f;
+            var rowOff = y * w * 4;
+            var inMidY = y >= minInnerY && y < maxInnerY;
+
+            if (inMidY)
+            {
+                // Only left/right margin columns outside inner box need masking.
+                for (var x = 0; x < minInnerX; x++)
+                {
+                    MaskPixel(target, rowOff + (x * 4), SdRoundedBox(x + 0.5f, py, cx, cy, innerW, innerH, effRadius));
+                }
+
+                for (var x = Math.Max(maxInnerX, minInnerX); x < w; x++)
+                {
+                    MaskPixel(target, rowOff + (x * 4), SdRoundedBox(x + 0.5f, py, cx, cy, innerW, innerH, effRadius));
+                }
+            }
+            else
+            {
+                for (var x = 0; x < w; x++)
+                {
+                    MaskPixel(target, rowOff + (x * 4), SdRoundedBox(x + 0.5f, py, cx, cy, innerW, innerH, effRadius));
+                }
+            }
+        }
+    }
+
+    private static void MaskPixel(Span<byte> target, int off, float sd)
+    {
+        var cov = Math.Clamp(0.5f - sd, 0f, 1f);
+        if (cov >= 0.999f)
+        {
+            return;
+        }
+
+        if (cov <= 0f)
+        {
+            target[off] = 0;
+            target[off + 1] = 0;
+            target[off + 2] = 0;
+            target[off + 3] = 0;
+            return;
+        }
+
+        target[off + 3] = (byte)Math.Clamp((int)MathF.Round(target[off + 3] * cov), 0, 255);
     }
 
     private static void DrawNineSliceTactile(
@@ -822,21 +1090,100 @@ public static class Surface2DRasterizer
             _ => theme.TactileButtonRgba,
         };
 
-        DrawFilledRect(target, w, h, r, 2f, fill, clip);
+        var radius = MathF.Min(5f, MathF.Min(r.Width, r.Height) * 0.42f);
+        DrawFilledRect(target, w, h, r, radius, fill, clip);
 
-        // Anti-flat 1 px bevels: top/left highlight, bottom/right shadow (inverted for recessed wells or pressed state).
+        // Anti-flat subtle rounded 1 px bevel along the SDF perimeter: top/left highlight, bottom/right shadow
+        // (inverted for recessed wells or pressed state), strictly clipped to the rounded silhouette.
         var recessed = style == TactileStyleToken.RecessedWell || (state & TactileState.Pressed) != 0;
         var topCol = recessed ? theme.ChromeBevelDarkRgba : theme.ChromeBevelLightRgba;
         var botCol = recessed ? theme.ChromeBevelLightRgba : theme.ChromeBevelDarkRgba;
-
-        DrawFilledRect(target, w, h, new RectF(r.X, r.Y, r.Width, 1f), 0f, topCol, clip);
-        DrawFilledRect(target, w, h, new RectF(r.X, r.Y, 1f, r.Height), 0f, topCol, clip);
-        DrawFilledRect(target, w, h, new RectF(r.X, r.Bottom - 1f, r.Width, 1f), 0f, botCol, clip);
-        DrawFilledRect(target, w, h, new RectF(r.Right - 1f, r.Y, 1f, r.Height), 0f, botCol, clip);
+        DrawRoundedBevelRing(target, w, h, r, radius, topCol, botCol, clip);
 
         if ((state & TactileState.Focused) != 0 || theme.IsWcaGaaaHighContrast)
         {
-            DrawRectOutline(target, w, h, r, theme.FrameBorderWidthPx, theme.AccentRgba, clip);
+            DrawRectOutline(target, w, h, r, theme.FrameBorderWidthPx, theme.AccentRgba, clip, radius);
+        }
+    }
+
+    private static void DrawRoundedBevelRing(
+        Span<byte> target, int w, int h, RectF rect, float radius, uint topRgba, uint botRgba, RectF clip)
+    {
+        var clipped = rect.Intersect(clip);
+        if (clipped.IsEmpty)
+        {
+            return;
+        }
+
+        var x0 = Math.Clamp((int)MathF.Floor(clipped.X), 0, w);
+        var y0 = Math.Clamp((int)MathF.Floor(clipped.Y), 0, h);
+        var x1 = Math.Clamp((int)MathF.Ceiling(clipped.Right), 0, w);
+        var y1 = Math.Clamp((int)MathF.Ceiling(clipped.Bottom), 0, h);
+        if (x0 >= x1 || y0 >= y1)
+        {
+            return;
+        }
+
+        var effRadius = MathF.Min(MathF.Max(0f, radius), MathF.Min(rect.Width, rect.Height) * 0.5f);
+        var cx = rect.X + (rect.Width * 0.5f);
+        var cy = rect.Y + (rect.Height * 0.5f);
+        var innerW = MathF.Max(0f, (rect.Width * 0.5f) - effRadius);
+        var innerH = MathF.Max(0f, (rect.Height * 0.5f) - effRadius);
+
+        var tr = (byte)(topRgba & 0xFF);
+        var tg = (byte)((topRgba >> 8) & 0xFF);
+        var tb = (byte)((topRgba >> 16) & 0xFF);
+        var ta = (byte)((topRgba >> 24) & 0xFF);
+
+        var br = (byte)(botRgba & 0xFF);
+        var bg = (byte)((botRgba >> 8) & 0xFF);
+        var bb = (byte)((botRgba >> 16) & 0xFF);
+        var ba = (byte)((botRgba >> 24) & 0xFF);
+
+        var holeX0 = Math.Clamp((int)MathF.Ceiling(rect.X + 2f), x0, x1);
+        var holeX1 = Math.Clamp((int)MathF.Floor(rect.Right - 2f), x0, x1);
+        var holeY0 = rect.Y + MathF.Max(effRadius, 2f);
+        var holeY1 = rect.Bottom - MathF.Max(effRadius, 2f);
+
+        for (var y = y0; y < y1; y++)
+        {
+            var py = y + 0.5f;
+            var rowOff = y * w * 4;
+            var isTopHalf = py <= cy;
+            var skipHole = py > holeY0 && py < holeY1 && holeX0 < holeX1;
+
+            var xStart = x0;
+            var xEnd = skipHole ? holeX0 : x1;
+            for (var pass = 0; pass < (skipHole ? 2 : 1); pass++)
+            {
+                if (pass == 1)
+                {
+                    xStart = holeX1;
+                    xEnd = x1;
+                }
+
+                for (var x = xStart; x < xEnd; x++)
+                {
+                    var px = x + 0.5f;
+                    var sd = SdRoundedBox(px, py, cx, cy, innerW, innerH, effRadius);
+                    var cov = MathF.Min(Math.Clamp(0.5f - sd, 0f, 1f), Math.Clamp(1.5f + sd, 0f, 1f));
+                    if (cov <= 0f)
+                    {
+                        continue;
+                    }
+
+                    // Top & upper-left edges take highlight; bottom & lower-right edges take shadow.
+                    var useTop = isTopHalf ? (px <= rect.Right - effRadius) : (px <= rect.X + 1.5f);
+                    var sr = useTop ? tr : br;
+                    var sg = useTop ? tg : bg;
+                    var sb = useTop ? tb : bb;
+                    var sa = useTop ? ta : ba;
+                    if (sa > 0)
+                    {
+                        BlendPixel(target, rowOff + (x * 4), sr, sg, sb, (byte)Math.Clamp((int)MathF.Round(sa * cov), 0, 255));
+                    }
+                }
+            }
         }
     }
 
@@ -966,7 +1313,7 @@ public static class Surface2DRasterizer
         }
     }
 
-    private static void DrawMsdfGlyph(
+    internal static void DrawMsdfGlyph(
         Span<byte> target, int w, int h, HvgfGlyphAtlas atlas, uint glyphId, float x, float y, float sizePx, uint rgba, RectF clip)
     {
         var tile = atlas.GetOrRasterize(glyphId);

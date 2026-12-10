@@ -40,7 +40,8 @@ public sealed class GallerySceneGraph
     public const float RowGapMeters = 0.06f;
 
     private static ReadOnlySpan<byte> GalleryMagic => "HGAL"u8;
-    private const ushort FormatVersion = 1;
+    private const ushort FormatVersionV1 = 1;
+    private const ushort FormatVersion = 2;
 
     private readonly Dictionary<ulong, GallerySlot> _dragBaselineSlots = [];
     private ulong? _activeDragCompartmentId;
@@ -87,6 +88,75 @@ public sealed class GallerySceneGraph
 
         State.YawOffsetDeg = NormalizeDegrees(yawOffsetDeg);
         State.Revision++;
+    }
+
+    /// <summary>
+    /// Adjusts the active horizontal camera FOV by <paramref name="deltaFovDeg"/>, clamping cleanly to
+    /// [<see cref="GalleryState.MinCameraFovDeg"/>, <see cref="GalleryState.MaxCameraFovDeg"/>].
+    /// </summary>
+    public void ZoomBy(float deltaFovDeg)
+    {
+        if (!float.IsFinite(deltaFovDeg))
+        {
+            return;
+        }
+
+        SetCameraFov(State.CameraFovDeg + deltaFovDeg);
+    }
+
+    /// <summary>
+    /// Sets the active horizontal camera FOV in degrees, clamping cleanly to
+    /// [<see cref="GalleryState.MinCameraFovDeg"/>, <see cref="GalleryState.MaxCameraFovDeg"/>].
+    /// </summary>
+    public void SetCameraFov(float fovDeg)
+    {
+        if (!float.IsFinite(fovDeg))
+        {
+            return;
+        }
+
+        State.CameraFovDeg = Math.Clamp(fovDeg, GalleryState.MinCameraFovDeg, GalleryState.MaxCameraFovDeg);
+        State.Revision++;
+    }
+
+    /// <summary>
+    /// Rotates the Gallery camera yaw so <paramref name="compartmentId"/> sits front-and-center
+    /// (<c>RelativeThetaDeg == 0</c>) without mutating any compartment's <see cref="CompartmentNode.RememberedSlot"/>.
+    /// </summary>
+    public bool CenterOnCompartment(ulong compartmentId)
+    {
+        if (!State.Compartments.TryGetValue(compartmentId, out var node))
+        {
+            return false;
+        }
+
+        var slot = node.Slot;
+        var centerCol = slot.ColIndex + ((slot.ColSpan - 1) * 0.5f);
+        var centerTheta = centerCol * State.SlotAngularWidthDeg;
+        State.YawOffsetDeg = NormalizeDegrees(centerTheta);
+        State.Revision++;
+        return true;
+    }
+
+    /// <summary>
+    /// Shows or hides compartments owned by <paramref name="personaId"/> in the active Gallery,
+    /// fading &amp; blocking input when hidden and optionally synchronizing spatial Audio DSP mute ramps.
+    /// </summary>
+    public bool SetPersonaVisibility(
+        PrincipalId personaId,
+        bool visible,
+        AudioDspEdgeActor? audioDsp = null,
+        ImuEdgeActor? imu = null,
+        PeripheralBus? bus = null,
+        CapabilityToken? dspAdminCap = null)
+    {
+        State.SetPersonaEnabled(personaId, visible);
+        if (audioDsp is not null)
+        {
+            SyncAudioDsp(audioDsp, imu, bus, dspAdminCap);
+        }
+
+        return visible;
     }
 
     /// <summary>
@@ -681,6 +751,7 @@ public sealed class GallerySceneGraph
         WriteSingle(buf, State.CylinderRadiusMeters);
         WriteSingle(buf, State.SlotAngularWidthDeg);
         WriteSingle(buf, State.YawOffsetDeg);
+        WriteSingle(buf, State.CameraFovDeg);
         buf.Add((byte)State.DeviceProfile);
         buf.Add(State.PhoneOverviewMode ? (byte)1 : (byte)0);
         buf.Add(State.IsRemoteAttached ? (byte)1 : (byte)0);
@@ -755,13 +826,28 @@ public sealed class GallerySceneGraph
         }
 
         var cursor = 4;
-        if (!TryReadU16(source, ref cursor, out var version) || version != FormatVersion ||
+        if (!TryReadU16(source, ref cursor, out var version) || version is not (FormatVersionV1 or FormatVersion) ||
             !TryReadU16(source, ref cursor, out var rowCount) || rowCount is < 3 or > 4 ||
             !TryReadU64(source, ref cursor, out var galleryId) ||
             !TryReadSingle(source, ref cursor, out var radius) || !float.IsFinite(radius) || radius <= 0.2f ||
             !TryReadSingle(source, ref cursor, out var slotWidth) || !float.IsFinite(slotWidth) || slotWidth is < 10f or > 90f ||
-            !TryReadSingle(source, ref cursor, out var yaw) || !float.IsFinite(yaw) ||
-            cursor + 4 > source.Length)
+            !TryReadSingle(source, ref cursor, out var yaw) || !float.IsFinite(yaw))
+        {
+            return UxResult.Fail<GalleryState>(UxErrorCodes.InvalidArgument, "Corrupted HGAL header parameters.");
+        }
+
+        var cameraFov = GalleryState.DefaultCameraFovDeg;
+        if (version == FormatVersion)
+        {
+            if (!TryReadSingle(source, ref cursor, out cameraFov) ||
+                !float.IsFinite(cameraFov) ||
+                cameraFov is < GalleryState.MinCameraFovDeg or > GalleryState.MaxCameraFovDeg)
+            {
+                return UxResult.Fail<GalleryState>(UxErrorCodes.InvalidArgument, "Corrupted HGAL camera FOV parameter.");
+            }
+        }
+
+        if (cursor + 4 > source.Length)
         {
             return UxResult.Fail<GalleryState>(UxErrorCodes.InvalidArgument, "Corrupted HGAL header parameters.");
         }
@@ -788,6 +874,7 @@ public sealed class GallerySceneGraph
         var state = new GalleryState(galleryId, name, rowCount, radius, slotWidth)
         {
             YawOffsetDeg = yaw,
+            CameraFovDeg = cameraFov,
             DeviceProfile = profile,
             PhoneOverviewMode = phoneOverview,
             IsRemoteAttached = remoteAttached,

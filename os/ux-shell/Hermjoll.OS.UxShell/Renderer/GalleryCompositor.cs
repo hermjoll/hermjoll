@@ -59,11 +59,33 @@ public sealed class GalleryCompositor
             Width = width;
             Height = height;
             Pixels = new byte[width * height * 4];
+
+            if (width >= 4 && height >= 4)
+            {
+                Mip1Width = Math.Max(1, width >> 1);
+                Mip1Height = Math.Max(1, height >> 1);
+                Mip1Pixels = new byte[Mip1Width * Mip1Height * 4];
+
+                if (Mip1Width >= 4 && Mip1Height >= 4)
+                {
+                    Mip2Width = Math.Max(1, Mip1Width >> 1);
+                    Mip2Height = Math.Max(1, Mip1Height >> 1);
+                    Mip2Pixels = new byte[Mip2Width * Mip2Height * 4];
+                }
+            }
         }
 
         public int Width { get; }
 
         public int Height { get; }
+
+        public int Mip1Width { get; }
+
+        public int Mip1Height { get; }
+
+        public int Mip2Width { get; }
+
+        public int Mip2Height { get; }
 
         public ulong CachedRevision { get; set; } = ulong.MaxValue;
 
@@ -75,7 +97,36 @@ public sealed class GalleryCompositor
 
         public byte[] Pixels { get; }
 
+        public byte[]? Mip1Pixels { get; }
+
+        public byte[]? Mip2Pixels { get; }
+
         public ImmutableArray<StructureOverlayBoxRecord> StructureBoxes { get; set; } = [];
+
+        public void RebuildMipmaps()
+        {
+            if (Mip1Pixels is null)
+            {
+                return;
+            }
+
+            H3dcTextureView.BuildMipLevel2x(Width, Height, Width * 4, Pixels, Mip1Pixels, out _, out _);
+            if (Mip2Pixels is not null)
+            {
+                H3dcTextureView.BuildMipLevel2x(Mip1Width, Mip1Height, Mip1Width * 4, Mip1Pixels, Mip2Pixels, out _, out _);
+            }
+        }
+
+        public H3dcTextureView ToTextureView()
+        {
+            var mip1 = Mip1Pixels is not null
+                ? new H3dcMipLevel(Mip1Width, Mip1Height, Mip1Width * 4, Mip1Pixels)
+                : default;
+            var mip2 = Mip2Pixels is not null
+                ? new H3dcMipLevel(Mip2Width, Mip2Height, Mip2Width * 4, Mip2Pixels)
+                : default;
+            return new H3dcTextureView(Width, Height, Width * 4, Pixels, mip1, mip2);
+        }
     }
 
     private readonly HvgfGlyphAtlas _glyphAtlas;
@@ -130,6 +181,15 @@ public sealed class GalleryCompositor
         foreach (var entry in _surfaceCache.Values)
         {
             CryptographicOperations.ZeroMemory(entry.Pixels);
+            if (entry.Mip1Pixels is not null)
+            {
+                CryptographicOperations.ZeroMemory(entry.Mip1Pixels);
+            }
+
+            if (entry.Mip2Pixels is not null)
+            {
+                CryptographicOperations.ZeroMemory(entry.Mip2Pixels);
+            }
         }
 
         _surfaceCache.Clear();
@@ -213,9 +273,19 @@ public sealed class GalleryCompositor
             var cardH = MathF.Min(200f, targetH * 0.5f);
             var cardX = (targetW - cardW) * 0.5f;
             var cardY = (targetH - cardH) * 0.5f;
-            EmitSolidQuad(cardX, cardY, cardW, cardH, 0.2f, theme.ChromeSurfaceRgba);
-            EmitSolidQuad(cardX + 20f, cardY + 70f, cardW - 40f, 32f, 0.15f, theme.ContentWellRgba);
-            EmitSolidQuad(cardX + 20f, cardY + 124f, cardW - 40f, 34f, 0.15f, theme.AccentRgba);
+            var cardRect = new RectF(cardX, cardY, cardW, cardH);
+            // Input well extends 4px around [cardX+20..cardX+cardW-20, cardY+70..cardY+102] so its rounded corners stay crisp
+            // while row y=cardY+70 across [cardX+20..cardX+cardW-20] remains pure ContentWell interior.
+            var inputRect = new RectF(cardX + 16f, cardY + 66f, cardW - 32f, 36f);
+            var buttonRect = new RectF(cardX + 20f, cardY + 124f, cardW - 40f, 34f);
+
+            var cardShadowRgba = ComputeShadowRgba(theme, baseAlpha: 56);
+            _h3dc.AddDrawDropShadowQuad(cardRect, cornerRadius: 12f, shadowRadius: 18f, offsetX: 0f, offsetY: 6f, cardShadowRgba);
+            _h3dc.AddDrawRoundedRectQuad(cardRect, cornerRadius: 12f, theme.ChromeSurfaceRgba);
+            _h3dc.AddDrawRoundedRectOutline(cardRect, cornerRadius: 12f, thickness: theme.FrameBorderWidthPx, theme.BorderRgba);
+            _h3dc.AddDrawRoundedRectQuad(inputRect, cornerRadius: 5f, theme.ContentWellRgba);
+            _h3dc.AddDrawRoundedRectOutline(inputRect, cornerRadius: 5f, thickness: 1f, theme.BorderRgba);
+            _h3dc.AddDrawRoundedRectQuad(buttonRect, cornerRadius: 7f, theme.AccentRgba);
 
             _drawOrderScratch.Add("VaultUnlockCard");
 
@@ -260,7 +330,7 @@ public sealed class GalleryCompositor
         _h3dc.AddSetViewportScissor((int)dirtyRect.X, (int)dirtyRect.Y, (int)dirtyRect.Width, (int)dirtyRect.Height);
         _h3dc.AddClearColorDepth(theme.BackdropRgba, 1.0f);
 
-        var halfFovDeg = Math.Clamp(context.HorizontalFovDeg * 0.5f, 25f, 89f);
+        var halfFovDeg = Math.Clamp(context.HorizontalFovDeg * 0.5f, 15f, 89f);
         var focalLen = (targetW * 0.5f) / MathF.Tan(halfFovDeg * (MathF.PI / 180f));
 
         // LAYER 0: RealWorldAnchorLayer (AR pass-through only, strictly behind Gallery cylinder: z >= 0.85).
@@ -335,11 +405,18 @@ public sealed class GalleryCompositor
 
             if (sceneGraph.State.DeviceProfile == DeviceProfile.Phone && !sceneGraph.State.PhoneOverviewMode)
             {
-                // Full-frame single-compartment focus projection.
-                EmitTexturedQuad(16f, 24f, targetW - 32f, targetH - 48f, 0.50f, texId, effectiveAlpha);
+                // Full-frame single-compartment focus projection with subtle elevation shadow.
+                var phoneRect = new RectF(16f, 24f, targetW - 32f, targetH - 48f);
+                var phoneShadow = ComputeShadowRgba(theme, (byte)Math.Clamp((int)(46f * effectiveAlpha), 0, 255));
+                _h3dc.AddDrawDropShadowQuad(phoneRect, cornerRadius: 10f, shadowRadius: 14f, offsetX: 0f, offsetY: 5f, phoneShadow);
+                EmitTexturedQuad(phoneRect.X, phoneRect.Y, phoneRect.Width, phoneRect.Height, 0.50f, texId, effectiveAlpha);
             }
             else
             {
+                // Subtle elevation drop shadow behind each visible 3D compartment on the curved cylinder.
+                var approxRect = ProjectSlotBoundingRect(sceneGraph.State, geom, targetW, targetH, focalLen);
+                var compShadow = ComputeShadowRgba(theme, (byte)Math.Clamp((int)(44f * effectiveAlpha), 0, 255));
+                _h3dc.AddDrawDropShadowQuad(approxRect, cornerRadius: 10f, shadowRadius: 14f, offsetX: 0f, offsetY: 5f, compShadow);
                 EmitCurvedCylinderStrip(sceneGraph.State, geom, targetW, targetH, focalLen, texId, effectiveAlpha);
             }
 
@@ -350,13 +427,14 @@ public sealed class GalleryCompositor
                     ? node.AttentionGlowOverrideRgba
                     : theme.AttentionGlowRgba;
                 var approxRect = ProjectSlotBoundingRect(sceneGraph.State, geom, targetW, targetH, focalLen);
-                _h3dc.AddDrawBloomGlowQuad(approxRect, 4f, 10f, glowRgba);
+                _h3dc.AddDrawBloomGlowQuad(approxRect, 10f, 10f, glowRgba);
             }
 
             _drawOrderScratch.Add($"L1:Compartment:{node.CompartmentId}");
         }
 
         // LAYER 2: TransientSheetLayer (Notes, Log/Code/History, GuideOverlay < AttenuationCard, DragGhost).
+        var sheetShadowRgba = ComputeShadowRgba(theme, baseAlpha: 56);
         for (var i = 0; i < sceneGraph.State.TransientSheets.Count; i++)
         {
             var sheet = sceneGraph.State.TransientSheets[i];
@@ -365,8 +443,12 @@ public sealed class GalleryCompositor
                 continue;
             }
 
-            EmitSolidQuad(sheet.ScreenBounds.X, sheet.ScreenBounds.Y, sheet.ScreenBounds.Width, sheet.ScreenBounds.Height, 0.30f, theme.ChromeSurfaceRgba);
-            EmitSolidQuad(sheet.ScreenBounds.X + 4f, sheet.ScreenBounds.Y + 26f, sheet.ScreenBounds.Width - 8f, sheet.ScreenBounds.Height - 30f, 0.29f, theme.ContentWellRgba);
+            var sb = sheet.ScreenBounds;
+            var wellRect = new RectF(sb.X + 4f, sb.Y + 26f, MathF.Max(0f, sb.Width - 8f), MathF.Max(0f, sb.Height - 30f));
+            _h3dc.AddDrawDropShadowQuad(sb, cornerRadius: 8f, shadowRadius: 14f, offsetX: 0f, offsetY: 5f, sheetShadowRgba);
+            _h3dc.AddDrawRoundedRectQuad(sb, cornerRadius: 8f, theme.ChromeSurfaceRgba);
+            _h3dc.AddDrawRoundedRectQuad(wellRect, cornerRadius: 5f, theme.ContentWellRgba);
+            _h3dc.AddDrawRoundedRectOutline(sb, cornerRadius: 8f, thickness: theme.FrameBorderWidthPx, theme.BorderRgba);
             _drawOrderScratch.Add($"L2:Sheet:{sheet.Kind}:{sheet.SheetId}");
         }
 
@@ -377,8 +459,8 @@ public sealed class GalleryCompositor
             for (var i = 0; i < context.GuideOverlays.Count; i++)
             {
                 var ov = context.GuideOverlays[i];
-                _h3dc.AddDrawBloomGlowQuad(ov.ScreenBounds, 4f, 6f, ov.HighlightRgba);
-                EmitSolidQuad(ov.ScreenBounds.X, ov.ScreenBounds.Y, ov.ScreenBounds.Width, 20f, 0.22f, ov.HighlightRgba);
+                _h3dc.AddDrawBloomGlowQuad(ov.ScreenBounds, 6f, 6f, ov.HighlightRgba);
+                _h3dc.AddDrawRoundedRectQuad(new RectF(ov.ScreenBounds.X, ov.ScreenBounds.Y, ov.ScreenBounds.Width, 20f), 6f, ov.HighlightRgba);
                 _drawOrderScratch.Add($"L2:GuideOverlay:{ov.OverlayId}");
             }
 
@@ -390,15 +472,18 @@ public sealed class GalleryCompositor
         if (context.AttenuationCardActive)
         {
             var r = context.AttenuationCardBounds ?? new RectF((targetW - 360f) * 0.5f, (targetH - 240f) * 0.5f, 360f, 240f);
-            EmitSolidQuad(r.X, r.Y, r.Width, r.Height, 0.14f, theme.ChromeSurfaceRgba);
-            EmitSolidQuad(r.X + 6f, r.Y + 28f, r.Width - 12f, r.Height - 34f, 0.13f, theme.ContentWellRgba);
+            var wellRect = new RectF(r.X + 6f, r.Y + 28f, MathF.Max(0f, r.Width - 12f), MathF.Max(0f, r.Height - 34f));
+            _h3dc.AddDrawDropShadowQuad(r, cornerRadius: 10f, shadowRadius: 18f, offsetX: 0f, offsetY: 6f, ComputeShadowRgba(theme, baseAlpha: 68));
+            _h3dc.AddDrawRoundedRectQuad(r, cornerRadius: 10f, theme.ChromeSurfaceRgba);
+            _h3dc.AddDrawRoundedRectQuad(wellRect, cornerRadius: 6f, theme.ContentWellRgba);
+            _h3dc.AddDrawRoundedRectOutline(r, cornerRadius: 10f, thickness: MathF.Max(1.5f, theme.FrameBorderWidthPx), theme.AccentRgba);
             _drawOrderScratch.Add("L2:CapabilityAttenuationCard");
             renderedAttenuation = true;
         }
 
         if (context.ActiveDragGhostBounds is RectF ghost)
         {
-            EmitSolidQuad(ghost.X, ghost.Y, ghost.Width, ghost.Height, 0.12f, (theme.AccentRgba & 0x00FFFFFF) | 0xAA000000);
+            _h3dc.AddDrawRoundedRectQuad(ghost, cornerRadius: 6f, (theme.AccentRgba & 0x00FFFFFF) | 0xAA000000);
             _drawOrderScratch.Add("L2:DragGhost");
         }
 
@@ -415,15 +500,28 @@ public sealed class GalleryCompositor
             _drawOrderScratch.Add("L3:RightEdgeAttentionBloom");
         }
 
-        // Tactile left/right Gallery rotation arrows + top Gallery switcher pill.
-        EmitSolidQuad(8f, (targetH * 0.5f) - 28f, 32f, 56f, 0.05f, theme.TactileButtonRgba);
-        EmitSolidQuad(targetW - 40f, (targetH * 0.5f) - 28f, 32f, 56f, 0.05f, theme.TactileButtonRgba);
-        EmitSolidQuad((targetW * 0.5f) - 90f, 8f, 180f, 24f, 0.05f, theme.TactileButtonRgba);
+        // Polished Atelier rounded tactile left/right Gallery rotation pills with crisp '<' / '>' chevrons
+        // and rounded top Gallery Switcher pill (zero per-frame heap allocations!).
+        var hudShadow = ComputeShadowRgba(theme, baseAlpha: 40);
+        var leftPill = new RectF(8f, (targetH * 0.5f) - 28f, 32f, 56f);
+        var rightPill = new RectF(targetW - 40f, (targetH * 0.5f) - 28f, 32f, 56f);
+        var switcherPill = new RectF((targetW * 0.5f) - 90f, 8f, 180f, 24f);
+
+        EmitHudPill(leftPill, cornerRadius: 12f, theme, hudShadow);
+        EmitHudPill(rightPill, cornerRadius: 12f, theme, hudShadow);
+        EmitHudPill(switcherPill, cornerRadius: 12f, theme, hudShadow);
+
+        EmitHudCenteredLabel("<", leftPill, fontSizePx: 18f, theme.PrimaryTextRgba);
+        EmitHudCenteredLabel(">", rightPill, fontSizePx: 18f, theme.PrimaryTextRgba);
+        EmitHudCenteredLabel(sceneGraph.State.Name, switcherPill, fontSizePx: 12f, theme.PrimaryTextRgba);
         _drawOrderScratch.Add("L3:ViewportHud");
 
         if (context.VirtualKeyboardVisible)
         {
-            EmitSolidQuad(targetW * 0.15f, targetH - 120f, targetW * 0.70f, 112f, 0.02f, theme.ChromeSurfaceRgba);
+            var vkRect = new RectF(targetW * 0.15f, targetH - 120f, targetW * 0.70f, 112f);
+            _h3dc.AddDrawDropShadowQuad(vkRect, cornerRadius: 10f, shadowRadius: 14f, offsetX: 0f, offsetY: -3f, hudShadow);
+            _h3dc.AddDrawRoundedRectQuad(vkRect, cornerRadius: 10f, theme.ChromeSurfaceRgba);
+            _h3dc.AddDrawRoundedRectOutline(vkRect, cornerRadius: 10f, thickness: theme.FrameBorderWidthPx, theme.BorderRgba);
             _drawOrderScratch.Add("L3:VirtualKeyboard");
         }
 
@@ -539,14 +637,20 @@ public sealed class GalleryCompositor
         bool isFocused,
         BufferCapTable? bufferTable)
     {
-        // Cap texture resolution cleanly for crisp Noto HVGF text while keeping deterministic software compositing fast.
-        var texW = Math.Clamp(node.SurfaceWidthPx, 64, 420);
-        var texH = Math.Clamp(node.SurfaceHeightPx, 48, 280);
-        var headerH = 22;
+        // Cap texture resolution cleanly up to 560x374 for crisp Noto HVGF text & mipmapped minification.
+        var (texW, texH) = CompartmentChromeLayout.ComputeClampedTextureSize(node.SurfaceWidthPx, node.SurfaceHeightPx);
+        var headerH = CompartmentChromeLayout.DefaultHeaderHeightPx;
 
         if (!_surfaceCache.TryGetValue(node.CompartmentId, out var cached) ||
             cached.Width != texW || cached.Height != texH)
         {
+            if (cached is not null)
+            {
+                CryptographicOperations.ZeroMemory(cached.Pixels);
+                CryptographicOperations.ZeroMemory(cached.Mip1Pixels);
+                CryptographicOperations.ZeroMemory(cached.Mip2Pixels);
+            }
+
             cached = new CachedSurfaceTexture(texW, texH);
             _surfaceCache[node.CompartmentId] = cached;
         }
@@ -567,10 +671,14 @@ public sealed class GalleryCompositor
         if (needsRebuild)
         {
             var span = cached.Pixels.AsSpan();
+            span.Clear();
             var fullClip = new RectF(0f, 0f, texW, texH);
+            // 1 px transparent outer gutter gives free bilinear silhouette AA along tilted 3D cylinder edges.
+            var cardRect = new RectF(1f, 1f, texW - 2f, texH - 2f);
+            var cornerRadius = MathF.Min(10f, MathF.Min(cardRect.Width, cardRect.Height) * 0.12f);
 
-            // 1. Base Content Well background.
-            Surface2DRasterizer.DrawFilledRect(span, texW, texH, fullClip, 0f, theme.ContentWellRgba, fullClip);
+            // 1. Base Content Well background inside the rounded compartment silhouette.
+            Surface2DRasterizer.DrawFilledRect(span, texW, texH, cardRect, cornerRadius, theme.ContentWellRgba, fullClip);
 
             // 2. Content surface strictly clipped to Content Well [2..texW-2, headerH..texH-2]!
             var wellW = texW - 4;
@@ -586,6 +694,7 @@ public sealed class GalleryCompositor
                 var neededWellBytes = wellW * wellH * 4;
                 if (_wellScratchBuffer.Length < neededWellBytes)
                 {
+                    CryptographicOperations.ZeroMemory(_wellScratchBuffer);
                     _wellScratchBuffer = new byte[neededWellBytes];
                 }
 
@@ -608,20 +717,22 @@ public sealed class GalleryCompositor
                 }
             }
 
-            // 3. Unspoofable Compositor Chrome (painted AFTER content so compartment can NEVER overwrite chrome!).
-            Surface2DRasterizer.DrawFilledRect(span, texW, texH, new RectF(0f, 0f, texW, headerH), 0f, theme.ChromeSurfaceRgba, fullClip);
-            // Owning Persona accent badge on left of header.
+            // 3. Unspoofable Atelier Compositor Chrome (painted AFTER content so compartment can NEVER overwrite chrome!).
+            Surface2DRasterizer.DrawFilledRect(span, texW, texH, new RectF(1f, 1f, texW - 2f, headerH - 1f), 0f, theme.ChromeSurfaceRgba, fullClip);
+            // Subtle 1 px top highlight & clean divider rule separating chrome header from Content Well.
+            var topHighlightRgba = (theme.ChromeBevelLightRgba & 0x00FFFFFFu) | 0xA8000000u;
+            var dividerRgba = (theme.BorderRgba & 0x00FFFFFFu) | 0x99000000u;
+            Surface2DRasterizer.DrawFilledRect(span, texW, texH, new RectF(2f, 2f, texW - 4f, 1f), 0f, topHighlightRgba, fullClip);
+            Surface2DRasterizer.DrawFilledRect(span, texW, texH, new RectF(2f, headerH - 1f, texW - 4f, 1f), 0f, dividerRgba, fullClip);
+
+            // Crisp rounded Owning Persona accent pill on left of header (shared canonical geometry with InputRouter!).
+            var chrome = CompartmentChromeLayout.ComputeHeaderMetrics(texW, texH, headerH);
             var personaAccent = ComputePersonaAccentRgba(node.OwningPersonaId);
-            Surface2DRasterizer.DrawFilledRect(span, texW, texH, new RectF(4f, 4f, 14f, headerH - 8), 0f, personaAccent, fullClip);
-            // Companion triggers (Notes, Log, Code, History) tactile pills on right.
-            for (var btn = 0; btn < 4; btn++)
-            {
-                var bx = texW - 8 - ((btn + 1) * 16);
-                if (bx > 24)
-                {
-                    Surface2DRasterizer.DrawFilledRect(span, texW, texH, new RectF(bx, 5f, 12f, headerH - 10), 0f, theme.TactileButtonRgba, fullClip);
-                }
-            }
+            Surface2DRasterizer.DrawFilledRect(span, texW, texH, chrome.PersonaBadge, 4f, personaAccent, fullClip);
+            Surface2DRasterizer.DrawRectOutline(span, texW, texH, chrome.PersonaBadge, 1f, (theme.ChromeBevelLightRgba & 0x00FFFFFFu) | 0x88000000u, fullClip, 4f);
+
+            // Clean rounded companion trigger pills (Notes, Log, Code, History) on right of header.
+            DrawHeaderCompanionTriggers(span, texW, texH, chrome, theme, fullClip);
 
             // Sliding Notification Drawer clipped inside bottom of frame.
             if (node.NotificationDrawerOpen)
@@ -634,16 +745,22 @@ public sealed class GalleryCompositor
             // Idle unfocused gray-out veil or migrating-in-transit dimming veil.
             if (node.IsIdleGrayedOut)
             {
-                Surface2DRasterizer.DrawFilledRect(span, texW, texH, fullClip, 0f, theme.IdleVeilRgba, fullClip);
+                Surface2DRasterizer.DrawFilledRect(span, texW, texH, cardRect, cornerRadius, theme.IdleVeilRgba, fullClip);
             }
             else if (node.MigrationState == MigrationTransitState.MigratingInTransit)
             {
-                Surface2DRasterizer.DrawFilledRect(span, texW, texH, fullClip, 0f, theme.TransitVeilRgba, fullClip);
+                Surface2DRasterizer.DrawFilledRect(span, texW, texH, cardRect, cornerRadius, theme.TransitVeilRgba, fullClip);
             }
 
-            // Crisp frame border (accented when focused).
+            // Analytical 1 px anti-aliased rounded outer silhouette mask (alpha=0 outside rounded corners & 1px gutter).
+            Surface2DRasterizer.ApplyRoundedCornerMask(span, texW, texH, cardRect, cornerRadius);
+
+            // Crisp rounded frame border (accented when focused).
             var borderColor = isFocused ? theme.AccentRgba : theme.BorderRgba;
-            Surface2DRasterizer.DrawRectOutline(span, texW, texH, fullClip, theme.FrameBorderWidthPx, borderColor, fullClip);
+            Surface2DRasterizer.DrawRectOutline(span, texW, texH, cardRect, theme.FrameBorderWidthPx, borderColor, fullClip, cornerRadius);
+
+            // Precompute 2x and 4x box-filtered mipmap chain once per rebuild (0 B per-frame allocs!).
+            cached.RebuildMipmaps();
 
             cached.CachedRevision = node.SurfaceRevision;
             cached.CachedVisualFlags = visualFlags;
@@ -652,7 +769,7 @@ public sealed class GalleryCompositor
         }
 
         var id = _texturesScratch.Count;
-        _texturesScratch.Add(new H3dcTextureView(cached.Width, cached.Height, cached.Width * 4, cached.Pixels));
+        _texturesScratch.Add(cached.ToTextureView());
         return id;
     }
 
@@ -668,6 +785,7 @@ public sealed class GalleryCompositor
         var needed = cw * ch * 4;
         if (_wellScratchBuffer.Length < needed)
         {
+            CryptographicOperations.ZeroMemory(_wellScratchBuffer);
             _wellScratchBuffer = new byte[needed];
         }
 
@@ -958,6 +1076,147 @@ public sealed class GalleryCompositor
             var sOff = y * srcW * 4;
             var dOff = ((dstY + y) * dstW + dstX) * 4;
             src.Slice(sOff, srcW * 4).CopyTo(dst.Slice(dOff, srcW * 4));
+        }
+    }
+
+    private static uint ComputeShadowRgba(ThemeTokenSet theme, byte baseAlpha)
+    {
+        if (theme.IsWcaGaaaHighContrast)
+        {
+            return 0u;
+        }
+
+        // Warm charcoal shadow on LightAtelier; deep ink shadow on DarkDrafting.
+        var (r, g, b) = theme.Kind == ThemeKind.LightAtelier
+            ? ((byte)28, (byte)24, (byte)20)
+            : ((byte)4, (byte)6, (byte)10);
+        return ((uint)baseAlpha << 24) | ((uint)b << 16) | ((uint)g << 8) | r;
+    }
+
+    private void EmitHudPill(RectF rect, float cornerRadius, ThemeTokenSet theme, uint shadowRgba)
+    {
+        _h3dc.AddDrawDropShadowQuad(rect, cornerRadius, shadowRadius: 10f, offsetX: 0f, offsetY: 3f, shadowRgba);
+        _h3dc.AddDrawRoundedRectQuad(rect, cornerRadius, theme.TactileButtonRgba);
+        _h3dc.AddDrawRoundedRectOutline(rect, cornerRadius, thickness: 1f, theme.BorderRgba);
+    }
+
+    private void EmitHudCenteredLabel(string text, RectF box, float fontSizePx, uint rgba)
+    {
+        if (string.IsNullOrEmpty(text) || box.Width <= 4f || box.Height <= 4f)
+        {
+            return;
+        }
+
+        var font = _glyphAtlas.Font;
+        var scale = fontSizePx / font.Header.UnitsPerEm;
+        var capMetric = font.GetMetric(font.LookupGlyph('H'));
+        var capHeightPx = capMetric.MaxY > 0 ? capMetric.MaxY * scale : font.Header.Ascender * scale * 0.7f;
+        var baselineY = box.Y + (box.Height * 0.5f) + (capHeightPx * 0.5f);
+
+        var maxChars = Math.Min(text.Length, 24);
+        var totalAdv = 0f;
+        for (var i = 0; i < maxChars; i++)
+        {
+            var gid = font.LookupGlyph(text[i]);
+            totalAdv += font.GetMetric(gid).AdvanceWidth * scale;
+        }
+
+        var penX = box.X + MathF.Max(4f, (box.Width - totalAdv) * 0.5f);
+        var maxRight = box.Right - 4f;
+        var qStart = _h3dc.MsdfQuadCount;
+        var emitted = 0;
+
+        for (var i = 0; i < maxChars; i++)
+        {
+            var gid = font.LookupGlyph(text[i]);
+            var metric = font.GetMetric(gid);
+            var adv = metric.AdvanceWidth * scale;
+            if (penX + adv > maxRight + 2f && emitted > 0)
+            {
+                break;
+            }
+
+            var bboxW = metric.MaxX - metric.MinX;
+            var bboxH = metric.MaxY - metric.MinY;
+            if (bboxW > 0 && bboxH > 0)
+            {
+                var padDesign = MathF.Max(bboxW, bboxH) * HvgfGlyphAtlas.TilePadRatio;
+                var gw = MathF.Max(1f, (bboxW + (padDesign * 2f)) * scale);
+                var gh = MathF.Max(1f, (bboxH + (padDesign * 2f)) * scale);
+                var gx = penX + ((metric.MinX - padDesign) * scale);
+                var gy = baselineY - ((metric.MaxY + padDesign) * scale);
+                _h3dc.AppendMsdfQuad(new H3dcMsdfQuad(gx, gy, gw, gh, gid, rgba));
+                emitted++;
+            }
+
+            penX += adv;
+        }
+
+        if (emitted > 0)
+        {
+            var pxRange = Math.Clamp(fontSizePx * 0.35f, 2.5f, 8.0f);
+            _h3dc.AddDrawMsdfGlyphQuads(qStart, emitted, pxRange, rgba);
+        }
+    }
+
+    private void DrawHeaderCompanionTriggers(
+        Span<byte> span, int texW, int texH, ChromeHeaderMetrics chrome, ThemeTokenSet theme, RectF clip)
+    {
+        var borderCol = (theme.BorderRgba & 0x00FFFFFFu) | 0xAA000000u;
+        PaintHeaderCompanionPill(span, texW, texH, chrome, theme, clip, borderCol, chrome.HasHistory, chrome.HistoryPill, "History", "H");
+        PaintHeaderCompanionPill(span, texW, texH, chrome, theme, clip, borderCol, chrome.HasCode, chrome.CodePill, "Code", "C");
+        PaintHeaderCompanionPill(span, texW, texH, chrome, theme, clip, borderCol, chrome.HasLog, chrome.LogPill, "Log", "L");
+        PaintHeaderCompanionPill(span, texW, texH, chrome, theme, clip, borderCol, chrome.HasNotes, chrome.NotesPill, "Notes", "N");
+    }
+
+    private void PaintHeaderCompanionPill(
+        Span<byte> span,
+        int texW,
+        int texH,
+        ChromeHeaderMetrics chrome,
+        ThemeTokenSet theme,
+        RectF clip,
+        uint borderCol,
+        bool present,
+        RectF rect,
+        string fullLabel,
+        string compactLabel)
+    {
+        if (!present)
+        {
+            return;
+        }
+
+        Surface2DRasterizer.DrawFilledRect(span, texW, texH, rect, 4f, theme.TactileButtonRgba, clip);
+        Surface2DRasterizer.DrawRectOutline(span, texW, texH, rect, 1f, borderCol, clip, 4f);
+        if (chrome.FullLabels || chrome.CompactLabels)
+        {
+            DrawCenteredSurfaceText(span, texW, texH, chrome.FullLabels ? fullLabel : compactLabel, rect, fontSizePx: 9.5f, theme.SecondaryTextRgba, clip);
+        }
+    }
+
+    private void DrawCenteredSurfaceText(
+        Span<byte> target, int texW, int texH, string text, RectF box, float fontSizePx, uint rgba, RectF clip)
+    {
+        var font = _glyphAtlas.Font;
+        var scale = fontSizePx / font.Header.UnitsPerEm;
+        var capMetric = font.GetMetric(font.LookupGlyph('H'));
+        var capHeightPx = capMetric.MaxY > 0 ? capMetric.MaxY * scale : font.Header.Ascender * scale * 0.7f;
+        var baselineY = box.Y + (box.Height * 0.5f) + (capHeightPx * 0.5f);
+
+        var totalAdv = 0f;
+        for (var i = 0; i < text.Length; i++)
+        {
+            totalAdv += font.GetMetric(font.LookupGlyph(text[i])).AdvanceWidth * scale;
+        }
+
+        var penX = box.X + ((box.Width - totalAdv) * 0.5f);
+        var textClip = box.Intersect(clip);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var gid = font.LookupGlyph(text[i]);
+            Surface2DRasterizer.DrawMsdfGlyph(target, texW, texH, _glyphAtlas, gid, penX, baselineY, fontSizePx, rgba, textClip);
+            penX += font.GetMetric(gid).AdvanceWidth * scale;
         }
     }
 
