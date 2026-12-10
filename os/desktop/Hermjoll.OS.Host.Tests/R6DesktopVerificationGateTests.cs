@@ -164,6 +164,7 @@ public sealed class R6DesktopVerificationGateTests
         Assert.Equal(GallerySceneGraph.NormalizeDegrees(yawBeforeWheelX + 12f), state.YawOffsetDeg, precision: 3);
 
         // 4. Raycast lockstep across combined yaw + Y pan + FOV zoom.
+        vm.Session.Shell.SceneGraph.SetCameraY(0.35f);
         vm.Session.OrbitAndPanGallery(deltaYawDeg: -6f, deltaYMeters: 0.20f);
         vm.Session.ZoomGallery(-34f); // 118 -> 84 deg
         Assert.Equal(84f, state.CameraFovDeg, precision: 3);
@@ -614,7 +615,7 @@ public sealed class R6DesktopVerificationGateTests
                 movedStatusCompId = statusComp.CompartmentId;
                 Assert.True(session.FocusAndCenterCompartment(movedStatusCompId));
                 Assert.True(session.TryBeginCompartmentDrag(0.50, 0.50));
-                Assert.True(session.UpdateCompartmentDrag(0.78, 0.22));
+                Assert.True(session.UpdateCompartmentDrag(0.78, 0.10));
                 Assert.True(session.CommitCompartmentDrag());
                 Assert.Equal(movedTargetSlot, statusComp.Slot);
                 Assert.Equal(movedTargetSlot, statusComp.RememberedSlot);
@@ -756,7 +757,7 @@ public sealed class R6DesktopVerificationGateTests
         Assert.NotEqual(new GallerySlot(1, 1, 1, 1), journalComp.Slot);
         Assert.True(session.Shell.SceneGraph.VerifyZeroSlotOverlap());
 
-        vm.UpdateCompartmentDrag(0.78, 0.22);
+        vm.UpdateCompartmentDrag(0.78, 0.10);
         Assert.Equal(new GallerySlot(0, 1, 1, 1), statusComp.Slot);
         Assert.Equal(new GallerySlot(1, 1, 1, 1), journalComp.Slot);
 
@@ -767,7 +768,7 @@ public sealed class R6DesktopVerificationGateTests
 
         // Re-drag and commit via DesktopViewModel.
         Assert.True(vm.TryBeginCompartmentDrag(0.50, 0.50));
-        vm.UpdateCompartmentDrag(0.78, 0.22);
+        vm.UpdateCompartmentDrag(0.78, 0.10);
         vm.CommitCompartmentDrag();
         Assert.Equal(new GallerySlot(0, 1, 1, 1), statusComp.Slot);
         Assert.Equal(new GallerySlot(0, 1, 1, 1), statusComp.RememberedSlot);

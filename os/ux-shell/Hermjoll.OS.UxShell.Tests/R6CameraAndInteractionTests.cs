@@ -727,7 +727,7 @@ public sealed class R6CameraAndInteractionTests
         comp.RenderFrame(graph, baseCtx with { StructureOverlayActive = true });
         var centerOverlayPixels = comp.BackBufferSpan.ToArray();
 
-        // Sample a band across Center (x: 320..480, y: 150..250) and Left (x: 80..220, y: 150..250).
+        // Sample bands across Center (x: 240..560, y: 80..320) and Left (x: 20..180, y: 80..320).
         var stride = comp.StrideBytes;
         static int CountChangedPixels(byte[] a, byte[] b, int strideBytes, int x0, int x1, int y0, int y1)
         {
@@ -748,8 +748,8 @@ public sealed class R6CameraAndInteractionTests
             return changed;
         }
 
-        var centerChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 320, 480, 150, 250);
-        var leftChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 80, 220, 150, 250);
+        var centerChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 240, 560, 80, 320);
+        var leftChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 20, 180, 80, 320);
         Assert.True(centerChanged > 50, $"Expected focused Center compartment to draw Structure Overlay, changed={centerChanged} px.");
         Assert.Equal(0, leftChanged);
 
@@ -761,8 +761,8 @@ public sealed class R6CameraAndInteractionTests
         comp.RenderFrame(graph, leftBaseCtx with { StructureOverlayActive = true });
         var leftOverlayPixels = comp.BackBufferSpan.ToArray();
 
-        var leftNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 80, 220, 150, 250);
-        var centerNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 320, 480, 150, 250);
+        var leftNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 20, 180, 80, 320);
+        var centerNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 240, 560, 80, 320);
         Assert.True(leftNowChanged > 50, $"Expected newly-focused Left compartment to draw Structure Overlay, changed={leftNowChanged} px.");
         Assert.Equal(0, centerNowChanged);
     }

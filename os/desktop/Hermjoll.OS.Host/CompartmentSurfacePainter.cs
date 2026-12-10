@@ -20,7 +20,9 @@ public static class CompartmentSurfacePainter
         string subtitle,
         IReadOnlyList<string> lines,
         AttentionUrgency attention = AttentionUrgency.None,
-        string? footerBadge = null)
+        string? footerBadge = null,
+        int wellWidth = 416,
+        int wellHeight = 256)
     {
         ArgumentNullException.ThrowIfNull(font);
         ArgumentNullException.ThrowIfNull(theme);
@@ -29,53 +31,65 @@ public static class CompartmentSurfacePainter
         ArgumentNullException.ThrowIfNull(lines);
 
         var builder = new SurfaceCommandBuilder();
+        var spacious = wellHeight >= 340;
+        var cardW = MathF.Max(160f, wellWidth - 16f);
+        var headerH = spacious ? 58f : 48f;
+        var dividerY = 8f + headerH + 6f;
+        var textMaxW = MathF.Max(120f, cardW - 16f);
+        var headingFontPx = spacious ? 20f : 17f;
+        var subFontPx = spacious ? 13.5f : 12f;
+        var bodyFontPx = spacious ? 15.5f : 13.5f;
+        var footerH = spacious ? 34f : 28f;
+        var footerY = MathF.Max(dividerY + 40f, wellHeight - footerH - 10f);
+        var footerFontPx = spacious ? 14f : 13f;
 
-        // Crisp tactile header card [8..56] & divider [y=62] across the 416x256 Content Well.
-        builder.NineSliceTactile(8f, 8f, 400f, 48f, TactileStyleToken.Badge, TactileState.None);
-        builder.StrokeLine(10f, 62f, 406f, 62f, 1.5f, theme.BorderRgba);
+        // Crisp tactile header card & divider across the Content Well.
+        builder.NineSliceTactile(8f, 8f, cardW, headerH, TactileStyleToken.Badge, TactileState.None);
+        builder.StrokeLine(10f, dividerY, 8f + cardW - 2f, dividerY, 1.5f, theme.BorderRgba);
 
-        // Heading (17px) + Subtitle (12px) strictly contained inside header badge [8..56].
+        // Heading + Subtitle strictly contained inside header badge.
         var headerBlocks = new SemanticTextBlock[]
         {
-            new(Truncate(heading, 34), NodeKind: 1, Depth: 0, StructureLabel: "H1"),
+            new(Truncate(heading, spacious ? 42 : 34), NodeKind: 1, Depth: 0, StructureLabel: "H1"),
         };
-        var headingOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 14f, fontSizePx: 17f);
-        EmitTextBlocks(builder, font, headerBlocks, originX: 16f, originY: headingOriginY, maxWidthPx: 384f, fontSizePx: 17f, theme.PrimaryTextRgba);
+        var headingOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: spacious ? 15f : 14f, fontSizePx: headingFontPx);
+        EmitTextBlocks(builder, font, headerBlocks, originX: 16f, originY: headingOriginY, maxWidthPx: textMaxW, fontSizePx: headingFontPx, theme.PrimaryTextRgba);
 
         var subBlocks = new SemanticTextBlock[]
         {
-            new(Truncate(subtitle, 48), NodeKind: 2, Depth: 1, StructureLabel: "Meta"),
+            new(Truncate(subtitle, spacious ? 58 : 48), NodeKind: 2, Depth: 1, StructureLabel: "Meta"),
         };
-        var subOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 36f, fontSizePx: 12f);
-        EmitTextBlocks(builder, font, subBlocks, originX: 16f, originY: subOriginY, maxWidthPx: 384f, fontSizePx: 12f, theme.SecondaryTextRgba);
+        var subOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: spacious ? 42f : 36f, fontSizePx: subFontPx);
+        EmitTextBlocks(builder, font, subBlocks, originX: 16f, originY: subOriginY, maxWidthPx: textMaxW, fontSizePx: subFontPx, theme.SecondaryTextRgba);
 
-        // Body lines (13.5px Noto Sans) cleanly positioned between divider [y=62] and footer [y=218].
-        var maxBodyLines = Math.Min(lines.Count, 7);
+        // Body lines cleanly positioned between divider and footer.
+        var maxBodyLines = Math.Min(lines.Count, spacious ? 11 : 7);
         if (maxBodyLines > 0)
         {
             var bodyBlocks = new List<SemanticTextBlock>(maxBodyLines);
+            var maxLineChars = spacious ? 56 : 46;
             for (var i = 0; i < maxBodyLines; i++)
             {
                 bodyBlocks.Add(new SemanticTextBlock(
-                    Truncate(lines[i], 46),
+                    Truncate(lines[i], maxLineChars),
                     NodeKind: 3,
                     Depth: 1,
                     StructureLabel: "Line"));
             }
 
-            var bodyOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 72f, fontSizePx: 13.5f);
-            EmitTextBlocks(builder, font, bodyBlocks, originX: 16f, originY: bodyOriginY, maxWidthPx: 384f, fontSizePx: 13.5f, theme.PrimaryTextRgba);
+            var bodyOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: dividerY + 10f, fontSizePx: bodyFontPx);
+            EmitTextBlocks(builder, font, bodyBlocks, originX: 16f, originY: bodyOriginY, maxWidthPx: textMaxW, fontSizePx: bodyFontPx, theme.PrimaryTextRgba);
         }
 
         if (!string.IsNullOrWhiteSpace(footerBadge))
         {
-            builder.NineSliceTactile(8f, 218f, 400f, 28f, TactileStyleToken.Button, TactileState.Focused);
+            builder.NineSliceTactile(8f, footerY, cardW, footerH, TactileStyleToken.Button, TactileState.Focused);
             var footerBlocks = new SemanticTextBlock[]
             {
-                new(Truncate(footerBadge, 44), NodeKind: 4, Depth: 1, StructureLabel: "Action"),
+                new(Truncate(footerBadge, spacious ? 54 : 44), NodeKind: 4, Depth: 1, StructureLabel: "Action"),
             };
-            var footerOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: 218f, boxHeight: 28f, fontSizePx: 13f);
-            EmitTextBlocks(builder, font, footerBlocks, originX: 18f, originY: footerOriginY, maxWidthPx: 380f, fontSizePx: 13f, theme.AccentRgba);
+            var footerOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: footerY, boxHeight: footerH, fontSizePx: footerFontPx);
+            EmitTextBlocks(builder, font, footerBlocks, originX: 18f, originY: footerOriginY, maxWidthPx: MathF.Max(120f, cardW - 20f), fontSizePx: footerFontPx, theme.AccentRgba);
         }
 
         if (attention != AttentionUrgency.None)
@@ -88,7 +102,7 @@ public static class CompartmentSurfacePainter
 
     /// <summary>
     /// Paints a standard tactile card surface and registers an interactive Content Well footer button
-    /// matching the exact painted rectangle <c>(8, 218, 400, 28)</c> when <paramref name="footerControlId"/> is provided.
+    /// matching the exact painted footer rectangle when <paramref name="footerControlId"/> is provided.
     /// </summary>
     public static (byte[] CommandBytes, ImmutableArray<CompartmentControlRegion> Controls) BuildCardSurfaceWithControls(
         HvgfFont font,
@@ -98,15 +112,23 @@ public static class CompartmentSurfacePainter
         IReadOnlyList<string> lines,
         AttentionUrgency attention = AttentionUrgency.None,
         string? footerBadge = null,
-        string? footerControlId = null)
+        string? footerControlId = null,
+        int wellWidth = 416,
+        int wellHeight = 256)
     {
-        var commandBytes = BuildCardSurface(font, theme, heading, subtitle, lines, attention, footerBadge);
+        var commandBytes = BuildCardSurface(font, theme, heading, subtitle, lines, attention, footerBadge, wellWidth, wellHeight);
         if (!string.IsNullOrWhiteSpace(footerBadge) && !string.IsNullOrWhiteSpace(footerControlId))
         {
+            var spacious = wellHeight >= 340;
+            var cardW = MathF.Max(160f, wellWidth - 16f);
+            var headerH = spacious ? 58f : 48f;
+            var dividerY = 8f + headerH + 6f;
+            var footerH = spacious ? 34f : 28f;
+            var footerY = MathF.Max(dividerY + 40f, wellHeight - footerH - 10f);
             var control = new CompartmentControlRegion(
                 ControlId: footerControlId,
                 Kind: CompartmentControlKind.Button,
-                LocalBounds: new RectF(8f, 218f, 400f, 28f),
+                LocalBounds: new RectF(8f, footerY, cardW, footerH),
                 Label: footerBadge);
             return (commandBytes, [control]);
         }
@@ -124,7 +146,9 @@ public static class CompartmentSurfacePainter
         string machineDomainLabel,
         string personalDomainLabel,
         IReadOnlyList<PersonaPickerRow> rows,
-        AttentionUrgency attention = AttentionUrgency.None)
+        AttentionUrgency attention = AttentionUrgency.None,
+        int wellWidth = 416,
+        int wellHeight = 256)
     {
         ArgumentNullException.ThrowIfNull(font);
         ArgumentNullException.ThrowIfNull(theme);
@@ -132,45 +156,61 @@ public static class CompartmentSurfacePainter
         ArgumentNullException.ThrowIfNull(personalDomainLabel);
         ArgumentNullException.ThrowIfNull(rows);
 
+        var spacious = wellHeight >= 340;
+        var cardW = MathF.Max(160f, wellWidth - 16f);
+        var headerH = spacious ? 58f : 48f;
+        var dividerY = 8f + headerH + 6f;
+        var textMaxW = MathF.Max(120f, cardW - 16f);
+        var headingFontPx = spacious ? 20f : 17f;
+        var subFontPx = spacious ? 13.5f : 12f;
+        var rowH = spacious ? 38f : 30f;
+        var rowStep = spacious ? 46f : 36f;
+        var footerH = spacious ? 34f : 28f;
+        var footerY = MathF.Max(dividerY + 40f, wellHeight - footerH - 10f);
+        var maxRowsBudget = Math.Max(1, (int)((footerY - (dividerY + 10f)) / rowStep));
+        var maxVisibleRows = Math.Min(rows.Count, maxRowsBudget);
+        var toggleW = spacious ? 84f : 70f;
+        var bodyW = MathF.Max(100f, cardW - toggleW - 6f);
+
         var builder = new SurfaceCommandBuilder();
-        var controls = ImmutableArray.CreateBuilder<CompartmentControlRegion>((Math.Min(rows.Count, 4) * 2) + 1);
+        var controls = ImmutableArray.CreateBuilder<CompartmentControlRegion>((maxVisibleRows * 2) + 1);
 
-        // Header card [8..56] & divider [y=62] across 416x256 Content Well.
-        builder.NineSliceTactile(8f, 8f, 400f, 48f, TactileStyleToken.Badge, TactileState.None);
-        builder.StrokeLine(10f, 62f, 406f, 62f, 1.5f, theme.BorderRgba);
+        // Header card & divider across Content Well.
+        builder.NineSliceTactile(8f, 8f, cardW, headerH, TactileStyleToken.Badge, TactileState.None);
+        builder.StrokeLine(10f, dividerY, 8f + cardW - 2f, dividerY, 1.5f, theme.BorderRgba);
 
-        var headingOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 14f, fontSizePx: 17f);
+        var headingOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: spacious ? 15f : 14f, fontSizePx: headingFontPx);
         EmitTextBlocks(
             builder,
             font,
             [new SemanticTextBlock("Persona Picker", NodeKind: 1, Depth: 0, StructureLabel: "H1")],
             originX: 16f,
             originY: headingOriginY,
-            maxWidthPx: 384f,
-            fontSizePx: 17f,
+            maxWidthPx: textMaxW,
+            fontSizePx: headingFontPx,
             theme.PrimaryTextRgba);
 
-        var subOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 36f, fontSizePx: 12f);
+        var subOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: spacious ? 42f : 36f, fontSizePx: subFontPx);
         EmitTextBlocks(
             builder,
             font,
-            [new SemanticTextBlock(Truncate($"{machineDomainLabel} -> {personalDomainLabel}", 48), NodeKind: 2, Depth: 1, StructureLabel: "Meta")],
+            [new SemanticTextBlock(Truncate($"{machineDomainLabel} -> {personalDomainLabel}", spacious ? 58 : 48), NodeKind: 2, Depth: 1, StructureLabel: "Meta")],
             originX: 16f,
             originY: subOriginY,
-            maxWidthPx: 384f,
-            fontSizePx: 12f,
+            maxWidthPx: textMaxW,
+            fontSizePx: subFontPx,
             theme.SecondaryTextRgba);
 
-        // Up to 4 interactive Persona rows [y=68..208], each 30px tall with 6px spacing.
-        var maxVisibleRows = Math.Min(rows.Count, 4);
+        // Interactive Persona rows.
+        var rowFontPx = spacious ? 14f : 12.5f;
+        var toggleFontPx = spacious ? 13.5f : 12f;
         for (var i = 0; i < maxVisibleRows; i++)
         {
             var row = rows[i];
-            var rowY = 68f + (i * 36f);
-            const float rowH = 30f;
+            var rowY = (dividerY + 6f) + (i * rowStep);
 
-            var bodyRect = new RectF(8f, rowY, 324f, rowH);
-            var toggleRect = new RectF(338f, rowY, 70f, rowH);
+            var bodyRect = new RectF(8f, rowY, bodyW, rowH);
+            var toggleRect = new RectF(8f + bodyW + 6f, rowY, toggleW, rowH);
 
             builder.NineSliceTactile(
                 bodyRect.X,
@@ -181,16 +221,16 @@ public static class CompartmentSurfacePainter
                 row.IsActiveCreationTarget ? TactileState.Focused : TactileState.None);
 
             var activeMark = row.IsActiveCreationTarget ? "* " : "  ";
-            var rowLabel = Truncate($"{activeMark}{row.Petname} ({row.FormattedBalance}) [{row.CompartmentCount}]", 36);
-            var rowTextY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: rowY, boxHeight: rowH, fontSizePx: 12.5f);
+            var rowLabel = Truncate($"{activeMark}{row.Petname} ({row.FormattedBalance}) [{row.CompartmentCount}]", spacious ? 46 : 36);
+            var rowTextY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: rowY, boxHeight: rowH, fontSizePx: rowFontPx);
             EmitTextBlocks(
                 builder,
                 font,
                 [new SemanticTextBlock(rowLabel, NodeKind: 3, Depth: 1, StructureLabel: "PersonaRow")],
-                originX: bodyRect.X + 8f,
+                originX: bodyRect.X + 10f,
                 originY: rowTextY,
-                maxWidthPx: bodyRect.Width - 16f,
-                fontSizePx: 12.5f,
+                maxWidthPx: bodyRect.Width - 20f,
+                fontSizePx: rowFontPx,
                 row.IsVisibleInGallery ? theme.PrimaryTextRgba : theme.SecondaryTextRgba);
 
             var pidHex = row.PersonaId.ToString();
@@ -210,15 +250,15 @@ public static class CompartmentSurfacePainter
                 row.IsVisibleInGallery ? TactileState.Focused : TactileState.Disabled);
 
             var toggleLabel = row.IsVisibleInGallery ? "[ON]" : "[OFF]";
-            var toggleTextY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: rowY, boxHeight: rowH, fontSizePx: 12f);
+            var toggleTextY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: rowY, boxHeight: rowH, fontSizePx: toggleFontPx);
             EmitTextBlocks(
                 builder,
                 font,
                 [new SemanticTextBlock(toggleLabel, NodeKind: 4, Depth: 1, StructureLabel: "Toggle")],
-                originX: toggleRect.X + 12f,
+                originX: toggleRect.X + (spacious ? 18f : 12f),
                 originY: toggleTextY,
                 maxWidthPx: toggleRect.Width - 16f,
-                fontSizePx: 12f,
+                fontSizePx: toggleFontPx,
                 row.IsVisibleInGallery ? theme.AccentRgba : theme.SecondaryTextRgba);
 
             controls.Add(new CompartmentControlRegion(
@@ -229,18 +269,18 @@ public static class CompartmentSurfacePainter
                 Payload: pidHex));
         }
 
-        // Footer button [8, 218, 400, 28]: + New Persona.
-        var footerRect = new RectF(8f, 218f, 400f, 28f);
+        // Footer button: + New Persona.
+        var footerRect = new RectF(8f, footerY, cardW, footerH);
         builder.NineSliceTactile(footerRect.X, footerRect.Y, footerRect.Width, footerRect.Height, TactileStyleToken.Button, TactileState.Focused);
-        var footerOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: footerRect.Y, boxHeight: footerRect.Height, fontSizePx: 13f);
+        var footerOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: footerRect.Y, boxHeight: footerRect.Height, fontSizePx: spacious ? 14f : 13f);
         EmitTextBlocks(
             builder,
             font,
             [new SemanticTextBlock("+ New Persona", NodeKind: 4, Depth: 1, StructureLabel: "Action")],
             originX: 18f,
             originY: footerOriginY,
-            maxWidthPx: 380f,
-            fontSizePx: 13f,
+            maxWidthPx: MathF.Max(120f, cardW - 20f),
+            fontSizePx: spacious ? 14f : 13f,
             theme.AccentRgba);
 
         controls.Add(new CompartmentControlRegion(

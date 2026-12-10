@@ -36,8 +36,9 @@ public sealed class GallerySceneGraph
 {
     public const float VisibleHalfArcDeg = 90f;
     public const float EdgeFadeStartDeg = 75f;
-    public const float RowHeightMeters = 0.56f;
-    public const float RowGapMeters = 0.06f;
+    public const float RowHeightMeters = 0.94f;
+    public const float RowGapMeters = 0.14f;
+    public const float ColumnGapDeg = 4.5f;
 
     private static ReadOnlySpan<byte> GalleryMagic => "HGAL"u8;
     private const ushort FormatVersionV1 = 1;
@@ -237,7 +238,7 @@ public sealed class GallerySceneGraph
         var slot = node.Slot;
         var centerCol = slot.ColIndex + ((slot.ColSpan - 1) * 0.5f);
         var centerTheta = centerCol * State.SlotAngularWidthDeg;
-        var angularWidth = slot.ColSpan * State.SlotAngularWidthDeg;
+        var angularWidth = MathF.Max(4f, (slot.ColSpan * State.SlotAngularWidthDeg) - ColumnGapDeg);
 
         var relTheta = NormalizeDegrees(centerTheta - State.YawOffsetDeg);
         var absRel = MathF.Abs(relTheta);
@@ -320,7 +321,7 @@ public sealed class GallerySceneGraph
                 var slot = node.Slot;
                 var centerCol = slot.ColIndex + ((slot.ColSpan - 1) * 0.5f);
                 var centerTheta = centerCol * State.SlotAngularWidthDeg;
-                var halfSlot = slot.ColSpan * State.SlotAngularWidthDeg * 0.5f;
+                var halfSlot = MathF.Max(4f, (slot.ColSpan * State.SlotAngularWidthDeg) - ColumnGapDeg) * 0.5f;
                 var absRel = MathF.Abs(NormalizeDegrees(centerTheta - State.YawOffsetDeg));
                 if ((absRel - halfSlot) >= clampedFov || absRel >= VisibleHalfArcDeg)
                 {

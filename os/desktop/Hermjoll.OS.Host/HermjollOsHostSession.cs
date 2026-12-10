@@ -585,6 +585,21 @@ public sealed class HermjollOsHostSession : IDisposable
                 var decodedGallery = GallerySceneGraph.DeserializeState(hgalObj.Payload.Span);
                 if (decodedGallery.Succeeded && decodedGallery.Value is not null)
                 {
+                    // Upgrade legacy 36 deg / 420x280 persisted galleries to the 4:3 Atelier proportions cleanly.
+                    if (MathF.Abs(decodedGallery.Value.SlotAngularWidthDeg - 36f) < 0.01f)
+                    {
+                        decodedGallery.Value.SlotAngularWidthDeg = GalleryState.DefaultSlotAngularWidthDeg;
+                    }
+
+                    foreach (var restoredComp in decodedGallery.Value.Compartments.Values)
+                    {
+                        if (restoredComp.SurfaceWidthPx == 420 && restoredComp.SurfaceHeightPx == 280)
+                        {
+                            restoredComp.SurfaceWidthPx = DesktopCompartmentWidthPx;
+                            restoredComp.SurfaceHeightPx = DesktopCompartmentHeightPx;
+                        }
+                    }
+
                     Shell.SceneGraph.BindState(decodedGallery.Value);
                     Shell.GalleryRegistry.SyncNextCompartmentId(decodedGallery.Value);
                     _systemStatusCompartmentId = loadedDiskState.SystemStatusCompartmentId;
@@ -613,6 +628,10 @@ public sealed class HermjollOsHostSession : IDisposable
                 var gallery = Shell.GalleryRegistry.ActiveGallery;
                 var sysComp = gallery.Compartments.Values.First(static c => c.AppKind == "hermjoll/utility/system-status");
                 var guideComp = gallery.Compartments.Values.First(static c => c.AppKind == "hermjoll/utility/guide");
+                sysComp.SurfaceWidthPx = DesktopCompartmentWidthPx;
+                sysComp.SurfaceHeightPx = DesktopCompartmentHeightPx;
+                guideComp.SurfaceWidthPx = DesktopCompartmentWidthPx;
+                guideComp.SurfaceHeightPx = DesktopCompartmentHeightPx;
                 _systemStatusCompartmentId = sysComp.CompartmentId;
                 _guideCompartmentId = guideComp.CompartmentId;
 
@@ -2401,6 +2420,9 @@ public sealed class HermjollOsHostSession : IDisposable
         Shell.SwitchGallery(nextId, _clockMs);
     }
 
+    private const int DesktopCompartmentWidthPx = 560;
+    private const int DesktopCompartmentHeightPx = 420;
+
     private ulong SpawnAppCompartment(
         string title,
         string appKind,
@@ -2415,7 +2437,9 @@ public sealed class HermjollOsHostSession : IDisposable
             owningPersonaId ?? DefaultPersonaId,
             owningDomainId ?? DefaultDomainId,
             slot,
-            appKind);
+            appKind,
+            surfaceWidthPx: DesktopCompartmentWidthPx,
+            surfaceHeightPx: DesktopCompartmentHeightPx);
         Shell.SceneGraph.TryPlaceCompartment(node, slot, allowDisplace: true);
         return id;
     }
@@ -2664,6 +2688,7 @@ public sealed class HermjollOsHostSession : IDisposable
                 $"T2:       {T2Store.Count} objs ({T2Store.TotalBytes} B)",
             };
             var diskTag = string.IsNullOrWhiteSpace(PersistentDirectory) ? "Ephemeral RAM" : $"Disk Boot #{BootCount}";
+            var (sysWellW, sysWellH) = ComputeContentWellSize(sysNode);
             var (sysCmds, sysCtrls) = CompartmentSurfacePainter.BuildCardSurfaceWithControls(
                 Shell.Font,
                 Shell.Theme,
@@ -2672,7 +2697,9 @@ public sealed class HermjollOsHostSession : IDisposable
                 lines,
                 sysNode.AttentionUrgency,
                 footerBadge: "Boot: Hybrid PQ Verified (Step Chip)",
-                footerControlId: "step-chip");
+                footerControlId: "step-chip",
+                wellWidth: sysWellW,
+                wellHeight: sysWellH);
             SetSurfaceCommands(sysNode, sysCmds, sysCtrls);
         }
 
@@ -2681,12 +2708,14 @@ public sealed class HermjollOsHostSession : IDisposable
             var lines = new List<string>
             {
                 "Click a window to focus & center",
-                "Middle-drag / Arrows: rotate 3D arc",
+                "Drag a window to move its 3D slot",
+                "Middle-drag: orbit & pan vertically",
                 "Mouse wheel: zoom FOV in/out",
-                "Alt: toggle Structure Overlay",
+                "Alt: focused Semantic Overlay",
                 "Ctrl+N/L/K/H: companion sheets",
                 "Super+L: lock Argon2id Vault",
             };
+            var (guideWellW, guideWellH) = ComputeContentWellSize(guideNode);
             SetSurfaceCommands(guideNode, CompartmentSurfacePainter.BuildCardSurface(
                 Shell.Font,
                 Shell.Theme,
@@ -2694,7 +2723,9 @@ public sealed class HermjollOsHostSession : IDisposable
                 "Curved 180 deg Spatial Gallery",
                 lines,
                 guideNode.AttentionUrgency,
-                "TransientOverlayCap Exclusive"));
+                "TransientOverlayCap Exclusive",
+                wellWidth: guideWellW,
+                wellHeight: guideWellH));
         }
 
         if (state.Compartments.TryGetValue(_journalCompartmentId, out var journalNode))
@@ -2710,7 +2741,7 @@ public sealed class HermjollOsHostSession : IDisposable
             }
             else
             {
-                var start = Math.Max(0, _peerFeed.Count - 6);
+                var start = Math.Max(0, _peerFeed.Count - 10);
                 for (var i = start; i < _peerFeed.Count; i++)
                 {
                     var entry = _peerFeed[i];
@@ -2720,6 +2751,7 @@ public sealed class HermjollOsHostSession : IDisposable
                 }
             }
 
+            var (journalWellW, journalWellH) = ComputeContentWellSize(journalNode);
             SetSurfaceCommands(journalNode, CompartmentSurfacePainter.BuildCardSurface(
                 Shell.Font,
                 Shell.Theme,
@@ -2727,7 +2759,9 @@ public sealed class HermjollOsHostSession : IDisposable
                 $"Feed entries: {_peerFeed.Count}",
                 lines,
                 journalNode.AttentionUrgency,
-                journalNode.AttentionUrgency != AttentionUrgency.None ? "NEW PEER ACTIVITY!" : "Encrypted FLIP + HJOB"));
+                journalNode.AttentionUrgency != AttentionUrgency.None ? "NEW PEER ACTIVITY!" : "Encrypted FLIP + HJOB",
+                wellWidth: journalWellW,
+                wellHeight: journalWellH));
         }
 
         if (state.Compartments.TryGetValue(_contactsCompartmentId, out var contactsNode))
@@ -2741,7 +2775,7 @@ public sealed class HermjollOsHostSession : IDisposable
             }
             else
             {
-                for (var i = 0; i < Math.Min(peers.Count, 6); i++)
+                for (var i = 0; i < Math.Min(peers.Count, 10); i++)
                 {
                     var p = peers[i];
                     var st = p.HasFlipSession ? "PQ" : "L2";
@@ -2750,6 +2784,7 @@ public sealed class HermjollOsHostSession : IDisposable
                 }
             }
 
+            var (contactsWellW, contactsWellH) = ComputeContentWellSize(contactsNode);
             SetSurfaceCommands(contactsNode, CompartmentSurfacePainter.BuildCardSurface(
                 Shell.Font,
                 Shell.Theme,
@@ -2757,7 +2792,9 @@ public sealed class HermjollOsHostSession : IDisposable
                 $"Discovered: {peers.Count} ({pqPeers} PQ-FLIP)",
                 lines,
                 contactsNode.AttentionUrgency,
-                "X25519 + ML-KEM-768 AEAD"));
+                "X25519 + ML-KEM-768 AEAD",
+                wellWidth: contactsWellW,
+                wellHeight: contactsWellH));
         }
 
         if (state.Compartments.TryGetValue(_liveCodeCompartmentId, out var codeNode))
@@ -2770,6 +2807,7 @@ public sealed class HermjollOsHostSession : IDisposable
                 "end",
                 $"Out: {_lastVerdandiResultSummary}",
             };
+            var (codeWellW, codeWellH) = ComputeContentWellSize(codeNode);
             var (codeCmds, codeCtrls) = CompartmentSurfacePainter.BuildCardSurfaceWithControls(
                 Shell.Font,
                 Shell.Theme,
@@ -2778,23 +2816,34 @@ public sealed class HermjollOsHostSession : IDisposable
                 lines,
                 codeNode.AttentionUrgency,
                 footerBadge: "Click Run Verdandi App",
-                footerControlId: "run-verdandi");
+                footerControlId: "run-verdandi",
+                wellWidth: codeWellW,
+                wellHeight: codeWellH);
             SetSurfaceCommands(codeNode, codeCmds, codeCtrls);
         }
 
         if (state.Compartments.TryGetValue(_personaPickerCompartmentId, out var pickerNode))
         {
+            var (pickerWellW, pickerWellH) = ComputeContentWellSize(pickerNode);
             var (pickerCmds, pickerCtrls) = CompartmentSurfacePainter.BuildPersonaPickerSurface(
                 Shell.Font,
                 Shell.Theme,
                 MachineDomainLabel,
                 DomainLabel,
                 personaRows,
-                pickerNode.AttentionUrgency);
+                pickerNode.AttentionUrgency,
+                wellWidth: pickerWellW,
+                wellHeight: pickerWellH);
             SetSurfaceCommands(pickerNode, pickerCmds, pickerCtrls);
         }
 
         RepaintOpenCompanionSheetsLocked();
+    }
+
+    private static (int WellWidth, int WellHeight) ComputeContentWellSize(CompartmentNode node)
+    {
+        var (texW, texH) = CompartmentChromeLayout.ComputeClampedTextureSize(node.SurfaceWidthPx, node.SurfaceHeightPx);
+        return (Math.Max(60, texW - 4), Math.Max(24, texH - CompartmentChromeLayout.DefaultHeaderHeightPx - 2));
     }
 
     private void RepaintOpenCompanionSheetsLocked()

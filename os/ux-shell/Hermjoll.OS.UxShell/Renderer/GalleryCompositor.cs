@@ -139,7 +139,7 @@ public sealed class GalleryCompositor
     private readonly Dictionary<ulong, CachedSurfaceTexture> _sheetSurfaceCache = [];
     private readonly List<string> _drawOrderScratch = new(64);
     // Reusable scratch buffer for compartment Content Well rasterization (avoids per-rebuild LOH allocations!).
-    private byte[] _wellScratchBuffer = new byte[420 * 280 * 4];
+    private byte[] _wellScratchBuffer = new byte[CompartmentChromeLayout.MaxTextureWidthPx * CompartmentChromeLayout.MaxTextureHeightPx * 4];
 
     // Pre-allocated viewport buffers so hot RenderFrame calls incur ZERO LOH allocations!
     private byte[] _backBuffer = [];

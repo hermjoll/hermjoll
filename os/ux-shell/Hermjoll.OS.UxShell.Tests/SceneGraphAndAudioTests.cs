@@ -152,8 +152,8 @@ public sealed class SceneGraphAndAudioTests
         var graph = new GallerySceneGraph(gallery);
 
         var center = new CompartmentNode(1, "Center", p, d, new GallerySlot(1, 0, 1, 1));
-        var edge = new CompartmentNode(2, "Edge", p, d, new GallerySlot(1, 2, 1, 1)); // 72°
-        var far = new CompartmentNode(3, "Far", p, d, new GallerySlot(1, 3, 1, 1));   // 108° -> culled
+        var edge = new CompartmentNode(2, "Edge", p, d, new GallerySlot(1, 1, 1, 1)); // 45° (visible)
+        var far = new CompartmentNode(3, "Far", p, d, new GallerySlot(1, 3, 1, 1));   // 135° -> culled
         graph.TryPlaceCompartment(center, center.Slot, allowDisplace: false);
         graph.TryPlaceCompartment(edge, edge.Slot, allowDisplace: false);
         graph.TryPlaceCompartment(far, far.Slot, allowDisplace: false);

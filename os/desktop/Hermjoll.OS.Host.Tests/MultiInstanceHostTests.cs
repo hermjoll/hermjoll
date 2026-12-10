@@ -725,7 +725,7 @@ public sealed class MultiInstanceHostTests
         Assert.True(host.Shell.SceneGraph.VerifyZeroSlotOverlap());
 
         // 3. Drag up to empty slot (Row 0, Col 1) -> Journal & Mesh snaps right back to its remembered slot (Row 1, Col 1)!
-        Assert.True(host.UpdateCompartmentDrag(0.78, 0.22));
+        Assert.True(host.UpdateCompartmentDrag(0.78, 0.10));
         Assert.Equal(new GallerySlot(0, 1, 1, 1), statusComp.Slot);
         Assert.Equal(new GallerySlot(1, 1, 1, 1), journalComp.Slot);
         Assert.True(host.Shell.SceneGraph.VerifyZeroSlotOverlap());
@@ -738,7 +738,7 @@ public sealed class MultiInstanceHostTests
 
         // 5. Re-drag System Status to (Row 0, Col 1) and commit -> persists as new RememberedSlot!
         Assert.True(host.TryBeginCompartmentDrag(0.50, 0.50));
-        Assert.True(host.UpdateCompartmentDrag(0.78, 0.22));
+        Assert.True(host.UpdateCompartmentDrag(0.78, 0.10));
         Assert.True(host.CommitCompartmentDrag());
         Assert.False(host.Shell.SceneGraph.IsDraggingSlot);
         Assert.Equal(new GallerySlot(0, 1, 1, 1), statusComp.Slot);
