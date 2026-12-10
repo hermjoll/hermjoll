@@ -466,6 +466,62 @@ public sealed class CapabilityTable
     }
 
     /// <summary>
+    /// Monotonically attenuates <paramref name="sourceHandle"/> and transfers the resulting capability
+    /// into <paramref name="targetTable"/>, preserving the exact underlying <see cref="OsCap"/>, all
+    /// ancestor caveat segments and stateful counters, all <paramref name="additionalCaveats"/>, and
+    /// all parent/caretaker <see cref="Membrane"/> revocation links with zero leaked source slots.
+    /// </summary>
+    public CapResult<(uint TargetHandle, RevokeHandle? RevokeHandle, CapDescriptor Descriptor)> TransferAttenuatedTo(
+        uint sourceHandle,
+        CapabilityTable targetTable,
+        CapPermissions allowedMask,
+        ImmutableArray<Caveat> additionalCaveats = default,
+        bool createRevocableMembrane = true,
+        string? overrideLabel = null)
+    {
+        ArgumentNullException.ThrowIfNull(targetTable);
+
+        var atten = Attenuate(
+            sourceHandle,
+            allowedMask,
+            additionalCaveats,
+            createCaretakerRevokeHandle: createRevocableMembrane,
+            overrideLabel: overrideLabel);
+
+        if (!atten.Succeeded)
+        {
+            return CapResult.Fail<(uint, RevokeHandle?, CapDescriptor)>(atten.ErrorCode);
+        }
+
+        var (attenuatedHandle, revokeHandle) = atten.Value;
+        var inspect = InspectCap(attenuatedHandle);
+        if (!inspect.Succeeded)
+        {
+            RevokeHandleSlot(attenuatedHandle);
+            revokeHandle?.Revoke();
+            return CapResult.Fail<(uint, RevokeHandle?, CapDescriptor)>(inspect.ErrorCode);
+        }
+
+        var descriptor = inspect.Value!;
+        if (ReferenceEquals(targetTable, this))
+        {
+            return CapResult.Ok((attenuatedHandle, revokeHandle, descriptor));
+        }
+
+        if (!TryExportForTransfer(attenuatedHandle, out var transferred, out var exportErr) || transferred is null)
+        {
+            RevokeHandleSlot(attenuatedHandle);
+            revokeHandle?.Revoke();
+            return CapResult.Fail<(uint, RevokeHandle?, CapDescriptor)>(exportErr);
+        }
+
+        // Release the temporary attenuated slot on the source table so zero source slots leak.
+        RevokeHandleSlot(attenuatedHandle);
+        var targetHandle = targetTable.ImportTransferred(transferred);
+        return CapResult.Ok((targetHandle, revokeHandle, descriptor));
+    }
+
+    /// <summary>
     /// Wraps a bundle of capabilities behind a single transitive Membrane, chaining any existing
     /// parent membranes so nested revocation cuts all descendants atomically in O(1).
     /// Pre-validates all handles before inserting any slot so failures leak zero slots.

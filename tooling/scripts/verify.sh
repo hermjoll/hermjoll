@@ -53,5 +53,7 @@ dotnet run --project benchmarks/os-identity-payments/Hermjoll.OS.IdentityPayment
   --configuration Release --no-build
 dotnet run --project benchmarks/os-integration/Hermjoll.OS.Integration.Benchmarks/Hermjoll.OS.Integration.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/os-ux-shell/Hermjoll.OS.UxShell.Benchmarks/Hermjoll.OS.UxShell.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

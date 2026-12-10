@@ -224,13 +224,17 @@ public sealed class ScalingBenchmarkHarnessTests
             long acc = 0x1234;
             for (var c = 0; c < size; c++)
             {
-                // Keep each chunk below .NET's 85,000-byte LOH threshold so 1x and 8x both allocate on SOH.
-                var data = new int[512];
-                for (var i = 0; i < data.Length; i++)
+                // Keep each chunk small (512 B) so 1x (16 KiB) and 8x (128 KiB) both stay on SOH
+                // and inside per-core L2 cache even under 16-process parallel test execution.
+                var data = new int[128];
+                for (var pass = 0; pass < 4; pass++)
                 {
-                    var v = ((c * 512) + i) * 31;
-                    data[i] = v;
-                    acc = (acc * 17L) ^ v;
+                    for (var i = 0; i < data.Length; i++)
+                    {
+                        var v = ((c * 128) + i + pass) * 31;
+                        data[i] = v;
+                        acc = (acc * 17L) ^ v;
+                    }
                 }
             }
 
