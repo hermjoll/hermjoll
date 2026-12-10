@@ -1542,6 +1542,15 @@ public sealed class HermjollOsHostSession : IDisposable
 
     public void RotateGallery(float deltaYawDeg)
     {
+        OrbitAndPanGallery(deltaYawDeg, deltaYMeters: 0f);
+    }
+
+    /// <summary>
+    /// Atomically rotates the Gallery camera around +Y (yaw) and translates it vertically along the Y axis
+    /// (e.g., from middle-mouse drag) in a single render pass.
+    /// </summary>
+    public void OrbitAndPanGallery(float deltaYawDeg, float deltaYMeters)
+    {
         lock (_sessionLock)
         {
             if (Volatile.Read(ref _disposed) != 0 || !Shell.VaultGate.IsUnlocked)
@@ -1549,11 +1558,21 @@ public sealed class HermjollOsHostSession : IDisposable
                 return;
             }
 
-            Shell.SceneGraph.RotateYaw(deltaYawDeg);
+            if (float.IsFinite(deltaYawDeg) && MathF.Abs(deltaYawDeg) > 1e-5f)
+            {
+                Shell.SceneGraph.RotateYaw(deltaYawDeg);
+            }
+
+            if (float.IsFinite(deltaYMeters) && MathF.Abs(deltaYMeters) > 1e-5f)
+            {
+                Shell.SceneGraph.PanVertical(deltaYMeters);
+            }
+
             Shell.LockGuard.BeginLayoutTransition(_clockMs, Shell.Accessibility.ReducedMotion);
             _frameDirty = true;
             _diskDirty = true;
             LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
         }
 
         RaiseStateChanged();
@@ -1744,6 +1763,34 @@ public sealed class HermjollOsHostSession : IDisposable
 
                         break;
 
+                    case ZLayer.TransientSheetLayer:
+                        for (var si = Shell.SceneGraph.State.TransientSheets.Count - 1; si >= 0; si--)
+                        {
+                            var sheet = Shell.SceneGraph.State.TransientSheets[si];
+                            if (sheet.SheetId != hit.TargetId || !sheet.IsVisible)
+                            {
+                                continue;
+                            }
+
+                            if (TransientSheetChromeLayout.IsCloseButtonHit(sheet, hit.LocalU, hit.LocalV))
+                            {
+                                Shell.SceneGraph.CloseCompanionSheet(sheet.SheetId);
+                                Shell.Focus.CloseSheetAndRestoreParent(sheet.SheetId, sheet.ParentCompartmentId, Shell.SceneGraph.State);
+                                LastControlActionSummary = $"Closed {sheet.Title}.";
+                            }
+                            else
+                            {
+                                // Raise clicked sheet to the top of Layer 2 so overlapping sheets respond cleanly.
+                                Shell.SceneGraph.BringCompanionSheetToFront(sheet.SheetId);
+                                Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.TransientSheet, sheet.SheetId));
+                                LastControlActionSummary = $"Focused {sheet.Title} (click [X] or press Esc to close).";
+                            }
+
+                            break;
+                        }
+
+                        break;
+
                     case ZLayer.GalleryCylinderLayer:
                         var previouslyFocusedId = Shell.Focus.FocusedTarget.Kind == FocusTargetKind.Compartment
                             ? Shell.Focus.FocusedTarget.TargetId
@@ -1889,6 +1936,14 @@ public sealed class HermjollOsHostSession : IDisposable
                 {
                     _lockedPassphraseBuffer.Append((char)codepoint);
                 }
+            }
+            else if (action == KeyAction.Down && hidUsage == 0x29 && Shell.SceneGraph.State.TransientSheets.Count > 0) // HID Escape -> close topmost companion sheet
+            {
+                var topSheet = Shell.SceneGraph.State.TransientSheets[^1];
+                Shell.SceneGraph.CloseCompanionSheet(topSheet.SheetId);
+                Shell.Focus.CloseSheetAndRestoreParent(topSheet.SheetId, topSheet.ParentCompartmentId, Shell.SceneGraph.State);
+                LastControlActionSummary = $"Closed {topSheet.Title}.";
+                shouldRaise = true;
             }
             else if (dispatch.Consumed || dispatch.Action != KeyboardActionKind.None)
             {
@@ -2067,7 +2122,16 @@ public sealed class HermjollOsHostSession : IDisposable
         }
         else
         {
-            Shell.SceneGraph.OpenCompanionSheet(targetId, kind);
+            var opened = Shell.SceneGraph.OpenCompanionSheet(
+                targetId,
+                kind,
+                (int)Display.ActiveMode.Width,
+                (int)Display.ActiveMode.Height);
+            if (opened.Succeeded && opened.Value is not null)
+            {
+                RepaintCompanionSheetLocked(opened.Value);
+                Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.TransientSheet, opened.Value.SheetId));
+            }
         }
     }
 
@@ -2415,6 +2479,119 @@ public sealed class HermjollOsHostSession : IDisposable
                 pickerNode.AttentionUrgency);
             SetSurfaceCommands(pickerNode, pickerCmds, pickerCtrls);
         }
+
+        RepaintOpenCompanionSheetsLocked();
+    }
+
+    private void RepaintOpenCompanionSheetsLocked()
+    {
+        var sheets = Shell.SceneGraph.State.TransientSheets;
+        for (var i = 0; i < sheets.Count; i++)
+        {
+            if (sheets[i].IsVisible)
+            {
+                RepaintCompanionSheetLocked(sheets[i]);
+            }
+        }
+    }
+
+    private void RepaintCompanionSheetLocked(TransientSheetNode sheet)
+    {
+        var well = TransientSheetChromeLayout.GetContentWellRect(sheet.ScreenBounds);
+        Shell.SceneGraph.State.Compartments.TryGetValue(sheet.ParentCompartmentId, out var parent);
+        var parentTitle = parent?.Title ?? $"Compartment #{sheet.ParentCompartmentId}";
+
+        string subtitle;
+        var lines = new List<string>();
+        switch (sheet.Kind)
+        {
+            case CompanionSheetKind.Notes:
+                subtitle = $"Private Notes for {parentTitle} (persisted orthogonally)";
+                if (parent is not null && parent.PrivateNotes.Count > 0)
+                {
+                    for (var i = 0; i < parent.PrivateNotes.Count; i++)
+                    {
+                        lines.Add($"- {parent.PrivateNotes[i]}");
+                    }
+                }
+                else
+                {
+                    lines.Add($"No private notes recorded yet for {parentTitle}.");
+                    lines.Add($"Owning Persona: {(parent is not null && !parent.OwningPersonaId.IsZero ? Shell.PersonaPicker.BuildBadge(parent.OwningPersonaId).Petname : "System")}");
+                    lines.Add("Notes live on Layer 2 without bumping Gallery slots.");
+                    lines.Add("Use Pin to Slot to promote notes into a compartment.");
+                }
+
+                break;
+
+            case CompanionSheetKind.Log:
+                subtitle = $"Live Machine System Log ({MachineName}.machine)";
+                var logRes = Shell.SystemLog.QueryLog(Shell.DefaultSystemLogReadCap, new MetadataQuery());
+                var logEntries = logRes.Succeeded && logRes.Value is not null ? logRes.Value : [];
+                if (logEntries.Count == 0)
+                {
+                    lines.Add("No system log entries recorded yet.");
+                }
+                else
+                {
+                    var start = Math.Max(0, logEntries.Count - 10);
+                    for (var i = start; i < logEntries.Count; i++)
+                    {
+                        lines.Add(logEntries[i].Title);
+                    }
+                }
+
+                break;
+
+            case CompanionSheetKind.Code:
+                subtitle = $"Verdandi Viewer & Live Source ({parentTitle})";
+                if (sheet.ParentCompartmentId == _liveCodeCompartmentId)
+                {
+                    var srcLines = _lastVerdandiSource.Split('\n');
+                    for (var i = 0; i < srcLines.Length; i++)
+                    {
+                        lines.Add(srcLines[i].TrimEnd('\r'));
+                    }
+
+                    lines.Add(string.Empty);
+                    lines.Add($"Last 4x4 Chip Run: {_lastVerdandiResultSummary}");
+                }
+                else
+                {
+                    lines.Add($"Compartment: {parentTitle} (#{sheet.ParentCompartmentId})");
+                    lines.Add($"AppKind: {parent?.AppKind ?? "hermjoll/system"}");
+                    lines.Add($"Chip: {Options.MeshWidth}x{Options.MeshHeight} Laeradr ({GetTotalChipInteractionsLocked()} ops)");
+                    lines.Add($"Boot Bundle: #{ServiceCodeBundleHash.ToString()[..16]}");
+                    lines.Add("Status: Live fork & A/B preview sandbox ready.");
+                }
+
+                break;
+
+            case CompanionSheetKind.History:
+                subtitle = $"Orthogonal Persistence & Timeline ({parentTitle})";
+                lines.Add($"Disk Boot Count: #{BootCount} ({(string.IsNullOrWhiteSpace(PersistentDirectory) ? "Ephemeral RAM" : "Disk-backed")})");
+                lines.Add($"Gallery Revision: {Shell.SceneGraph.State.Revision}");
+                lines.Add($"T2 Content Store: {T2Store.Count} objects ({T2Store.TotalBytes} B)");
+                lines.Add($"Pinned Hashes: {_pinnedHashes.Count}");
+                lines.Add($"Signed Note Epoch: {_signedNoteEpoch}");
+                lines.Add($"Peer Activity Entries: {_peerFeed.Count}");
+                break;
+
+            default:
+                subtitle = sheet.Title;
+                lines.Add($"Sheet #{sheet.SheetId} ({sheet.Kind})");
+                break;
+        }
+
+        sheet.SurfaceCommandBytes = CompartmentSurfacePainter.BuildSheetSurface(
+            Shell.Font,
+            Shell.Theme,
+            well.Width,
+            well.Height,
+            subtitle,
+            lines,
+            hintFooter: "Click [X] or press Esc to close");
+        sheet.SurfaceRevision++;
     }
 
     private static void SetSurfaceCommands(

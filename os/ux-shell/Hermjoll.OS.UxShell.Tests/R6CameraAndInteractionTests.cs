@@ -3,6 +3,7 @@ using Hermjoll.Network.CacheEngine.Store;
 using Hermjoll.Network.CacheEngine.Transport;
 using Hermjoll.OS.IdentityPayments.Identity;
 using Hermjoll.OS.UxShell.Input;
+using Hermjoll.OS.UxShell.Renderer;
 using Hermjoll.OS.UxShell.Scene;
 using Hermjoll.OS.UxShell.Shell;
 using Laeradr.Peripherals.Audio.Core;
@@ -566,5 +567,115 @@ public sealed class R6CameraAndInteractionTests
         var wrapGeom = shell.SceneGraph.ComputeSlotGeometry(wrapComp, shell.SceneGraph.State.CameraFovDeg * 0.5f);
         Assert.Equal(0f, wrapGeom.RelativeThetaDeg, precision: 3);
         Assert.Equal(new GallerySlot(1, 6, 1, 1), wrapComp.RememberedSlot);
+    }
+
+    [Fact]
+    public void CurvedDropShadows_VerticalCameraPan_AndCenteredTransientSheets_WorkInLockstep()
+    {
+        var domain = MakePrincipal(PrincipalKind.Domain, 11);
+        var persona = MakePrincipal(PrincipalKind.Persona, 12);
+        var state = new GalleryState(1, "PolishGallery") { CameraFovDeg = 76f };
+        var graph = new GallerySceneGraph(state);
+
+        // Place one compartment on the top row (Row=0) and one on the middle row (Row=1), Col=0.
+        var topComp = new CompartmentNode(101, "TopCode", persona, domain, new GallerySlot(0, 0, 1, 1));
+        var midComp = new CompartmentNode(102, "MidStatus", persona, domain, new GallerySlot(1, 0, 1, 1));
+        Assert.True(graph.TryPlaceCompartment(topComp, topComp.Slot, allowDisplace: false).Succeeded);
+        Assert.True(graph.TryPlaceCompartment(midComp, midComp.Slot, allowDisplace: false).Succeeded);
+
+        // 1. Vertical Y-axis translation (no pitch rotation): clamping, non-finite guards, and raycast lockstep.
+        Assert.Equal(0f, state.CameraYOffsetMeters, precision: 4);
+        graph.PanVertical(float.NaN);
+        graph.PanVertical(float.PositiveInfinity);
+        Assert.Equal(0f, state.CameraYOffsetMeters, precision: 4);
+
+        var router = new InputRouter(new FocusManager(), new InputLockGuard());
+        var centerBefore = router.HitTestScreenPoint(graph, 640f, 360f, 1280, 720);
+        Assert.True(centerBefore.Hit);
+        Assert.Equal(midComp.CompartmentId, centerBefore.TargetId);
+
+        // Centering on topComp (Row=0) shifts CameraYOffsetMeters upward so topComp now lands dead-center at (640, 360)!
+        Assert.True(graph.CenterOnCompartment(topComp.CompartmentId));
+        Assert.True(state.CameraYOffsetMeters > 0.3f);
+        var topGeomCentered = graph.ComputeSlotGeometry(topComp, state.CameraFovDeg * 0.5f);
+        Assert.Equal(0f, topGeomCentered.CenterYMeters, precision: 3);
+
+        var centerAfterTop = router.HitTestScreenPoint(graph, 640f, 360f, 1280, 720);
+        Assert.True(centerAfterTop.Hit);
+        Assert.Equal(topComp.CompartmentId, centerAfterTop.TargetId);
+
+        // Clamp bounds check.
+        graph.PanVertical(10f);
+        Assert.Equal(GalleryState.MaxCameraYOffsetMeters, state.CameraYOffsetMeters, precision: 4);
+        graph.SetCameraY(-10f);
+        Assert.Equal(GalleryState.MinCameraYOffsetMeters, state.CameraYOffsetMeters, precision: 4);
+
+        // Reset camera cleanly back to midComp.
+        Assert.True(graph.CenterOnCompartment(midComp.CompartmentId));
+        Assert.Equal(0f, state.CameraYOffsetMeters, precision: 3);
+
+        // 2. Curved 3D drop shadows: curved compartments MUST emit curved shadow triangle strips (not flat DrawDropShadowQuad),
+        //    and HighContrast MUST suppress curved shadows cleanly.
+        var atlas = new HvgfGlyphAtlas(HvgfBuiltinFontBuilder.CreateDefaultFont());
+        var compositor = new GalleryCompositor(atlas);
+        compositor.PrepareViewport(640, 360);
+        var lightCtx = new CompositorFrameContext(
+            VaultLockState.Unlocked,
+            ThemeTokenSet.LightAtelier,
+            new AccessibilitySettings(),
+            FocusedCompartmentId: midComp.CompartmentId,
+            HorizontalFovDeg: state.CameraFovDeg);
+        var lightReport = compositor.RenderFrame(graph, lightCtx);
+        Assert.Equal(2, lightReport.VisibleCompartmentCount);
+
+        var texturedDrawCountLight = 0;
+        var flatShadowCountLight = 0;
+        foreach (var cmd in compositor.LastCommandList.Commands)
+        {
+            if (cmd.Opcode == H3dcOpcode.DrawTexturedTriangles)
+            {
+                texturedDrawCountLight++;
+            }
+            else if (cmd.Opcode == H3dcOpcode.DrawDropShadowQuad)
+            {
+                flatShadowCountLight++;
+            }
+        }
+
+        // 2 compartments x (1 curved shadow strip + 1 curved compartment strip) = 4 DrawTexturedTriangles calls!
+        Assert.Equal(4, texturedDrawCountLight);
+        // Only the 3 HUD pills (left, right, switcher) use flat shadows — zero flat shadows for curved compartments!
+        Assert.Equal(3, flatShadowCountLight);
+
+        // HighContrast suppresses curved compartment shadows -> exactly 2 DrawTexturedTriangles calls!
+        var hcCtx = lightCtx with { Theme = ThemeTokenSet.HighContrast, Accessibility = new AccessibilitySettings(highContrast: true) };
+        compositor.RenderFrame(graph, hcCtx);
+        var texturedDrawCountHc = 0;
+        foreach (var cmd in compositor.LastCommandList.Commands)
+        {
+            if (cmd.Opcode == H3dcOpcode.DrawTexturedTriangles)
+            {
+                texturedDrawCountHc++;
+            }
+        }
+
+        Assert.Equal(2, texturedDrawCountHc);
+
+        // 3. Companion sheet opened with viewport dimensions centers over its parent compartment (Row=1, Col=0 -> screen center).
+        var sheetRes = graph.OpenCompanionSheet(midComp.CompartmentId, CompanionSheetKind.Notes, viewportWidth: 1280, viewportHeight: 720);
+        Assert.True(sheetRes.Succeeded);
+        var sheet = sheetRes.Value!;
+        var sheetCenterX = sheet.ScreenBounds.X + (sheet.ScreenBounds.Width * 0.5f);
+        var sheetCenterY = sheet.ScreenBounds.Y + (sheet.ScreenBounds.Height * 0.5f);
+        Assert.InRange(sheetCenterX, 620f, 660f);
+        Assert.InRange(sheetCenterY, 340f, 380f);
+
+        // Close button rect lies inside top-right header bar and registers a positive hit.
+        var closeRect = TransientSheetChromeLayout.GetCloseButtonRect(sheet.ScreenBounds);
+        Assert.True(TransientSheetChromeLayout.IsCloseButtonHit(
+            sheet,
+            closeRect.X + (closeRect.Width * 0.5f),
+            closeRect.Y + (closeRect.Height * 0.5f)));
+        Assert.False(TransientSheetChromeLayout.IsCloseButtonHit(sheet, 20f, 100f));
     }
 }

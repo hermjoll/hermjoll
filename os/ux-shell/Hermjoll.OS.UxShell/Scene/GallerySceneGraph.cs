@@ -120,8 +120,38 @@ public sealed class GallerySceneGraph
     }
 
     /// <summary>
-    /// Rotates the Gallery camera yaw so <paramref name="compartmentId"/> sits front-and-center
-    /// (<c>RelativeThetaDeg == 0</c>) without mutating any compartment's <see cref="CompartmentNode.RememberedSlot"/>.
+    /// Translates the Gallery camera vertically along the Y axis by <paramref name="deltaYMeters"/>,
+    /// clamping cleanly to [<see cref="GalleryState.MinCameraYOffsetMeters"/>, <see cref="GalleryState.MaxCameraYOffsetMeters"/>].
+    /// </summary>
+    public void PanVertical(float deltaYMeters)
+    {
+        if (!float.IsFinite(deltaYMeters))
+        {
+            return;
+        }
+
+        SetCameraY(State.CameraYOffsetMeters + deltaYMeters);
+    }
+
+    /// <summary>
+    /// Sets the vertical camera Y translation in meters, clamping cleanly to
+    /// [<see cref="GalleryState.MinCameraYOffsetMeters"/>, <see cref="GalleryState.MaxCameraYOffsetMeters"/>].
+    /// </summary>
+    public void SetCameraY(float yOffsetMeters)
+    {
+        if (!float.IsFinite(yOffsetMeters))
+        {
+            return;
+        }
+
+        State.CameraYOffsetMeters = Math.Clamp(yOffsetMeters, GalleryState.MinCameraYOffsetMeters, GalleryState.MaxCameraYOffsetMeters);
+        State.Revision++;
+    }
+
+    /// <summary>
+    /// Rotates the Gallery camera yaw and translates camera Y so <paramref name="compartmentId"/> sits
+    /// front-and-center (<c>RelativeThetaDeg == 0</c>, <c>CenterYMeters == 0</c>) without mutating any
+    /// compartment's <see cref="CompartmentNode.RememberedSlot"/>.
     /// </summary>
     public bool CenterOnCompartment(ulong compartmentId)
     {
@@ -133,7 +163,13 @@ public sealed class GallerySceneGraph
         var slot = node.Slot;
         var centerCol = slot.ColIndex + ((slot.ColSpan - 1) * 0.5f);
         var centerTheta = centerCol * State.SlotAngularWidthDeg;
+        var centerRow = slot.Row + ((slot.RowSpan - 1) * 0.5f);
+        var midRow = (State.RowCount - 1) * 0.5f;
+        var rowPitch = RowHeightMeters + RowGapMeters;
+        var worldY = (midRow - centerRow) * rowPitch;
+
         State.YawOffsetDeg = NormalizeDegrees(centerTheta);
+        State.CameraYOffsetMeters = Math.Clamp(worldY, GalleryState.MinCameraYOffsetMeters, GalleryState.MaxCameraYOffsetMeters);
         State.Revision++;
         return true;
     }
@@ -204,11 +240,11 @@ public sealed class GallerySceneGraph
         var relTheta = NormalizeDegrees(centerTheta - State.YawOffsetDeg);
         var absRel = MathF.Abs(relTheta);
 
-        // Top row = 0 (+Y), bottom row = RowCount - 1 (-Y).
+        // Top row = 0 (+Y), bottom row = RowCount - 1 (-Y), shifted by vertical camera Y translation.
         var centerRow = slot.Row + ((slot.RowSpan - 1) * 0.5f);
         var midRow = (State.RowCount - 1) * 0.5f;
         var rowPitch = RowHeightMeters + RowGapMeters;
-        var centerY = (midRow - centerRow) * rowPitch;
+        var centerY = ((midRow - centerRow) * rowPitch) - State.CameraYOffsetMeters;
         var heightMeters = (slot.RowSpan * RowHeightMeters) + ((slot.RowSpan - 1) * RowGapMeters);
 
         var pos = ComputeCylinderPoint(centerTheta, centerY);
@@ -492,9 +528,19 @@ public sealed class GallerySceneGraph
 
     /// <summary>
     /// Opens a Layer 2 companion sheet without bumping or mutating ANY Layer 1 compartment slot.
-    /// Notes docks beside the parent (preferring an empty adjacent side, or cleanly occluding an occupied neighbor).
     /// </summary>
-    public UxResult<TransientSheetNode> OpenCompanionSheet(ulong parentCompartmentId, CompanionSheetKind kind)
+    public UxResult<TransientSheetNode> OpenCompanionSheet(ulong parentCompartmentId, CompanionSheetKind kind) =>
+        OpenCompanionSheet(parentCompartmentId, kind, viewportWidth: 1280, viewportHeight: 720);
+
+    /// <summary>
+    /// Opens a Layer 2 companion sheet centered over <paramref name="parentCompartmentId"/> in the active viewport
+    /// (overlapping neighbors cleanly without bumping Layer 1 slots, clamped strictly within viewport bounds).
+    /// </summary>
+    public UxResult<TransientSheetNode> OpenCompanionSheet(
+        ulong parentCompartmentId,
+        CompanionSheetKind kind,
+        int viewportWidth,
+        int viewportHeight)
     {
         if (!State.Compartments.TryGetValue(parentCompartmentId, out var parent))
         {
@@ -513,12 +559,40 @@ public sealed class GallerySceneGraph
                 : (!leftOccupied ? SheetDockPlacement.BesideLeft : SheetDockPlacement.BesideRight);
         }
 
-        var bounds = placement switch
+        var vpW = Math.Max(320, viewportWidth);
+        var vpH = Math.Max(200, viewportHeight);
+        var sheetW = Math.Clamp(vpW * 0.44f, 300f, 540f);
+        var sheetH = Math.Clamp(vpH * 0.48f, 180f, 360f);
+
+        // Project the parent compartment's 3D center into screen coordinates so the sheet centers directly over its parent!
+        var halfFovDeg = Math.Clamp(State.CameraFovDeg * 0.5f, 15f, 89f);
+        var focalLen = (vpW * 0.5f) / MathF.Tan(halfFovDeg * (MathF.PI / 180f));
+        var geom = ComputeSlotGeometry(parent, halfFovDeg);
+        var depth = MathF.Max(0.2f, -geom.CenterPosition3D.Z);
+        var invW = 1f / depth;
+        var parentScreenX = (vpW * 0.5f) + (geom.CenterPosition3D.X * focalLen * invW);
+        var parentScreenY = (vpH * 0.5f) - (geom.CenterPosition3D.Y * focalLen * invW);
+
+        // Slight cascade offset if multiple companion sheets are already open on the same parent.
+        var openCount = 0;
+        for (var i = 0; i < State.TransientSheets.Count; i++)
         {
-            SheetDockPlacement.BesideRight => new RectF(740f, 180f, 320f, 360f),
-            SheetDockPlacement.BesideLeft => new RectF(180f, 180f, 320f, 360f),
-            _ => new RectF(300f, 120f, 680f, 480f),
-        };
+            if (State.TransientSheets[i].IsVisible)
+            {
+                openCount++;
+            }
+        }
+
+        var cascade = (openCount % 4) * 18f;
+        var rawX = parentScreenX - (sheetW * 0.5f) + cascade;
+        var rawY = parentScreenY - (sheetH * 0.5f) + cascade;
+        var marginX = 20f;
+        var topMargin = 38f;
+        var bottomMargin = 20f;
+        var clampedX = Math.Clamp(rawX, marginX, MathF.Max(marginX, vpW - sheetW - marginX));
+        var clampedY = Math.Clamp(rawY, topMargin, MathF.Max(topMargin, vpH - sheetH - bottomMargin));
+
+        var bounds = new RectF(clampedX, clampedY, sheetW, sheetH);
 
         var sheet = new TransientSheetNode(
             _nextSheetId++,
@@ -532,6 +606,8 @@ public sealed class GallerySceneGraph
     }
 
     public bool CloseCompanionSheet(ulong sheetId) => State.RemoveTransientSheetInternal(sheetId);
+
+    public bool BringCompanionSheetToFront(ulong sheetId) => State.BringTransientSheetToFrontInternal(sheetId);
 
     /// <summary>
     /// Converts a transient Notes sheet into a permanent Layer 1 compartment slot ("Pin to Slot").

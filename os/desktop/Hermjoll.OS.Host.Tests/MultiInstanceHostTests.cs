@@ -604,6 +604,96 @@ public sealed class MultiInstanceHostTests
         }
     }
 
+    [Fact]
+    public void CompanionSheets_CenterOverParent_RenderLiveContent_AndCloseViaXAndEscape_AndMiddleDragPansY()
+    {
+        var (portA, _) = AllocateTwoFreeLoopbackPorts();
+        using var host = new HermjollOsHostSession(new HermjollOsHostOptions(
+            MachineName: "SheetCheck",
+            ListenAddress: IPAddress.Loopback,
+            ListenPort: portA,
+            AutoDiscoverLocalhostPorts: false,
+            StartLocked: false,
+            DisplayWidth: 1280,
+            DisplayHeight: 720));
+
+        // 1. Middle-drag OrbitAndPanGallery translates vertically in Y alongside horizontal yaw.
+        host.OrbitAndPanGallery(deltaYawDeg: 8.5f, deltaYMeters: 0.35f);
+        Assert.Equal(8.5f, host.Shell.SceneGraph.State.YawOffsetDeg, precision: 3);
+        Assert.Equal(0.35f, host.Shell.SceneGraph.State.CameraYOffsetMeters, precision: 3);
+
+        // Reset camera back onto the centered System Status compartment.
+        var statusComp = host.Shell.SceneGraph.State.Compartments.Values.Single(c => c.Title == "System Status");
+        Assert.True(host.FocusAndCenterCompartment(statusComp.CompartmentId));
+        Assert.Equal(0f, host.Shell.SceneGraph.State.CameraYOffsetMeters, precision: 3);
+
+        // 2. Open all 4 companion sheets (Notes, Log, Code, History) and verify each is centered over
+        //    the parent compartment, has live SurfaceCommandBytes, renders non-blank ink in its Content Well,
+        //    and closes cleanly via [X] click AND Escape key!
+        foreach (var kind in new[] { CompanionSheetKind.Notes, CompanionSheetKind.Log, CompanionSheetKind.Code, CompanionSheetKind.History })
+        {
+            host.ToggleCompanionSheet(kind);
+            var sheet = Assert.Single(host.Shell.SceneGraph.State.TransientSheets);
+            Assert.Equal(kind, sheet.Kind);
+            Assert.Equal(statusComp.CompartmentId, sheet.ParentCompartmentId);
+            Assert.False(sheet.SurfaceCommandBytes.IsEmpty);
+
+            // Centered over the front-and-center System Status compartment (~640, 360).
+            var cx = sheet.ScreenBounds.X + (sheet.ScreenBounds.Width * 0.5f);
+            var cy = sheet.ScreenBounds.Y + (sheet.ScreenBounds.Height * 0.5f);
+            Assert.InRange(cx, 600f, 680f);
+            Assert.InRange(cy, 320f, 400f);
+
+            // Verify actual rendered framebuffer contains non-background text/ink inside the sheet's Content Well!
+            host.Display.CopyFrontBufferSnapshot(out var mode, out var fb);
+            var fbW = (int)mode.Width;
+            var fbH = (int)mode.Height;
+            var fbStride = (int)mode.StrideBytes;
+            Assert.Equal(1280, fbW);
+            Assert.Equal(720, fbH);
+            var well = TransientSheetChromeLayout.GetContentWellRect(sheet.ScreenBounds);
+            var wellBg = ThemeTokenSet.LightAtelier.ContentWellRgba;
+            var bgR = (byte)(wellBg & 0xFF);
+            var bgG = (byte)((wellBg >> 8) & 0xFF);
+            var bgB = (byte)((wellBg >> 16) & 0xFF);
+            var inkPixels = 0;
+            for (var py = (int)well.Y + 4; py < (int)well.Bottom - 4; py++)
+            {
+                var rowOff = py * fbStride;
+                for (var px = (int)well.X + 4; px < (int)well.Right - 4; px++)
+                {
+                    var off = rowOff + (px * 4);
+                    if (Math.Abs(fb[off] - bgR) + Math.Abs(fb[off + 1] - bgG) + Math.Abs(fb[off + 2] - bgB) > 25)
+                    {
+                        inkPixels++;
+                    }
+                }
+            }
+
+            Assert.True(inkPixels > 300, $"Expected visible ink in {kind} companion sheet well, found only {inkPixels} px.");
+
+            if (kind is CompanionSheetKind.Notes or CompanionSheetKind.Code)
+            {
+                // Close via clicking the [X] button in the sheet header!
+                var closeLocal = TransientSheetChromeLayout.GetCloseButtonRect(sheet.ScreenBounds);
+                var clickNormX = (sheet.ScreenBounds.X + closeLocal.X + (closeLocal.Width * 0.5f)) / fbW;
+                var clickNormY = (sheet.ScreenBounds.Y + closeLocal.Y + (closeLocal.Height * 0.5f)) / fbH;
+                var closeHit = host.HandlePointerClick(clickNormX, clickNormY);
+                Assert.True(closeHit.Hit);
+                Assert.Equal(ZLayer.TransientSheetLayer, closeHit.Layer);
+                Assert.Empty(host.Shell.SceneGraph.State.TransientSheets);
+                Assert.Equal(statusComp.CompartmentId, host.Shell.Focus.FocusedTarget.TargetId);
+            }
+            else
+            {
+                // Close via pressing Escape (HID usage 0x29)!
+                host.HandleKeyEvent(hidUsage: 0x29, KeyAction.Down, KeyModifiers.None);
+                Assert.Empty(host.Shell.SceneGraph.State.TransientSheets);
+                Assert.Equal(statusComp.CompartmentId, host.Shell.Focus.FocusedTarget.TargetId);
+            }
+        }
+    }
+
     private static (int PortA, int PortB) AllocateTwoFreeLoopbackPorts()
     {
         using var sockA = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0));

@@ -887,12 +887,52 @@ public sealed class TransientSheetNode
 
     public string BodyContent { get; set; } = string.Empty;
 
+    public ReadOnlyMemory<byte> SurfaceCommandBytes { get; set; } = ReadOnlyMemory<byte>.Empty;
+
+    public ulong SurfaceRevision { get; set; }
+
     public TransientSheetNode DeepClone() => new(SheetId, Kind, ParentCompartmentId, Title, Placement, ScreenBounds)
     {
         IsVisible = IsVisible,
         HasUncommittedCodeEdits = HasUncommittedCodeEdits,
         BodyContent = BodyContent,
+        SurfaceCommandBytes = SurfaceCommandBytes.IsEmpty ? ReadOnlyMemory<byte>.Empty : SurfaceCommandBytes.ToArray(),
+        SurfaceRevision = SurfaceRevision,
     };
+}
+
+/// <summary>
+/// Shared canonical chrome geometry for Layer 2 <see cref="TransientSheetNode"/> windows
+/// (header height, content well insets, and top-right close button hit-box).
+/// </summary>
+public static class TransientSheetChromeLayout
+{
+    public const int HeaderHeightPx = 28;
+    public const float ContentInsetPx = 6f;
+
+    public static RectF GetCloseButtonRect(RectF sheetBounds)
+    {
+        var w = MathF.Max(0f, sheetBounds.Width);
+        return new RectF(MathF.Max(4f, w - 26f), 5f, 20f, 18f);
+    }
+
+    public static RectF GetContentWellRect(RectF sheetBounds) =>
+        new(
+            sheetBounds.X + ContentInsetPx,
+            sheetBounds.Y + HeaderHeightPx,
+            MathF.Max(0f, sheetBounds.Width - (ContentInsetPx * 2f)),
+            MathF.Max(0f, sheetBounds.Height - HeaderHeightPx - ContentInsetPx));
+
+    public static bool IsCloseButtonHit(TransientSheetNode sheet, float localU, float localV)
+    {
+        ArgumentNullException.ThrowIfNull(sheet);
+        if (!float.IsFinite(localU) || !float.IsFinite(localV))
+        {
+            return false;
+        }
+
+        return GetCloseButtonRect(sheet.ScreenBounds).Contains(localU, localV);
+    }
 }
 
 /// <summary>
@@ -917,6 +957,8 @@ public sealed class GalleryState
     public const float DefaultCameraFovDeg = 76f;
     public const float MinCameraFovDeg = 42f;
     public const float MaxCameraFovDeg = 118f;
+    public const float MinCameraYOffsetMeters = -1.25f;
+    public const float MaxCameraYOffsetMeters = 1.25f;
 
     private readonly Dictionary<ulong, CompartmentNode> _compartments = [];
     private readonly Dictionary<ulong, WorldAnchorNode> _worldAnchors = [];
@@ -927,6 +969,7 @@ public sealed class GalleryState
     private float _cylinderRadiusMeters;
     private float _slotAngularWidthDeg;
     private float _cameraFovDeg = DefaultCameraFovDeg;
+    private float _cameraYOffsetMeters;
 
     public GalleryState(
         ulong galleryId,
@@ -992,6 +1035,24 @@ public sealed class GalleryState
     public float YawOffsetDeg { get; set; }
 
     /// <summary>
+    /// Vertical camera translation along the world Y axis in meters, clamped to
+    /// [<see cref="MinCameraYOffsetMeters"/>, <see cref="MaxCameraYOffsetMeters"/>].
+    /// </summary>
+    public float CameraYOffsetMeters
+    {
+        get => _cameraYOffsetMeters;
+        set
+        {
+            if (!float.IsFinite(value))
+            {
+                return;
+            }
+
+            _cameraYOffsetMeters = Math.Clamp(value, MinCameraYOffsetMeters, MaxCameraYOffsetMeters);
+        }
+    }
+
+    /// <summary>
     /// Active horizontal camera field of view in degrees, clamped to
     /// [<see cref="MinCameraFovDeg"/>, <see cref="MaxCameraFovDeg"/>].
     /// </summary>
@@ -1049,6 +1110,7 @@ public sealed class GalleryState
         {
             YawOffsetDeg = YawOffsetDeg,
             CameraFovDeg = CameraFovDeg,
+            CameraYOffsetMeters = CameraYOffsetMeters,
             DeviceProfile = DeviceProfile,
             PhoneOverviewMode = PhoneOverviewMode,
             ActivePhoneCompartmentId = ActivePhoneCompartmentId,
@@ -1124,6 +1186,28 @@ public sealed class GalleryState
         }
 
         return removed;
+    }
+
+    internal bool BringTransientSheetToFrontInternal(ulong sheetId)
+    {
+        for (var i = 0; i < _transientSheets.Count; i++)
+        {
+            if (_transientSheets[i].SheetId == sheetId)
+            {
+                if (i == _transientSheets.Count - 1)
+                {
+                    return false;
+                }
+
+                var sheet = _transientSheets[i];
+                _transientSheets.RemoveAt(i);
+                _transientSheets.Add(sheet);
+                Revision++;
+                return true;
+            }
+        }
+
+        return false;
     }
 }
 

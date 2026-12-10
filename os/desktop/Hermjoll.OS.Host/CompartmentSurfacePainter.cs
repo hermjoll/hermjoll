@@ -257,6 +257,81 @@ public static class CompartmentSurfacePainter
         return (builder.ToArray(), controls.MoveToImmutable());
     }
 
+    /// <summary>
+    /// Paints crisp Noto HVGF content inside a Layer 2 <see cref="TransientSheetNode"/> Content Well
+    /// (Notes, System Log, Live Code, History/Undo), dynamically sized to the sheet's well bounds.
+    /// </summary>
+    public static byte[] BuildSheetSurface(
+        HvgfFont font,
+        ThemeTokenSet theme,
+        float wellWidth,
+        float wellHeight,
+        string subtitle,
+        IReadOnlyList<string> lines,
+        string? hintFooter = null)
+    {
+        ArgumentNullException.ThrowIfNull(font);
+        ArgumentNullException.ThrowIfNull(theme);
+        ArgumentNullException.ThrowIfNull(subtitle);
+        ArgumentNullException.ThrowIfNull(lines);
+
+        var w = MathF.Max(160f, wellWidth);
+        var h = MathF.Max(120f, wellHeight);
+        var builder = new SurfaceCommandBuilder();
+
+        // Subtle subtitle banner + divider.
+        var subOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 10f, fontSizePx: 12f);
+        EmitTextBlocks(
+            builder,
+            font,
+            [new SemanticTextBlock(Truncate(subtitle, 64), NodeKind: 2, Depth: 0, StructureLabel: "SheetMeta")],
+            originX: 12f,
+            originY: subOriginY,
+            maxWidthPx: w - 24f,
+            fontSizePx: 12f,
+            theme.SecondaryTextRgba);
+        builder.StrokeLine(10f, 30f, w - 10f, 30f, 1f, theme.BorderRgba);
+
+        // Scrollable/fitted body lines cleanly above footer hint.
+        var footerReserve = string.IsNullOrWhiteSpace(hintFooter) ? 10f : 30f;
+        var availBodyH = MathF.Max(20f, h - 40f - footerReserve);
+        var maxLines = Math.Clamp((int)(availBodyH / 18f), 1, Math.Min(lines.Count, 14));
+        if (maxLines > 0)
+        {
+            var maxChars = Math.Clamp((int)((w - 24f) / 7.2f), 24, 72);
+            var bodyBlocks = new List<SemanticTextBlock>(maxLines);
+            for (var i = 0; i < maxLines; i++)
+            {
+                bodyBlocks.Add(new SemanticTextBlock(
+                    Truncate(lines[i], maxChars),
+                    NodeKind: 3,
+                    Depth: 1,
+                    StructureLabel: "SheetLine"));
+            }
+
+            var bodyOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 38f, fontSizePx: 13f);
+            EmitTextBlocks(builder, font, bodyBlocks, originX: 12f, originY: bodyOriginY, maxWidthPx: w - 24f, fontSizePx: 13f, theme.PrimaryTextRgba);
+        }
+
+        if (!string.IsNullOrWhiteSpace(hintFooter))
+        {
+            var footY = h - 24f;
+            builder.StrokeLine(10f, footY - 4f, w - 10f, footY - 4f, 1f, theme.BorderRgba);
+            var footOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: footY, boxHeight: 20f, fontSizePx: 11.5f);
+            EmitTextBlocks(
+                builder,
+                font,
+                [new SemanticTextBlock(Truncate(hintFooter, 64), NodeKind: 4, Depth: 1, StructureLabel: "SheetHint")],
+                originX: 12f,
+                originY: footOriginY,
+                maxWidthPx: w - 24f,
+                fontSizePx: 11.5f,
+                theme.SecondaryTextRgba);
+        }
+
+        return builder.ToArray();
+    }
+
     private static void EmitTextBlocks(
         SurfaceCommandBuilder builder,
         HvgfFont font,

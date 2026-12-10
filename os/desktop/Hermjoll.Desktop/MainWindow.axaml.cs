@@ -26,6 +26,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     private WriteableBitmap? _framebufferBitmap;
     private bool _isMiddleDragging;
     private double _lastMiddleDragX;
+    private double _lastMiddleDragY;
     private int _pendingViewportWidth;
     private int _pendingViewportHeight;
     private bool _hasPendingViewportResize;
@@ -211,7 +212,9 @@ internal sealed partial class MainWindow : Window, IDisposable
         if (props.IsMiddleButtonPressed)
         {
             _isMiddleDragging = true;
-            _lastMiddleDragX = e.GetPosition(ViewportHost).X;
+            var dragStart = e.GetPosition(ViewportHost);
+            _lastMiddleDragX = dragStart.X;
+            _lastMiddleDragY = dragStart.Y;
             e.Pointer.Capture(ViewportHost);
             e.Handled = true;
             return;
@@ -239,12 +242,14 @@ internal sealed partial class MainWindow : Window, IDisposable
             return;
         }
 
-        var currentX = e.GetPosition(ViewportHost).X;
-        var deltaX = currentX - _lastMiddleDragX;
-        _lastMiddleDragX = currentX;
-        if (Math.Abs(deltaX) > 0.01)
+        var currentPos = e.GetPosition(ViewportHost);
+        var deltaX = currentPos.X - _lastMiddleDragX;
+        var deltaY = currentPos.Y - _lastMiddleDragY;
+        _lastMiddleDragX = currentPos.X;
+        _lastMiddleDragY = currentPos.Y;
+        if (Math.Abs(deltaX) > 0.01 || Math.Abs(deltaY) > 0.01)
         {
-            _viewModel.OnViewportMiddleDrag(deltaX);
+            _viewModel.OnViewportMiddleDrag(deltaX, deltaY);
         }
 
         e.Handled = true;

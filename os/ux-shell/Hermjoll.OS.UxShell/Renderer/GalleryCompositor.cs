@@ -134,6 +134,7 @@ public sealed class GalleryCompositor
     private readonly List<SlotCylinderGeometry> _visibleScratch = new(64);
     private readonly List<H3dcTextureView> _texturesScratch = new(64);
     private readonly Dictionary<ulong, CachedSurfaceTexture> _surfaceCache = [];
+    private readonly Dictionary<ulong, CachedSurfaceTexture> _sheetSurfaceCache = [];
     private readonly List<string> _drawOrderScratch = new(64);
     // Reusable scratch buffer for compartment Content Well rasterization (avoids per-rebuild LOH allocations!).
     private byte[] _wellScratchBuffer = new byte[420 * 280 * 4];
@@ -149,6 +150,13 @@ public sealed class GalleryCompositor
     private int _lastSceneContentHash;
     private VaultLockState _lastLockState = VaultLockState.Locked;
 
+    // Pre-baked soft rounded-rect shadow mask texture for 100% curved 3D compartment drop shadows (0 B per-frame allocs!).
+    private const int CurvedShadowTexW = 96;
+    private const int CurvedShadowTexH = 64;
+    private const float CurvedShadowInsetX = 14f;
+    private const float CurvedShadowInsetY = 12f;
+    private readonly H3dcTextureView _curvedShadowTexture;
+
     // Reusable double-buffered DisplayEdgeActor BufferCap pair.
     private BufferCap? _displayBufferA;
     private BufferCap? _displayBufferB;
@@ -158,6 +166,7 @@ public sealed class GalleryCompositor
     {
         ArgumentNullException.ThrowIfNull(glyphAtlas);
         _glyphAtlas = glyphAtlas;
+        _curvedShadowTexture = BuildCurvedShadowTexture();
     }
 
     public int ViewportWidth => _viewportWidth;
@@ -193,6 +202,12 @@ public sealed class GalleryCompositor
         }
 
         _surfaceCache.Clear();
+        foreach (var entry in _sheetSurfaceCache.Values)
+        {
+            CryptographicOperations.ZeroMemory(entry.Pixels);
+        }
+
+        _sheetSurfaceCache.Clear();
         if (_wellScratchBuffer.Length > 0)
         {
             CryptographicOperations.ZeroMemory(_wellScratchBuffer);
@@ -376,6 +391,15 @@ public sealed class GalleryCompositor
         // Sort visible nodes deterministically by CompartmentId for bit-identical draw order.
         _visibleScratch.Sort(static (a, b) => a.CompartmentId.CompareTo(b.CompartmentId));
 
+        // Bind the pre-baked curved soft-shadow mask texture once per frame (0 B allocs) if shadows are enabled.
+        var curvedShadowTexId = -1;
+        if (!theme.IsWcaGaaaHighContrast && _visibleScratch.Count > 0 &&
+            !(sceneGraph.State.DeviceProfile == DeviceProfile.Phone && !sceneGraph.State.PhoneOverviewMode))
+        {
+            curvedShadowTexId = _texturesScratch.Count;
+            _texturesScratch.Add(_curvedShadowTexture);
+        }
+
         for (var i = 0; i < _visibleScratch.Count; i++)
         {
             var geom = _visibleScratch[i];
@@ -413,10 +437,16 @@ public sealed class GalleryCompositor
             }
             else
             {
-                // Subtle elevation drop shadow behind each visible 3D compartment on the curved cylinder.
-                var approxRect = ProjectSlotBoundingRect(sceneGraph.State, geom, targetW, targetH, focalLen);
-                var compShadow = ComputeShadowRgba(theme, (byte)Math.Clamp((int)(44f * effectiveAlpha), 0, 255));
-                _h3dc.AddDrawDropShadowQuad(approxRect, cornerRadius: 10f, shadowRadius: 14f, offsetX: 0f, offsetY: 5f, compShadow);
+                // Curved 3D elevation drop shadow tessellated onto the exact same cylindrical surface as the compartment!
+                if (curvedShadowTexId >= 0)
+                {
+                    var compShadow = ComputeShadowRgba(theme, (byte)Math.Clamp((int)(62f * effectiveAlpha), 0, 255));
+                    if ((compShadow >> 24) > 0)
+                    {
+                        EmitCurvedCylinderShadowStrip(sceneGraph.State, geom, targetW, targetH, focalLen, curvedShadowTexId, compShadow);
+                    }
+                }
+
                 EmitCurvedCylinderStrip(sceneGraph.State, geom, targetW, targetH, focalLen, texId, effectiveAlpha);
             }
 
@@ -444,11 +474,37 @@ public sealed class GalleryCompositor
             }
 
             var sb = sheet.ScreenBounds;
-            var wellRect = new RectF(sb.X + 4f, sb.Y + 26f, MathF.Max(0f, sb.Width - 8f), MathF.Max(0f, sb.Height - 30f));
+            var wellRect = TransientSheetChromeLayout.GetContentWellRect(sb);
+            var closeLocal = TransientSheetChromeLayout.GetCloseButtonRect(sb);
+            var closeScreen = new RectF(sb.X + closeLocal.X, sb.Y + closeLocal.Y, closeLocal.Width, closeLocal.Height);
+
             _h3dc.AddDrawDropShadowQuad(sb, cornerRadius: 8f, shadowRadius: 14f, offsetX: 0f, offsetY: 5f, sheetShadowRgba);
             _h3dc.AddDrawRoundedRectQuad(sb, cornerRadius: 8f, theme.ChromeSurfaceRgba);
             _h3dc.AddDrawRoundedRectQuad(wellRect, cornerRadius: 5f, theme.ContentWellRgba);
+
+            // Rasterize live companion sheet Content Well directly inside Layer 2 painter's order
+            // so overlapping sheets, Attenuation Cards, and Layer 3 HUD never bleed through one another.
+            var sheetTexId = PrepareTransientSheetTexture(
+                sheet,
+                wellRect,
+                theme,
+                context.Accessibility.TextScale,
+                context.StructureOverlayActive);
+            if (sheetTexId >= 0)
+            {
+                var sheetZ = MathF.Max(0.05f, 0.28f - (i * 0.002f));
+                EmitTexturedQuad(wellRect.X, wellRect.Y, wellRect.Width, wellRect.Height, sheetZ, sheetTexId, alphaMul: 1f);
+            }
+
             _h3dc.AddDrawRoundedRectOutline(sb, cornerRadius: 8f, thickness: theme.FrameBorderWidthPx, theme.BorderRgba);
+
+            // Crisp sheet title in header bar + clickable rounded [X] close button in top-right!
+            var titleRect = new RectF(sb.X + 12f, sb.Y + 4f, MathF.Max(20f, sb.Width - 46f), TransientSheetChromeLayout.HeaderHeightPx - 8f);
+            EmitH3dcLeftAlignedTextRun(sheet.Title, titleRect, fontSizePx: 12f, theme.PrimaryTextRgba);
+            _h3dc.AddDrawRoundedRectQuad(closeScreen, cornerRadius: 4f, theme.TactileButtonRgba);
+            _h3dc.AddDrawRoundedRectOutline(closeScreen, cornerRadius: 4f, thickness: 1f, theme.BorderRgba);
+            EmitHudCenteredLabel("X", closeScreen, fontSizePx: 10.5f, theme.PrimaryTextRgba);
+
             _drawOrderScratch.Add($"L2:Sheet:{sheet.Kind}:{sheet.SheetId}");
         }
 
@@ -614,6 +670,242 @@ public sealed class GalleryCompositor
             _h3dc.IndexCount - iStart,
             texId,
             alphaMul);
+    }
+
+    /// <summary>
+    /// Emits a curved 3D cylindrical drop-shadow strip behind a compartment, expanded proportionally to match
+    /// the pre-baked rounded-rect shadow mask's inset margins so the shadow curves identically with its window.
+    /// </summary>
+    private void EmitCurvedCylinderShadowStrip(
+        GalleryState state,
+        SlotCylinderGeometry geom,
+        int targetW,
+        int targetH,
+        float focalLen,
+        int shadowTexId,
+        uint shadowRgba)
+    {
+        var segments = ComputeCylinderStripSegments(geom.AngularWidthDeg);
+        var padSpanRatio = CurvedShadowInsetX / (CurvedShadowTexW - (CurvedShadowInsetX * 2f));
+        var padHeightRatio = CurvedShadowInsetY / (CurvedShadowTexH - (CurvedShadowInsetY * 2f));
+
+        var shadowAngularW = geom.AngularWidthDeg * (1f + (padSpanRatio * 2f));
+        var halfSpan = shadowAngularW * 0.5f;
+        var shadowHeight = geom.HeightMeters * (1f + (padHeightRatio * 2f));
+        var halfH = shadowHeight * 0.5f;
+        const float shadowDropY = -0.022f;
+        var topY = geom.CenterYMeters + shadowDropY + halfH;
+        var botY = geom.CenterYMeters + shadowDropY - halfH;
+        var radius = state.CylinderRadiusMeters;
+
+        var vStart = _h3dc.VertexCount;
+        var iStart = _h3dc.IndexCount;
+
+        for (var s = 0; s <= segments; s++)
+        {
+            var u = s / (float)segments;
+            var thetaDeg = geom.CenterThetaDeg - halfSpan + (u * shadowAngularW);
+            var relRad = (thetaDeg - state.YawOffsetDeg) * (MathF.PI / 180f);
+
+            var wx = radius * MathF.Sin(relRad);
+            var wz = -radius * MathF.Cos(relRad);
+            var depth = MathF.Max(0.2f, -wz);
+            var invW = 1f / depth;
+            // Slightly deeper Z than the compartment so the compartment paints cleanly over the shadow interior.
+            var ndcZ = Math.Clamp(0.45f + ((depth - 1.0f) * 0.08f) + 0.004f, 0.354f, 0.808f);
+
+            var sx = (targetW * 0.5f) + (wx * focalLen * invW);
+            var syTop = (targetH * 0.5f) - (topY * focalLen * invW);
+            var syBot = (targetH * 0.5f) - (botY * focalLen * invW);
+
+            _h3dc.AppendVertex(new H3dcVertex(sx, syTop, ndcZ, invW, u, 0f, shadowRgba));
+            _h3dc.AppendVertex(new H3dcVertex(sx, syBot, ndcZ, invW, u, 1f, shadowRgba));
+
+            if (s > 0)
+            {
+                var p0 = vStart + ((s - 1) * 2);
+                var p1 = p0 + 1;
+                var c0 = vStart + (s * 2);
+                var c1 = c0 + 1;
+                _h3dc.AppendTriangleIndices(p0, c0, p1);
+                _h3dc.AppendTriangleIndices(c0, c1, p1);
+            }
+        }
+
+        _h3dc.AddDrawTexturedTriangles(
+            vStart,
+            _h3dc.VertexCount - vStart,
+            iStart,
+            _h3dc.IndexCount - iStart,
+            shadowTexId,
+            alphaMul: 1f);
+    }
+
+    private static H3dcTextureView BuildCurvedShadowTexture()
+    {
+        var pixels = new byte[CurvedShadowTexW * CurvedShadowTexH * 4];
+        var cx = CurvedShadowTexW * 0.5f;
+        var cy = CurvedShadowTexH * 0.5f;
+        var cardW = CurvedShadowTexW - (CurvedShadowInsetX * 2f);
+        var cardH = CurvedShadowTexH - (CurvedShadowInsetY * 2f);
+        const float cornerR = 6f;
+        var innerW = MathF.Max(0f, (cardW * 0.5f) - cornerR);
+        var innerH = MathF.Max(0f, (cardH * 0.5f) - cornerR);
+        var blur = MathF.Min(CurvedShadowInsetX, CurvedShadowInsetY);
+
+        for (var y = 0; y < CurvedShadowTexH; y++)
+        {
+            var py = y + 0.5f;
+            var row = y * CurvedShadowTexW * 4;
+            for (var x = 0; x < CurvedShadowTexW; x++)
+            {
+                var px = x + 0.5f;
+                var sd = Surface2DRasterizer.SdRoundedBox(px, py, cx, cy, innerW, innerH, cornerR);
+                byte alpha;
+                if (sd <= 0f)
+                {
+                    alpha = 255;
+                }
+                else if (sd >= blur)
+                {
+                    alpha = 0;
+                }
+                else
+                {
+                    var t = sd / blur;
+                    var inv = 1f - t;
+                    var falloff = inv * inv * (3f - (2f * inv));
+                    alpha = (byte)Math.Clamp((int)MathF.Round(255f * falloff), 0, 255);
+                }
+
+                var off = row + (x * 4);
+                pixels[off] = 255;
+                pixels[off + 1] = 255;
+                pixels[off + 2] = 255;
+                pixels[off + 3] = alpha;
+            }
+        }
+
+        return new H3dcTextureView(CurvedShadowTexW, CurvedShadowTexH, CurvedShadowTexW * 4, pixels);
+    }
+
+    private int PrepareTransientSheetTexture(
+        TransientSheetNode sheet,
+        RectF wellRect,
+        ThemeTokenSet theme,
+        float textScale,
+        bool structureOverlayActive)
+    {
+        if (sheet.SurfaceCommandBytes.IsEmpty)
+        {
+            return -1;
+        }
+
+        var ww = Math.Clamp((int)MathF.Floor(wellRect.Width), 0, 1280);
+        var wh = Math.Clamp((int)MathF.Floor(wellRect.Height), 0, 960);
+        if (ww < 16 || wh < 16)
+        {
+            return -1;
+        }
+
+        var visualFlags = structureOverlayActive ? 1U : 0U;
+        if (!_sheetSurfaceCache.TryGetValue(sheet.SheetId, out var cached) || cached.Width != ww || cached.Height != wh)
+        {
+            if (cached is not null)
+            {
+                CryptographicOperations.ZeroMemory(cached.Pixels);
+            }
+
+            cached = new CachedSurfaceTexture(ww, wh);
+            _sheetSurfaceCache[sheet.SheetId] = cached;
+        }
+
+        var needsRebuild =
+            cached.CachedRevision != sheet.SurfaceRevision ||
+            cached.CachedTheme != theme.Kind ||
+            MathF.Abs(cached.CachedTextScale - textScale) > 1e-4f ||
+            cached.CachedVisualFlags != visualFlags;
+
+        if (needsRebuild)
+        {
+            Array.Clear(cached.Pixels);
+            var ras = Surface2DRasterizer.Rasterize(
+                sheet.SurfaceCommandBytes.Span,
+                cached.Pixels,
+                ww,
+                wh,
+                theme,
+                _glyphAtlas,
+                textScale,
+                structureOverlayActive);
+
+            if (!ras.Succeeded)
+            {
+                Array.Clear(cached.Pixels);
+                return -1;
+            }
+
+            cached.CachedRevision = sheet.SurfaceRevision;
+            cached.CachedTheme = theme.Kind;
+            cached.CachedTextScale = textScale;
+            cached.CachedVisualFlags = visualFlags;
+        }
+
+        var texId = _texturesScratch.Count;
+        _texturesScratch.Add(new H3dcTextureView(cached.Width, cached.Height, cached.Width * 4, cached.Pixels));
+        return texId;
+    }
+
+    private void EmitH3dcLeftAlignedTextRun(string text, RectF box, float fontSizePx, uint rgba)
+    {
+        if (string.IsNullOrEmpty(text) || box.Width <= 4f)
+        {
+            return;
+        }
+
+        var font = _glyphAtlas.Font;
+        var scale = fontSizePx / font.Header.UnitsPerEm;
+        var capMetric = font.GetMetric(font.LookupGlyph('H'));
+        var capHeightPx = capMetric.MaxY > 0 ? capMetric.MaxY * scale : font.Header.Ascender * scale * 0.7f;
+        var baselineY = box.Y + (box.Height * 0.5f) + (capHeightPx * 0.5f);
+
+        var penX = box.X;
+        var maxX = box.Right;
+        var qStart = _h3dc.MsdfQuadCount;
+        var emitted = 0;
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            var gid = font.LookupGlyph(text[i]);
+            var metric = font.GetMetric(gid);
+            var adv = metric.AdvanceWidth * scale;
+            if (penX + adv > maxX)
+            {
+                break;
+            }
+
+            var tile = _glyphAtlas.GetOrRasterize(gid);
+            if (tile.HasInk)
+            {
+                var bboxW = metric.MaxX - metric.MinX;
+                var bboxH = metric.MaxY - metric.MinY;
+                var padDesign = MathF.Max(bboxW, bboxH) * HvgfGlyphAtlas.TilePadRatio;
+                var gw = MathF.Max(1f, (bboxW + (padDesign * 2f)) * scale);
+                var gh = MathF.Max(1f, (bboxH + (padDesign * 2f)) * scale);
+                var gx = penX + ((metric.MinX - padDesign) * scale);
+                var gy = baselineY - ((metric.MaxY + padDesign) * scale);
+                _h3dc.AppendMsdfQuad(new H3dcMsdfQuad(gx, gy, gw, gh, gid, rgba));
+                emitted++;
+            }
+
+            penX += adv;
+        }
+
+        if (emitted > 0)
+        {
+            var pxRange = Math.Clamp(fontSizePx * 0.35f, 2.5f, 8.0f);
+            _h3dc.AddDrawMsdfGlyphQuads(qStart, emitted, pxRange, rgba);
+        }
     }
 
     private static RectF ProjectSlotBoundingRect(GalleryState state, SlotCylinderGeometry geom, int w, int h, float focalLen)
@@ -955,6 +1247,7 @@ public sealed class GalleryCompositor
     private static int ComputeSceneContentHash(GalleryState state)
     {
         var hc = new HashCode();
+        hc.Add(state.CameraYOffsetMeters);
         hc.Add(state.Compartments.Count);
         foreach (var node in state.Compartments.Values)
         {
@@ -966,6 +1259,16 @@ public sealed class GalleryCompositor
             hc.Add(node.IsIdleGrayedOut);
             hc.Add(node.MigrationState);
             hc.Add(node.PixelSurfaceCap.HasValue);
+        }
+
+        hc.Add(state.TransientSheets.Count);
+        for (var i = 0; i < state.TransientSheets.Count; i++)
+        {
+            var sheet = state.TransientSheets[i];
+            hc.Add(sheet.SheetId);
+            hc.Add(sheet.IsVisible);
+            hc.Add(sheet.SurfaceRevision);
+            hc.Add(sheet.ScreenBounds);
         }
 
         return hc.ToHashCode();

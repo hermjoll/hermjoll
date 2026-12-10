@@ -294,14 +294,18 @@ internal sealed class DesktopViewModel : INotifyPropertyChanged, IDisposable
         Session.ResizeViewport((int)Math.Round(widthPx), (int)Math.Round(heightPx));
     }
 
-    public void OnViewportMiddleDrag(double deltaX)
+    public void OnViewportMiddleDrag(double deltaX, double deltaY = 0.0)
     {
-        if (!double.IsFinite(deltaX) || Math.Abs(deltaX) < 1e-4)
+        var hasX = double.IsFinite(deltaX) && Math.Abs(deltaX) >= 1e-4;
+        var hasY = double.IsFinite(deltaY) && Math.Abs(deltaY) >= 1e-4;
+        if (!hasX && !hasY)
         {
             return;
         }
 
-        Session.RotateGallery((float)(-deltaX * 0.25));
+        Session.OrbitAndPanGallery(
+            hasX ? (float)(-deltaX * 0.25) : 0f,
+            hasY ? (float)(deltaY * 0.0028) : 0f);
     }
 
     public void OnViewportClick(double normX, double normY)
