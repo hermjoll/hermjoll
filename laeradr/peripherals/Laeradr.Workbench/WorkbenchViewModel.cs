@@ -113,6 +113,7 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
     private int _demoFrameCounter;
     private HermjollOsHostSession? _osSession;
     private string _osVaultPassphraseInput = "hermjoll";
+    private string _osDataDirectoryInput = string.Empty;
     private string _osPeerEndPointInput = "127.0.0.1:4319";
     private string _osPeerMessageInput = "Hello from Laeradr Workbench HermjollOS!";
     private ConnectedPeerInfo? _selectedOsPeer;
@@ -275,7 +276,15 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public string OsEndpointSummary => _osSession is null
         ? "Bare-metal hardware mode"
-        : $"{_osSession.MachineName} @ UDP {_osSession.LocalUdpEndPoint} [{_osSession.FlipNodeId.ToString()[..12]}]";
+        : string.IsNullOrWhiteSpace(_osSession.PersistentDirectory)
+            ? $"{_osSession.MachineName} @ UDP {_osSession.LocalUdpEndPoint} [{_osSession.FlipNodeId.ToString()[..12]}] (RAM)"
+            : $"{_osSession.MachineName} @ UDP {_osSession.LocalUdpEndPoint} [{_osSession.FlipNodeId.ToString()[..12]}] (Disk Boot #{_osSession.BootCount})";
+
+    public string OsDataDirectoryInput
+    {
+        get => _osDataDirectoryInput;
+        set => SetField(ref _osDataDirectoryInput, value);
+    }
 
     public string OsVaultPassphraseInput
     {
@@ -768,10 +777,20 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        var effectiveOptions = options ?? new HermjollOsHostOptions(
-            VaultPassphrase: _osVaultPassphraseInput,
-            StartLocked: true);
+        var effectiveOptions = options is not null
+            ? (string.IsNullOrWhiteSpace(options.DataDirectory) && !string.IsNullOrWhiteSpace(_osDataDirectoryInput)
+                ? options with { DataDirectory = _osDataDirectoryInput.Trim() }
+                : options)
+            : new HermjollOsHostOptions(
+                DataDirectory: string.IsNullOrWhiteSpace(_osDataDirectoryInput) ? null : _osDataDirectoryInput.Trim(),
+                VaultPassphrase: _osVaultPassphraseInput,
+                StartLocked: true);
         _osSession = new HermjollOsHostSession(effectiveOptions);
+        if (!string.IsNullOrWhiteSpace(_osSession.PersistentDirectory))
+        {
+            _osDataDirectoryInput = _osSession.PersistentDirectory;
+            OnPropertyChanged(nameof(OsDataDirectoryInput));
+        }
         _osVaultPassphraseInput = effectiveOptions.VaultPassphrase;
         _osPeerEndPointInput = _osSession.LocalUdpEndPoint.Port == 4318 ? "127.0.0.1:4319" : "127.0.0.1:4318";
         _osSession.StateChanged += OnOsSessionStateChanged;
@@ -893,6 +912,18 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
         StatusMessage = $"Verdandi on HermjollOS 4x4 chip: {summary}";
         RefreshTileHeatmap();
         RefreshOsReadouts();
+    }
+
+    public void SaveOsDiskState()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        StatusMessage = _osSession.SaveDiskState()
+            ? $"Saved HermjollOS machine disk state to {_osSession.PersistentDirectory}."
+            : "HermjollOS is running in ephemeral RAM mode (set OS Disk Dir before booting to persist).";
     }
 
     public async Task ConnectOsPeerAsync()

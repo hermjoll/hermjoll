@@ -279,6 +279,8 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private void OnOsRunVerdandiClick(object? sender, RoutedEventArgs e) => _viewModel.RunOsVerdandiApp();
 
+    private void OnOsSaveDiskClick(object? sender, RoutedEventArgs e) => _viewModel.SaveOsDiskState();
+
     private async void OnOsConnectPeerClick(object? sender, RoutedEventArgs e) => await _viewModel.ConnectOsPeerAsync().ConfigureAwait(true);
 
     private async void OnOsPingPeerClick(object? sender, RoutedEventArgs e) => await _viewModel.PingOsPeerAsync().ConfigureAwait(true);

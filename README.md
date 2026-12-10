@@ -22,16 +22,17 @@ Both interactive desktop applications share [`Hermjoll.OS.Host`](./os/desktop/He
 
 - **Dedicated HermjollOS Desktop Launcher (`Hermjoll.Desktop`):**
   ```bash
-  # Launch two instances on localhost (auto-discovers ports 4318..4325 & establishes PQ-FLIP sessions!):
-  dotnet run --project os/desktop/Hermjoll.Desktop/Hermjoll.Desktop.csproj -- --name Alice --unlock
-  dotnet run --project os/desktop/Hermjoll.Desktop/Hermjoll.Desktop.csproj -- --name Bob --unlock
+  # Launch two persistent machines on localhost (auto-discovers ports 4318..4325 & establishes PQ-FLIP sessions!):
+  # Shut either one down and re-run the same command to cold-boot from disk, keep its NodeId/Vault/Gallery/Notes, and auto-reconnect!
+  dotnet run --project os/desktop/Hermjoll.Desktop/Hermjoll.Desktop.csproj -- --name Alice --persist --unlock
+  dotnet run --project os/desktop/Hermjoll.Desktop/Hermjoll.Desktop.csproj -- --name Bob --persist --unlock
   ```
 - **Laeradr Simulator Workbench (`Laeradr.Workbench`) with "Boot HermjollOS" mode:**
   ```bash
-  # Start in bare-metal hardware mode and click "Boot HermjollOS", or boot straight into the OS:
-  dotnet run --project laeradr/peripherals/Laeradr.Workbench/Laeradr.Workbench.csproj -- --boot-os --name Workbench --unlock
+  # Start in bare-metal hardware mode, optionally enter an OS disk dir, and click "Boot HermjollOS" — or boot straight into the OS:
+  dotnet run --project laeradr/peripherals/Laeradr.Workbench/Laeradr.Workbench.csproj -- --boot-os --name Workbench --persist --unlock
   ```
-- **Multi-machine LAN / explicit options:** `--port <udp>`, `--peer <host:port>` (repeatable), `--listen-any`, `--data-dir <path>` (durable `DiskContentStore`), `--passphrase <secret>` (default `hermjoll`), `--unlock`, `--no-auto-discover`.
+- **Multi-machine LAN & disk persistence options:** `--port <udp>`, `--peer <host:port>` (repeatable), `--listen-any`, `--persist` (stores per-machine disk state in `~/.local/share/hermjoll/machines/<name>`), `--data-dir <path>` (explicit persistent disk folder: `machine.json`, `vault.hvl`, `t2/`, `roots.hsrj`, `delta.hdlt`), `--passphrase <secret>` (default `hermjoll`), `--unlock`, `--no-auto-discover`.
 
 ## Live Plan DAG Viewer
 

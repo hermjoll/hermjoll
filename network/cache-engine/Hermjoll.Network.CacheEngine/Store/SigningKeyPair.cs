@@ -103,6 +103,56 @@ public sealed class SigningKeyPair
         };
     }
 
+    /// <summary>
+    /// Reconstructs a <see cref="SigningKeyPair"/> from persisted raw public and private key bytes,
+    /// validating key lengths and performing a sign/verify consistency self-check before returning.
+    /// </summary>
+    public static SigningKeyPair FromKeyBytes(
+        SigAlg algorithm,
+        ReadOnlySpan<byte> publicKey,
+        ReadOnlySpan<byte> privateKey)
+    {
+        if (!TryGetExpectedLengths(algorithm, out var expectedPubLen, out _) ||
+            algorithm is not (SigAlg.Ed25519 or SigAlg.MlDsa65 or SigAlg.HybridEd25519MlDsa65))
+        {
+            throw new StoreException(StoreErrorCode.UnsupportedAlgorithm, $"Signature algorithm '{algorithm}' is not supported.");
+        }
+
+        if (publicKey.Length != expectedPubLen || privateKey.IsEmpty)
+        {
+            throw new StoreException(StoreErrorCode.InvalidSignature, $"Invalid persisted key lengths for '{algorithm}'.");
+        }
+
+        if (algorithm == SigAlg.Ed25519 && privateKey.Length != Ed25519PrivateKeyLength)
+        {
+            throw new StoreException(StoreErrorCode.InvalidSignature, "Invalid Ed25519 private key length.");
+        }
+
+        if (algorithm == SigAlg.HybridEd25519MlDsa65 && privateKey.Length <= Ed25519PrivateKeyLength)
+        {
+            throw new StoreException(StoreErrorCode.InvalidSignature, "Invalid hybrid private key length.");
+        }
+
+        var candidate = new SigningKeyPair(algorithm, publicKey.ToArray(), privateKey.ToArray());
+        ReadOnlySpan<byte> probe = "HERMJOLL-KEY-SELFCHECK-V1\0"u8;
+        byte[] sig;
+        try
+        {
+            sig = candidate.Sign(probe);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+        {
+            throw new StoreException(StoreErrorCode.InvalidSignature, $"Persisted '{algorithm}' private key failed self-check.", ex);
+        }
+
+        if (!Verify(algorithm, candidate.PublicKey.Span, probe, sig))
+        {
+            throw new StoreException(StoreErrorCode.InvalidSignature, $"Persisted '{algorithm}' public/private key pair mismatch.");
+        }
+
+        return candidate;
+    }
+
     public byte[] Sign(ReadOnlySpan<byte> message)
     {
         return Algorithm switch

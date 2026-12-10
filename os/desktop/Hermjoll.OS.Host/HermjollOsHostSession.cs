@@ -59,7 +59,7 @@ public sealed class HermjollOsHostSession : IDisposable
         end
         """;
 
-    private static ReadOnlySpan<byte> DiscoveryMagic => "HDP1"u8;
+    private static ReadOnlySpan<byte> DiscoveryMagic => "HDP2"u8;
     private const byte DiscoveryKindHello = 1;
     private const byte DiscoveryKindReply = 2;
 
@@ -73,6 +73,8 @@ public sealed class HermjollOsHostSession : IDisposable
     private readonly Lock _sessionLock = new();
     private readonly ConcurrentDictionary<NodeId, ConnectedPeerInfo> _peers = new();
     private readonly ConcurrentDictionary<NodeId, Task> _inFlightHandshakes = new();
+    private readonly HashSet<string> _savedPeerEndPoints = new(StringComparer.Ordinal);
+    private readonly HashSet<ContentHash> _pinnedHashes = [];
     private readonly List<PeerFeedEntry> _peerFeed = [];
     private readonly StringBuilder _lockedPassphraseBuffer = new();
 
@@ -86,10 +88,12 @@ public sealed class HermjollOsHostSession : IDisposable
     private string _lastVerdandiResultSummary = "Not run yet (click Run Verdandi App)";
     private string _lastVerdandiSource = DefaultDemoAppVerdandiSource;
     private long _lastDiscoveryBroadcastMs;
+    private long _lastDiskSaveMs;
     private ulong _signedNoteEpoch = 1;
     private ulong _clockMs = 20_000;
     private bool _surfacesDirty = true;
     private bool _frameDirty = true;
+    private bool _diskDirty;
     private int _disposed;
 
     public HermjollOsHostSession(HermjollOsHostOptions? options = null)
@@ -98,13 +102,48 @@ public sealed class HermjollOsHostSession : IDisposable
 
         try
         {
-            // 1. Bind real cross-process UDP encapsulation backend (auto-selecting 4318..4325 if port == 0).
+            // 1. Open persistent disk directory (if configured) and detect cold boot from existing machine disk state.
+            MachineDiskState? loadedDiskState = null;
+            SealedVaultBlob? loadedVaultBlob = null;
+            if (!string.IsNullOrWhiteSpace(Options.DataDirectory))
+            {
+                PersistentDirectory = Path.GetFullPath(Options.DataDirectory);
+                Directory.CreateDirectory(PersistentDirectory);
+                DiskStore = new DiskContentStore(Path.Combine(PersistentDirectory, "t2"));
+                T2Store = DiskStore;
+                SignedRootJournalPath = Path.Combine(PersistentDirectory, "roots.hsrj");
+                DeltaJournalPath = Path.Combine(PersistentDirectory, "delta.hdlt");
+
+                if (MachineDiskState.TryLoad(PersistentDirectory, out loadedDiskState, out loadedVaultBlob) &&
+                    loadedDiskState is not null &&
+                    loadedVaultBlob is not null)
+                {
+                    IsColdBootFromDisk = true;
+                }
+            }
+            else
+            {
+                T2Store = new InMemoryContentStore();
+            }
+
+            BootCount = loadedDiskState is not null ? loadedDiskState.BootCount + 1 : 1;
+            BootRollbackEpoch = loadedDiskState is not null ? Math.Max(1UL, loadedDiskState.BootRollbackEpoch) : 1UL;
+            DomainLabel = !string.IsNullOrWhiteSpace(loadedDiskState?.DomainLabel)
+                ? loadedDiskState.DomainLabel
+                : Options.DomainLabel;
+
+            // 2. Bind real cross-process UDP encapsulation backend (reusing persisted port when free if ListenPort == 0).
             var listenIp = Options.ListenAddress ?? IPAddress.Loopback;
-            UdpBackend = BindUdpBackend(listenIp, Options.ListenPort);
+            var preferredPort = Options.ListenPort > 0
+                ? Options.ListenPort
+                : (loadedDiskState?.LastListenPort ?? 0);
+            UdpBackend = BindUdpBackend(listenIp, Options.ListenPort, preferredPort);
             LocalUdpEndPoint = UdpBackend.LocalEndPoint;
-            MachineName = string.IsNullOrWhiteSpace(Options.MachineName)
-                ? $"Hermjoll-{LocalUdpEndPoint.Port}"
-                : Options.MachineName.Trim();
+            MachineName = !string.IsNullOrWhiteSpace(Options.MachineName)
+                ? Options.MachineName.Trim()
+                : (!string.IsNullOrWhiteSpace(loadedDiskState?.MachineName)
+                    ? loadedDiskState.MachineName
+                    : $"Hermjoll-{LocalUdpEndPoint.Port}");
 
             if (Options.AutoDiscoverLocalhostPorts)
             {
@@ -119,35 +158,41 @@ public sealed class HermjollOsHostSession : IDisposable
                 }
             }
 
+            if (loadedDiskState?.SavedPeerEndPoints is not null)
+            {
+                for (var i = 0; i < loadedDiskState.SavedPeerEndPoints.Count; i++)
+                {
+                    var epText = loadedDiskState.SavedPeerEndPoints[i];
+                    if (HermjollOsHostOptions.TryParseEndPoint(epText, out var savedEp) &&
+                        !savedEp.Equals(LocalUdpEndPoint))
+                    {
+                        _savedPeerEndPoints.Add(savedEp.ToString());
+                        UdpBackend.AddBootstrapEndPoint(savedEp);
+                    }
+                }
+            }
+
             if (Options.BootstrapPeers is not null)
             {
                 for (var i = 0; i < Options.BootstrapPeers.Count; i++)
                 {
-                    UdpBackend.AddBootstrapEndPoint(Options.BootstrapPeers[i]);
+                    var ep = Options.BootstrapPeers[i];
+                    if (!ep.Equals(LocalUdpEndPoint))
+                    {
+                        _savedPeerEndPoints.Add(ep.ToString());
+                        UdpBackend.AddBootstrapEndPoint(ep);
+                    }
                 }
             }
 
-            // 2. Durable or in-memory content-addressed T2 store.
-            if (!string.IsNullOrWhiteSpace(Options.DataDirectory))
-            {
-                PersistentDirectory = Path.GetFullPath(Options.DataDirectory);
-                Directory.CreateDirectory(PersistentDirectory);
-                DiskStore = new DiskContentStore(Path.Combine(PersistentDirectory, "t2"));
-                T2Store = DiskStore;
-                SignedRootJournalPath = Path.Combine(PersistentDirectory, "roots.hsrj");
-                DeltaJournalPath = Path.Combine(PersistentDirectory, "delta.hdlt");
-            }
-            else
-            {
-                T2Store = new InMemoryContentStore();
-            }
-
-            // 3. Cryptographic FLIP identity & unique unicast 64-bit NIC HwAddr derived from NodeId.
-            FlipIdentity = SigningKeyPair.Generate(SigAlg.Ed25519);
+            // 3. Reload persisted machine cryptographic identity or generate fresh keys on first boot.
+            FlipIdentity = loadedDiskState is not null
+                ? loadedDiskState.FlipIdentity.ToKeyPair()
+                : SigningKeyPair.Generate(SigAlg.Ed25519);
             FlipNodeId = NodeId.Derive(FlipIdentity.Algorithm, FlipIdentity.PublicKey.Span);
             HwAddr = DeriveUnicastHwAddr(FlipNodeId);
 
-            // 4. Laeradr 4x4 ChipSimulator + PeripheralBus + all hardware edge-tile peripherals.
+            // 4. Fresh volatile silicon: brand-new Laeradr 4x4 ChipSimulator + PeripheralBus + hardware peripherals.
             Chip = new ChipSimulator(
                 IdleContainer,
                 new SimulatorConfig(
@@ -214,14 +259,16 @@ public sealed class HermjollOsHostSession : IDisposable
                 name: $"{MachineName}.AudioDsp");
             AudioDspDeviceId = Bus.AttachPeripheral(AudioDsp).DeviceId;
 
-            // 5. Compile real Verdandi Stage-2 kernel service bundle & run verified Hybrid-PQ KernelBoot.
+            // 5. Compile/store Stage-2 kernel service bundle & run verified Hybrid-PQ KernelBoot against persistent BootRootKey.
             var (svcHash, _, _) = CompileAndStoreVerdandi(DefaultKernelServiceVerdandiSource);
             ServiceCodeBundleHash = svcHash;
-            BootRootKey = SigningKeyPair.Generate(SigAlg.HybridEd25519MlDsa65);
+            BootRootKey = loadedDiskState is not null
+                ? loadedDiskState.BootRootKey.ToKeyPair()
+                : SigningKeyPair.Generate(SigAlg.HybridEd25519MlDsa65);
             var bootAnchor = new BootTrustAnchor(BootRootKey);
 
-            var manifest = BuildStandardBootManifest(svcHash, rollbackEpoch: 1);
-            var signedManifest = manifest.SignAndStore(BootRootKey, T2Store, seqEpoch: 1, clockTicks: 1);
+            var manifest = BuildStandardBootManifest(svcHash, rollbackEpoch: BootRollbackEpoch);
+            var signedManifest = manifest.SignAndStore(BootRootKey, T2Store, seqEpoch: BootRollbackEpoch, clockTicks: BootCount);
             InitialBootManifestHash = signedManifest.Hash;
 
             var bootRes = KernelBoot.Boot(
@@ -252,51 +299,71 @@ public sealed class HermjollOsHostSession : IDisposable
             Underlay = new NicFlipUnderlay(Bus, NicCap, sinkActorId: 79_500);
             Underlay.LinkDiscoveryFrameReceived += OnLinkDiscoveryFrameReceived;
 
-            // 7. IdentityService (Argon2id Vault Gate) + Domain/Persona + PaymentService.
+            // 7. IdentityService (Argon2id Vault Gate): cold-reload persisted vault.hvl OR initialize first-boot vault.
             Identity = new IdentityService(SystemNetworkClock.Instance, CryptoNetworkRng.Instance);
             var passBytes = Encoding.UTF8.GetBytes(Options.VaultPassphrase);
             try
             {
-                (VaultOwner, SealedVaultBlob) = Identity.InitializeLocalVault(passBytes, Argon2IdParameters.FastInteractive);
-                var initUnlock = Identity.UnlockDeviceVault(AuthFactorKind.Passphrase, passBytes, VaultOwner);
-                if (!initUnlock.Succeeded)
+                if (loadedDiskState is not null && loadedVaultBlob is not null)
                 {
-                    throw new InvalidOperationException($"Initial vault unlock failed: 0x{initUnlock.ErrorCode:X4}.");
+                    SealedVaultBlob = loadedVaultBlob;
+                    VaultOwner = Identity.RestoreSealedVault(loadedVaultBlob);
+                    DefaultDomainId = ContentHash.TryParseHex(loadedDiskState.DefaultDomainIdHex, out var domHash)
+                        ? new PrincipalId(domHash)
+                        : VaultOwner;
+                    DefaultPersonaId = ContentHash.TryParseHex(loadedDiskState.DefaultPersonaIdHex, out var persHash)
+                        ? new PrincipalId(persHash)
+                        : VaultOwner;
+
+                    if (!Options.StartLocked)
+                    {
+                        // Unlock against the real persisted Argon2id vault; wrong passphrase stays safely Locked!
+                        _ = Identity.UnlockDeviceVault(AuthFactorKind.Passphrase, passBytes, VaultOwner);
+                    }
                 }
-
-                var domRes = Identity.CreateDomain(
-                    autoIntroPolicy: AutoIntroPolicy.AllowMembersToContact,
-                    sigAlg: SigAlg.Ed25519,
-                    vaultOwner: VaultOwner);
-                if (!domRes.Succeeded || domRes.Value is null)
+                else
                 {
-                    throw new InvalidOperationException($"CreateDomain failed: 0x{domRes.ErrorCode:X4}.");
-                }
+                    (VaultOwner, SealedVaultBlob) = Identity.InitializeLocalVault(passBytes, Argon2IdParameters.FastInteractive);
+                    var initUnlock = Identity.UnlockDeviceVault(AuthFactorKind.Passphrase, passBytes, VaultOwner);
+                    if (!initUnlock.Succeeded)
+                    {
+                        throw new InvalidOperationException($"Initial vault unlock failed: 0x{initUnlock.ErrorCode:X4}.");
+                    }
 
-                DefaultDomainId = domRes.Value.DomainId;
-                var persRes = Identity.CreatePersona(
-                    DefaultDomainId,
-                    ContactPolicy.AllowDirectAndSharedDomain,
-                    SigAlg.Ed25519,
-                    selfClaimName: MachineName,
-                    vaultOwner: VaultOwner);
-                if (!persRes.Succeeded || persRes.Value is null)
-                {
-                    throw new InvalidOperationException($"CreatePersona failed: 0x{persRes.ErrorCode:X4}.");
-                }
+                    var domRes = Identity.CreateDomain(
+                        autoIntroPolicy: AutoIntroPolicy.AllowMembersToContact,
+                        sigAlg: SigAlg.Ed25519,
+                        vaultOwner: VaultOwner);
+                    if (!domRes.Succeeded || domRes.Value is null)
+                    {
+                        throw new InvalidOperationException($"CreateDomain failed: 0x{domRes.ErrorCode:X4}.");
+                    }
 
-                DefaultPersonaId = persRes.Value.PersonaId;
-                _ = Identity.EnrollDevice(
-                    DefaultPersonaId,
-                    FlipNodeId,
-                    deviceLeaseTicks: 10_000_000UL,
-                    signingSubkeyLeaseTicks: 5_000_000UL,
-                    sigAlg: SigAlg.Ed25519,
-                    vaultOwner: VaultOwner);
+                    DefaultDomainId = domRes.Value.DomainId;
+                    var persRes = Identity.CreatePersona(
+                        DefaultDomainId,
+                        ContactPolicy.AllowDirectAndSharedDomain,
+                        SigAlg.Ed25519,
+                        selfClaimName: MachineName,
+                        vaultOwner: VaultOwner);
+                    if (!persRes.Succeeded || persRes.Value is null)
+                    {
+                        throw new InvalidOperationException($"CreatePersona failed: 0x{persRes.ErrorCode:X4}.");
+                    }
 
-                if (Options.StartLocked)
-                {
-                    Identity.LockDeviceVault(VaultOwner);
+                    DefaultPersonaId = persRes.Value.PersonaId;
+                    _ = Identity.EnrollDevice(
+                        DefaultPersonaId,
+                        FlipNodeId,
+                        deviceLeaseTicks: 10_000_000UL,
+                        signingSubkeyLeaseTicks: 5_000_000UL,
+                        sigAlg: SigAlg.Ed25519,
+                        vaultOwner: VaultOwner);
+
+                    if (Options.StartLocked)
+                    {
+                        Identity.LockDeviceVault(VaultOwner);
+                    }
                 }
             }
             finally
@@ -307,7 +374,7 @@ public sealed class HermjollOsHostSession : IDisposable
             SettlementAdapter = new InMemorySettlementAdapter();
             Payments = new PaymentService(Identity, SettlementAdapter, SystemNetworkClock.Instance, CryptoNetworkRng.Instance);
 
-            // 8. Real FLIP peer node + T0/T1/T2/T3 orthogonal persistence.
+            // 8. Real FLIP peer node + T0/T1/T2/T3 orthogonal persistence (replays roots.hsrj automatically).
             PinSet = new PinSet();
             SignedRoots = new SignedRootTable();
             FlipNode = new FlipPeerNode(
@@ -320,8 +387,9 @@ public sealed class HermjollOsHostSession : IDisposable
                 new DefaultStorageQuotaPolicy(clock: SystemNetworkClock.Instance),
                 SignedRoots);
 
+            // Fresh volatile shell actor key per boot (clean causal sequence start while machine FlipNodeId/HwAddr persist!).
             _shellActorKey = SigningKeyPair.Generate(SigAlg.Ed25519);
-            LocalShellActorAddr = FlipNode.RegisterActor(_shellActorKey, routeEpoch: 1, OnPeerActorMessageReceived);
+            LocalShellActorAddr = FlipNode.RegisterActor(_shellActorKey, routeEpoch: BootCount, OnPeerActorMessageReceived);
 
             RegionStore = new TieredRegionStore(
                 T2Store,
@@ -341,6 +409,32 @@ public sealed class HermjollOsHostSession : IDisposable
                 clockProvider: () => Bus.Clock.CurrentTicks,
                 retainLatestCheckpoints: 8);
 
+            // Re-pin persisted T2 object hashes & restore monotonic SignedNoteEpoch, PeerFeed, and Verdandi state.
+            if (loadedDiskState is not null)
+            {
+                _signedNoteEpoch = Math.Max(1UL, loadedDiskState.SignedNoteEpoch);
+                _lastVerdandiSource = string.IsNullOrWhiteSpace(loadedDiskState.LastVerdandiSource)
+                    ? DefaultDemoAppVerdandiSource
+                    : loadedDiskState.LastVerdandiSource;
+                _lastVerdandiResultSummary = string.IsNullOrWhiteSpace(loadedDiskState.LastVerdandiResultSummary)
+                    ? "Not run yet (click Run Verdandi App)"
+                    : loadedDiskState.LastVerdandiResultSummary;
+
+                for (var i = 0; i < loadedDiskState.PinnedHashHexes.Count; i++)
+                {
+                    if (ContentHash.TryParseHex(loadedDiskState.PinnedHashHexes[i], out var pinHash) && T2Store.Contains(pinHash))
+                    {
+                        PinSet.Pin(new PinRecord(pinHash, PinKind.LocalPersistent), T2Store);
+                        _pinnedHashes.Add(pinHash);
+                    }
+                }
+
+                for (var i = 0; i < loadedDiskState.PeerFeed.Count; i++)
+                {
+                    _peerFeed.Add(loadedDiskState.PeerFeed[i].ToEntry());
+                }
+            }
+
             // 9. HermjollOS 3D Spatial UX Shell wired directly to ALL live hardware & OS services.
             Shell = new HermjollUxShell(
                 Identity,
@@ -348,7 +442,7 @@ public sealed class HermjollOsHostSession : IDisposable
                 DefaultPersonaId,
                 DefaultDomainId,
                 primaryPersonaPetname: MachineName,
-                primaryDomainLabel: Options.DomainLabel,
+                primaryDomainLabel: DomainLabel,
                 display: Display,
                 bufferTable: Bus.Buffers,
                 audioDsp: AudioDsp,
@@ -367,34 +461,75 @@ public sealed class HermjollOsHostSession : IDisposable
                     Bus.Clock.CurrentTicks);
             }
 
+            if (loadedDiskState is not null)
+            {
+                Shell.Theme = loadedDiskState.ThemeKind switch
+                {
+                    ThemeKind.DarkDrafting => ThemeTokenSet.DarkDrafting,
+                    ThemeKind.HighContrast => ThemeTokenSet.HighContrast,
+                    _ => ThemeTokenSet.LightAtelier,
+                };
+                Shell.Accessibility = Shell.Accessibility with { HighContrast = loadedDiskState.ThemeKind == ThemeKind.HighContrast };
+            }
+
+            // Restore persisted "HGAL" 3D Gallery snapshot from T2Store if present, otherwise seed fresh Gallery compartments.
+            var restoredGalleryFromDisk = false;
+            if (loadedDiskState is not null &&
+                !string.IsNullOrWhiteSpace(loadedDiskState.ActiveGallerySnapshotHashHex) &&
+                ContentHash.TryParseHex(loadedDiskState.ActiveGallerySnapshotHashHex, out var hgalHash) &&
+                T2Store.TryGet(hgalHash, out var hgalObj) &&
+                hgalObj is not null)
+            {
+                var decodedGallery = GallerySceneGraph.DeserializeState(hgalObj.Payload.Span);
+                if (decodedGallery.Succeeded && decodedGallery.Value is not null)
+                {
+                    Shell.SceneGraph.BindState(decodedGallery.Value);
+                    _systemStatusCompartmentId = loadedDiskState.SystemStatusCompartmentId;
+                    _guideCompartmentId = loadedDiskState.GuideCompartmentId;
+                    _journalCompartmentId = loadedDiskState.JournalCompartmentId;
+                    _contactsCompartmentId = loadedDiskState.ContactsCompartmentId;
+                    _liveCodeCompartmentId = loadedDiskState.LiveCodeCompartmentId;
+                    restoredGalleryFromDisk = true;
+                }
+            }
+
+            if (!restoredGalleryFromDisk)
+            {
+                var gallery = Shell.GalleryRegistry.ActiveGallery;
+                var sysComp = gallery.Compartments.Values.First(static c => c.AppKind == "hermjoll/utility/system-status");
+                var guideComp = gallery.Compartments.Values.First(static c => c.AppKind == "hermjoll/utility/guide");
+                _systemStatusCompartmentId = sysComp.CompartmentId;
+                _guideCompartmentId = guideComp.CompartmentId;
+
+                Shell.SceneGraph.TryPlaceCompartment(guideComp, new GallerySlot(Row: 1, ColIndex: -1), allowDisplace: true);
+                Shell.SceneGraph.TryPlaceCompartment(sysComp, new GallerySlot(Row: 1, ColIndex: 0), allowDisplace: true);
+
+                _journalCompartmentId = SpawnAppCompartment("Journal & Mesh", "hermjoll/app/journal", new GallerySlot(Row: 1, ColIndex: 1));
+                _contactsCompartmentId = SpawnAppCompartment("Contacts & Peers", "hermjoll/app/contacts", new GallerySlot(Row: 1, ColIndex: 2));
+                _liveCodeCompartmentId = SpawnAppCompartment("Live Verdandi Code", "hermjoll/app/live-code", new GallerySlot(Row: 0, ColIndex: 0));
+            }
+
             Shell.SystemLog.Append(
                 Bus.Clock.CurrentTicks,
                 LogSeverity.Info,
                 "KernelBoot",
-                $"HermjollOS booted on {MachineName} ({LocalUdpEndPoint}, {Options.MeshWidth}x{Options.MeshHeight} tiles).");
+                IsColdBootFromDisk
+                    ? $"Cold-booted {MachineName} from disk (boot #{BootCount}, {T2Store.Count} T2 objs, {_peerFeed.Count} feed entries, {_savedPeerEndPoints.Count} saved peers)."
+                    : $"HermjollOS first boot on {MachineName} ({LocalUdpEndPoint}, {Options.MeshWidth}x{Options.MeshHeight} tiles).");
 
-            // Locate default Guide & SystemStatus compartments and spawn Journal, Contacts/Peers, and Live Code.
-            var gallery = Shell.GalleryRegistry.ActiveGallery;
-            var sysComp = gallery.Compartments.Values.First(static c => c.AppKind == "hermjoll/utility/system-status");
-            var guideComp = gallery.Compartments.Values.First(static c => c.AppKind == "hermjoll/utility/guide");
-            _systemStatusCompartmentId = sysComp.CompartmentId;
-            _guideCompartmentId = guideComp.CompartmentId;
-
-            // Arrange sparse non-overlapping Gallery slots on the 180° curved cylinder.
-            Shell.SceneGraph.TryPlaceCompartment(guideComp, new GallerySlot(Row: 1, ColIndex: -1), allowDisplace: true);
-            Shell.SceneGraph.TryPlaceCompartment(sysComp, new GallerySlot(Row: 1, ColIndex: 0), allowDisplace: true);
-
-            _journalCompartmentId = SpawnAppCompartment("Journal & Mesh", "hermjoll/app/journal", new GallerySlot(Row: 1, ColIndex: 1));
-            _contactsCompartmentId = SpawnAppCompartment("Contacts & Peers", "hermjoll/app/contacts", new GallerySlot(Row: 1, ColIndex: 2));
-            _liveCodeCompartmentId = SpawnAppCompartment("Live Verdandi Code", "hermjoll/app/live-code", new GallerySlot(Row: 0, ColIndex: 0));
-
-            if (!Options.StartLocked)
+            if (Shell.VaultGate.IsUnlocked)
             {
                 Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, _systemStatusCompartmentId));
             }
 
             RepaintAllCompartmentSurfacesLocked();
             LastFrameReport = RenderFrameLocked();
+
+            if (!string.IsNullOrWhiteSpace(PersistentDirectory))
+            {
+                SaveDiskStateLocked();
+            }
+
             BroadcastDiscoveryHello();
         }
         catch
@@ -407,6 +542,14 @@ public sealed class HermjollOsHostSession : IDisposable
     public HermjollOsHostOptions Options { get; }
 
     public string MachineName { get; }
+
+    public string DomainLabel { get; }
+
+    public bool IsColdBootFromDisk { get; }
+
+    public ulong BootCount { get; }
+
+    public ulong BootRollbackEpoch { get; }
 
     public IPEndPoint LocalUdpEndPoint { get; }
 
@@ -637,6 +780,13 @@ public sealed class HermjollOsHostSession : IDisposable
                 BroadcastDiscoveryHello();
             }
 
+            if (_diskDirty && !string.IsNullOrWhiteSpace(PersistentDirectory) && nowMs - _lastDiskSaveMs >= 1_500)
+            {
+                SaveDiskStateLocked();
+                _lastDiskSaveMs = nowMs;
+                _diskDirty = false;
+            }
+
             if (_surfacesDirty)
             {
                 RepaintAllCompartmentSurfacesLocked();
@@ -714,8 +864,30 @@ public sealed class HermjollOsHostSession : IDisposable
             return;
         }
 
-        var payload = EncodeDiscoveryFrame(DiscoveryKindHello);
+        var payload = EncodeDiscoveryFrame(DiscoveryKindHello, hasSessionWithRecipient: false);
         Underlay.SendProtocolFrame(NicConstants.BroadcastAddress, NicProtocolTags.LinkDiscovery, payload);
+    }
+
+    /// <summary>
+    /// Persists the machine's disk-only state (<c>machine.json</c>, <c>vault.hvl</c>, and latest
+    /// <c>"HGAL"</c> 3D Gallery snapshot in <c>t2/</c>) atomically to <see cref="PersistentDirectory"/>.
+    /// Volatile chip SRAM and RAM are intentionally NOT persisted.
+    /// </summary>
+    public bool SaveDiskState()
+    {
+        if (string.IsNullOrWhiteSpace(PersistentDirectory) || Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+
+        lock (_sessionLock)
+        {
+            SaveDiskStateLocked();
+            _diskDirty = false;
+            _lastDiskSaveMs = SystemNetworkClock.Instance.NowMilliseconds;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -728,6 +900,14 @@ public sealed class HermjollOsHostSession : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         UdpBackend.AddBootstrapEndPoint(remoteEndPoint);
+        lock (_sessionLock)
+        {
+            if (!remoteEndPoint.Equals(LocalUdpEndPoint))
+            {
+                _savedPeerEndPoints.Add(remoteEndPoint.ToString());
+                _diskDirty = true;
+            }
+        }
 
         var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
         while (DateTimeOffset.UtcNow < deadline && !cancellationToken.IsCancellationRequested)
@@ -849,6 +1029,7 @@ public sealed class HermjollOsHostSession : IDisposable
             Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "FLIP", $"Sent ActorMessage to {peer.MachineName}: \"{messageText.Trim()}\".");
             _surfacesDirty = true;
             _frameDirty = true;
+            _diskDirty = true;
         }
 
         RaiseStateChanged();
@@ -885,6 +1066,11 @@ public sealed class HermjollOsHostSession : IDisposable
         var noteObj = HermjollObject.CreateRawLeaf(Encoding.UTF8.GetBytes(noteText), schemaOrCodecTag: 0x4A4E_5431U);
         T2Store.Put(noteObj);
         PinSet.Pin(new PinRecord(noteObj.Hash, PinKind.LocalPersistent), T2Store);
+        lock (_sessionLock)
+        {
+            _pinnedHashes.Add(noteObj.Hash);
+            _diskDirty = true;
+        }
 
         var seq = Interlocked.Increment(ref _signedNoteEpoch);
         var signedRoot = HermjollObject.CreateSignedRoot(
@@ -1002,6 +1188,7 @@ public sealed class HermjollOsHostSession : IDisposable
                 $"Compiled & ran .vrd on {Options.MeshWidth}x{Options.MeshHeight} chip: {_lastVerdandiResultSummary}");
             _surfacesDirty = true;
             _frameDirty = true;
+            _diskDirty = true;
             RepaintAllCompartmentSurfacesLocked();
             LastFrameReport = RenderFrameLocked();
         }
@@ -1022,6 +1209,7 @@ public sealed class HermjollOsHostSession : IDisposable
             Shell.SceneGraph.RotateYaw(deltaYawDeg);
             Shell.LockGuard.BeginLayoutTransition(_clockMs, Shell.Accessibility.ReducedMotion);
             _frameDirty = true;
+            _diskDirty = true;
             LastFrameReport = RenderFrameLocked();
         }
 
@@ -1041,6 +1229,7 @@ public sealed class HermjollOsHostSession : IDisposable
 
             _surfacesDirty = true;
             _frameDirty = true;
+            _diskDirty = true;
             RepaintAllCompartmentSurfacesLocked();
             LastFrameReport = RenderFrameLocked();
         }
@@ -1057,6 +1246,7 @@ public sealed class HermjollOsHostSession : IDisposable
             Shell.Accessibility = Shell.Accessibility with { HighContrast = theme.Kind == ThemeKind.HighContrast };
             _surfacesDirty = true;
             _frameDirty = true;
+            _diskDirty = true;
             RepaintAllCompartmentSurfacesLocked();
             LastFrameReport = RenderFrameLocked();
         }
@@ -1315,6 +1505,22 @@ public sealed class HermjollOsHostSession : IDisposable
             return;
         }
 
+        // Flush persistent disk state cleanly on shutdown (leaving volatile chip SRAM & RAM unpersisted).
+        if (!string.IsNullOrWhiteSpace(PersistentDirectory) && Shell is not null && T2Store is not null && FlipIdentity is not null && BootRootKey is not null)
+        {
+            try
+            {
+                lock (_sessionLock)
+                {
+                    SaveDiskStateLocked();
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort flush during shutdown.
+            }
+        }
+
         if (Underlay is not null)
         {
             Underlay.LinkDiscoveryFrameReceived -= OnLinkDiscoveryFrameReceived;
@@ -1329,6 +1535,69 @@ public sealed class HermjollOsHostSession : IDisposable
 
         UdpBackend?.Dispose();
         Identity?.Dispose();
+    }
+
+    private void SaveDiskStateLocked()
+    {
+        if (string.IsNullOrWhiteSpace(PersistentDirectory))
+        {
+            return;
+        }
+
+        // Persist latest "HGAL" 3D Gallery snapshot into T2Store as an immutable content-addressed object.
+        var hgalBytes = Shell.SceneGraph.SerializeState();
+        var hgalObj = HermjollObject.CreateRawLeaf(hgalBytes, schemaOrCodecTag: 0x4847_414CU);
+        T2Store.Put(hgalObj);
+        PinSet.Pin(new PinRecord(hgalObj.Hash, PinKind.LocalPersistent), T2Store);
+        _pinnedHashes.Add(hgalObj.Hash);
+
+        foreach (var peer in _peers.Values)
+        {
+            if (peer.RemoteEndPoint is not null && !peer.RemoteEndPoint.Equals(LocalUdpEndPoint))
+            {
+                _savedPeerEndPoints.Add(peer.RemoteEndPoint.ToString());
+            }
+        }
+
+        var pinnedHexes = new List<string>(_pinnedHashes.Count);
+        foreach (var h in _pinnedHashes)
+        {
+            pinnedHexes.Add(h.ToString());
+        }
+
+        var feedList = new List<PersistedPeerFeedEntry>(_peerFeed.Count);
+        for (var i = 0; i < _peerFeed.Count; i++)
+        {
+            feedList.Add(PersistedPeerFeedEntry.FromEntry(_peerFeed[i]));
+        }
+
+        var manifest = new MachineDiskState(
+            Version: MachineDiskState.CurrentVersion,
+            MachineName: MachineName,
+            DomainLabel: DomainLabel,
+            LastListenPort: LocalUdpEndPoint.Port,
+            VaultOwnerHex: VaultOwner.Value.ToString(),
+            DefaultDomainIdHex: DefaultDomainId.Value.ToString(),
+            DefaultPersonaIdHex: DefaultPersonaId.Value.ToString(),
+            FlipIdentity: PersistedKeyPair.FromKeyPair(FlipIdentity),
+            BootRootKey: PersistedKeyPair.FromKeyPair(BootRootKey),
+            BootCount: BootCount,
+            BootRollbackEpoch: BootRollbackEpoch,
+            SignedNoteEpoch: Volatile.Read(ref _signedNoteEpoch),
+            ActiveGallerySnapshotHashHex: hgalObj.Hash.ToString(),
+            SystemStatusCompartmentId: _systemStatusCompartmentId,
+            GuideCompartmentId: _guideCompartmentId,
+            JournalCompartmentId: _journalCompartmentId,
+            ContactsCompartmentId: _contactsCompartmentId,
+            LiveCodeCompartmentId: _liveCodeCompartmentId,
+            ThemeKind: Shell.Theme.Kind,
+            PinnedHashHexes: pinnedHexes,
+            SavedPeerEndPoints: [.. _savedPeerEndPoints],
+            PeerFeed: feedList,
+            LastVerdandiSource: _lastVerdandiSource,
+            LastVerdandiResultSummary: _lastVerdandiResultSummary);
+
+        MachineDiskState.SaveAtomic(PersistentDirectory, manifest, SealedVaultBlob);
     }
 
     private void CycleGalleryLocked()
@@ -1379,11 +1648,12 @@ public sealed class HermjollOsHostSession : IDisposable
                 $"FLIP: {peers.Count} peers ({pqPeers} PQ sessions)",
                 $"T2:   {T2Store.Count} objs ({T2Store.TotalBytes} B)",
             };
+            var diskTag = string.IsNullOrWhiteSpace(PersistentDirectory) ? "Ephemeral RAM" : $"Disk Boot #{BootCount}";
             SetSurfaceCommands(sysNode, CompartmentSurfacePainter.BuildCardSurface(
                 Shell.Font,
                 Shell.Theme,
                 "System Status",
-                $"{MachineName} ({Options.DomainLabel})",
+                $"{MachineName} ({DomainLabel}) [{diskTag}]",
                 lines,
                 sysNode.AttentionUrgency,
                 "Boot: Hybrid PQ Verified"));
@@ -1503,7 +1773,15 @@ public sealed class HermjollOsHostSession : IDisposable
     private void OnLinkDiscoveryFrameReceived(object? sender, LinkDiscoveryFrameEventArgs e)
     {
         if (Volatile.Read(ref _disposed) != 0 ||
-            !TryDecodeDiscoveryFrame(e.Payload.Span, out var kind, out var peerHwAddr, out var peerNodeId, out var peerShellActor, out var peerName))
+            !TryDecodeDiscoveryFrame(
+                e.Payload.Span,
+                out var kind,
+                out var peerHwAddr,
+                out var peerNodeId,
+                out var peerShellActor,
+                out var peerBootCount,
+                out var peerHasSessionWithUs,
+                out var peerName))
         {
             return;
         }
@@ -1513,8 +1791,20 @@ public sealed class HermjollOsHostSession : IDisposable
             return;
         }
 
+        _ = peerBootCount;
         UdpBackend.TryGetPeerEndPoint(e.SourceHwAddr, out var remoteEp);
         var hasSession = FlipNode.TryGetSession(peerNodeId, out var existingSession) && existingSession is not null;
+
+        if (remoteEp is not null && !remoteEp.Equals(LocalUdpEndPoint))
+        {
+            lock (_sessionLock)
+            {
+                if (_savedPeerEndPoints.Add(remoteEp.ToString()))
+                {
+                    _diskDirty = true;
+                }
+            }
+        }
 
         var info = _peers.AddOrUpdate(
             peerNodeId,
@@ -1534,20 +1824,26 @@ public sealed class HermjollOsHostSession : IDisposable
                 ShellActorAddr = peerShellActor,
                 MachineName = peerName,
                 RemoteEndPoint = remoteEp ?? prev.RemoteEndPoint,
-                HasFlipSession = hasSession || prev.HasFlipSession,
-                SessionSuite = hasSession ? existingSession!.SuiteId : prev.SessionSuite,
+                HasFlipSession = hasSession,
+                SessionSuite = hasSession ? existingSession!.SuiteId : null,
                 LastSeenUtc = DateTimeOffset.UtcNow,
             });
 
         if (kind == DiscoveryKindHello)
         {
-            // Reply unicast so the remote peer learns our HwAddr, NodeId, MachineName, and ShellActorAddr.
-            var reply = EncodeDiscoveryFrame(DiscoveryKindReply);
+            // Reply unicast telling the peer whether we already hold a session for them (lets a cold-booted
+            // peer immediately detect our stale pre-reboot session and replace it with a fresh 1-RTT PQ handshake!).
+            var reply = EncodeDiscoveryFrame(DiscoveryKindReply, hasSessionWithRecipient: hasSession);
             Underlay.SendProtocolFrame(peerHwAddr, NicProtocolTags.LinkDiscovery, reply);
         }
 
-        // Automatically establish a 1-RTT PQ FLIP session (deterministic initiator tie-break prevents duplicate handshakes).
-        if (!hasSession && string.CompareOrdinal(FlipNodeId.ToString(), peerNodeId.ToString()) < 0)
+        // Initiate a fresh 1-RTT PQ FLIP session when we have no session AND either:
+        // (a) the remote peer reports holding a stale session for us (we just cold-booted!), OR
+        // (b) our NodeId wins the deterministic tie-breaker.
+        var shouldInitiateHandshake = !hasSession &&
+            (peerHasSessionWithUs || string.CompareOrdinal(FlipNodeId.ToString(), peerNodeId.ToString()) < 0);
+
+        if (shouldInitiateHandshake)
         {
             _ = _inFlightHandshakes.GetOrAdd(peerNodeId, key => Task.Run(async () =>
             {
@@ -1612,6 +1908,7 @@ public sealed class HermjollOsHostSession : IDisposable
                 Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "FLIP", $"Received FLIP message from {senderName}: \"{text}\".");
                 _surfacesDirty = true;
                 _frameDirty = true;
+                _diskDirty = true;
             }
 
             RaiseStateChanged();
@@ -1629,6 +1926,7 @@ public sealed class HermjollOsHostSession : IDisposable
 
             lock (_sessionLock)
             {
+                _pinnedHashes.Add(hash);
                 _peerFeed.Add(new PeerFeedEntry(
                     DateTimeOffset.UtcNow,
                     noteSender,
@@ -1650,6 +1948,7 @@ public sealed class HermjollOsHostSession : IDisposable
                     $"Received verified HJOB note \"{title}\" ({hash.ToString()[..12]}) from {noteSender}.");
                 _surfacesDirty = true;
                 _frameDirty = true;
+                _diskDirty = true;
             }
 
             RaiseStateChanged();
@@ -1706,11 +2005,11 @@ public sealed class HermjollOsHostSession : IDisposable
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
-    private byte[] EncodeDiscoveryFrame(byte kind)
+    private byte[] EncodeDiscoveryFrame(byte kind, bool hasSessionWithRecipient)
     {
         var nameBytes = Encoding.UTF8.GetBytes(MachineName);
         var nameLen = Math.Min(nameBytes.Length, 64);
-        var buf = new byte[4 + 1 + 8 + NodeId.ByteLength + FlipAddr.ByteLength + 1 + nameLen];
+        var buf = new byte[4 + 1 + 8 + NodeId.ByteLength + FlipAddr.ByteLength + 8 + 1 + 1 + nameLen];
         var offset = 0;
         DiscoveryMagic.CopyTo(buf.AsSpan(offset, 4));
         offset += 4;
@@ -1721,6 +2020,9 @@ public sealed class HermjollOsHostSession : IDisposable
         offset += NodeId.ByteLength;
         LocalShellActorAddr.WriteTo(buf.AsSpan(offset, FlipAddr.ByteLength));
         offset += FlipAddr.ByteLength;
+        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(offset, 8), BootCount);
+        offset += 8;
+        buf[offset++] = hasSessionWithRecipient ? (byte)1 : (byte)0;
         buf[offset++] = (byte)nameLen;
         nameBytes.AsSpan(0, nameLen).CopyTo(buf.AsSpan(offset, nameLen));
         return buf;
@@ -1732,15 +2034,19 @@ public sealed class HermjollOsHostSession : IDisposable
         out ulong hwAddr,
         out NodeId nodeId,
         out FlipAddr shellActorAddr,
+        out ulong bootCount,
+        out bool hasSessionWithUs,
         out string machineName)
     {
         kind = 0;
         hwAddr = 0;
         nodeId = default;
         shellActorAddr = default;
+        bootCount = 0;
+        hasSessionWithUs = false;
         machineName = string.Empty;
 
-        const int minLen = 4 + 1 + 8 + NodeId.ByteLength + FlipAddr.ByteLength + 1;
+        const int minLen = 4 + 1 + 8 + NodeId.ByteLength + FlipAddr.ByteLength + 8 + 1 + 1;
         if (data.Length < minLen || !data[..4].SequenceEqual(DiscoveryMagic))
         {
             return false;
@@ -1759,6 +2065,9 @@ public sealed class HermjollOsHostSession : IDisposable
         offset += NodeId.ByteLength;
         shellActorAddr = new FlipAddr(ContentHash.FromBytes(data.Slice(offset, FlipAddr.ByteLength)));
         offset += FlipAddr.ByteLength;
+        bootCount = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(offset, 8));
+        offset += 8;
+        hasSessionWithUs = data[offset++] != 0;
         var nameLen = data[offset++];
         if (offset + nameLen > data.Length)
         {
@@ -1891,11 +2200,23 @@ public sealed class HermjollOsHostSession : IDisposable
         return (bundle.Hash, entryIdx, bundle);
     }
 
-    private static UdpEncapBackend BindUdpBackend(IPAddress listenIp, int requestedPort)
+    private static UdpEncapBackend BindUdpBackend(IPAddress listenIp, int explicitPort, int preferredPort)
     {
-        if (requestedPort > 0)
+        if (explicitPort > 0)
         {
-            return new UdpEncapBackend(new IPEndPoint(listenIp, requestedPort));
+            return new UdpEncapBackend(new IPEndPoint(listenIp, explicitPort));
+        }
+
+        if (preferredPort > 0)
+        {
+            try
+            {
+                return new UdpEncapBackend(new IPEndPoint(listenIp, preferredPort));
+            }
+            catch (SocketException)
+            {
+                // Persisted port currently in use — fall back to discovery port scan.
+            }
         }
 
         for (var port = HermjollOsHostOptions.DefaultDiscoveryPortStart;

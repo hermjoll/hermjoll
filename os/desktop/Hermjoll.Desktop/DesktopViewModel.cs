@@ -62,6 +62,12 @@ internal sealed class DesktopViewModel : INotifyPropertyChanged, IDisposable
 
     public string LocalEndPointLabel => $"UDP {Session.LocalUdpEndPoint}";
 
+    public bool IsDiskBacked => !string.IsNullOrWhiteSpace(Session.PersistentDirectory);
+
+    public string DiskStatusLabel => string.IsNullOrWhiteSpace(Session.PersistentDirectory)
+        ? "Disk: Ephemeral RAM"
+        : $"Disk: Boot #{Session.BootCount} ({Path.GetFileName(Session.PersistentDirectory)})";
+
     public string VaultStatusLabel => Session.IsVaultUnlocked ? "Vault: UNLOCKED" : "Vault: LOCKED (Pre-3D Gate)";
 
     public bool IsVaultLocked => !Session.IsVaultUnlocked;
@@ -170,6 +176,13 @@ internal sealed class DesktopViewModel : INotifyPropertyChanged, IDisposable
         var (_, summary, _) = Session.CompileAndRunVerdandiApp();
         StatusMessage = $"Verdandi on 4x4 chip: {summary}";
         RefreshReadouts();
+    }
+
+    public void SaveDiskState()
+    {
+        StatusMessage = Session.SaveDiskState()
+            ? $"Saved persistent machine disk state to {Session.PersistentDirectory}."
+            : "Running in ephemeral RAM mode (launch with --data-dir <path> or --persist to enable disk persistence).";
     }
 
     public async Task ConnectPeerAsync()

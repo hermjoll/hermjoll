@@ -365,6 +365,25 @@ public sealed class IdentityService : IDisposable
     }
 
     /// <summary>
+    /// Installs a previously persisted <see cref="SealedVaultBlob"/> in strictly Locked state
+    /// (cold machine boot from persistent disk).
+    /// </summary>
+    public PrincipalId RestoreSealedVault(SealedVaultBlob sealedBlob, ulong idleTimeoutTicks = 0)
+    {
+        ArgumentNullException.ThrowIfNull(sealedBlob);
+        _vaultGate.InstallSealedVault(sealedBlob, idleTimeoutTicks);
+        lock (_gate)
+        {
+            if (_defaultVaultOwner.IsZero)
+            {
+                _defaultVaultOwner = sealedBlob.VaultOwner;
+            }
+        }
+
+        return sealedBlob.VaultOwner;
+    }
+
+    /// <summary>
     /// Opcode 0x0209 UnlockDeviceVault: transitions the specified (or default) local user vault from Locked to Unlocked.
     /// </summary>
     public IdentityResult UnlockDeviceVault(

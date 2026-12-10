@@ -1,6 +1,7 @@
 using System.Net;
 using Hermjoll.Desktop;
 using Hermjoll.Network.CacheEngine.Cache;
+using Hermjoll.Network.CacheEngine.Store;
 using Hermjoll.Network.CacheEngine.Transport;
 using Hermjoll.OS.Host;
 using Hermjoll.OS.UxShell.Scene;
@@ -275,6 +276,185 @@ public sealed class MultiInstanceHostTests
         var bobPeer = Assert.Single(nodeB.SnapshotPeers());
         Assert.Equal("Auto-Alice", bobPeer.MachineName);
         Assert.True(bobPeer.HasFlipSession);
+    }
+
+    [Fact]
+    public async Task TwoMachines_ShutdownAndColdBootOne_PreservesDiskState_FreshChipMemory_AndReconnectsToRunningPeer()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"hermjoll-disk-test-{Guid.NewGuid():N}");
+        var aliceDir = Path.Combine(tempRoot, "alice");
+        var bobDir = Path.Combine(tempRoot, "bob");
+        var (portA, portB) = AllocateTwoFreeLoopbackPorts();
+
+        try
+        {
+            using var bob = new HermjollOsHostSession(new HermjollOsHostOptions(
+                MachineName: "Bob-Persistent",
+                ListenAddress: IPAddress.Loopback,
+                ListenPort: portB,
+                AutoDiscoverLocalhostPorts: false,
+                DataDirectory: bobDir,
+                VaultPassphrase: "bob-vault-passphrase",
+                StartLocked: false,
+                DisplayWidth: 640,
+                DisplayHeight: 360));
+
+            Laeradr.Isa.Model.ContentHash sharedNoteHash;
+            NodeId originalAliceNodeId;
+            ulong originalAliceHwAddr;
+            FlipAddr originalAliceShellAddr;
+            Hermjoll.OS.IdentityPayments.Identity.PrincipalId originalAliceVaultOwner;
+            Hermjoll.OS.IdentityPayments.Identity.PrincipalId originalAliceDomainId;
+            Hermjoll.OS.IdentityPayments.Identity.PrincipalId originalAlicePersonaId;
+            byte[] originalBootRootPub;
+
+            using (var alice = new HermjollOsHostSession(new HermjollOsHostOptions(
+                MachineName: "Alice-Persistent",
+                ListenAddress: IPAddress.Loopback,
+                ListenPort: portA,
+                AutoDiscoverLocalhostPorts: false,
+                DataDirectory: aliceDir,
+                VaultPassphrase: "alice-vault-passphrase",
+                StartLocked: false,
+                DisplayWidth: 640,
+                DisplayHeight: 360)))
+            {
+                Assert.False(alice.IsColdBootFromDisk);
+                Assert.Equal(1UL, alice.BootCount);
+
+                originalAliceNodeId = alice.FlipNodeId;
+                originalAliceHwAddr = alice.HwAddr;
+                originalAliceShellAddr = alice.LocalShellActorAddr;
+                originalAliceVaultOwner = alice.VaultOwner;
+                originalAliceDomainId = alice.DefaultDomainId;
+                originalAlicePersonaId = alice.DefaultPersonaId;
+                originalBootRootPub = alice.BootRootKey.GetPublicKeyCopy();
+
+                // Connect Alice -> Bob, exchange messages + signed HJOB note, mutate Gallery & run chip cycles.
+                var peer = await alice.ConnectPeerAsync(bob.LocalUdpEndPoint);
+                Assert.NotNull(peer);
+
+                Assert.True(await alice.SendPeerMessageAsync(bob.FlipNodeId, "Pre-shutdown hello from Alice"));
+                var (sharedOk, noteHash, decision) = await bob.ShareSignedNoteAsync(
+                    alice.FlipNodeId,
+                    "Persistent Note",
+                    "Must survive Alice shutdown and cold reboot!");
+                Assert.True(sharedOk);
+                Assert.Equal(QuotaDecisionKind.Allow, decision);
+                sharedNoteHash = noteHash;
+
+                await WaitUntilAsync(() => alice.SnapshotPeerFeed().Any(e => e.IsSignedNote && e.ObjectHash == sharedNoteHash), TimeSpan.FromSeconds(3));
+
+                alice.RotateGallery(45f);
+                alice.SetTheme(ThemeTokenSet.DarkDrafting);
+                alice.StepChipCycles(16);
+                Assert.True(alice.Chip.GlobalStep > 0);
+                var (verdOk, _, _) = alice.CompileAndRunVerdandiApp();
+                Assert.True(verdOk);
+            }
+            // Alice is now completely shut down (disposed), while Bob stayed running!
+
+            Assert.True(File.Exists(MachineDiskState.GetManifestPath(aliceDir)));
+            Assert.True(File.Exists(MachineDiskState.GetVaultPath(aliceDir)));
+
+            // Cold-boot Alice from her persistent disk folder (StartLocked = true, ZERO explicit --peer arguments!).
+            using var aliceRebooted = new HermjollOsHostSession(new HermjollOsHostOptions(
+                ListenAddress: IPAddress.Loopback,
+                ListenPort: 0, // Reuses persisted LastListenPort when free!
+                AutoDiscoverLocalhostPorts: false,
+                DataDirectory: aliceDir,
+                VaultPassphrase: "unused-when-locked",
+                StartLocked: true,
+                DisplayWidth: 640,
+                DisplayHeight: 360));
+
+            // 1. Verified cold boot metadata & fresh volatile chip/process state (NOT memory or chip state!).
+            Assert.True(aliceRebooted.IsColdBootFromDisk);
+            Assert.Equal(2UL, aliceRebooted.BootCount);
+            Assert.Equal("Alice-Persistent", aliceRebooted.MachineName);
+            Assert.Equal(portA, aliceRebooted.LocalUdpEndPoint.Port);
+            Assert.Equal(0UL, aliceRebooted.Chip.GlobalStep);
+            Assert.NotEqual(originalAliceShellAddr, aliceRebooted.LocalShellActorAddr);
+
+            // 2. Cryptographic machine identity preserved across reboot.
+            Assert.Equal(originalAliceNodeId, aliceRebooted.FlipNodeId);
+            Assert.Equal(originalAliceHwAddr, aliceRebooted.HwAddr);
+            Assert.Equal(originalAliceVaultOwner, aliceRebooted.VaultOwner);
+            Assert.Equal(originalAliceDomainId, aliceRebooted.DefaultDomainId);
+            Assert.Equal(originalAlicePersonaId, aliceRebooted.DefaultPersonaId);
+            Assert.Equal(originalBootRootPub, aliceRebooted.BootRootKey.GetPublicKeyCopy());
+
+            // 3. Real persisted Argon2id vault.hvl enforced on cold boot!
+            Assert.False(aliceRebooted.IsVaultUnlocked);
+            Assert.True(aliceRebooted.LastFrameReport.RenderedVaultUnlockOnly);
+            Assert.False(aliceRebooted.TryUnlockVault("wrong-passphrase", out _));
+            Assert.True(aliceRebooted.TryUnlockVault("alice-vault-passphrase", out _));
+            Assert.True(aliceRebooted.IsVaultUnlocked);
+
+            // 4. Persisted disk state (Gallery "HGAL", Theme, T2Store, PinSet, PeerFeed, Verdandi summary) restored!
+            Assert.Equal(45f, aliceRebooted.Shell.SceneGraph.State.YawOffsetDeg, precision: 2);
+            Assert.Equal(ThemeKind.DarkDrafting, aliceRebooted.Shell.Theme.Kind);
+            Assert.True(aliceRebooted.T2Store.Contains(sharedNoteHash));
+            Assert.True(aliceRebooted.PinSet.TryGetPin(sharedNoteHash, out _));
+            Assert.Contains(aliceRebooted.SnapshotPeerFeed(), e => e.IsSignedNote && e.ObjectHash == sharedNoteHash && e.Body == "Must survive Alice shutdown and cold reboot!");
+            Assert.Contains("Result=100", aliceRebooted.LastVerdandiResultSummary, StringComparison.Ordinal);
+
+            // 5. Alice automatically rediscovers & re-handshakes PQ-FLIP with Bob (who stayed running!),
+            //    replacing Bob's stale pre-reboot session, and BOTH directions exchange fresh messages!
+            await WaitUntilAsync(
+                () =>
+                {
+                    aliceRebooted.Tick(33);
+                    bob.Tick(33);
+                    return aliceRebooted.SnapshotPeers().Any(p => p.NodeId == bob.FlipNodeId && p.HasFlipSession) &&
+                           bob.SnapshotPeers().Any(p => p.NodeId == aliceRebooted.FlipNodeId && p.ShellActorAddr == aliceRebooted.LocalShellActorAddr && p.HasFlipSession);
+                },
+                TimeSpan.FromSeconds(5));
+
+            Assert.True(await aliceRebooted.SendPeerMessageAsync(bob.FlipNodeId, "Back online after cold reboot!"));
+            await WaitUntilAsync(() => bob.SnapshotPeerFeed().Any(static e => !e.IsOutbound && e.Body == "Back online after cold reboot!"), TimeSpan.FromSeconds(3));
+
+            Assert.True(await bob.SendPeerMessageAsync(aliceRebooted.FlipNodeId, "Welcome back Alice!"));
+            await WaitUntilAsync(() => aliceRebooted.SnapshotPeerFeed().Any(static e => !e.IsOutbound && e.Body == "Welcome back Alice!"), TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void SigningKeyPair_FromKeyBytes_RoundTripsAndRejectsMismatch()
+    {
+        foreach (var alg in new[] { SigAlg.Ed25519, SigAlg.HybridEd25519MlDsa65 })
+        {
+            var original = SigningKeyPair.Generate(alg);
+            var persisted = PersistedKeyPair.FromKeyPair(original);
+            var reloaded = persisted.ToKeyPair();
+
+            Assert.Equal(original.Algorithm, reloaded.Algorithm);
+            Assert.Equal(original.SignerIdHint, reloaded.SignerIdHint);
+            Assert.True(original.PublicKey.Span.SequenceEqual(reloaded.PublicKey.Span));
+
+            var msg = "hermjoll-persistence-roundtrip"u8;
+            var sig = reloaded.Sign(msg);
+            Assert.True(SigningKeyPair.Verify(alg, original.PublicKey.Span, msg, sig));
+
+            // Negative control: mismatched public key fails closed on reload!
+            var other = SigningKeyPair.Generate(alg);
+            Assert.Throws<StoreException>(() => SigningKeyPair.FromKeyBytes(alg, other.PublicKey.Span, original.GetPrivateKeyCopy()));
+        }
+    }
+
+    [Fact]
+    public void CommandLineParsing_PersistFlag_AssignsPerMachineDataDirectory()
+    {
+        var opts = HermjollOsHostOptions.ParseCommandLine(["--name", "Lab Node 1", "--persist"]);
+        Assert.NotNull(opts.DataDirectory);
+        Assert.EndsWith("Lab-Node-1", opts.DataDirectory, StringComparison.Ordinal);
     }
 
     private static (int PortA, int PortB) AllocateTwoFreeLoopbackPorts()

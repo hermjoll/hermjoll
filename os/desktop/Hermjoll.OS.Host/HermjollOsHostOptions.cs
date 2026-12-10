@@ -30,8 +30,8 @@ public sealed record HermjollOsHostOptions(
     /// <summary>
     /// Parses CLI flags shared by <c>Hermjoll.Desktop</c> and <c>Laeradr.Workbench</c>.
     /// Supports: <c>--name</c>, <c>--port</c>, <c>--peer host:port</c> (repeatable),
-    /// <c>--listen-any</c>, <c>--data-dir</c>, <c>--passphrase</c>, <c>--unlock</c>,
-    /// <c>--boot-os</c>, and <c>--no-auto-discover</c>.
+    /// <c>--listen-any</c>, <c>--data-dir &lt;path&gt;</c>, <c>--persist</c> (auto per-machine folder under
+    /// local app data), <c>--passphrase</c>, <c>--unlock</c>, <c>--boot-os</c>, and <c>--no-auto-discover</c>.
     /// </summary>
     public static HermjollOsHostOptions ParseCommandLine(string[] args)
     {
@@ -44,6 +44,7 @@ public sealed record HermjollOsHostOptions(
         var peers = new List<IPEndPoint>();
         var autoDiscover = true;
         string? dataDir = null;
+        var autoPersist = false;
         var passphrase = "hermjoll";
         var startLocked = true;
         var bootOsOnStartup = false;
@@ -76,6 +77,9 @@ public sealed record HermjollOsHostOptions(
                 case "--data-dir" when i + 1 < args.Length:
                     dataDir = args[++i];
                     break;
+                case "--persist":
+                    autoPersist = true;
+                    break;
                 case "--passphrase" when i + 1 < args.Length:
                     passphrase = args[++i];
                     break;
@@ -91,6 +95,11 @@ public sealed record HermjollOsHostOptions(
             }
         }
 
+        if (autoPersist && string.IsNullOrWhiteSpace(dataDir))
+        {
+            dataDir = GetDefaultMachineDataDirectory(machineName ?? (listenPort > 0 ? $"hermjoll-{listenPort}" : "default"));
+        }
+
         return new HermjollOsHostOptions(
             MachineName: machineName,
             DomainLabel: domainLabel,
@@ -102,6 +111,38 @@ public sealed record HermjollOsHostOptions(
             VaultPassphrase: passphrase,
             StartLocked: startLocked,
             BootOsOnStartup: bootOsOnStartup);
+    }
+
+    public static string GetDefaultMachineDataDirectory(string machineName)
+    {
+        var baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(baseDir))
+        {
+            baseDir = Path.GetTempPath();
+        }
+
+        var safeName = SanitizeDirectoryName(machineName);
+        return Path.Combine(baseDir, "hermjoll", "machines", safeName);
+    }
+
+    private static string SanitizeDirectoryName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return "default";
+        }
+
+        var invalid = Path.GetInvalidFileNameChars();
+        var chars = name.Trim().ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+        {
+            if (Array.IndexOf(invalid, chars[i]) >= 0 || char.IsWhiteSpace(chars[i]))
+            {
+                chars[i] = '-';
+            }
+        }
+
+        return new string(chars);
     }
 
     public static bool TryParseEndPoint(string text, out IPEndPoint endPoint)

@@ -25,6 +25,10 @@
         </StackPanel>
 
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+          <TextBox Width="180"
+                   Text="{Binding OsDataDirectoryInput, Mode=TwoWay}"
+                   Watermark="Optional OS disk dir..."
+                   VerticalAlignment="Center" />
           <Button Content="{Binding OsBootButtonLabel}"
                   Click="OnToggleBootOsClick"
                   Background="#2D6A4F"
@@ -98,6 +102,7 @@
                 <Button Content="Light/Dark" Click="OnOsToggleThemeClick" Margin="0,2,4,2" />
                 <Button Content="Overlay" Click="OnOsToggleStructureClick" Margin="0,2,4,2" />
                 <Button Content="Run Verdandi" Click="OnOsRunVerdandiClick" Margin="0,2,4,2" />
+                <Button Content="Save Disk" Click="OnOsSaveDiskClick" Margin="0,2,4,2" />
                 <Button Content="Lock Vault" Click="OnLockOsVaultClick" Background="#7A2E3A" Margin="0,2,0,2" />
               </WrapPanel>
 
