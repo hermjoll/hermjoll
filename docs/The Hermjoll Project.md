@@ -15,6 +15,7 @@ The goal of the Hermjoll Project is to develop a novel computing system, from si
 
 ## Navigation & Planning
 
+- [[Specs/Architecture-Overview|Architecture Overview Guide]] *(Full-stack six-ring guide, Mermaid diagrams, spec index, and hardware roadmap)*
 - [[plan_dag|Live Implementation & Design Plan DAG]] (`make-no-mistakes`)
 - [[Specs/README|Specification Conventions & Index]]
 - [[Specs/Decisions/bootstrapping-stack|ADR-001: Bootstrapping Implementation Stack]] (Cross-platform C# 15 / .NET 11 + Avalonia UI simulator -> early self-hosting -> FPGA -> custom ASIC)

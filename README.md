@@ -11,6 +11,7 @@ The Hermjoll Project is a clean-slate computing system spanning from silicon to 
 The [`docs/`](./docs/) directory is an **Obsidian vault** containing the project's human-readable architecture documentation:
 
 - [`docs/The Hermjoll Project.md`](./docs/The%20Hermjoll%20Project.md) — Root overview and component hub.
+- [`docs/Specs/Architecture-Overview.md`](./docs/Specs/Architecture-Overview.md) — Cohesive full-stack Architecture Overview Guide spanning all six rings (`R0`–`R5`), Mermaid diagrams, V-model verification, and the simulator-to-ASIC hardware roadmap.
 - [`docs/Specs/`](./docs/Specs/README.md) — Authoritative specifications and Architecture Decision Records (starting with [`ADR-001`](./docs/Specs/Decisions/bootstrapping-stack.md): cross-platform C# 15 / .NET 11 + Avalonia UI bootstrapping and simulator stack with custom 3D framebuffer rendering, virtual peripherals, and simulated + real IP networking).
 - [`docs/plan_dag.md`](./docs/plan_dag.md) — Live three-level development and design DAG (`make-no-mistakes`).
 - [`docs/Ideas/`](./docs/Ideas/) — Early brainstorming and inspiration notes *(non-normative)*.

@@ -49,6 +49,7 @@
     <Project Path="tests/differential/Hermjoll.Differential.Tests/Hermjoll.Differential.Tests.csproj" />
     <Project Path="tests/hardware-network/Hermjoll.HardwareNetwork.Tests/Hermjoll.HardwareNetwork.Tests.csproj" />
     <Project Path="tests/os-integration/Hermjoll.OS.Integration.Tests/Hermjoll.OS.Integration.Tests.csproj" />
+    <Project Path="tests/system-acceptance/Hermjoll.SystemAcceptance.Tests/Hermjoll.SystemAcceptance.Tests.csproj" />
   </Folder>
   <Folder Name="/verdandi/">
     <Project Path="verdandi/compiler/Verdandi.Compiler/Verdandi.Compiler.csproj" />
