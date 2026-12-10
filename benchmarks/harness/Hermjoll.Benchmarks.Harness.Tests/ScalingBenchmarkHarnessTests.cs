@@ -158,11 +158,12 @@ public sealed class ScalingBenchmarkHarnessTests
         Assert.False(quadAllocResult.Passed);
         Assert.Contains("allocation ratio", quadAllocResult.FailureReason, StringComparison.Ordinal);
 
-        // Transient single-trial borderline spike (11.2x work on trial 1 only, ~8x on trials 2 & 3)
-        // must pass via 2-of-3 median confirmation.
+        // Transient single-trial spike (+80% -> ~14.4x work on trial 1 only, ~8x on trials 2 & 3)
+        // must trigger 2-of-3 median confirmation and pass even under Coverlet instrumentation.
         var transient = new TransientSpikeBenchmark(baseSize: 80_000, spikeIterations: 5);
         var transientResult = ScalingBenchmarkRunner.Run(transient);
         Assert.True(transientResult.Passed, transientResult.FailureReason);
+        Assert.InRange(transientResult.WorkRatio, 6.0, 10.0);
     }
 
     [Fact]
@@ -215,7 +216,12 @@ public sealed class ScalingBenchmarkHarnessTests
 
     private sealed class LinearAllocBenchmark(int baseSize) : IScalingBenchmark
     {
-        public ScalingBenchmarkSpec Spec { get; } = new("linear-alloc", baseSize, WarmupIterations: 4, MeasuredIterations: 9);
+        public ScalingBenchmarkSpec Spec { get; } = new(
+            "linear-alloc",
+            baseSize,
+            WarmupIterations: 4,
+            MeasuredIterations: 9,
+            MaxWorkRatio: 10.5);
 
         public object? Prepare(int size) => null;
 
@@ -261,7 +267,12 @@ public sealed class ScalingBenchmarkHarnessTests
     {
         private int _scaledCalls;
 
-        public ScalingBenchmarkSpec Spec { get; } = new("transient-spike", baseSize, WarmupIterations: 2, MeasuredIterations: 5);
+        public ScalingBenchmarkSpec Spec { get; } = new(
+            "transient-spike",
+            baseSize,
+            WarmupIterations: 2,
+            MeasuredIterations: 5,
+            MaxWorkRatio: 10.0);
 
         public object? Prepare(int size) => null;
 
@@ -271,11 +282,11 @@ public sealed class ScalingBenchmarkHarnessTests
             if (size == Spec.ScaledSize)
             {
                 var call = Interlocked.Increment(ref _scaledCalls);
-                // After 2 warmup calls, stall during trial 1 (calls 3..7) by +40% (11.2x work),
+                // After 2 warmup calls, stall during trial 1 (calls 3..7) by +80% (~14.4x work),
                 // then run normally on trials 2 & 3 (~8.0x work).
                 if (call > Spec.WarmupIterations && call <= Spec.WarmupIterations + spikeIterations)
                 {
-                    iterations = (int)(size * 1.40);
+                    iterations = (int)(size * 1.80);
                 }
             }
 
