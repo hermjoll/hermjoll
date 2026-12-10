@@ -457,6 +457,31 @@ public sealed class MultiInstanceHostTests
         Assert.EndsWith("Lab-Node-1", opts.DataDirectory, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void EmbeddedNotoHvgfFonts_LoadCleanly_WithRealBezierOutlinesAndArabicShaping()
+    {
+        var sans = Hermjoll.OS.UxShell.Renderer.HvgfBuiltinFontBuilder.LoadNotoSans();
+        var mono = Hermjoll.OS.UxShell.Renderer.HvgfBuiltinFontBuilder.LoadNotoSansMono();
+
+        Assert.True(sans.Glyphs.Length >= 450);
+        Assert.True(sans.Contours.Length >= 10_000);
+        Assert.True(mono.Glyphs.Length >= 450);
+        Assert.True(mono.Contours.Length >= 10_000);
+
+        // Verify ASCII, micro-Joules mu (U+03BC), Latin-1 accented letters, and Arabic glyphs all map cleanly.
+        Assert.NotEqual(0u, sans.LookupGlyph('H'));
+        Assert.NotEqual(0u, sans.LookupGlyph('g'));
+        Assert.NotEqual(0u, sans.LookupGlyph(0x03BC)); // μ
+        Assert.NotEqual(0u, sans.LookupGlyph(0x00E9)); // é
+        Assert.NotEqual(0u, sans.LookupGlyph(0x0644)); // Arabic Lam
+
+        // Verify SDF rasterization produces real anti-aliased ink for Noto Sans glyphs.
+        var atlas = new Hermjoll.OS.UxShell.Renderer.HvgfGlyphAtlas(sans);
+        var tileH = atlas.GetOrRasterize(sans.LookupGlyph('H'));
+        Assert.True(tileH.HasInk);
+        Assert.True(tileH.SampleCoverage(0.25f, 0.5f, 3.0f) > 0.1f);
+    }
+
     private static (int PortA, int PortB) AllocateTwoFreeLoopbackPorts()
     {
         using var sockA = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0));

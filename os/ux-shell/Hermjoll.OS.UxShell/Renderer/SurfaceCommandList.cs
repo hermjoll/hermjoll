@@ -977,10 +977,14 @@ public static class Surface2DRasterizer
 
         var metric = atlas.Font.GetMetric(glyphId);
         var scale = sizePx / atlas.Font.Header.UnitsPerEm;
-        var gw = MathF.Max(1f, (metric.MaxX - metric.MinX) * scale);
-        var gh = MathF.Max(1f, (metric.MaxY - metric.MinY) * scale);
-        var gx = x + (metric.MinX * scale);
-        var gy = y - (metric.MaxY * scale);
+        var bboxW = metric.MaxX - metric.MinX;
+        var bboxH = metric.MaxY - metric.MinY;
+        var padDesign = MathF.Max(bboxW, bboxH) * HvgfGlyphAtlas.TilePadRatio;
+
+        var gw = MathF.Max(1f, (bboxW + (padDesign * 2f)) * scale);
+        var gh = MathF.Max(1f, (bboxH + (padDesign * 2f)) * scale);
+        var gx = x + ((metric.MinX - padDesign) * scale);
+        var gy = y - ((metric.MaxY + padDesign) * scale);
         var rect = new RectF(gx, gy, gw, gh);
         var clipped = rect.Intersect(clip);
         if (clipped.IsEmpty)
@@ -997,6 +1001,7 @@ public static class Surface2DRasterizer
         var sg = (byte)((rgba >> 8) & 0xFF);
         var sb = (byte)((rgba >> 16) & 0xFF);
         var baseA = (rgba >> 24) & 0xFF;
+        var pxRange = Math.Clamp(sizePx * 0.35f, 2.5f, 8.0f);
 
         for (var py = y0; py < y1; py++)
         {
@@ -1004,7 +1009,7 @@ public static class Surface2DRasterizer
             for (var px = x0; px < x1; px++)
             {
                 var u = (px + 0.5f - gx) / gw;
-                var cov = tile.SampleCoverage(u, v, screenPxRange: 3.0f);
+                var cov = tile.SampleCoverage(u, v, screenPxRange: pxRange);
                 if (cov <= 0.01f)
                 {
                     continue;

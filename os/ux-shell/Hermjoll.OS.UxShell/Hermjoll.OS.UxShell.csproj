@@ -5,6 +5,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Assets\NotoSans-Hermjoll.hvgf" LogicalName="Hermjoll.OS.UxShell.Assets.NotoSans-Hermjoll.hvgf" />
+    <EmbeddedResource Include="Assets\NotoSansMono-Hermjoll.hvgf" LogicalName="Hermjoll.OS.UxShell.Assets.NotoSansMono-Hermjoll.hvgf" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
     <ProjectReference Include="..\..\..\laeradr\peripherals\audio\Laeradr.Peripherals.Audio\Laeradr.Peripherals.Audio.csproj" />
     <ProjectReference Include="..\..\..\network\cache-engine\Hermjoll.Network.CacheEngine\Hermjoll.Network.CacheEngine.csproj" />

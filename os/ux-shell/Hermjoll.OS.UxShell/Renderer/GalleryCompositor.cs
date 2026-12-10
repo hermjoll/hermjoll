@@ -85,7 +85,7 @@ public sealed class GalleryCompositor
     private readonly Dictionary<ulong, CachedSurfaceTexture> _surfaceCache = [];
     private readonly List<string> _drawOrderScratch = new(64);
     // Reusable scratch buffer for compartment Content Well rasterization (avoids per-rebuild LOH allocations!).
-    private byte[] _wellScratchBuffer = new byte[256 * 192 * 4];
+    private byte[] _wellScratchBuffer = new byte[420 * 280 * 4];
 
     // Pre-allocated viewport buffers so hot RenderFrame calls incur ZERO LOH allocations!
     private byte[] _backBuffer = [];
@@ -222,6 +222,9 @@ public sealed class GalleryCompositor
             H3dcSoftwareRasterizer.Execute(
                 _h3dc, _backBuffer, targetW, targetH, _strideBytes, _depthBuffer,
                 CollectionsMarshal.AsSpan(_texturesScratch), _glyphAtlas);
+
+            // Overlay crisp Noto HVGF labels directly onto the Pre-3D Vault Unlock card (still zero Gallery/compartment disclosure).
+            DrawVaultUnlockCardText(cardX, cardY, cardW, cardH, targetW, targetH, theme);
 
             var lockedHash = PresentIfConnected(display, bufferTable, fullDirty, triggerVBlank);
             _lastLockState = VaultLockState.Locked;
@@ -536,9 +539,9 @@ public sealed class GalleryCompositor
         bool isFocused,
         BufferCapTable? bufferTable)
     {
-        // Cap texture resolution cleanly for fast deterministic software compositing while keeping crisp visuals.
-        var texW = Math.Clamp(node.SurfaceWidthPx, 64, 256);
-        var texH = Math.Clamp(node.SurfaceHeightPx, 48, 192);
+        // Cap texture resolution cleanly for crisp Noto HVGF text while keeping deterministic software compositing fast.
+        var texW = Math.Clamp(node.SurfaceWidthPx, 64, 420);
+        var texH = Math.Clamp(node.SurfaceHeightPx, 48, 280);
         var headerH = 22;
 
         if (!_surfaceCache.TryGetValue(node.CompartmentId, out var cached) ||
@@ -651,6 +654,99 @@ public sealed class GalleryCompositor
         var id = _texturesScratch.Count;
         _texturesScratch.Add(new H3dcTextureView(cached.Width, cached.Height, cached.Width * 4, cached.Pixels));
         return id;
+    }
+
+    private void DrawVaultUnlockCardText(float cardX, float cardY, float cardW, float cardH, int targetW, int targetH, ThemeTokenSet theme)
+    {
+        if (cardW < 120f || cardH < 90f)
+        {
+            return;
+        }
+
+        var cw = Math.Min((int)cardW, targetW);
+        var ch = Math.Min((int)cardH, targetH);
+        var needed = cw * ch * 4;
+        if (_wellScratchBuffer.Length < needed)
+        {
+            _wellScratchBuffer = new byte[needed];
+        }
+
+        var scratch = _wellScratchBuffer.AsSpan(0, needed);
+        scratch.Clear();
+
+        var builder = new SurfaceCommandBuilder();
+        var titleBlocks = new SemanticTextBlock[]
+        {
+            new("HermjollOS Vault Locked", 1, 0, "Title"),
+            new("Enter passphrase in top bar or press Enter", 2, 1, "Prompt"),
+        };
+        var titleLayout = HvgfTextLayoutEngine.LayoutSemanticBlocks(
+            _glyphAtlas.Font, titleBlocks, originX: 20f, originY: 28f, maxWidthPx: cardW - 40f, fontSizePx: 15f);
+        AppendGlyphRun(builder, _glyphAtlas.Font.FontHash, 20f, 28f, 15f, theme.PrimaryTextRgba, titleLayout);
+
+        var btnBlocks = new SemanticTextBlock[] { new("Unlock Device Vault (Argon2id)", 3, 1, "Btn") };
+        var btnLayout = HvgfTextLayoutEngine.LayoutSemanticBlocks(
+            _glyphAtlas.Font, btnBlocks, originX: 34f, originY: 146f, maxWidthPx: cardW - 68f, fontSizePx: 13f);
+        AppendGlyphRun(builder, _glyphAtlas.Font.FontHash, 34f, 146f, 13f, 0xFFFFFFFFu, btnLayout);
+
+        var ras = Surface2DRasterizer.Rasterize(
+            builder.ToArray(),
+            scratch,
+            cw,
+            ch,
+            theme,
+            _glyphAtlas,
+            1f,
+            false);
+        if (!ras.Succeeded)
+        {
+            return;
+        }
+
+        var dstX = Math.Clamp((int)cardX, 0, targetW - cw);
+        var dstY = Math.Clamp((int)cardY, 0, targetH - ch);
+        for (var y = 0; y < ch; y++)
+        {
+            var srcRow = y * cw * 4;
+            var dstRow = ((dstY + y) * _strideBytes) + (dstX * 4);
+            for (var x = 0; x < cw; x++)
+            {
+                var sa = scratch[srcRow + (x * 4) + 3];
+                if (sa == 0)
+                {
+                    continue;
+                }
+
+                var sr = scratch[srcRow + (x * 4)];
+                var sg = scratch[srcRow + (x * 4) + 1];
+                var sb = scratch[srcRow + (x * 4) + 2];
+                Surface2DRasterizer.BlendPixel(_backBuffer, dstRow + (x * 4), sr, sg, sb, sa);
+            }
+        }
+    }
+
+    private static void AppendGlyphRun(
+        SurfaceCommandBuilder builder,
+        ContentHash fontHash,
+        float originX,
+        float originY,
+        float sizePx,
+        uint rgba,
+        TextLayoutResult layout)
+    {
+        if (layout.Glyphs.Length == 0)
+        {
+            return;
+        }
+
+        var spans = new (uint GlyphId, float Dx, float Dy)[layout.Glyphs.Length];
+        for (var i = 0; i < layout.Glyphs.Length; i++)
+        {
+            var g = layout.Glyphs[i];
+            spans[i] = (g.GlyphId, g.X - originX, g.Y - originY);
+        }
+
+        builder.DrawGlyphRun(fontHash, originX, originY, sizePx, rgba, 0, spans);
     }
 
     private void EmitSolidQuad(float x, float y, float w, float h, float z, uint rgba)

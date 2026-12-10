@@ -556,7 +556,49 @@ public static class HvgfBuiltinFontBuilder
 {
     public const ushort DefaultUnitsPerEm = 1000;
 
-    public static HvgfFont CreateDefaultFont()
+    private const string NotoSansResourceName = "Hermjoll.OS.UxShell.Assets.NotoSans-Hermjoll.hvgf";
+    private const string NotoSansMonoResourceName = "Hermjoll.OS.UxShell.Assets.NotoSansMono-Hermjoll.hvgf";
+
+    private static readonly Lazy<HvgfFont> EmbeddedNotoSans = new(() => LoadEmbeddedOrFallback(NotoSansResourceName));
+    private static readonly Lazy<HvgfFont> EmbeddedNotoSansMono = new(() => LoadEmbeddedOrFallback(NotoSansMonoResourceName));
+
+    /// <summary>
+    /// Returns the default HermjollOS system typeface (embedded SIL OFL Noto Sans + Noto Sans Arabic
+    /// converted to bytecode-free HVGF Bezier contours, cached lazily per process).
+    /// </summary>
+    public static HvgfFont CreateDefaultFont() => EmbeddedNotoSans.Value;
+
+    /// <summary>
+    /// Returns the embedded SIL OFL Noto Sans + Noto Sans Arabic HVGF typeface.
+    /// </summary>
+    public static HvgfFont LoadNotoSans() => EmbeddedNotoSans.Value;
+
+    /// <summary>
+    /// Returns the embedded SIL OFL Noto Sans Mono + Noto Sans Arabic HVGF monospace typeface (for Live Code &amp; Logs).
+    /// </summary>
+    public static HvgfFont LoadNotoSansMono() => EmbeddedNotoSansMono.Value;
+
+    private static HvgfFont LoadEmbeddedOrFallback(string resourceName)
+    {
+        var assembly = typeof(HvgfBuiltinFontBuilder).Assembly;
+        using var stream = assembly.GetManifestResourceStream(resourceName);
+        if (stream is not null)
+        {
+            using var ms = new MemoryStream((int)stream.Length);
+            stream.CopyTo(ms);
+            if (HvgfFont.TryDecode(ms.GetBuffer().AsSpan(0, (int)ms.Length), out var font, out _) && font is not null)
+            {
+                return font;
+            }
+        }
+
+        return CreateProceduralFallbackFont();
+    }
+
+    /// <summary>
+    /// Minimal synthetic fallback font used only if embedded HVGF font resources are unavailable.
+    /// </summary>
+    public static HvgfFont CreateProceduralFallbackFont()
     {
         var glyphs = new List<HvgfGlyphMetric>();
         var contours = new List<HvgfContourCommand>();
@@ -785,7 +827,7 @@ public sealed class HvgfMsdfTile
 
     /// <summary>
     /// Samples the multi-channel signed distance field at normalized UV (0..1, 0..1)
-    /// using exact median-of-three evaluation and smoothstep anti-aliasing.
+    /// using bilinear interpolation, exact median-of-three evaluation, and smoothstep anti-aliasing.
     /// </summary>
     public float SampleCoverage(float u, float v, float screenPxRange = 2.0f)
     {
@@ -794,15 +836,27 @@ public sealed class HvgfMsdfTile
             return 0f;
         }
 
-        var fx = Math.Clamp(u * (SizePx - 1), 0f, SizePx - 1.001f);
-        var fy = Math.Clamp(v * (SizePx - 1), 0f, SizePx - 1.001f);
-        var ix = (int)fx;
-        var iy = (int)fy;
-        var idx = ((iy * SizePx) + ix) * 3;
+        var maxCoord = SizePx - 1;
+        var fx = Math.Clamp((u * SizePx) - 0.5f, 0f, maxCoord);
+        var fy = Math.Clamp((v * SizePx) - 0.5f, 0f, maxCoord);
+        var ix0 = (int)fx;
+        var iy0 = (int)fy;
+        var ix1 = Math.Min(ix0 + 1, maxCoord);
+        var iy1 = Math.Min(iy0 + 1, maxCoord);
+        var tx = fx - ix0;
+        var ty = fy - iy0;
+
         var span = RgbPixels.Span;
-        var r = span[idx] / 255f;
-        var g = span[idx + 1] / 255f;
-        var b = span[idx + 2] / 255f;
+        var i00 = ((iy0 * SizePx) + ix0) * 3;
+        var i10 = ((iy0 * SizePx) + ix1) * 3;
+        var i01 = ((iy1 * SizePx) + ix0) * 3;
+        var i11 = ((iy1 * SizePx) + ix1) * 3;
+
+        static float Lerp(float a, float b, float t) => a + ((b - a) * t);
+
+        var r = Lerp(Lerp(span[i00], span[i10], tx), Lerp(span[i01], span[i11], tx), ty) / 255f;
+        var g = Lerp(Lerp(span[i00 + 1], span[i10 + 1], tx), Lerp(span[i01 + 1], span[i11 + 1], tx), ty) / 255f;
+        var b = Lerp(Lerp(span[i00 + 2], span[i10 + 2], tx), Lerp(span[i01 + 2], span[i11 + 2], tx), ty) / 255f;
 
         var sd = Median3(r, g, b) - 0.5f;
         var dist = (sd * MathF.Max(1f, screenPxRange)) + 0.5f;
@@ -819,13 +873,19 @@ public sealed class HvgfMsdfTile
 /// </summary>
 public sealed class HvgfGlyphAtlas
 {
+    /// <summary>
+    /// Fractional glyph bounding-box padding applied around each rasterized SDF/MSDF tile.
+    /// Shared by <see cref="Surface2DRasterizer"/> so glyphs map accurately onto their exact TrueType baseline.
+    /// </summary>
+    public const float TilePadRatio = 0.12f;
+
     private readonly HvgfFont _font;
     private readonly int _tileSizePx;
     private readonly int _maxCachedTiles;
     private readonly Dictionary<uint, LinkedListNode<(uint GlyphId, HvgfMsdfTile Tile)>> _cache = [];
     private readonly LinkedList<(uint GlyphId, HvgfMsdfTile Tile)> _lru = new();
 
-    public HvgfGlyphAtlas(HvgfFont font, int tileSizePx = 16, int maxCachedTiles = 512)
+    public HvgfGlyphAtlas(HvgfFont font, int tileSizePx = 28, int maxCachedTiles = 512)
     {
         ArgumentNullException.ThrowIfNull(font);
         ArgumentOutOfRangeException.ThrowIfLessThan(tileSizePx, 8);
@@ -954,7 +1014,7 @@ public sealed class HvgfGlyphAtlas
             return new HvgfMsdfTile(glyphId, size, rgb, hasInk: false);
         }
 
-        var pad = MathF.Max(metric.MaxX - metric.MinX, metric.MaxY - metric.MinY) * 0.15f;
+        var pad = MathF.Max(metric.MaxX - metric.MinX, metric.MaxY - metric.MinY) * TilePadRatio;
         var minX = metric.MinX - pad;
         var maxX = metric.MaxX + pad;
         var minY = metric.MinY - pad;
@@ -969,15 +1029,13 @@ public sealed class HvgfGlyphAtlas
             {
                 var x = minX + ((px + 0.5f) / size * (maxX - minX));
 
-                // Determine inside/outside via deterministic ray-crossing parity.
+                // Determine inside/outside via deterministic even-odd ray crossing (handles TrueType holes cleanly).
                 var inside = false;
-                var d0 = float.MaxValue;
-                var d1 = float.MaxValue;
-                var d2 = float.MaxValue;
+                var dMin = float.MaxValue;
 
                 for (var e = 0; e < edges.Count; e++)
                 {
-                    var (x0, y0, x1, y1, ch) = edges[e];
+                    var (x0, y0, x1, y1, _) = edges[e];
                     if (((y0 > y) != (y1 > y)) &&
                         (x < (((x1 - x0) * (y - y0)) / (y1 - y0)) + x0))
                     {
@@ -985,35 +1043,10 @@ public sealed class HvgfGlyphAtlas
                     }
 
                     var dist = PointToSegmentDistance(x, y, x0, y0, x1, y1);
-                    if (ch == 0 && dist < d0)
+                    if (dist < dMin)
                     {
-                        d0 = dist;
+                        dMin = dist;
                     }
-                    else if (ch == 1 && dist < d1)
-                    {
-                        d1 = dist;
-                    }
-                    else if (ch == 2 && dist < d2)
-                    {
-                        d2 = dist;
-                    }
-                }
-
-                // Fallback channels with no assigned edges to min overall distance.
-                var dMin = MathF.Min(d0, MathF.Min(d1, d2));
-                if (d0 >= float.MaxValue * 0.5f)
-                {
-                    d0 = dMin;
-                }
-
-                if (d1 >= float.MaxValue * 0.5f)
-                {
-                    d1 = dMin;
-                }
-
-                if (d2 >= float.MaxValue * 0.5f)
-                {
-                    d2 = dMin;
                 }
 
                 var sign = inside ? 1f : -1f;
@@ -1022,10 +1055,11 @@ public sealed class HvgfGlyphAtlas
                     hasInk = true;
                 }
 
+                var encoded = EncodeSd(sign * dMin * invRange);
                 var off = ((py * size) + px) * 3;
-                rgb[off] = EncodeSd(sign * d0 * invRange);
-                rgb[off + 1] = EncodeSd(sign * d1 * invRange);
-                rgb[off + 2] = EncodeSd(sign * d2 * invRange);
+                rgb[off] = encoded;
+                rgb[off + 1] = encoded;
+                rgb[off + 2] = encoded;
             }
         }
 

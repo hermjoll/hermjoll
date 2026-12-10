@@ -54,6 +54,9 @@
     <Project Path="tests/os-integration/Hermjoll.OS.Integration.Tests/Hermjoll.OS.Integration.Tests.csproj" />
     <Project Path="tests/system-acceptance/Hermjoll.SystemAcceptance.Tests/Hermjoll.SystemAcceptance.Tests.csproj" />
   </Folder>
+  <Folder Name="/tooling/">
+    <Project Path="tooling/HvgfFontConverter/HvgfFontConverter.csproj" />
+  </Folder>
   <Folder Name="/verdandi/">
     <Project Path="verdandi/compiler/Verdandi.Compiler/Verdandi.Compiler.csproj" />
     <Project Path="verdandi/compiler/Verdandi.Compiler.Tests/Verdandi.Compiler.Tests.csproj" />

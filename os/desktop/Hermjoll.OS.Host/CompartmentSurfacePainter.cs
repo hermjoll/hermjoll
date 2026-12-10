@@ -4,9 +4,10 @@ using Hermjoll.OS.UxShell.Scene;
 namespace Hermjoll.OS.Host;
 
 /// <summary>
-/// Paints structured, legible pure-managed HVGF text and anti-flat tactile cards into
-/// <see cref="CompartmentNode.SurfaceCommandBytes"/> so every compartment on the curved 3D Gallery
-/// displays live OS state, peer activity, and Verdandi execution results.
+/// Paints structured, legible pure-managed Noto HVGF text and anti-flat tactile cards into
+/// <see cref="CompartmentNode.SurfaceCommandBytes"/> (targeting the 416x254 Content Well of a
+/// 420x280 compartment surface) so every compartment on the curved 3D Gallery displays crisp,
+/// readable live OS state, peer activity, and Verdandi execution results.
 /// </summary>
 public static class CompartmentSurfacePainter
 {
@@ -27,43 +28,75 @@ public static class CompartmentSurfacePainter
 
         var builder = new SurfaceCommandBuilder();
 
-        // Outer subtle panel + header band inside Content Well (252 x 168 nominal texture coords).
-        builder.NineSliceTactile(4f, 4f, 244f, 26f, TactileStyleToken.Badge, TactileState.None);
-        builder.StrokeLine(6f, 34f, 246f, 34f, 1f, theme.BorderRgba);
+        // Crisp tactile header card & divider across the 416x254 Content Well.
+        builder.NineSliceTactile(8f, 8f, 400f, 46f, TactileStyleToken.Badge, TactileState.None);
+        builder.StrokeLine(10f, 60f, 406f, 60f, 1.5f, theme.BorderRgba);
 
-        var blocks = new List<SemanticTextBlock>(lines.Count + 2)
+        // Heading (18px) + Subtitle (12.5px).
+        var headerBlocks = new SemanticTextBlock[]
         {
-            new(Truncate(heading, 30), NodeKind: 1, Depth: 0, StructureLabel: "H1"),
-            new(Truncate(subtitle, 36), NodeKind: 2, Depth: 1, StructureLabel: "Meta"),
+            new(Truncate(heading, 34), NodeKind: 1, Depth: 0, StructureLabel: "H1"),
         };
+        EmitTextBlocks(builder, font, headerBlocks, originX: 16f, originY: 28f, maxWidthPx: 384f, fontSizePx: 18f, theme.PrimaryTextRgba);
 
-        var maxBodyLines = Math.Min(lines.Count, 7);
-        for (var i = 0; i < maxBodyLines; i++)
+        var subBlocks = new SemanticTextBlock[]
         {
-            blocks.Add(new SemanticTextBlock(
-                Truncate(lines[i], 36),
-                NodeKind: 3,
-                Depth: 1,
-                StructureLabel: "Line"));
+            new(Truncate(subtitle, 48), NodeKind: 2, Depth: 1, StructureLabel: "Meta"),
+        };
+        EmitTextBlocks(builder, font, subBlocks, originX: 16f, originY: 46f, maxWidthPx: 384f, fontSizePx: 12.5f, theme.SecondaryTextRgba);
+
+        // Body lines (14px Noto Sans).
+        var maxBodyLines = Math.Min(lines.Count, 7);
+        if (maxBodyLines > 0)
+        {
+            var bodyBlocks = new List<SemanticTextBlock>(maxBodyLines);
+            for (var i = 0; i < maxBodyLines; i++)
+            {
+                bodyBlocks.Add(new SemanticTextBlock(
+                    Truncate(lines[i], 46),
+                    NodeKind: 3,
+                    Depth: 1,
+                    StructureLabel: "Line"));
+            }
+
+            EmitTextBlocks(builder, font, bodyBlocks, originX: 16f, originY: 82f, maxWidthPx: 384f, fontSizePx: 14f, theme.PrimaryTextRgba);
         }
 
         if (!string.IsNullOrWhiteSpace(footerBadge))
         {
-            builder.NineSliceTactile(4f, 144f, 244f, 18f, TactileStyleToken.Button, TactileState.Focused);
-            blocks.Add(new SemanticTextBlock(
-                Truncate(footerBadge, 34),
-                NodeKind: 4,
-                Depth: 1,
-                StructureLabel: "Action"));
+            builder.NineSliceTactile(8f, 220f, 400f, 26f, TactileStyleToken.Button, TactileState.Focused);
+            var footerBlocks = new SemanticTextBlock[]
+            {
+                new(Truncate(footerBadge, 44), NodeKind: 4, Depth: 1, StructureLabel: "Action"),
+            };
+            EmitTextBlocks(builder, font, footerBlocks, originX: 18f, originY: 238f, maxWidthPx: 380f, fontSizePx: 13f, theme.AccentRgba);
         }
 
+        if (attention != AttentionUrgency.None)
+        {
+            builder.SetAttentionHint(attention, theme.AttentionGlowRgba);
+        }
+
+        return builder.ToArray();
+    }
+
+    private static void EmitTextBlocks(
+        SurfaceCommandBuilder builder,
+        HvgfFont font,
+        IReadOnlyList<SemanticTextBlock> blocks,
+        float originX,
+        float originY,
+        float maxWidthPx,
+        float fontSizePx,
+        uint colorRgba)
+    {
         var layout = HvgfTextLayoutEngine.LayoutSemanticBlocks(
             font,
             blocks,
-            originX: 10f,
-            originY: 16f,
-            maxWidthPx: 232f,
-            fontSizePx: 11f,
+            originX,
+            originY,
+            maxWidthPx,
+            fontSizePx,
             structureOverlayActive: false);
 
         if (layout.Glyphs.Length > 0)
@@ -72,15 +105,15 @@ public static class CompartmentSurfacePainter
             for (var i = 0; i < layout.Glyphs.Length; i++)
             {
                 var g = layout.Glyphs[i];
-                glyphSpans[i] = (g.GlyphId, g.X - 10f, g.Y - 16f);
+                glyphSpans[i] = (g.GlyphId, g.X - originX, g.Y - originY);
             }
 
             builder.DrawGlyphRun(
                 font.FontHash,
-                originX: 10f,
-                originY: 16f,
-                sizePx: 11f,
-                rgba: theme.PrimaryTextRgba,
+                originX,
+                originY,
+                fontSizePx,
+                colorRgba,
                 flags: 0,
                 glyphs: glyphSpans);
         }
@@ -90,13 +123,6 @@ public static class CompartmentSurfacePainter
             var box = layout.StructureBoxes[i];
             builder.StructureOverlayBox(box.X, box.Y, box.Width, box.Height, box.NodeKind, box.Depth, box.Label);
         }
-
-        if (attention != AttentionUrgency.None)
-        {
-            builder.SetAttentionHint(attention, theme.AttentionGlowRgba);
-        }
-
-        return builder.ToArray();
     }
 
     private static string Truncate(string value, int maxChars)

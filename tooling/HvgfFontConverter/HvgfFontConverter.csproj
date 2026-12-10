@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>HvgfFontConverter</AssemblyName>
+    <RootNamespace>HvgfFontConverter</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\os\ux-shell\Hermjoll.OS.UxShell\Hermjoll.OS.UxShell.csproj" />
+  </ItemGroup>
+</Project>
