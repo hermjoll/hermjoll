@@ -2,23 +2,31 @@
 
 Tentative three-level development plan for the Hermjoll computing system
 (Verdandi language, Laeradr tiled interaction-net processor, simulated hardware
-and content-addressed networking, HermjollOS capability microkernel, and 3D
-spatial UX), organized into strictly nested architectural rings (`R0`–`R5`).
+and content-addressed networking, HermjollOS capability microkernel, 3D spatial
+UX, desktop experience polish, and full self-hosting on Laeradr silicon),
+organized into strictly nested architectural rings (`R0`–`R7`).
 
 Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 16 Complete — All 26/26 Milestones & 6/6 Rings Sealed!
+Current wave: Wave 17 Ready — R6 Desktop Experience & Visual Polish (R6-01, R6-02 Ready; R7 Native Self-Hosted OS Planned)
 
 ## Status
 
-### Wave 16 Complete — `R5-03` Sealed (`26/26` Done — All `6/6` Rings Sealed!)
+### Wave 17 Ready — `R6` & `R7` Planned (`26/38` Done — `R0`–`R5` Sealed)
 
-- **Sealed (`R5-03` — Full-Stack Hermjoll System Showcase, Acceptance Suite & Obsidian Architecture Guide):**
-  - `R5-03` (`Done`): Implemented `tests/system-acceptance/Hermjoll.SystemAcceptance.Tests/` exercising all **12 production libraries** end-to-end with **zero mocks or fakes** (`Showcase/FullStackHermjollMachine.cs`, `Showcase/TcbPreviewSandbox.cs`, `Showcase/HermjollShowcaseScenarios.cs`, `Suite/FullStackShowcaseTests.cs`, `Suite/SystemAcceptanceInvariantsTests.cs`) — running real compiled Verdandi `.vrd` -> `.lbc` apps on `1x1` and `4x4` Laeradr tiled chips through `PeripheralBus`, `DisplayEdgeActor` (`1280x720` `RGBA8888`), `AudioDspEdgeActor` (3D spatial audio + Persona-filter muting), `NicEdgeActor` (`VirtualSwitchBackend` + FLIP PQ Noise AEAD), `KernelBoot`, `TieredRegionStore` + `CheckpointService` (`T0`–`T3` crash recovery, `T2` bit-flip self-heal, offline `ForkConflict` merge + time-travel Undo), `IdentityService` + `PaymentService` (Argon2id Pre-3D Vault Lock, offline 128-bit nonce Introductions, notional `100 μJ/s` attention royalties + creator `"HQUO"` + reciprocal compute/storage credits), `HermjollUxShell` (curved 3D Gallery, remote FLIP Gallery attachment + lazy migration, `HVGF` Latin/RTL/Arabic typography, typed drag-and-drop, foldable Verdandi live-coding sidebar), and nested virtual-chip `TcbPreviewSandbox` + A/B warm-quiesce `SlotA -> SlotB` upgrade with 15 s watchdog auto-rollback — and published the cohesive Obsidian vault architecture guide `docs/Specs/Architecture-Overview.md` (with 4 Mermaid diagrams and 100% resolved wikilinks across all 39 other specs & ADRs, linked from `docs/The Hermjoll Project.md` and `README.md`). Passed 2-pass independent capstone V-model audit (`auditor-capstone`) with 7 defects resolved (`11/11` system acceptance tests passing).
-- **Final full-solution seal gate:** **`657/657` tests passing** across all **`17` test assemblies** (`49` projects total, `0` warnings / `0` errors, `dotnet format` clean, **`60/60` Release `1x -> 8x` scaling benchmarks** across `16` benchmark runners PASS `<= 9.0x`).
-- **Rings sealed (`6/6`, `26/26` Done — Roadmap Complete!):** `R0` (`3/3`), `R1` (`3/3`), `R2` (`5/5`), `R3` (`7/7`), `R4` (`5/5`), `R5` (`3/3`).
+- **Sealed Stage-1 Roadmap (`R0`–`R5`, `26/26` Done):** Complete bootstrapping Verdandi toolchain, Laeradr `1x1`..`4x4` chip simulator, simulated peripherals (Display, HID, 6-axis IMU, dual-mode NIC, Audio DSP), FLIP PQ networking & `T0`–`T3` caching, capability microkernel, orthogonal persistence, Argon2id identity & `μJ` micropayments, 3D spatial UX shell with embedded Noto HVGF typography, standalone `Hermjoll.Desktop` launcher with per-machine disk persistence, and full-stack acceptance suite (`667` tests passing, `60/60` scaling benchmarks `<= 9.0x`).
+- **New Ring `R6` — Desktop Experience & Visual Polish (`0/4` Done):**
+  - **`R6-01` (`Ready`):** Atelier visual polish — SDF rounded corners, soft drop shadows, antialiased/mipmapped H3DC rasterizer with seamless curved strips, and Bidi numeric/IP rendering fix.
+  - **`R6-02` (`Ready`):** Gallery camera zoom, readable focus-centered framing, in-compartment `(LocalU, LocalV)` interactive controls, and Persona Picker compartment state.
+  - **`R6-03` (`Scheduled`, needs `R6-01, R6-02`):** Dynamic Avalonia viewport resize, middle-mouse drag rotate / wheel zoom, three-tier identity (`Machine Domain -> Personal Domain -> User Personas`), live Persona Picker, and live `ChipSimulator` execution.
+  - **`R6-04` (`Scheduled`, needs `R6-03`):** Visual, interactive, identity, and `1x -> 8x` scaling verification gate closing `R6`.
+- **New Ring `R7` — Native Self-Hosted HermjollOS on Laeradr ChipSimulator (`0/8` Done):**
+  - Full Stage-2 self-hosting: re-implement the entire OS in Verdandi (with a minimal TCB in raw `.lasm`/IR as approved in `R7-01`) running natively on a scaled-up Laeradr `ChipSimulator` (`8x8`/`16x16`+ mesh), leaving **only** the thin Avalonia hardware-peripheral/window wrapper in C#.
+  - Begins with explicit architecture & TCB sign-off milestone `R7-01` once `R6-04` seals.
+
+> Next up (parallel frontier): `R6-01` (Atelier Visual Polish & Bidi Fix) and `R6-02` (Camera Zoom, Framing & Interactive 3D Controls).
 
 ## Rings
 
@@ -30,6 +38,8 @@ Current wave: Wave 16 Complete — All 26/26 Milestones & 6/6 Rings Sealed!
 | R3 | Hardware Interfaces, Networking & Content Caching |
 | R4 | HermjollOS Capability Microkernel & Persistence |
 | R5 | HermjollOS 3D UX & Full-Stack System |
+| R6 | Desktop Experience & Visual Polish |
+| R7 | Native Self-Hosted HermjollOS on Laeradr ChipSimulator |
 
 ## Items by level
 
@@ -61,6 +71,18 @@ Current wave: Wave 16 Complete — All 26/26 Milestones & 6/6 Rings Sealed!
 | 9 | R4-05 | Done: End-to-end headless HermjollOS integration, security invariant, and fault-recovery suite | M | yes | R3-07, R4-03, R4-04 | `tests/os-integration/`, `benchmarks/os-integration/` |
 | 10 | R5-02 | Done: Build HermjollOS 3D spatial workspace compositor, input router, and interactive shell | L | yes | R4-05, R5-01 | `os/ux-shell/`, `benchmarks/os-ux-shell/` |
 | 11 | R5-03 | Done: Full-stack Hermjoll system showcase, acceptance suite, and Obsidian architecture guide | M | no | R5-02 | `tests/system-acceptance/`, `docs/Specs/Architecture-Overview.md` |
+| 12 | R6-01 | Atelier visual polish: rounded corners, drop shadows, antialiased/mipmapped H3DC rasterizer, and Bidi numeric fix | L | yes | R5-03 | `os/ux-shell/Hermjoll.OS.UxShell/Renderer/`, `os/ux-shell/Hermjoll.OS.UxShell.Tests/` |
+| 12 | R6-02 | Gallery camera zoom, readable focus-centered framing, interactive 3D compartment controls, and Persona Picker state | M | no | R5-03 | `os/ux-shell/Hermjoll.OS.UxShell/Scene/`, `os/ux-shell/Hermjoll.OS.UxShell/Input/`, `os/ux-shell/Hermjoll.OS.UxShell/Shell/` |
+| 13 | R6-03 | Desktop launcher wiring: dynamic Avalonia viewport resize, middle-drag rotate / wheel zoom, three-tier identity, Persona Picker, and live Chip execution | L | yes | R6-01, R6-02 | `os/desktop/Hermjoll.OS.Host/`, `os/desktop/Hermjoll.Desktop/` |
+| 14 | R6-04 | R6 desktop visual, interaction, identity, and 1x->8x scaling verification gate | M | no | R6-03 | `os/desktop/Hermjoll.OS.Host.Tests/`, `benchmarks/os-ux-shell/` |
+| 15 | R7-01 | Design native self-hosted HermjollOS architecture: TCB IR/Verdandi split, scaled Laeradr mesh profile, and thin Avalonia wrapper contract | L | yes | R6-04 | `docs/Specs/Decisions/native-self-hosted-os.md`, `docs/Specs/HermjollOS/native-boot-and-tcb.md` |
+| 16 | R7-02 | Scale Laeradr ChipSimulator (8x8/16x16+ mesh), parallel tile stepping, and raw storage/crypto edge-tile peripherals | L | yes | R7-01 | `laeradr/simulator/scaled/`, `laeradr/peripherals/storage/`, `benchmarks/laeradr-scaled-sim/` |
+| 16 | R7-03 | Extend Verdandi compiler, multi-module .lbc linking, and native Verdandi systems stdlib for OS implementation | L | yes | R7-01 | `verdandi/stdlib/`, `verdandi/compiler/linking/`, `benchmarks/verdandi-stdlib/` |
+| 17 | R7-04 | Implement native TCB (raw .lasm IR / Verdandi) and capability microkernel running on Laeradr tiles | L | yes | R7-02, R7-03 | `os-native/tcb/`, `os-native/microkernel/`, `benchmarks/os-native-kernel/` |
+| 18 | R7-05 | Implement native FLIP networking, content-addressed HJOB cache, and T0-T3 orthogonal persistence in Verdandi | L | yes | R7-04 | `os-native/network/`, `os-native/persistence/`, `benchmarks/os-native-net-persist/` |
+| 18 | R7-06 | Implement native three-tier cryptographic identity, Argon2id Vault Gate, and micro-Joule micropayments in Verdandi | L | yes | R7-04 | `os-native/identity/`, `os-native/payments/`, `benchmarks/os-native-idpay/` |
+| 19 | R7-07 | Implement native 3D Gallery compositor, HVGF Noto typography, input router, and core shell apps in Verdandi | L | yes | R7-05, R7-06 | `os-native/ux-shell/`, `os-native/apps/`, `benchmarks/os-native-ux/` |
+| 20 | R7-08 | Thin Avalonia hardware-only host wrapper, signed native OS boot image, and full-stack on-chip acceptance gate | L | yes | R7-07 | `os-native/boot-image/`, `os/desktop/Hermjoll.NativeDesktop/`, `tests/native-os-acceptance/` |
 
 ## Module sub-DAGs
 
@@ -165,6 +187,43 @@ Current wave: Wave 16 Complete — All 26/26 Milestones & 6/6 Rings Sealed!
 | R5-03 | showcase | Done: Build end-to-end interactive demo running Verdandi apps in 3D HermjollOS | none | `tests/system-acceptance/showcase/` |
 | R5-03 | acceptance | Done: Run full-stack V-model acceptance and performance validation suite | showcase | `tests/system-acceptance/suite/` |
 | R5-03 | vault-guide | Done: Publish cohesive Obsidian architecture guide linking all specs and decisions | acceptance | `docs/Specs/Architecture-Overview.md` |
+| R6-01 | rounded-shadows | Implement analytical SDF rounded corners and soft drop shadows in Surface2DRasterizer and H3dcSoftwareRasterizer | none | `os/ux-shell/Hermjoll.OS.UxShell/Renderer/SurfaceCommandList.cs`, `os/ux-shell/Hermjoll.OS.UxShell/Renderer/H3dcCommandList.cs` |
+| R6-01 | aa-seams-mips | Eliminate curved-strip vertical seams, add silhouette edge antialiasing, and add mipmapped/higher-res compartment textures | rounded-shadows | `os/ux-shell/Hermjoll.OS.UxShell/Renderer/H3dcCommandList.cs`, `os/ux-shell/Hermjoll.OS.UxShell/Renderer/GalleryCompositor.cs` |
+| R6-01 | bidi-numeric-fix | Fix HvgfTextLayoutEngine UAX #9 neutral/numeric resolution so IP addresses and digits render LTR cleanly | none | `os/ux-shell/Hermjoll.OS.UxShell/Renderer/HvgfTypography.cs` |
+| R6-01 | hud-atelier-chrome | Polish Gallery HUD chevrons, top switcher pill, and Atelier compartment chrome with renderer regression tests | aa-seams-mips, bidi-numeric-fix | `os/ux-shell/Hermjoll.OS.UxShell/Renderer/GalleryCompositor.cs`, `os/ux-shell/Hermjoll.OS.UxShell.Tests/` |
+| R6-02 | camera-zoom-framing | Add dynamic camera FOV/distance zoom, readable focus-centered default framing, and smooth focus yaw centering | none | `os/ux-shell/Hermjoll.OS.UxShell/Scene/` |
+| R6-02 | local-control-hit | Add declarative interactive compartment control hit-regions (LocalU/LocalV buttons, tabs, chrome pills) | none | `os/ux-shell/Hermjoll.OS.UxShell/Input/` |
+| R6-02 | persona-picker-surface | Expose interactive Persona Picker compartment state, per-persona micro-Joule balances, and persona filter toggles | local-control-hit | `os/ux-shell/Hermjoll.OS.UxShell/Shell/` |
+| R6-03 | viewport-input-host | Wire dynamic Avalonia viewport resize, middle-mouse drag rotate, wheel zoom, and in-3D control click dispatch | none | `os/desktop/Hermjoll.Desktop/`, `os/desktop/Hermjoll.OS.Host/CompartmentSurfacePainter.cs` |
+| R6-03 | three-tier-identity | Implement Machine Domain -> Personal Domain -> User Persona(s) startup/disk hierarchy and live Persona Picker compartment | none | `os/desktop/Hermjoll.OS.Host/HermjollOsHostSession.cs`, `os/desktop/Hermjoll.OS.Host/MachineDiskState.cs` |
+| R6-03 | live-chip-execution | Step the machine's live ChipSimulator in Tick() and run Verdandi apps on this.Chip for live System Status op counters | viewport-input-host, three-tier-identity | `os/desktop/Hermjoll.OS.Host/HermjollOsHostSession.cs` |
+| R6-04 | visual-interaction-tests | Verify dynamic resize, middle-drag rotate, wheel zoom, in-3D Run Verdandi click, rounded corners/shadows, Bidi IP rendering, 3-tier identity, Persona Picker, and live Chip ops | none | `os/desktop/Hermjoll.OS.Host.Tests/` |
+| R6-04 | r6-scaling-gate | Verify UX shell 1x->8x Release scaling benchmarks pass <= 9.0x with zero hot-frame allocations | visual-interaction-tests | `benchmarks/os-ux-shell/` |
+| R7-01 | tcb-boundary-adr | Decide minimal TCB raw .lasm/IR vs. Verdandi module split and zero-C#-OS invariants | none | `docs/Specs/Decisions/native-self-hosted-os.md` |
+| R7-01 | mesh-scale-spec | Decide target scaled Laeradr tile mesh size (8x8/16x16+), per-tile SRAM/spill budgets, and real-time simulator throughput targets | tcb-boundary-adr | `docs/Specs/HermjollOS/native-boot-and-tcb.md` |
+| R7-01 | compiler-stdlib-gaps | Specify Verdandi multi-module linking, ISA/stdlib extensions, and storage/crypto edge-tile boundaries | tcb-boundary-adr | `docs/Specs/Decisions/native-self-hosted-os.md` |
+| R7-01 | host-wrapper-contract | Specify the thin Avalonia hardware-only wrapper contract (ChipSimulator + simulated peripherals only) | mesh-scale-spec, compiler-stdlib-gaps | `docs/Specs/HermjollOS/native-boot-and-tcb.md` |
+| R7-02 | large-mesh-engine | Scale Laeradr ChipSimulator to 8x8/16x16+ tile meshes with high-throughput deterministic tile execution and expanded spill budgets | none | `laeradr/simulator/scaled/` |
+| R7-02 | storage-edge-actor | Implement capability-gated raw block/object DiskEdgeActor on PeripheralBus for native OS persistence | none | `laeradr/peripherals/storage/` |
+| R7-02 | scaled-sim-bench | Verify 8x8/16x16 confluence, replay determinism, and 1x->8x scaling benchmarks | large-mesh-engine, storage-edge-actor | `benchmarks/laeradr-scaled-sim/` |
+| R7-03 | multi-module-link | Implement multi-module Verdandi compilation and content-addressed .lbc bundle linking | none | `verdandi/compiler/linking/` |
+| R7-03 | native-stdlib | Implement native Verdandi systems stdlib (collections, byte slices, binary codecs, math, crypto bindings, actor messaging) | multi-module-link | `verdandi/stdlib/` |
+| R7-03 | stdlib-verify | Differential-verify native stdlib and multi-module .lbc bundles on ChipSimulator with 1x->8x benchmarks | native-stdlib | `benchmarks/verdandi-stdlib/` |
+| R7-04 | tcb-ir-boot | Implement minimal TCB bootstrap, hardware capability root, and scheduler/fault trampoline in raw .lasm IR / Verdandi | none | `os-native/tcb/` |
+| R7-04 | native-cap-microkernel | Implement capability table, attenuation/revocation, compartment lifecycle, and DeviceDirectory driver binding in Verdandi | tcb-ir-boot | `os-native/microkernel/` |
+| R7-04 | native-kernel-verify | Verify native TCB and microkernel confinement invariants on scaled ChipSimulator against R4-02 parity | native-cap-microkernel | `benchmarks/os-native-kernel/` |
+| R7-05 | native-hjob-store | Implement content-addressed HJOB Merkle store, SignedRoot journal, and S3-FIFO cache in Verdandi over DiskEdgeActor | none | `os-native/persistence/` |
+| R7-05 | native-flip-stack | Implement native Verdandi FLIP peer actor (PQ handshake, discovery, ActorSend, PushBlock) directly over NicEdgeActor | native-hjob-store | `os-native/network/` |
+| R7-05 | native-persistence | Implement orthogonal persistence checkpoints, HGAL snapshots, and power-loss recovery in Verdandi with 1x->8x benchmarks | native-flip-stack | `os-native/persistence/`, `benchmarks/os-native-net-persist/` |
+| R7-06 | native-identity-vault | Implement three-tier identity, Argon2id Vault Gate, and sealed vault persistence in Verdandi | none | `os-native/identity/` |
+| R7-06 | native-payments-ledger | Implement micro-Joule royalty metering, creator quotes, and reciprocal compute/storage credits in Verdandi | native-identity-vault | `os-native/payments/` |
+| R7-06 | native-idpay-verify | Verify cryptographic identity, vault isolation, and ledger invariants natively on ChipSimulator with 1x->8x benchmarks | native-payments-ledger | `benchmarks/os-native-idpay/` |
+| R7-07 | native-scene-input | Implement 3D curved Gallery scene graph, camera zoom/rotate, and spatial/in-compartment input router in Verdandi | none | `os-native/ux-shell/` |
+| R7-07 | native-hvgf-compositor | Implement HVGF Noto SDF typography and H3DC 3D compositor presenting directly to DisplayEdgeActor BufferCap in Verdandi | native-scene-input | `os-native/ux-shell/` |
+| R7-07 | native-shell-apps | Implement Pre-3D Vault Lock, Persona Picker, System Status, Guide, Journal, Contacts, and Live Verdandi Code apps in Verdandi | native-hvgf-compositor | `os-native/apps/`, `benchmarks/os-native-ux/` |
+| R7-08 | native-boot-image | Package and sign the complete self-hosted HermjollOS .lbc boot image with embedded Noto HVGF assets | none | `os-native/boot-image/` |
+| R7-08 | thin-avalonia-wrapper | Build minimal Avalonia hardware-only host wrapper (ChipSimulator + simulated peripherals only; zero OS logic in C#) | native-boot-image | `os/desktop/Hermjoll.NativeDesktop/` |
+| R7-08 | native-acceptance-gate | Run full-stack on-chip acceptance suite (multi-instance PQ-FLIP, disk cold-boot, interactive 3D Gallery, zero C# OS audit, 1x->8x scaling) | thin-avalonia-wrapper | `tests/native-os-acceptance/` |
 
 ## Completion log
 
