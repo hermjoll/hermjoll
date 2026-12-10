@@ -1,0 +1,1983 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Collections.Immutable;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using Hermjoll.Network.CacheEngine.Cache;
+using Hermjoll.Network.CacheEngine.Store;
+using Hermjoll.Network.CacheEngine.Transport;
+using Hermjoll.OS.IdentityPayments.Identity;
+using Hermjoll.OS.IdentityPayments.Payments;
+using Hermjoll.OS.Microkernel.Boot;
+using Hermjoll.OS.Microkernel.Capabilities;
+using Hermjoll.OS.Microkernel.Isolation;
+using Hermjoll.OS.Persistence.Checkpoints;
+using Hermjoll.OS.Persistence.ChipMem;
+using Hermjoll.OS.Persistence.DiskNet;
+using Hermjoll.OS.UxShell.Input;
+using Hermjoll.OS.UxShell.Renderer;
+using Hermjoll.OS.UxShell.Scene;
+using Hermjoll.OS.UxShell.Shell;
+using Laeradr.Isa.Codec;
+using Laeradr.Isa.Model;
+using Laeradr.Isa.Validator;
+using Laeradr.Peripherals.Audio.Core;
+using Laeradr.Peripherals.Audio.Mixer;
+using Laeradr.Peripherals.Bus;
+using Laeradr.Peripherals.Display;
+using Laeradr.Peripherals.Input;
+using Laeradr.Peripherals.Nic;
+using Laeradr.Simulator;
+using Laeradr.Simulator.Tile;
+using Verdandi.Compiler;
+
+namespace Hermjoll.OS.Host;
+
+/// <summary>
+/// Live interactive HermjollOS host runtime uniting all 6 rings (<c>R0</c>–<c>R5</c>) on a real
+/// Laeradr 4x4 <see cref="ChipSimulator"/>, <see cref="PeripheralBus"/>, real cross-process
+/// <see cref="UdpEncapBackend"/> + <see cref="NicEdgeActor"/> + <see cref="FlipPeerNode"/>
+/// (1-RTT PQ X25519+ML-KEM-768 sessions), <see cref="KernelBoot"/>, orthogonal persistence,
+/// Argon2id Vault Gate, and <see cref="HermjollUxShell"/> 3D Gallery Compositor.
+/// Shared by both <c>Hermjoll.Desktop</c> and <c>Laeradr.Workbench</c> ("Boot HermjollOS" mode).
+/// </summary>
+public sealed class HermjollOsHostSession : IDisposable
+{
+    public const string DefaultKernelServiceVerdandiSource = """
+        func Main yields i32
+            ret 20 + 22
+        end
+        """;
+
+    public const string DefaultDemoAppVerdandiSource = """
+        func Main yields i32
+            let a = 6 * 7
+            ret a + 58
+        end
+        """;
+
+    private static ReadOnlySpan<byte> DiscoveryMagic => "HDP1"u8;
+    private const byte DiscoveryKindHello = 1;
+    private const byte DiscoveryKindReply = 2;
+
+    private static ReadOnlySpan<byte> PeerAppMagic => "HPM1"u8;
+    private const byte PeerAppKindChat = 1;
+    private const byte PeerAppKindSignedNote = 2;
+
+    private static readonly ConcurrentDictionary<string, (byte[] LbcBytes, uint EntryTemplateIndex)> CompiledCache = new(StringComparer.Ordinal);
+    private static readonly LaeradrContainer IdleContainer = CreateIdleContainer();
+
+    private readonly Lock _sessionLock = new();
+    private readonly ConcurrentDictionary<NodeId, ConnectedPeerInfo> _peers = new();
+    private readonly ConcurrentDictionary<NodeId, Task> _inFlightHandshakes = new();
+    private readonly List<PeerFeedEntry> _peerFeed = [];
+    private readonly StringBuilder _lockedPassphraseBuffer = new();
+
+    private readonly ulong _systemStatusCompartmentId;
+    private readonly ulong _guideCompartmentId;
+    private readonly ulong _journalCompartmentId;
+    private readonly ulong _contactsCompartmentId;
+    private readonly ulong _liveCodeCompartmentId;
+    private readonly SigningKeyPair _shellActorKey;
+
+    private string _lastVerdandiResultSummary = "Not run yet (click Run Verdandi App)";
+    private string _lastVerdandiSource = DefaultDemoAppVerdandiSource;
+    private long _lastDiscoveryBroadcastMs;
+    private ulong _signedNoteEpoch = 1;
+    private ulong _clockMs = 20_000;
+    private bool _surfacesDirty = true;
+    private bool _frameDirty = true;
+    private int _disposed;
+
+    public HermjollOsHostSession(HermjollOsHostOptions? options = null)
+    {
+        Options = options ?? new HermjollOsHostOptions();
+
+        try
+        {
+            // 1. Bind real cross-process UDP encapsulation backend (auto-selecting 4318..4325 if port == 0).
+            var listenIp = Options.ListenAddress ?? IPAddress.Loopback;
+            UdpBackend = BindUdpBackend(listenIp, Options.ListenPort);
+            LocalUdpEndPoint = UdpBackend.LocalEndPoint;
+            MachineName = string.IsNullOrWhiteSpace(Options.MachineName)
+                ? $"Hermjoll-{LocalUdpEndPoint.Port}"
+                : Options.MachineName.Trim();
+
+            if (Options.AutoDiscoverLocalhostPorts)
+            {
+                for (var port = HermjollOsHostOptions.DefaultDiscoveryPortStart;
+                     port <= HermjollOsHostOptions.DefaultDiscoveryPortEnd;
+                     port++)
+                {
+                    if (port != LocalUdpEndPoint.Port)
+                    {
+                        UdpBackend.AddBootstrapEndPoint(new IPEndPoint(IPAddress.Loopback, port));
+                    }
+                }
+            }
+
+            if (Options.BootstrapPeers is not null)
+            {
+                for (var i = 0; i < Options.BootstrapPeers.Count; i++)
+                {
+                    UdpBackend.AddBootstrapEndPoint(Options.BootstrapPeers[i]);
+                }
+            }
+
+            // 2. Durable or in-memory content-addressed T2 store.
+            if (!string.IsNullOrWhiteSpace(Options.DataDirectory))
+            {
+                PersistentDirectory = Path.GetFullPath(Options.DataDirectory);
+                Directory.CreateDirectory(PersistentDirectory);
+                DiskStore = new DiskContentStore(Path.Combine(PersistentDirectory, "t2"));
+                T2Store = DiskStore;
+                SignedRootJournalPath = Path.Combine(PersistentDirectory, "roots.hsrj");
+                DeltaJournalPath = Path.Combine(PersistentDirectory, "delta.hdlt");
+            }
+            else
+            {
+                T2Store = new InMemoryContentStore();
+            }
+
+            // 3. Cryptographic FLIP identity & unique unicast 64-bit NIC HwAddr derived from NodeId.
+            FlipIdentity = SigningKeyPair.Generate(SigAlg.Ed25519);
+            FlipNodeId = NodeId.Derive(FlipIdentity.Algorithm, FlipIdentity.PublicKey.Span);
+            HwAddr = DeriveUnicastHwAddr(FlipNodeId);
+
+            // 4. Laeradr 4x4 ChipSimulator + PeripheralBus + all hardware edge-tile peripherals.
+            Chip = new ChipSimulator(
+                IdleContainer,
+                new SimulatorConfig(
+                    MeshWidth: Options.MeshWidth,
+                    MeshHeight: Options.MeshHeight));
+            Bus = new PeripheralBus(Chip, directoryEdgeTileId: 0, enableReplayRecording: false);
+
+            Display = new DisplayEdgeActor(
+                Bus.Directory.AllocatePeripheralActorId(),
+                Bus.Buffers,
+                Bus.Clock,
+                edgeTileId: 0,
+                name: $"{MachineName}.Display");
+            if (Options.DisplayWidth != DisplayEdgeActor.DefaultWidth ||
+                Options.DisplayHeight != DisplayEdgeActor.DefaultHeight)
+            {
+                Display.SetDynamicViewportSize((uint)Math.Max(320, Options.DisplayWidth), (uint)Math.Max(200, Options.DisplayHeight));
+            }
+
+            DisplayDeviceId = Bus.AttachPeripheral(Display).DeviceId;
+
+            Keyboard = new KeyboardEdgeActor(
+                Bus.Directory.AllocatePeripheralActorId(),
+                Bus.Clock,
+                edgeTileId: 0,
+                name: $"{MachineName}.Keyboard");
+            KeyboardDeviceId = Bus.AttachPeripheral(Keyboard).DeviceId;
+
+            PointerDevice = new PointerEdgeActor(
+                Bus.Directory.AllocatePeripheralActorId(),
+                Bus.Clock,
+                edgeTileId: 0,
+                name: $"{MachineName}.Pointer");
+            PointerDeviceId = Bus.AttachPeripheral(PointerDevice).DeviceId;
+
+            Imu = new ImuEdgeActor(
+                Bus.Directory.AllocatePeripheralActorId(),
+                Bus.Clock,
+                edgeTileId: 0,
+                name: $"{MachineName}.Imu6Axis");
+            ImuDeviceId = Bus.AttachPeripheral(Imu).DeviceId;
+
+            Nic = new NicEdgeActor(
+                Bus.Directory.AllocatePeripheralActorId(),
+                HwAddr,
+                Bus.Buffers,
+                Bus.Clock,
+                UdpBackend,
+                edgeTileId: 0,
+                name: $"{MachineName}.Nic",
+                maxRxPool: 64,
+                maxTxInFlight: 64,
+                maxCredits: 512);
+            NicDeviceId = Bus.AttachPeripheral(Nic).DeviceId;
+
+            AudioVirtualBackend = new VirtualAudioClockBackend(createDefaultEndpoints: true);
+            AudioHostBridge = new HostAudioBridgeBackend(AudioVirtualBackend);
+            AudioDsp = new AudioDspEdgeActor(
+                Bus.Directory.AllocatePeripheralActorId(),
+                Bus.Buffers,
+                Bus.Clock,
+                AudioHostBridge,
+                edgeTileId: 0,
+                name: $"{MachineName}.AudioDsp");
+            AudioDspDeviceId = Bus.AttachPeripheral(AudioDsp).DeviceId;
+
+            // 5. Compile real Verdandi Stage-2 kernel service bundle & run verified Hybrid-PQ KernelBoot.
+            var (svcHash, _, _) = CompileAndStoreVerdandi(DefaultKernelServiceVerdandiSource);
+            ServiceCodeBundleHash = svcHash;
+            BootRootKey = SigningKeyPair.Generate(SigAlg.HybridEd25519MlDsa65);
+            var bootAnchor = new BootTrustAnchor(BootRootKey);
+
+            var manifest = BuildStandardBootManifest(svcHash, rollbackEpoch: 1);
+            var signedManifest = manifest.SignAndStore(BootRootKey, T2Store, seqEpoch: 1, clockTicks: 1);
+            InitialBootManifestHash = signedManifest.Hash;
+
+            var bootRes = KernelBoot.Boot(
+                Bus,
+                T2Store,
+                signedManifest.Hash,
+                bootAnchor,
+                CreateGenerousRootBudget(),
+                lastSealedRollbackEpoch: 0,
+                chipTileCount: Options.MeshWidth * Options.MeshHeight,
+                loadServicesIntoSimulator: true);
+            if (!bootRes.Succeeded || bootRes.Value is null)
+            {
+                throw new InvalidOperationException($"Verified KernelBoot failed on '{MachineName}': 0x{bootRes.ErrorCode:X4}.");
+            }
+
+            Boot = bootRes.Value;
+            Microkernel = Boot.CompartmentManager;
+
+            // 6. Reclaim NIC capability cleanly for live NicFlipUnderlay -> FlipPeerNode.
+            var reclaimedNic = Boot.ReclaimAndResetDevice(NicDeviceId);
+            if (!reclaimedNic.Succeeded)
+            {
+                throw new InvalidOperationException($"NIC reclaim failed: 0x{reclaimedNic.ErrorCode:X4}.");
+            }
+
+            NicCap = reclaimedNic.Value;
+            Underlay = new NicFlipUnderlay(Bus, NicCap, sinkActorId: 79_500);
+            Underlay.LinkDiscoveryFrameReceived += OnLinkDiscoveryFrameReceived;
+
+            // 7. IdentityService (Argon2id Vault Gate) + Domain/Persona + PaymentService.
+            Identity = new IdentityService(SystemNetworkClock.Instance, CryptoNetworkRng.Instance);
+            var passBytes = Encoding.UTF8.GetBytes(Options.VaultPassphrase);
+            try
+            {
+                (VaultOwner, SealedVaultBlob) = Identity.InitializeLocalVault(passBytes, Argon2IdParameters.FastInteractive);
+                var initUnlock = Identity.UnlockDeviceVault(AuthFactorKind.Passphrase, passBytes, VaultOwner);
+                if (!initUnlock.Succeeded)
+                {
+                    throw new InvalidOperationException($"Initial vault unlock failed: 0x{initUnlock.ErrorCode:X4}.");
+                }
+
+                var domRes = Identity.CreateDomain(
+                    autoIntroPolicy: AutoIntroPolicy.AllowMembersToContact,
+                    sigAlg: SigAlg.Ed25519,
+                    vaultOwner: VaultOwner);
+                if (!domRes.Succeeded || domRes.Value is null)
+                {
+                    throw new InvalidOperationException($"CreateDomain failed: 0x{domRes.ErrorCode:X4}.");
+                }
+
+                DefaultDomainId = domRes.Value.DomainId;
+                var persRes = Identity.CreatePersona(
+                    DefaultDomainId,
+                    ContactPolicy.AllowDirectAndSharedDomain,
+                    SigAlg.Ed25519,
+                    selfClaimName: MachineName,
+                    vaultOwner: VaultOwner);
+                if (!persRes.Succeeded || persRes.Value is null)
+                {
+                    throw new InvalidOperationException($"CreatePersona failed: 0x{persRes.ErrorCode:X4}.");
+                }
+
+                DefaultPersonaId = persRes.Value.PersonaId;
+                _ = Identity.EnrollDevice(
+                    DefaultPersonaId,
+                    FlipNodeId,
+                    deviceLeaseTicks: 10_000_000UL,
+                    signingSubkeyLeaseTicks: 5_000_000UL,
+                    sigAlg: SigAlg.Ed25519,
+                    vaultOwner: VaultOwner);
+
+                if (Options.StartLocked)
+                {
+                    Identity.LockDeviceVault(VaultOwner);
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(passBytes);
+            }
+
+            SettlementAdapter = new InMemorySettlementAdapter();
+            Payments = new PaymentService(Identity, SettlementAdapter, SystemNetworkClock.Instance, CryptoNetworkRng.Instance);
+
+            // 8. Real FLIP peer node + T0/T1/T2/T3 orthogonal persistence.
+            PinSet = new PinSet();
+            SignedRoots = new SignedRootTable();
+            FlipNode = new FlipPeerNode(
+                Underlay,
+                FlipIdentity,
+                T2Store,
+                SystemNetworkClock.Instance,
+                CryptoNetworkRng.Instance,
+                new FlipPeerConfig(),
+                new DefaultStorageQuotaPolicy(clock: SystemNetworkClock.Instance),
+                SignedRoots);
+
+            _shellActorKey = SigningKeyPair.Generate(SigAlg.Ed25519);
+            LocalShellActorAddr = FlipNode.RegisterActor(_shellActorKey, routeEpoch: 1, OnPeerActorMessageReceived);
+
+            RegionStore = new TieredRegionStore(
+                T2Store,
+                PinSet,
+                SignedRoots,
+                FlipNode,
+                clock: SystemNetworkClock.Instance,
+                signedRootJournalPath: SignedRootJournalPath);
+            Pager = new ChipMemPager(16 * 1024 * 1024);
+            DeltaJournal = new DeltaJournal(DeltaJournalPath);
+            Persistence = new PersistenceManager(
+                Pager,
+                RegionStore,
+                DeltaJournal,
+                defaultSigner: FlipIdentity,
+                compartmentManager: Microkernel,
+                clockProvider: () => Bus.Clock.CurrentTicks,
+                retainLatestCheckpoints: 8);
+
+            // 9. HermjollOS 3D Spatial UX Shell wired directly to ALL live hardware & OS services.
+            Shell = new HermjollUxShell(
+                Identity,
+                VaultOwner,
+                DefaultPersonaId,
+                DefaultDomainId,
+                primaryPersonaPetname: MachineName,
+                primaryDomainLabel: Options.DomainLabel,
+                display: Display,
+                bufferTable: Bus.Buffers,
+                audioDsp: AudioDsp,
+                imu: Imu,
+                paymentService: Payments,
+                persistenceManager: Persistence,
+                compartmentManager: Microkernel);
+
+            foreach (var dev in Boot.HardwareManifest.Devices)
+            {
+                Shell.SystemStatus.UpdateDeviceStatus(
+                    dev.DeviceId.ToString(CultureInfo.InvariantCulture),
+                    dev.Name,
+                    dev.DeviceKind,
+                    DeviceState.Claimed,
+                    Bus.Clock.CurrentTicks);
+            }
+
+            Shell.SystemLog.Append(
+                Bus.Clock.CurrentTicks,
+                LogSeverity.Info,
+                "KernelBoot",
+                $"HermjollOS booted on {MachineName} ({LocalUdpEndPoint}, {Options.MeshWidth}x{Options.MeshHeight} tiles).");
+
+            // Locate default Guide & SystemStatus compartments and spawn Journal, Contacts/Peers, and Live Code.
+            var gallery = Shell.GalleryRegistry.ActiveGallery;
+            var sysComp = gallery.Compartments.Values.First(static c => c.AppKind == "hermjoll/utility/system-status");
+            var guideComp = gallery.Compartments.Values.First(static c => c.AppKind == "hermjoll/utility/guide");
+            _systemStatusCompartmentId = sysComp.CompartmentId;
+            _guideCompartmentId = guideComp.CompartmentId;
+
+            // Arrange sparse non-overlapping Gallery slots on the 180° curved cylinder.
+            Shell.SceneGraph.TryPlaceCompartment(guideComp, new GallerySlot(Row: 1, ColIndex: -1), allowDisplace: true);
+            Shell.SceneGraph.TryPlaceCompartment(sysComp, new GallerySlot(Row: 1, ColIndex: 0), allowDisplace: true);
+
+            _journalCompartmentId = SpawnAppCompartment("Journal & Mesh", "hermjoll/app/journal", new GallerySlot(Row: 1, ColIndex: 1));
+            _contactsCompartmentId = SpawnAppCompartment("Contacts & Peers", "hermjoll/app/contacts", new GallerySlot(Row: 1, ColIndex: 2));
+            _liveCodeCompartmentId = SpawnAppCompartment("Live Verdandi Code", "hermjoll/app/live-code", new GallerySlot(Row: 0, ColIndex: 0));
+
+            if (!Options.StartLocked)
+            {
+                Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, _systemStatusCompartmentId));
+            }
+
+            RepaintAllCompartmentSurfacesLocked();
+            LastFrameReport = RenderFrameLocked();
+            BroadcastDiscoveryHello();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public HermjollOsHostOptions Options { get; }
+
+    public string MachineName { get; }
+
+    public IPEndPoint LocalUdpEndPoint { get; }
+
+    public UdpEncapBackend UdpBackend { get; }
+
+    public string? PersistentDirectory { get; }
+
+    public string? SignedRootJournalPath { get; }
+
+    public string? DeltaJournalPath { get; }
+
+    public DiskContentStore? DiskStore { get; }
+
+    public IContentStore T2Store { get; }
+
+    public SigningKeyPair FlipIdentity { get; }
+
+    public NodeId FlipNodeId { get; }
+
+    public ulong HwAddr { get; }
+
+    public FlipAddr LocalShellActorAddr { get; }
+
+    public ChipSimulator Chip { get; }
+
+    public PeripheralBus Bus { get; }
+
+    public DisplayEdgeActor Display { get; }
+
+    public uint DisplayDeviceId { get; }
+
+    public KeyboardEdgeActor Keyboard { get; }
+
+    public uint KeyboardDeviceId { get; }
+
+    public PointerEdgeActor PointerDevice { get; }
+
+    public uint PointerDeviceId { get; }
+
+    public ImuEdgeActor Imu { get; }
+
+    public uint ImuDeviceId { get; }
+
+    public NicEdgeActor Nic { get; }
+
+    public uint NicDeviceId { get; }
+
+    public CapabilityToken NicCap { get; }
+
+    public VirtualAudioClockBackend AudioVirtualBackend { get; }
+
+    public HostAudioBridgeBackend AudioHostBridge { get; }
+
+    public AudioDspEdgeActor AudioDsp { get; }
+
+    public uint AudioDspDeviceId { get; }
+
+    public ContentHash ServiceCodeBundleHash { get; }
+
+    public ContentHash InitialBootManifestHash { get; }
+
+    public SigningKeyPair BootRootKey { get; }
+
+    public BootResult Boot { get; }
+
+    public CompartmentManager Microkernel { get; }
+
+    public NicFlipUnderlay Underlay { get; }
+
+    public IdentityService Identity { get; }
+
+    public PrincipalId VaultOwner { get; }
+
+    public SealedVaultBlob? SealedVaultBlob { get; }
+
+    public PrincipalId DefaultDomainId { get; }
+
+    public PrincipalId DefaultPersonaId { get; }
+
+    public ISettlementAdapter SettlementAdapter { get; }
+
+    public PaymentService Payments { get; }
+
+    public PinSet PinSet { get; }
+
+    public SignedRootTable SignedRoots { get; }
+
+    public FlipPeerNode FlipNode { get; }
+
+    public TieredRegionStore RegionStore { get; }
+
+    public ChipMemPager Pager { get; }
+
+    public DeltaJournal DeltaJournal { get; }
+
+    public PersistenceManager Persistence { get; }
+
+    public HermjollUxShell Shell { get; }
+
+    public RenderedFrameReport LastFrameReport { get; private set; }
+
+    public bool IsVaultUnlocked => Shell.VaultGate.IsUnlocked;
+
+    public string LastVerdandiResultSummary => _lastVerdandiResultSummary;
+
+    public int ConnectedPeerCount => _peers.Count;
+
+    public event EventHandler? StateChanged;
+
+    public IReadOnlyList<ConnectedPeerInfo> SnapshotPeers()
+    {
+        var list = new List<ConnectedPeerInfo>(_peers.Count);
+        foreach (var peer in _peers.Values)
+        {
+            var hasSession = FlipNode.TryGetSession(peer.NodeId, out var session) && session is not null;
+            list.Add(peer with
+            {
+                HasFlipSession = hasSession,
+                SessionSuite = hasSession ? session!.SuiteId : peer.SessionSuite,
+            });
+        }
+
+        list.Sort(static (a, b) => string.CompareOrdinal(a.MachineName, b.MachineName));
+        return list;
+    }
+
+    public IReadOnlyList<PeerFeedEntry> SnapshotPeerFeed()
+    {
+        lock (_sessionLock)
+        {
+            return [.. _peerFeed];
+        }
+    }
+
+    public string GetStatusSummary()
+    {
+        var peers = SnapshotPeers();
+        var pqCount = peers.Count(static p => p.HasFlipSession);
+        var lockLabel = IsVaultUnlocked ? "Unlocked" : "Vault Locked";
+        return $"{MachineName} | UDP {LocalUdpEndPoint} | {lockLabel} | Peers: {peers.Count} ({pqCount} PQ-FLIP) | NIC TX/RX: {Underlay.TxFramesSent}/{Underlay.RxFramesDelivered}";
+    }
+
+    /// <summary>
+    /// Attempts to unlock the local Argon2id device vault and reveal the 3D spatial Gallery.
+    /// </summary>
+    public bool TryUnlockVault(string passphrase, out string message)
+    {
+        ArgumentNullException.ThrowIfNull(passphrase);
+        lock (_sessionLock)
+        {
+            if (Shell.VaultGate.IsUnlocked)
+            {
+                message = "Vault is already unlocked.";
+                return true;
+            }
+
+            var res = Shell.VaultGate.TryUnlock(passphrase);
+            if (!res.Succeeded)
+            {
+                message = $"Unlock failed (0x{res.ErrorCode:X4}): {res.Message}";
+                return false;
+            }
+
+            _lockedPassphraseBuffer.Clear();
+            Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, _systemStatusCompartmentId));
+            Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "VaultGate", "Device Vault unlocked via Argon2id.");
+            _surfacesDirty = true;
+            _frameDirty = true;
+            RepaintAllCompartmentSurfacesLocked();
+            LastFrameReport = RenderFrameLocked();
+            message = "Vault unlocked — 3D Gallery active.";
+        }
+
+        RaiseStateChanged();
+        return true;
+    }
+
+    /// <summary>
+    /// Immediately locks the device vault, zeroizing all cached compositor surfaces and returning to Pre-3D Lock screen.
+    /// </summary>
+    public void LockVault()
+    {
+        lock (_sessionLock)
+        {
+            Shell.VaultGate.LockNow(
+                Shell.SceneGraph,
+                Shell.AudioDsp,
+                Shell.GalleryRegistry,
+                Shell.Compositor,
+                Shell.Focus,
+                Shell.DragAndDrop,
+                Shell.GuideOverlayCap);
+            _lockedPassphraseBuffer.Clear();
+            Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "VaultGate", "Device Vault locked & surfaces zeroized.");
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+        }
+
+        RaiseStateChanged();
+    }
+
+    /// <summary>
+    /// Periodic live tick (called from Avalonia DispatcherTimer ~30 Hz or headless test loops).
+    /// Advances FLIP timers, broadcasts discovery beacons, steps microkernel/clock, and repaints when dirty.
+    /// </summary>
+    public void Tick(long elapsedMs = 33)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var step = Math.Max(1L, elapsedMs);
+        var shouldRaise = false;
+
+        lock (_sessionLock)
+        {
+            _clockMs += (ulong)step;
+            Bus.Clock.Advance((ulong)step);
+            Bus.AdvanceDelayedCommands();
+            FlipNode.Tick();
+
+            // Periodic L2 peer discovery beacon every 2 seconds so peers launched at any time find each other!
+            var nowMs = SystemNetworkClock.Instance.NowMilliseconds;
+            if (nowMs - _lastDiscoveryBroadcastMs >= 2_000)
+            {
+                _lastDiscoveryBroadcastMs = nowMs;
+                BroadcastDiscoveryHello();
+            }
+
+            if (_surfacesDirty)
+            {
+                RepaintAllCompartmentSurfacesLocked();
+                _surfacesDirty = false;
+                _frameDirty = true;
+            }
+
+            if (_frameDirty)
+            {
+                LastFrameReport = RenderFrameLocked();
+                _frameDirty = false;
+                shouldRaise = true;
+            }
+        }
+
+        if (shouldRaise)
+        {
+            RaiseStateChanged();
+        }
+    }
+
+    /// <summary>
+    /// Forces an immediate deterministic RGBA8888 software-compositor frame render into <see cref="Display"/>.
+    /// </summary>
+    public RenderedFrameReport RenderNow()
+    {
+        RenderedFrameReport report;
+        lock (_sessionLock)
+        {
+            if (_surfacesDirty)
+            {
+                RepaintAllCompartmentSurfacesLocked();
+                _surfacesDirty = false;
+            }
+
+            report = RenderFrameLocked();
+            LastFrameReport = report;
+            _frameDirty = false;
+        }
+
+        RaiseStateChanged();
+        return report;
+    }
+
+    /// <summary>
+    /// Steps the underlying Laeradr 4x4 <see cref="ChipSimulator"/> and microkernel scheduler.
+    /// </summary>
+    public void StepChipCycles(int cycles = 16)
+    {
+        lock (_sessionLock)
+        {
+            for (var i = 0; i < cycles; i++)
+            {
+                Chip.StepCycle(out _);
+            }
+
+            Microkernel.RunSchedulingEpoch();
+            _surfacesDirty = true;
+            _frameDirty = true;
+            RepaintAllCompartmentSurfacesLocked();
+            LastFrameReport = RenderFrameLocked();
+        }
+
+        RaiseStateChanged();
+    }
+
+    /// <summary>
+    /// Broadcasts an L2 <see cref="NicProtocolTags.LinkDiscovery"/> peer-hello frame through
+    /// <see cref="NicEdgeActor"/> to all configured UDP bootstrap endpoints and known peers.
+    /// </summary>
+    public void BroadcastDiscoveryHello()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var payload = EncodeDiscoveryFrame(DiscoveryKindHello);
+        Underlay.SendProtocolFrame(NicConstants.BroadcastAddress, NicProtocolTags.LinkDiscovery, payload);
+    }
+
+    /// <summary>
+    /// Adds a remote UDP peer endpoint (e.g. <c>127.0.0.1:4319</c> or a remote LAN IP), triggers L2 discovery,
+    /// and completes a real 1-RTT Hybrid Post-Quantum FLIP handshake (<c>X25519 + ML-KEM-768</c>).
+    /// </summary>
+    public async Task<ConnectedPeerInfo?> ConnectPeerAsync(IPEndPoint remoteEndPoint, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(remoteEndPoint);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        UdpBackend.AddBootstrapEndPoint(remoteEndPoint);
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (DateTimeOffset.UtcNow < deadline && !cancellationToken.IsCancellationRequested)
+        {
+            BroadcastDiscoveryHello();
+
+            // Check if a peer matching remoteEndPoint (or already discovered) is present.
+            ConnectedPeerInfo? matched = null;
+            foreach (var peer in _peers.Values)
+            {
+                if (peer.RemoteEndPoint is not null && peer.RemoteEndPoint.Equals(remoteEndPoint))
+                {
+                    matched = peer;
+                    break;
+                }
+            }
+
+            if (matched is not null)
+            {
+                var session = await EnsureFlipSessionAsync(matched, cancellationToken).ConfigureAwait(false);
+                if (session is not null)
+                {
+                    var updated = matched with
+                    {
+                        HasFlipSession = true,
+                        SessionSuite = session.SuiteId,
+                        LastSeenUtc = DateTimeOffset.UtcNow,
+                    };
+                    _peers[matched.NodeId] = updated;
+                    MarkSurfacesDirty();
+                    RaiseStateChanged();
+                    return updated;
+                }
+            }
+
+            FlipNode.Tick();
+            await Task.Delay(60, cancellationToken).ConfigureAwait(false);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Sends a real encrypted FLIP <c>PingAsync</c> probe to a connected peer and records its round-trip latency.
+    /// </summary>
+    public async Task<long?> PingPeerAsync(NodeId peerNodeId, CancellationToken cancellationToken = default)
+    {
+        if (!_peers.TryGetValue(peerNodeId, out var peer))
+        {
+            return null;
+        }
+
+        var session = await EnsureFlipSessionAsync(peer, cancellationToken).ConfigureAwait(false);
+        if (session is null)
+        {
+            return null;
+        }
+
+        var pingTask = FlipNode.PingAsync(session);
+        var rtt = await pingTask.WaitAsync(TimeSpan.FromSeconds(4), cancellationToken).ConfigureAwait(false);
+
+        _peers[peerNodeId] = peer with
+        {
+            HasFlipSession = true,
+            SessionSuite = session.SuiteId,
+            LastPingRttMs = rtt,
+            LastSeenUtc = DateTimeOffset.UtcNow,
+        };
+
+        lock (_sessionLock)
+        {
+            Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "FLIP", $"Ping to {peer.MachineName}: {rtt} ms ({session.SuiteId}).");
+            _surfacesDirty = true;
+            _frameDirty = true;
+        }
+
+        RaiseStateChanged();
+        return rtt;
+    }
+
+    /// <summary>
+    /// Sends a causally-ordered encrypted FLIP <see cref="ActorMessage"/> to a connected peer's HermjollOS shell.
+    /// </summary>
+    public async Task<bool> SendPeerMessageAsync(NodeId peerNodeId, string messageText, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(messageText);
+        if (!_peers.TryGetValue(peerNodeId, out var peer))
+        {
+            return false;
+        }
+
+        var session = await EnsureFlipSessionAsync(peer, cancellationToken).ConfigureAwait(false);
+        if (session is null)
+        {
+            return false;
+        }
+
+        // Cryptographically resolve peer's actor route via FLIP LOCATE -> HEREIS proof if not yet cached.
+        if (!FlipNode.RouteTable.TryLookup(peer.ShellActorAddr, SystemNetworkClock.Instance.NowTicks, out _))
+        {
+            _ = await FlipNode.LocateActorAsync(peer.ShellActorAddr, unicastHint: NicFlipUnderlay.FormatL2Endpoint(peer.HwAddr))
+                .WaitAsync(TimeSpan.FromSeconds(4), cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var payload = EncodePeerAppChat(MachineName, messageText.Trim());
+        var sendTask = FlipNode.SendActorMessageAsync(peer.ShellActorAddr, LocalShellActorAddr, payload);
+        var delivered = await sendTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+
+        lock (_sessionLock)
+        {
+            _peerFeed.Add(new PeerFeedEntry(
+                DateTimeOffset.UtcNow,
+                peer.MachineName,
+                IsOutbound: true,
+                IsSignedNote: false,
+                Title: "Message",
+                Body: messageText.Trim()));
+            Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "FLIP", $"Sent ActorMessage to {peer.MachineName}: \"{messageText.Trim()}\".");
+            _surfacesDirty = true;
+            _frameDirty = true;
+        }
+
+        RaiseStateChanged();
+        return delivered;
+    }
+
+    /// <summary>
+    /// Publishes a signed content-addressed <c>"HJOB"</c> Journal note in <see cref="T2Store"/>,
+    /// pushes it over encrypted FLIP via <see cref="FlipPeerNode.PushBlockAsync"/> (receiving a signed
+    /// <see cref="StorageReceipt"/>), and notifies the peer's shell actor so it verifies and displays the note.
+    /// </summary>
+    public async Task<(bool Succeeded, ContentHash NoteHash, QuotaDecisionKind QuotaDecision)> ShareSignedNoteAsync(
+        NodeId peerNodeId,
+        string title,
+        string body,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        ArgumentException.ThrowIfNullOrWhiteSpace(body);
+
+        if (!_peers.TryGetValue(peerNodeId, out var peer))
+        {
+            return (false, ContentHash.Zero, QuotaDecisionKind.Unauthorized);
+        }
+
+        var session = await EnsureFlipSessionAsync(peer, cancellationToken).ConfigureAwait(false);
+        if (session is null)
+        {
+            return (false, ContentHash.Zero, QuotaDecisionKind.Unauthorized);
+        }
+
+        // 1. Create immutable content-addressed HJOB object + PQ/Ed25519 SignedRoot in local T2Store.
+        var noteText = $"{title.Trim()}\n---\n{body.Trim()}";
+        var noteObj = HermjollObject.CreateRawLeaf(Encoding.UTF8.GetBytes(noteText), schemaOrCodecTag: 0x4A4E_5431U);
+        T2Store.Put(noteObj);
+        PinSet.Pin(new PinRecord(noteObj.Hash, PinKind.LocalPersistent), T2Store);
+
+        var seq = Interlocked.Increment(ref _signedNoteEpoch);
+        var signedRoot = HermjollObject.CreateSignedRoot(
+            noteObj.Hash,
+            [],
+            seq,
+            Math.Max(1UL, Bus.Clock.CurrentTicks),
+            FlipIdentity,
+            namespaceTag: 0x4A4E_5431U);
+        T2Store.Put(signedRoot);
+        SignedRoots.TryIngest(signedRoot, T2Store);
+
+        // 2. Push content-addressed block over encrypted FLIP session and verify StorageReceipt.
+        var pushRes = await FlipNode.PushBlockAsync(session, noteObj, requestedLeaseTicks: 600_000)
+            .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+            .ConfigureAwait(false);
+
+        if (pushRes.Decision != QuotaDecisionKind.Allow)
+        {
+            return (false, noteObj.Hash, pushRes.Decision);
+        }
+
+        // 3. Notify peer shell actor of the new verified HJOB note hash via cryptographic LOCATE -> HEREIS + ActorSend.
+        if (!FlipNode.RouteTable.TryLookup(peer.ShellActorAddr, SystemNetworkClock.Instance.NowTicks, out _))
+        {
+            _ = await FlipNode.LocateActorAsync(peer.ShellActorAddr, unicastHint: NicFlipUnderlay.FormatL2Endpoint(peer.HwAddr))
+                .WaitAsync(TimeSpan.FromSeconds(4), cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var notifyPayload = EncodePeerAppSignedNote(MachineName, title.Trim(), noteObj.Hash);
+        var delivered = await FlipNode.SendActorMessageAsync(peer.ShellActorAddr, LocalShellActorAddr, notifyPayload)
+            .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+            .ConfigureAwait(false);
+
+        lock (_sessionLock)
+        {
+            _peerFeed.Add(new PeerFeedEntry(
+                DateTimeOffset.UtcNow,
+                peer.MachineName,
+                IsOutbound: true,
+                IsSignedNote: true,
+                Title: title.Trim(),
+                Body: body.Trim(),
+                ObjectHash: noteObj.Hash));
+            Shell.SystemLog.Append(
+                Bus.Clock.CurrentTicks,
+                LogSeverity.Info,
+                "FLIP",
+                $"Shared HJOB note \"{title.Trim()}\" ({noteObj.Hash.ToString()[..12]}) to {peer.MachineName} ({pushRes.Decision}).");
+            _surfacesDirty = true;
+            _frameDirty = true;
+        }
+
+        RaiseStateChanged();
+        return (delivered, noteObj.Hash, pushRes.Decision);
+    }
+
+    /// <summary>
+    /// Compiles real Verdandi <c>.vrd</c> source through <see cref="VerdandiCompiler"/>, validates via
+    /// <see cref="IsaValidator"/> and <see cref="LbcCodec"/>, executes on a real Laeradr <see cref="ChipSimulator"/>,
+    /// stores its <c>CodeBundle</c> in <see cref="T2Store"/>, and updates the Live Code compartment.
+    /// </summary>
+    public (bool Succeeded, string Summary, ContentHash BundleHash) CompileAndRunVerdandiApp(string? verdandiSource = null)
+    {
+        var source = string.IsNullOrWhiteSpace(verdandiSource) ? _lastVerdandiSource : verdandiSource;
+        _lastVerdandiSource = source;
+
+        var compiled = VerdandiCompiler.Compile(source, new CompilerOptions(EmitDisassembly: false, ValidateOutput: true));
+        if (compiled.HasErrors || compiled.Container is null || compiled.LbcBytes.IsEmpty)
+        {
+            var err = string.Join("; ", compiled.Diagnostics.Select(static d => $"{d.Code}: {d.Message}"));
+            _lastVerdandiResultSummary = $"Compile error: {err}";
+            MarkSurfacesDirty();
+            return (false, _lastVerdandiResultSummary, ContentHash.Zero);
+        }
+
+        var decoded = LbcCodec.Decode(compiled.LbcBytes.Span);
+        if (!decoded.IsSuccess || decoded.Value is null || !IsaValidator.Validate(decoded.Value).IsSuccess)
+        {
+            _lastVerdandiResultSummary = "ISA validation failed.";
+            MarkSurfacesDirty();
+            return (false, _lastVerdandiResultSummary, ContentHash.Zero);
+        }
+
+        var container = decoded.Value;
+        var entryIdx = container.EntryTemplateIndex ?? 0u;
+        var entryTemplate = container.Templates[(int)entryIdx];
+        var returnRootIdx = entryTemplate.RootPortCount >= 2 ? 1u : 0u;
+
+        var sim = new ChipSimulator(
+            container,
+            new SimulatorConfig(
+                MeshWidth: Options.MeshWidth,
+                MeshHeight: Options.MeshHeight,
+                SlotsPerTile: 65_536,
+                ActiveQueueCapacity: 8_192,
+                MaxSteps: 500_000,
+                ValidateContainer: true));
+        sim.LoadEntry(tileId: 0, regionId: 0);
+        var runRes = sim.Run(500_000);
+        var val = sim.ReadRootValue(returnRootIdx, tileId: 0);
+        var renderedVal = val.Kind == SimValueKind.I32 ? val.AsI32().ToString(CultureInfo.InvariantCulture) : val.ToString();
+
+        var bundle = HermjollObject.CreateCodeBundle([], compiled.LbcBytes.ToArray());
+        T2Store.Put(bundle);
+
+        lock (_sessionLock)
+        {
+            _lastVerdandiResultSummary = $"Result={renderedVal} | {runRes.TotalInteractions} ops | {compiled.LbcBytes.Length} B | #{bundle.Hash.ToString()[..10]}";
+            Shell.SystemLog.Append(
+                Bus.Clock.CurrentTicks,
+                LogSeverity.Info,
+                "Verdandi",
+                $"Compiled & ran .vrd on {Options.MeshWidth}x{Options.MeshHeight} chip: {_lastVerdandiResultSummary}");
+            _surfacesDirty = true;
+            _frameDirty = true;
+            RepaintAllCompartmentSurfacesLocked();
+            LastFrameReport = RenderFrameLocked();
+        }
+
+        RaiseStateChanged();
+        return (true, _lastVerdandiResultSummary, bundle.Hash);
+    }
+
+    public void RotateGallery(float deltaYawDeg)
+    {
+        lock (_sessionLock)
+        {
+            if (!Shell.VaultGate.IsUnlocked)
+            {
+                return;
+            }
+
+            Shell.SceneGraph.RotateYaw(deltaYawDeg);
+            Shell.LockGuard.BeginLayoutTransition(_clockMs, Shell.Accessibility.ReducedMotion);
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+        }
+
+        RaiseStateChanged();
+    }
+
+    public void SetDeviceProfile(DeviceProfile profile)
+    {
+        lock (_sessionLock)
+        {
+            Shell.SceneGraph.State.DeviceProfile = profile;
+            Shell.SceneGraph.State.Revision++;
+            if (profile == DeviceProfile.Phone && Shell.SceneGraph.State.ActivePhoneCompartmentId is null)
+            {
+                Shell.SceneGraph.State.ActivePhoneCompartmentId = _systemStatusCompartmentId;
+            }
+
+            _surfacesDirty = true;
+            _frameDirty = true;
+            RepaintAllCompartmentSurfacesLocked();
+            LastFrameReport = RenderFrameLocked();
+        }
+
+        RaiseStateChanged();
+    }
+
+    public void SetTheme(ThemeTokenSet theme)
+    {
+        ArgumentNullException.ThrowIfNull(theme);
+        lock (_sessionLock)
+        {
+            Shell.Theme = theme;
+            Shell.Accessibility = Shell.Accessibility with { HighContrast = theme.Kind == ThemeKind.HighContrast };
+            _surfacesDirty = true;
+            _frameDirty = true;
+            RepaintAllCompartmentSurfacesLocked();
+            LastFrameReport = RenderFrameLocked();
+        }
+
+        RaiseStateChanged();
+    }
+
+    public void ToggleStructureOverlay()
+    {
+        lock (_sessionLock)
+        {
+            if (!Shell.VaultGate.IsUnlocked)
+            {
+                return;
+            }
+
+            Shell.KeyboardController.ToggleStructureOverlayLatch();
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+        }
+
+        RaiseStateChanged();
+    }
+
+    public void ToggleCompanionSheet(CompanionSheetKind kind)
+    {
+        lock (_sessionLock)
+        {
+            if (!Shell.VaultGate.IsUnlocked)
+            {
+                return;
+            }
+
+            var targetId = Shell.Focus.FocusedTarget.Kind == FocusTargetKind.Compartment
+                ? Shell.Focus.FocusedTarget.TargetId
+                : _systemStatusCompartmentId;
+
+            var existing = Shell.SceneGraph.State.TransientSheets.FirstOrDefault(s => s.ParentCompartmentId == targetId && s.Kind == kind && s.IsVisible);
+            if (existing is not null)
+            {
+                Shell.SceneGraph.CloseCompanionSheet(existing.SheetId);
+                Shell.Focus.CloseSheetAndRestoreParent(existing.SheetId, targetId, Shell.SceneGraph.State);
+            }
+            else
+            {
+                Shell.SceneGraph.OpenCompanionSheet(targetId, kind);
+            }
+
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+        }
+
+        RaiseStateChanged();
+    }
+
+    public void UpdateImuPose(double pitchDeg, double rollDeg, double yawDeg, double gx, double gy, double gz)
+    {
+        lock (_sessionLock)
+        {
+            var pitchRad = pitchDeg * Math.PI / 180.0;
+            var rollRad = rollDeg * Math.PI / 180.0;
+            const float g = ImuEdgeActor.StandardGravityMps2;
+            var ax = (float)(-g * Math.Sin(pitchRad));
+            var ay = (float)(g * Math.Sin(rollRad) * Math.Cos(pitchRad));
+            var az = (float)(g * Math.Cos(rollRad) * Math.Cos(pitchRad));
+
+            Imu.SetSensorState(ax, ay, az, (float)gx, (float)gy, (float)gz);
+
+            if (Shell.VaultGate.IsUnlocked && Shell.SceneGraph.State.DeviceProfile == DeviceProfile.ArPassThrough)
+            {
+                Shell.SceneGraph.SetYaw((float)yawDeg);
+                _frameDirty = true;
+                LastFrameReport = RenderFrameLocked();
+            }
+            else if (Shell.VaultGate.IsUnlocked)
+            {
+                Shell.SceneGraph.SyncAudioDsp(AudioDsp, Imu);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Routes a live pointer click from the Avalonia viewport through <see cref="PointerEdgeActor"/>
+    /// and <see cref="InputRouter.HitTestScreenPoint"/> into the 4-layer 3D Gallery.
+    /// </summary>
+    public RaycastHit HandlePointerClick(double normX, double normY)
+    {
+        RaycastHit hit;
+        lock (_sessionLock)
+        {
+            var w = (int)Display.ActiveMode.Width;
+            var h = (int)Display.ActiveMode.Height;
+            var sx = (float)(Math.Clamp(normX, 0.0, 1.0) * w);
+            var sy = (float)(Math.Clamp(normY, 0.0, 1.0) * h);
+
+            var absX = (uint)Math.Clamp(Math.Round(Math.Clamp(normX, 0.0, 1.0) * PointerDevice.AbsMaxX), 0, PointerDevice.AbsMaxX);
+            var absY = (uint)Math.Clamp(Math.Round(Math.Clamp(normY, 0.0, 1.0) * PointerDevice.AbsMaxY), 0, PointerDevice.AbsMaxY);
+            PointerDevice.InjectMotionAbs(absX, absY);
+            PointerDevice.InjectButton(0, isDown: true);
+            PointerDevice.InjectButton(0, isDown: false);
+
+            hit = Shell.InputRouter.HitTestScreenPoint(
+                Shell.SceneGraph,
+                sx,
+                sy,
+                w,
+                h,
+                Shell.VaultGate.LockState,
+                attenuationCardActive: Shell.DragAndDrop.PendingAttenuation is not null,
+                virtualKeyboardVisible: Shell.KeyboardController.IsVirtualKeyboardVisible);
+
+            if (hit.Hit)
+            {
+                switch (hit.Layer)
+                {
+                    case ZLayer.ViewportHudLayer:
+                        switch (hit.HudControl)
+                        {
+                            case HudControlKind.RotateLeftArrow:
+                                Shell.SceneGraph.RotateYaw(-Shell.SceneGraph.State.SlotAngularWidthDeg);
+                                break;
+                            case HudControlKind.RotateRightArrow:
+                                Shell.SceneGraph.RotateYaw(Shell.SceneGraph.State.SlotAngularWidthDeg);
+                                break;
+                            case HudControlKind.StructureOverlayButton:
+                                Shell.KeyboardController.ToggleStructureOverlayLatch();
+                                break;
+                            case HudControlKind.GallerySwitcher:
+                                CycleGalleryLocked();
+                                break;
+                        }
+
+                        break;
+
+                    case ZLayer.GalleryCylinderLayer:
+                        Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, hit.TargetId));
+                        if (Shell.SceneGraph.State.Compartments.TryGetValue(hit.TargetId, out var comp))
+                        {
+                            comp.AttentionUrgency = AttentionUrgency.None;
+                            if (Shell.SceneGraph.State.DeviceProfile == DeviceProfile.Phone)
+                            {
+                                Shell.SceneGraph.State.ActivePhoneCompartmentId = hit.TargetId;
+                                Shell.SceneGraph.State.PhoneOverviewMode = false;
+                            }
+                        }
+
+                        _surfacesDirty = true;
+                        break;
+                }
+
+                if (_surfacesDirty)
+                {
+                    RepaintAllCompartmentSurfacesLocked();
+                    _surfacesDirty = false;
+                }
+
+                _frameDirty = true;
+                LastFrameReport = RenderFrameLocked();
+            }
+        }
+
+        if (hit.Hit)
+        {
+            RaiseStateChanged();
+        }
+
+        return hit;
+    }
+
+    public void HandlePointerWheel(double deltaX, double deltaY)
+    {
+        var delta = Math.Abs(deltaX) > Math.Abs(deltaY) ? deltaX : deltaY;
+        if (Math.Abs(delta) < 1e-4)
+        {
+            return;
+        }
+
+        PointerDevice.InjectScroll((int)(deltaX * 120.0), (int)(deltaY * 120.0));
+        RotateGallery((float)(-delta * 10.0));
+    }
+
+    /// <summary>
+    /// Routes a live keyboard event through <see cref="KeyboardEdgeActor"/> and <see cref="HermjollUxShell.DispatchKey"/>.
+    /// When the Vault is locked, printable keystrokes accumulate in the isolated Vault Unlock buffer and Enter submits unlock.
+    /// </summary>
+    public KeyboardDispatchResult HandleKeyEvent(ushort hidUsage, KeyAction action, KeyModifiers modifiers, uint codepoint = 0)
+    {
+        Keyboard.InjectKeyEvent(hidUsage, action, modifiers, codepoint);
+
+        KeyboardDispatchResult dispatch;
+        var shouldRaise = false;
+        lock (_sessionLock)
+        {
+            var evt = new KeyEvent(
+                new InputEventHeader(Bus.Clock.CurrentTicks, 1UL, (ushort)KeyboardDeviceId, InputEventAttributes.None, 0U),
+                hidUsage,
+                action,
+                modifiers,
+                codepoint);
+            dispatch = Shell.DispatchKey(evt, _clockMs);
+
+            if (!Shell.VaultGate.IsUnlocked && action == KeyAction.Down)
+            {
+                if (hidUsage == 0x28) // HID Enter -> attempt Vault Unlock!
+                {
+                    var candidate = _lockedPassphraseBuffer.ToString();
+                    _lockedPassphraseBuffer.Clear();
+                    var res = Shell.VaultGate.TryUnlock(candidate);
+                    if (res.Succeeded)
+                    {
+                        Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, _systemStatusCompartmentId));
+                        _surfacesDirty = true;
+                    }
+
+                    shouldRaise = true;
+                }
+                else if (hidUsage == 0x2A && _lockedPassphraseBuffer.Length > 0) // HID Backspace
+                {
+                    _lockedPassphraseBuffer.Length--;
+                }
+                else if (codepoint >= 0x20 && codepoint <= 0x7E && _lockedPassphraseBuffer.Length < 128)
+                {
+                    _lockedPassphraseBuffer.Append((char)codepoint);
+                }
+            }
+            else if (dispatch.Consumed || dispatch.Action != KeyboardActionKind.None)
+            {
+                shouldRaise = true;
+            }
+
+            if (shouldRaise)
+            {
+                if (_surfacesDirty)
+                {
+                    RepaintAllCompartmentSurfacesLocked();
+                    _surfacesDirty = false;
+                }
+
+                _frameDirty = true;
+                LastFrameReport = RenderFrameLocked();
+            }
+        }
+
+        if (shouldRaise)
+        {
+            RaiseStateChanged();
+        }
+
+        return dispatch;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (Underlay is not null)
+        {
+            Underlay.LinkDiscoveryFrameReceived -= OnLinkDiscoveryFrameReceived;
+        }
+
+        FlipNode?.Dispose();
+        Underlay?.Dispose();
+        if (Bus is not null && NicDeviceId != 0)
+        {
+            Bus.DetachPeripheral(NicDeviceId);
+        }
+
+        UdpBackend?.Dispose();
+        Identity?.Dispose();
+    }
+
+    private void CycleGalleryLocked()
+    {
+        if (Shell.GalleryRegistry.Galleries.Count < 2)
+        {
+            var second = Shell.GalleryRegistry.CreateGallery("Secondary Gallery", DefaultPersonaId, DefaultDomainId, spawnDefaultGuide: true);
+            Shell.SwitchGallery(second.GalleryId, _clockMs);
+            return;
+        }
+
+        var ids = Shell.GalleryRegistry.Galleries.Keys.OrderBy(static id => id).ToArray();
+        var currentIdx = Array.IndexOf(ids, Shell.GalleryRegistry.ActiveGalleryId);
+        var nextId = ids[(currentIdx + 1) % ids.Length];
+        Shell.SwitchGallery(nextId, _clockMs);
+    }
+
+    private ulong SpawnAppCompartment(string title, string appKind, GallerySlot slot)
+    {
+        var id = Shell.GalleryRegistry.AllocateCompartmentId();
+        var node = new CompartmentNode(id, title, DefaultPersonaId, DefaultDomainId, slot, appKind);
+        Shell.SceneGraph.TryPlaceCompartment(node, slot, allowDisplace: true);
+        return id;
+    }
+
+    private RenderedFrameReport RenderFrameLocked() => Shell.RenderFrame(triggerVBlank: true);
+
+    private void RepaintAllCompartmentSurfacesLocked()
+    {
+        var state = Shell.SceneGraph.State;
+        var peers = SnapshotPeers();
+        var pqPeers = peers.Count(static p => p.HasFlipSession);
+
+        if (state.Compartments.TryGetValue(_systemStatusCompartmentId, out var sysNode))
+        {
+            ulong totalOps = 0;
+            for (ushort t = 0; t < Chip.TileCount; t++)
+            {
+                totalOps += Chip.GetTile(t).GetCounters().TotalInteractions;
+            }
+
+            var lines = new List<string>
+            {
+                $"Node: {FlipNodeId.ToString()[..16]}",
+                $"UDP:  {LocalUdpEndPoint}",
+                $"Chip: {Options.MeshWidth}x{Options.MeshHeight} tiles ({totalOps} ops)",
+                $"NIC:  TX {Underlay.TxFramesSent} / RX {Underlay.RxFramesDelivered}",
+                $"FLIP: {peers.Count} peers ({pqPeers} PQ sessions)",
+                $"T2:   {T2Store.Count} objs ({T2Store.TotalBytes} B)",
+            };
+            SetSurfaceCommands(sysNode, CompartmentSurfacePainter.BuildCardSurface(
+                Shell.Font,
+                Shell.Theme,
+                "System Status",
+                $"{MachineName} ({Options.DomainLabel})",
+                lines,
+                sysNode.AttentionUrgency,
+                "Boot: Hybrid PQ Verified"));
+        }
+
+        if (state.Compartments.TryGetValue(_guideCompartmentId, out var guideNode))
+        {
+            var lines = new List<string>
+            {
+                "Click a window to focus it",
+                "Wheel or Arrows: rotate 3D arc",
+                "Alt: toggle Structure Overlay",
+                "Ctrl+N/L/K/H: companion sheets",
+                "Super+L: lock Argon2id Vault",
+                "Run 2 instances -> auto-mesh!",
+            };
+            SetSurfaceCommands(guideNode, CompartmentSurfacePainter.BuildCardSurface(
+                Shell.Font,
+                Shell.Theme,
+                "HermjollOS Guide",
+                "Curved 180 deg Spatial Gallery",
+                lines,
+                guideNode.AttentionUrgency,
+                "TransientOverlayCap Exclusive"));
+        }
+
+        if (state.Compartments.TryGetValue(_journalCompartmentId, out var journalNode))
+        {
+            var lines = new List<string>();
+            if (_peerFeed.Count == 0)
+            {
+                lines.Add("No peer messages yet.");
+                lines.Add("Start a 2nd Hermjoll instance");
+                lines.Add("on localhost or click Connect");
+                lines.Add("to exchange encrypted FLIP");
+                lines.Add("messages and HJOB notes.");
+            }
+            else
+            {
+                var start = Math.Max(0, _peerFeed.Count - 6);
+                for (var i = start; i < _peerFeed.Count; i++)
+                {
+                    var entry = _peerFeed[i];
+                    var prefix = entry.IsOutbound ? ">" : "<";
+                    var tag = entry.IsSignedNote ? "Note" : "Msg";
+                    lines.Add($"{prefix}{entry.SenderName} [{tag}]: {entry.Body}");
+                }
+            }
+
+            SetSurfaceCommands(journalNode, CompartmentSurfacePainter.BuildCardSurface(
+                Shell.Font,
+                Shell.Theme,
+                "Journal & Mesh",
+                $"Feed entries: {_peerFeed.Count}",
+                lines,
+                journalNode.AttentionUrgency,
+                journalNode.AttentionUrgency != AttentionUrgency.None ? "NEW PEER ACTIVITY!" : "Encrypted FLIP + HJOB"));
+        }
+
+        if (state.Compartments.TryGetValue(_contactsCompartmentId, out var contactsNode))
+        {
+            var lines = new List<string>();
+            if (peers.Count == 0)
+            {
+                lines.Add($"Listening on {LocalUdpEndPoint}");
+                lines.Add("Scanning ports 4318..4325...");
+                lines.Add("Or enter host:port in Peer bar");
+            }
+            else
+            {
+                for (var i = 0; i < Math.Min(peers.Count, 6); i++)
+                {
+                    var p = peers[i];
+                    var st = p.HasFlipSession ? "PQ" : "L2";
+                    var rtt = p.LastPingRttMs.HasValue ? $" {p.LastPingRttMs}ms" : string.Empty;
+                    lines.Add($"{p.MachineName} [{st}{rtt}] {p.EndPointLabel}");
+                }
+            }
+
+            SetSurfaceCommands(contactsNode, CompartmentSurfacePainter.BuildCardSurface(
+                Shell.Font,
+                Shell.Theme,
+                "Contacts & Peers",
+                $"Discovered: {peers.Count} ({pqPeers} PQ-FLIP)",
+                lines,
+                contactsNode.AttentionUrgency,
+                "X25519 + ML-KEM-768 AEAD"));
+        }
+
+        if (state.Compartments.TryGetValue(_liveCodeCompartmentId, out var codeNode))
+        {
+            var lines = new List<string>
+            {
+                "func Main yields i32",
+                "    let a = 6 * 7",
+                "    ret a + 58",
+                "end",
+                $"Out: {_lastVerdandiResultSummary}",
+            };
+            SetSurfaceCommands(codeNode, CompartmentSurfacePainter.BuildCardSurface(
+                Shell.Font,
+                Shell.Theme,
+                "Live Verdandi Code",
+                "Verdandi -> .lbc -> Laeradr",
+                lines,
+                codeNode.AttentionUrgency,
+                "Click Run Verdandi App"));
+        }
+    }
+
+    private static void SetSurfaceCommands(CompartmentNode node, byte[] commands)
+    {
+        node.SurfaceCommandBytes = commands;
+        node.SurfaceRevision++;
+    }
+
+    private void OnLinkDiscoveryFrameReceived(object? sender, LinkDiscoveryFrameEventArgs e)
+    {
+        if (Volatile.Read(ref _disposed) != 0 ||
+            !TryDecodeDiscoveryFrame(e.Payload.Span, out var kind, out var peerHwAddr, out var peerNodeId, out var peerShellActor, out var peerName))
+        {
+            return;
+        }
+
+        if (peerNodeId == FlipNodeId)
+        {
+            return;
+        }
+
+        UdpBackend.TryGetPeerEndPoint(e.SourceHwAddr, out var remoteEp);
+        var hasSession = FlipNode.TryGetSession(peerNodeId, out var existingSession) && existingSession is not null;
+
+        var info = _peers.AddOrUpdate(
+            peerNodeId,
+            _ => new ConnectedPeerInfo(
+                peerNodeId,
+                peerHwAddr,
+                peerShellActor,
+                peerName,
+                remoteEp,
+                hasSession,
+                hasSession ? existingSession!.SuiteId : null,
+                LastPingRttMs: null,
+                DateTimeOffset.UtcNow),
+            (_, prev) => prev with
+            {
+                HwAddr = peerHwAddr,
+                ShellActorAddr = peerShellActor,
+                MachineName = peerName,
+                RemoteEndPoint = remoteEp ?? prev.RemoteEndPoint,
+                HasFlipSession = hasSession || prev.HasFlipSession,
+                SessionSuite = hasSession ? existingSession!.SuiteId : prev.SessionSuite,
+                LastSeenUtc = DateTimeOffset.UtcNow,
+            });
+
+        if (kind == DiscoveryKindHello)
+        {
+            // Reply unicast so the remote peer learns our HwAddr, NodeId, MachineName, and ShellActorAddr.
+            var reply = EncodeDiscoveryFrame(DiscoveryKindReply);
+            Underlay.SendProtocolFrame(peerHwAddr, NicProtocolTags.LinkDiscovery, reply);
+        }
+
+        // Automatically establish a 1-RTT PQ FLIP session (deterministic initiator tie-break prevents duplicate handshakes).
+        if (!hasSession && string.CompareOrdinal(FlipNodeId.ToString(), peerNodeId.ToString()) < 0)
+        {
+            _ = _inFlightHandshakes.GetOrAdd(peerNodeId, key => Task.Run(async () =>
+            {
+                try
+                {
+                    await EnsureFlipSessionAsync(info, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // Transient handshake timeout retries cleanly on the next discovery tick.
+                }
+                catch (TransportException)
+                {
+                    // Transient transport error retries cleanly on the next discovery tick.
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected during session shutdown.
+                }
+                finally
+                {
+                    _inFlightHandshakes.TryRemove(key, out _);
+                }
+            }));
+        }
+
+        MarkSurfacesDirty();
+        RaiseStateChanged();
+    }
+
+    private void OnPeerActorMessageReceived(ActorMessage message)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var span = message.Payload.Span;
+        if (span.Length < 5 || !span[..4].SequenceEqual(PeerAppMagic))
+        {
+            return;
+        }
+
+        var kind = span[4];
+        if (kind == PeerAppKindChat && TryDecodePeerAppChat(span, out var senderName, out var text))
+        {
+            lock (_sessionLock)
+            {
+                _peerFeed.Add(new PeerFeedEntry(
+                    DateTimeOffset.UtcNow,
+                    senderName,
+                    IsOutbound: false,
+                    IsSignedNote: false,
+                    Title: "Message",
+                    Body: text));
+
+                if (Shell.SceneGraph.State.Compartments.TryGetValue(_journalCompartmentId, out var jComp))
+                {
+                    jComp.AttentionUrgency = AttentionUrgency.ActionRequired;
+                }
+
+                Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "FLIP", $"Received FLIP message from {senderName}: \"{text}\".");
+                _surfacesDirty = true;
+                _frameDirty = true;
+            }
+
+            RaiseStateChanged();
+        }
+        else if (kind == PeerAppKindSignedNote && TryDecodePeerAppSignedNote(span, out var noteSender, out var title, out var hash))
+        {
+            var bodyText = "(HJOB object verified)";
+            if (T2Store.TryGet(hash, out var storedObj) && storedObj is not null)
+            {
+                var fullText = Encoding.UTF8.GetString(storedObj.Payload.Span);
+                var sepIdx = fullText.IndexOf("\n---\n", StringComparison.Ordinal);
+                bodyText = sepIdx >= 0 ? fullText[(sepIdx + 5)..] : fullText;
+                PinSet.Pin(new PinRecord(hash, PinKind.LocalPersistent), T2Store);
+            }
+
+            lock (_sessionLock)
+            {
+                _peerFeed.Add(new PeerFeedEntry(
+                    DateTimeOffset.UtcNow,
+                    noteSender,
+                    IsOutbound: false,
+                    IsSignedNote: true,
+                    Title: title,
+                    Body: bodyText,
+                    ObjectHash: hash));
+
+                if (Shell.SceneGraph.State.Compartments.TryGetValue(_journalCompartmentId, out var jComp))
+                {
+                    jComp.AttentionUrgency = AttentionUrgency.ActionRequired;
+                }
+
+                Shell.SystemLog.Append(
+                    Bus.Clock.CurrentTicks,
+                    LogSeverity.Info,
+                    "FLIP",
+                    $"Received verified HJOB note \"{title}\" ({hash.ToString()[..12]}) from {noteSender}.");
+                _surfacesDirty = true;
+                _frameDirty = true;
+            }
+
+            RaiseStateChanged();
+        }
+    }
+
+    private async Task<FlipSession?> EnsureFlipSessionAsync(ConnectedPeerInfo peer, CancellationToken cancellationToken)
+    {
+        if (FlipNode.TryGetSession(peer.NodeId, out var existing) && existing is not null)
+        {
+            return existing;
+        }
+
+        if (peer.RemoteEndPoint is not null)
+        {
+            UdpBackend.AddPeer(peer.HwAddr, peer.RemoteEndPoint);
+        }
+
+        var endpoint = NicFlipUnderlay.FormatL2Endpoint(peer.HwAddr);
+        var session = await FlipNode.ConnectAsync(endpoint, expectedResponderNodeId: peer.NodeId)
+            .WaitAsync(TimeSpan.FromSeconds(4), cancellationToken)
+            .ConfigureAwait(false);
+
+        _peers[peer.NodeId] = peer with
+        {
+            HasFlipSession = true,
+            SessionSuite = session.SuiteId,
+            LastSeenUtc = DateTimeOffset.UtcNow,
+        };
+
+        lock (_sessionLock)
+        {
+            Shell.SystemLog.Append(
+                Bus.Clock.CurrentTicks,
+                LogSeverity.Info,
+                "FLIP",
+                $"Established 1-RTT PQ session with {peer.MachineName} ({session.SuiteId}).");
+            _surfacesDirty = true;
+            _frameDirty = true;
+        }
+
+        RaiseStateChanged();
+        return session;
+    }
+
+    private void MarkSurfacesDirty()
+    {
+        lock (_sessionLock)
+        {
+            _surfacesDirty = true;
+            _frameDirty = true;
+        }
+    }
+
+    private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
+
+    private byte[] EncodeDiscoveryFrame(byte kind)
+    {
+        var nameBytes = Encoding.UTF8.GetBytes(MachineName);
+        var nameLen = Math.Min(nameBytes.Length, 64);
+        var buf = new byte[4 + 1 + 8 + NodeId.ByteLength + FlipAddr.ByteLength + 1 + nameLen];
+        var offset = 0;
+        DiscoveryMagic.CopyTo(buf.AsSpan(offset, 4));
+        offset += 4;
+        buf[offset++] = kind;
+        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(offset, 8), HwAddr);
+        offset += 8;
+        FlipNodeId.WriteTo(buf.AsSpan(offset, NodeId.ByteLength));
+        offset += NodeId.ByteLength;
+        LocalShellActorAddr.WriteTo(buf.AsSpan(offset, FlipAddr.ByteLength));
+        offset += FlipAddr.ByteLength;
+        buf[offset++] = (byte)nameLen;
+        nameBytes.AsSpan(0, nameLen).CopyTo(buf.AsSpan(offset, nameLen));
+        return buf;
+    }
+
+    private static bool TryDecodeDiscoveryFrame(
+        ReadOnlySpan<byte> data,
+        out byte kind,
+        out ulong hwAddr,
+        out NodeId nodeId,
+        out FlipAddr shellActorAddr,
+        out string machineName)
+    {
+        kind = 0;
+        hwAddr = 0;
+        nodeId = default;
+        shellActorAddr = default;
+        machineName = string.Empty;
+
+        const int minLen = 4 + 1 + 8 + NodeId.ByteLength + FlipAddr.ByteLength + 1;
+        if (data.Length < minLen || !data[..4].SequenceEqual(DiscoveryMagic))
+        {
+            return false;
+        }
+
+        var offset = 4;
+        kind = data[offset++];
+        if (kind is not (DiscoveryKindHello or DiscoveryKindReply))
+        {
+            return false;
+        }
+
+        hwAddr = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(offset, 8));
+        offset += 8;
+        nodeId = new NodeId(ContentHash.FromBytes(data.Slice(offset, NodeId.ByteLength)));
+        offset += NodeId.ByteLength;
+        shellActorAddr = new FlipAddr(ContentHash.FromBytes(data.Slice(offset, FlipAddr.ByteLength)));
+        offset += FlipAddr.ByteLength;
+        var nameLen = data[offset++];
+        if (offset + nameLen > data.Length)
+        {
+            return false;
+        }
+
+        machineName = nameLen == 0 ? $"Peer-{hwAddr:X8}" : Encoding.UTF8.GetString(data.Slice(offset, nameLen));
+        return true;
+    }
+
+    private static byte[] EncodePeerAppChat(string senderName, string text)
+    {
+        var senderBytes = Encoding.UTF8.GetBytes(senderName);
+        var textBytes = Encoding.UTF8.GetBytes(text);
+        var sLen = Math.Min(senderBytes.Length, 64);
+        var tLen = Math.Min(textBytes.Length, 512);
+
+        var buf = new byte[5 + 1 + sLen + 2 + tLen];
+        PeerAppMagic.CopyTo(buf.AsSpan(0, 4));
+        buf[4] = PeerAppKindChat;
+        buf[5] = (byte)sLen;
+        senderBytes.AsSpan(0, sLen).CopyTo(buf.AsSpan(6, sLen));
+        var off = 6 + sLen;
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(off, 2), (ushort)tLen);
+        off += 2;
+        textBytes.AsSpan(0, tLen).CopyTo(buf.AsSpan(off, tLen));
+        return buf;
+    }
+
+    private static bool TryDecodePeerAppChat(ReadOnlySpan<byte> data, out string senderName, out string text)
+    {
+        senderName = string.Empty;
+        text = string.Empty;
+        if (data.Length < 8 || !data[..4].SequenceEqual(PeerAppMagic) || data[4] != PeerAppKindChat)
+        {
+            return false;
+        }
+
+        var sLen = data[5];
+        if (6 + sLen + 2 > data.Length)
+        {
+            return false;
+        }
+
+        senderName = Encoding.UTF8.GetString(data.Slice(6, sLen));
+        var off = 6 + sLen;
+        var tLen = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(off, 2));
+        off += 2;
+        if (off + tLen > data.Length)
+        {
+            return false;
+        }
+
+        text = Encoding.UTF8.GetString(data.Slice(off, tLen));
+        return true;
+    }
+
+    private static byte[] EncodePeerAppSignedNote(string senderName, string title, ContentHash hash)
+    {
+        var senderBytes = Encoding.UTF8.GetBytes(senderName);
+        var titleBytes = Encoding.UTF8.GetBytes(title);
+        var sLen = Math.Min(senderBytes.Length, 64);
+        var tLen = Math.Min(titleBytes.Length, 128);
+
+        var buf = new byte[5 + ContentHash.ByteLength + 1 + sLen + 1 + tLen];
+        PeerAppMagic.CopyTo(buf.AsSpan(0, 4));
+        buf[4] = PeerAppKindSignedNote;
+        hash.WriteTo(buf.AsSpan(5, ContentHash.ByteLength));
+        var off = 5 + ContentHash.ByteLength;
+        buf[off++] = (byte)sLen;
+        senderBytes.AsSpan(0, sLen).CopyTo(buf.AsSpan(off, sLen));
+        off += sLen;
+        buf[off++] = (byte)tLen;
+        titleBytes.AsSpan(0, tLen).CopyTo(buf.AsSpan(off, tLen));
+        return buf;
+    }
+
+    private static bool TryDecodePeerAppSignedNote(ReadOnlySpan<byte> data, out string senderName, out string title, out ContentHash hash)
+    {
+        senderName = string.Empty;
+        title = string.Empty;
+        hash = ContentHash.Zero;
+        if (data.Length < 7 + ContentHash.ByteLength || !data[..4].SequenceEqual(PeerAppMagic) || data[4] != PeerAppKindSignedNote)
+        {
+            return false;
+        }
+
+        hash = ContentHash.FromBytes(data.Slice(5, ContentHash.ByteLength));
+        var off = 5 + ContentHash.ByteLength;
+        var sLen = data[off++];
+        if (off + sLen + 1 > data.Length)
+        {
+            return false;
+        }
+
+        senderName = Encoding.UTF8.GetString(data.Slice(off, sLen));
+        off += sLen;
+        var tLen = data[off++];
+        if (off + tLen > data.Length)
+        {
+            return false;
+        }
+
+        title = Encoding.UTF8.GetString(data.Slice(off, tLen));
+        return true;
+    }
+
+    private (ContentHash BundleHash, uint EntryTemplateIndex, HermjollObject Bundle) CompileAndStoreVerdandi(string verdandiSource)
+    {
+        var (lbcBytes, entryIdx) = CompiledCache.GetOrAdd(verdandiSource, static src =>
+        {
+            var compiled = VerdandiCompiler.Compile(src, new CompilerOptions(EmitDisassembly: false, ValidateOutput: true));
+            if (compiled.HasErrors || compiled.Container is null)
+            {
+                var diag = string.Join("; ", compiled.Diagnostics.Select(static d => d.Message));
+                throw new InvalidOperationException($"Verdandi compilation failed: {diag}");
+            }
+
+            var decoded = LbcCodec.Decode(compiled.LbcBytes.Span);
+            if (!decoded.IsSuccess || decoded.Value is null || !IsaValidator.Validate(decoded.Value).IsSuccess)
+            {
+                throw new InvalidOperationException("LbcCodec round-trip validation failed.");
+            }
+
+            return (compiled.LbcBytes.ToArray(), compiled.Container.EntryTemplateIndex ?? 0u);
+        });
+
+        var bundle = HermjollObject.CreateCodeBundle([], lbcBytes);
+        T2Store.Put(bundle);
+        return (bundle.Hash, entryIdx, bundle);
+    }
+
+    private static UdpEncapBackend BindUdpBackend(IPAddress listenIp, int requestedPort)
+    {
+        if (requestedPort > 0)
+        {
+            return new UdpEncapBackend(new IPEndPoint(listenIp, requestedPort));
+        }
+
+        for (var port = HermjollOsHostOptions.DefaultDiscoveryPortStart;
+             port <= HermjollOsHostOptions.DefaultDiscoveryPortEnd;
+             port++)
+        {
+            try
+            {
+                return new UdpEncapBackend(new IPEndPoint(listenIp, port));
+            }
+            catch (SocketException)
+            {
+                // Port in use by another Hermjoll instance — try next port in discovery range.
+            }
+        }
+
+        return new UdpEncapBackend(new IPEndPoint(listenIp, 0));
+    }
+
+    private static ulong DeriveUnicastHwAddr(NodeId nodeId)
+    {
+        Span<byte> bytes = stackalloc byte[NodeId.ByteLength];
+        nodeId.WriteTo(bytes);
+        var raw = BinaryPrimitives.ReadUInt64LittleEndian(bytes[..8]);
+        // Clear multicast bit and ensure non-zero, non-broadcast.
+        raw &= ~NicConstants.MulticastBitMask;
+        if (raw == 0 || raw == NicConstants.BroadcastAddress)
+        {
+            raw = 0x0000_4845_524D_1001UL;
+        }
+
+        return raw;
+    }
+
+    private static BootManifest BuildStandardBootManifest(ContentHash svcCodeHash, ulong rollbackEpoch)
+    {
+        var svcBudget = new BudgetSlice(4_096, 2_048, 256 * 1024, 16, 64, PriorityClass.Interactive, TilePlacement.AutoSpread);
+        var uiBudget = new BudgetSlice(8_192, 4_096, 1024 * 1024, 16, 64, PriorityClass.RealtimeUi, TilePlacement.AutoSpread);
+
+        return new BootManifest(
+            BootManifest.CurrentVersion,
+            Flags: 0,
+            BootRollbackEpoch: rollbackEpoch,
+            [
+                new BootServiceEntry(KernelBoot.PersistenceManagerServiceName, svcCodeHash, svcBudget, BootDeviceGrants.Clock | BootDeviceGrants.LocalStorage, RestartPolicy.OneForOne, PriorityClass.Interactive),
+                new BootServiceEntry(KernelBoot.FlipRouterServiceName, svcCodeHash, svcBudget, BootDeviceGrants.Clock | BootDeviceGrants.NetworkInterface, RestartPolicy.OneForOne, PriorityClass.Interactive),
+                new BootServiceEntry(KernelBoot.IdentityServiceName, svcCodeHash, svcBudget, BootDeviceGrants.Clock, RestartPolicy.OneForOne, PriorityClass.Interactive),
+                new BootServiceEntry(KernelBoot.PaymentServiceName, svcCodeHash, svcBudget, BootDeviceGrants.Clock, RestartPolicy.OneForOne, PriorityClass.Interactive),
+                new BootServiceEntry(KernelBoot.AudioServiceName, svcCodeHash, uiBudget, BootDeviceGrants.Clock | BootDeviceGrants.AudioDsp, RestartPolicy.OneForOne, PriorityClass.RealtimeUi),
+                new BootServiceEntry(KernelBoot.WorkspaceCompositorServiceName, svcCodeHash, uiBudget, BootDeviceGrants.Display | BootDeviceGrants.Keyboard | BootDeviceGrants.Pointer | BootDeviceGrants.Imu, RestartPolicy.OneForOne, PriorityClass.RealtimeUi),
+            ]);
+    }
+
+    private static BudgetSlice CreateGenerousRootBudget() => new(
+        StepsPerEpoch: 250_000,
+        MaxNodeSlots: 65_536,
+        MaxBufferBytes: 32 * 1024 * 1024,
+        MaxActors: 1_024,
+        MaxMailboxMsgs: 512,
+        PriorityClass: PriorityClass.RealtimeUi,
+        TilePlacement: TilePlacement.AutoSpread,
+        TileMask: 0);
+
+    private static LaeradrContainer CreateIdleContainer()
+    {
+        var node = new NodeDescriptor(NodeKind.Era, AuxCount: 0, SubOpOrLabel: 0, Payload: 0);
+        var wire = new Wire(new PortRef(IsRoot: true, Index: 0, PortSlot.Principal), new PortRef(IsRoot: false, Index: 0, PortSlot.Principal));
+        var draft = new NetTemplate(
+            Name: "IdleBoot",
+            ContentHash: ContentHash.Zero,
+            RootPortCount: 1,
+            Seam: new SeamMetadata(BoundaryWidth: 1, EstimatedWork: 1, EstimatedSlots: 1, PlacementHint.None),
+            Nodes: ImmutableArray.Create(node),
+            Wires: ImmutableArray.Create(wire),
+            ActivePairs: ImmutableArray<ActivePair>.Empty);
+        var hashed = draft with { ContentHash = LbcCodec.ComputeTemplateHash(draft) };
+        return new LaeradrContainer(
+            FormatVersion: LbcFormat.CurrentVersion,
+            FeatureFlags: 0,
+            Imports: ImmutableArray<ImportEntry>.Empty,
+            Templates: ImmutableArray.Create(hashed),
+            ConstantChunks: ImmutableArray<ConstantChunk>.Empty,
+            EntryTemplateIndex: 0);
+    }
+}

@@ -36,6 +36,9 @@
     <Project Path="network/cache-engine/Hermjoll.Network.CacheEngine.Tests/Hermjoll.Network.CacheEngine.Tests.csproj" />
   </Folder>
   <Folder Name="/os/">
+    <Project Path="os/desktop/Hermjoll.Desktop/Hermjoll.Desktop.csproj" />
+    <Project Path="os/desktop/Hermjoll.OS.Host/Hermjoll.OS.Host.csproj" />
+    <Project Path="os/desktop/Hermjoll.OS.Host.Tests/Hermjoll.OS.Host.Tests.csproj" />
     <Project Path="os/identity-payments/Hermjoll.OS.IdentityPayments/Hermjoll.OS.IdentityPayments.csproj" />
     <Project Path="os/identity-payments/Hermjoll.OS.IdentityPayments.Tests/Hermjoll.OS.IdentityPayments.Tests.csproj" />
     <Project Path="os/microkernel/Hermjoll.OS.Microkernel/Hermjoll.OS.Microkernel.csproj" />

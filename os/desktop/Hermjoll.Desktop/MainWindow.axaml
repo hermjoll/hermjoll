@@ -1,0 +1,163 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Hermjoll.Desktop"
+        xmlns:host="clr-namespace:Hermjoll.OS.Host;assembly=Hermjoll.OS.Host"
+        x:Class="Hermjoll.Desktop.MainWindow"
+        x:DataType="local:DesktopViewModel"
+        Title="{Binding WindowTitle}"
+        Width="1520"
+        Height="880"
+        MinWidth="1024"
+        MinHeight="640">
+
+  <DockPanel Margin="8">
+    <!-- Top HermjollOS Desktop Bar -->
+    <Border DockPanel.Dock="Top" Background="#1D2129" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+          <TextBlock Text="HermjollOS" FontWeight="Bold" FontSize="15" Foreground="#E5C07B" />
+          <TextBlock Text="{Binding MachineHeader}" FontFamily="Monospace" FontSize="12" Foreground="#98C379" VerticalAlignment="Center" />
+          <TextBlock Text="{Binding LocalEndPointLabel}" FontFamily="Monospace" FontSize="12" Foreground="#61AFEF" VerticalAlignment="Center" />
+          <TextBlock Text="{Binding VaultStatusLabel}" FontSize="12" Foreground="#C678DD" VerticalAlignment="Center" />
+        </StackPanel>
+
+        <!-- Vault Unlock / Spatial Controls -->
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding IsVaultLocked}">
+            <TextBox Width="170"
+                     Text="{Binding VaultPassphraseInput, Mode=TwoWay}"
+                     PasswordChar="•"
+                     Watermark="Vault passphrase"
+                     KeyDown="OnPassphraseKeyDown" />
+            <Button Content="Unlock Vault" Click="OnUnlockVaultClick" Background="#2D6A4F" />
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding IsVaultUnlocked}">
+            <Button Content="&lt; Rotate" Click="OnRotateLeftClick" />
+            <Button Content="Rotate &gt;" Click="OnRotateRightClick" />
+            <Button Content="Desktop" Click="OnProfileDesktopClick" />
+            <Button Content="Phone" Click="OnProfilePhoneClick" />
+            <Button Content="AR" Click="OnProfileArClick" />
+            <Button Content="Light" Click="OnThemeLightClick" />
+            <Button Content="Dark" Click="OnThemeDarkClick" />
+            <Button Content="Structure (Alt)" Click="OnToggleStructureClick" />
+            <Button Content="Notes" Click="OnToggleNotesClick" />
+            <Button Content="Log" Click="OnToggleLogClick" />
+            <Button Content="Run Verdandi" Click="OnRunVerdandiClick" />
+            <Button Content="Lock Vault" Click="OnLockVaultClick" Background="#7A2E3A" />
+          </StackPanel>
+        </StackPanel>
+
+        <ToggleButton Grid.Column="2"
+                      Content="Peers &amp; FLIP"
+                      IsChecked="{Binding IsNetworkDrawerOpen, Mode=TwoWay}" />
+      </Grid>
+    </Border>
+
+    <!-- Bottom Telemetry Status Bar -->
+    <Border DockPanel.Dock="Bottom" Background="#171A20" CornerRadius="4" Padding="8,4" Margin="0,8,0,0">
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBlock Text="{Binding StatusMessage}" Foreground="#ABB2BF" />
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="14">
+          <TextBlock Text="{Binding TelemetrySummary}" FontSize="11" Foreground="#8892A0" />
+          <TextBlock Text="{Binding FramebufferSha256, StringFormat='FB: {0}'}" FontFamily="Monospace" FontSize="11" Foreground="#5C6370" />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- Main Center Stage: 3D Gallery Viewport + Collapsible Network & Peers Drawer -->
+    <Grid ColumnDefinitions="*,Auto">
+      <Border Background="#0B0D12"
+              BorderBrush="#2C313C"
+              BorderThickness="1"
+              CornerRadius="6"
+              Focusable="True"
+              Name="ViewportHost"
+              PointerPressed="OnViewportPointerPressed"
+              PointerWheelChanged="OnViewportPointerWheelChanged"
+              KeyDown="OnViewportKeyDown"
+              KeyUp="OnViewportKeyUp">
+        <Image Name="FramebufferImage" Stretch="Uniform" />
+      </Border>
+
+      <!-- Collapsible Network & FLIP Peers Side Drawer -->
+      <Border Grid.Column="1"
+              Width="380"
+              Margin="10,0,0,0"
+              IsVisible="{Binding IsNetworkDrawerOpen}">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel Spacing="10">
+            <!-- Connect Peer -->
+            <Border Background="#1D2129" CornerRadius="6" Padding="10">
+              <StackPanel Spacing="6">
+                <TextBlock Text="FLIP Peer Network (PQ X25519 + ML-KEM-768)" FontWeight="SemiBold" Foreground="#61AFEF" />
+                <TextBlock Text="Launch a 2nd Hermjoll.Desktop or Laeradr.Workbench (Boot HermjollOS) — ports 4318..4325 auto-discover, or connect any host:port:"
+                           FontSize="11" Foreground="#ABB2BF" TextWrapping="Wrap" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBox Text="{Binding PeerEndPointInput, Mode=TwoWay}" Watermark="127.0.0.1:4319" Margin="0,0,6,0" />
+                  <Button Grid.Column="1" Content="Connect" Click="OnConnectPeerClick" />
+                </Grid>
+
+                <TextBlock Text="Discovered / Connected Peers:" FontSize="11" Foreground="#98C379" Margin="0,4,0,0" />
+                <ListBox ItemsSource="{Binding Peers}"
+                         SelectedItem="{Binding SelectedPeer, Mode=TwoWay}"
+                         MaxHeight="120"
+                         Background="#14171D">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="host:ConnectedPeerInfo">
+                      <TextBlock Text="{Binding SummaryLine}" FontSize="11" TextWrapping="Wrap" />
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <Button Content="Ping Selected Peer (FLIP RTT)" Click="OnPingPeerClick" HorizontalAlignment="Stretch" />
+              </StackPanel>
+            </Border>
+
+            <!-- Send Encrypted FLIP Message -->
+            <Border Background="#1D2129" CornerRadius="6" Padding="10">
+              <StackPanel Spacing="6">
+                <TextBlock Text="Send Encrypted FLIP Message (ActorSend)" FontWeight="SemiBold" Foreground="#98C379" />
+                <TextBox Text="{Binding PeerMessageInput, Mode=TwoWay}" Watermark="Type message to peer..." />
+                <Button Content="Send FLIP Message" Click="OnSendMessageClick" HorizontalAlignment="Stretch" />
+              </StackPanel>
+            </Border>
+
+            <!-- Share Signed Content-Addressed HJOB Journal Note -->
+            <Border Background="#1D2129" CornerRadius="6" Padding="10">
+              <StackPanel Spacing="6">
+                <TextBlock Text="Share Signed HJOB Journal Note (PushBlock)" FontWeight="SemiBold" Foreground="#E5C07B" />
+                <TextBox Text="{Binding NoteTitleInput, Mode=TwoWay}" Watermark="Note title" />
+                <TextBox Text="{Binding NoteBodyInput, Mode=TwoWay}" Watermark="Note body" AcceptsReturn="True" Height="54" TextWrapping="Wrap" />
+                <Button Content="Publish &amp; Push HJOB Note" Click="OnShareNoteClick" HorizontalAlignment="Stretch" />
+              </StackPanel>
+            </Border>
+
+            <!-- Live Peer Feed -->
+            <Border Background="#1D2129" CornerRadius="6" Padding="10">
+              <StackPanel Spacing="6">
+                <TextBlock Text="Live Peer Activity Feed" FontWeight="SemiBold" Foreground="#C678DD" />
+                <ItemsControl ItemsSource="{Binding PeerFeed}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="host:PeerFeedEntry">
+                      <Border Background="#252A34" CornerRadius="4" Padding="6,4" Margin="0,2">
+                        <TextBlock Text="{Binding DisplayLine}" FontSize="11" TextWrapping="Wrap" />
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Border>
+
+            <!-- Verdandi Live Chip Execution -->
+            <Border Background="#1D2129" CornerRadius="6" Padding="10">
+              <StackPanel Spacing="4">
+                <TextBlock Text="Verdandi -> Laeradr 4x4 Chip" FontWeight="SemiBold" Foreground="#56B6C2" />
+                <TextBlock Text="{Binding VerdandiSummary}" FontFamily="Monospace" FontSize="11" Foreground="#ABB2BF" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>

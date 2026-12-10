@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <TieredCompilation>false</TieredCompilation>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Hermjoll.OS.Host\Hermjoll.OS.Host.csproj" />
+    <ProjectReference Include="..\Hermjoll.Desktop\Hermjoll.Desktop.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Workbench\Laeradr.Workbench.csproj" />
+  </ItemGroup>
+</Project>

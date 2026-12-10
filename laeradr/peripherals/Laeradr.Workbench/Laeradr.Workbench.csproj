@@ -17,5 +17,6 @@
     <ProjectReference Include="..\..\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
     <ProjectReference Include="..\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
     <ProjectReference Include="..\audio\Laeradr.Peripherals.Audio\Laeradr.Peripherals.Audio.csproj" />
+    <ProjectReference Include="..\..\..\os\desktop\Hermjoll.OS.Host\Hermjoll.OS.Host.csproj" />
   </ItemGroup>
 </Project>

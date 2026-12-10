@@ -16,6 +16,23 @@ The [`docs/`](./docs/) directory is an **Obsidian vault** containing the project
 - [`docs/plan_dag.md`](./docs/plan_dag.md) — Live three-level development and design DAG (`make-no-mistakes`).
 - [`docs/Ideas/`](./docs/Ideas/) — Early brainstorming and inspiration notes *(non-normative)*.
 
+## Running HermjollOS & the Simulator Workbench
+
+Both interactive desktop applications share [`Hermjoll.OS.Host`](./os/desktop/Hermjoll.OS.Host/) (running the full verified 2-stage PQ `KernelBoot`, 4×4 `ChipSimulator`, `PeripheralBus`, `UdpEncapBackend` + `FlipPeerNode` 1-RTT PQ `X25519 + ML-KEM-768` networking, Argon2id Vault Gate, and pure-managed 3D Gallery compositor):
+
+- **Dedicated HermjollOS Desktop Launcher (`Hermjoll.Desktop`):**
+  ```bash
+  # Launch two instances on localhost (auto-discovers ports 4318..4325 & establishes PQ-FLIP sessions!):
+  dotnet run --project os/desktop/Hermjoll.Desktop/Hermjoll.Desktop.csproj -- --name Alice --unlock
+  dotnet run --project os/desktop/Hermjoll.Desktop/Hermjoll.Desktop.csproj -- --name Bob --unlock
+  ```
+- **Laeradr Simulator Workbench (`Laeradr.Workbench`) with "Boot HermjollOS" mode:**
+  ```bash
+  # Start in bare-metal hardware mode and click "Boot HermjollOS", or boot straight into the OS:
+  dotnet run --project laeradr/peripherals/Laeradr.Workbench/Laeradr.Workbench.csproj -- --boot-os --name Workbench --unlock
+  ```
+- **Multi-machine LAN / explicit options:** `--port <udp>`, `--peer <host:port>` (repeatable), `--listen-any`, `--data-dir <path>` (durable `DiskContentStore`), `--passphrase <secret>` (default `hermjoll`), `--unlock`, `--no-auto-discover`.
+
 ## Live Plan DAG Viewer
 
 Project planning and progress tracking use the [`make-no-mistakes`](./.github/skills/make-no-mistakes/) methodology and native Rust live browser visualizer (requires Cargo/Rust to build once):

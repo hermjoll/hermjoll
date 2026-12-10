@@ -6,6 +6,8 @@ using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
+using Hermjoll.OS.Host;
+using Hermjoll.OS.UxShell.Scene;
 using Laeradr.Peripherals.Display;
 using Laeradr.Peripherals.Input;
 
@@ -15,24 +17,43 @@ namespace Laeradr.Workbench;
 /// Cross-platform Avalonia simulator workbench presenting Laeradr's pure managed RGBA8888
 /// framebuffer via <see cref="WriteableBitmap"/> (zero OpenGL/Vulkan/Metal APIs), alongside
 /// keyboard/pointer bridging, 6-axis virtual IMU controls, hot-plug devices, tile heatmap,
-/// and dual-mode NIC inspection.
+/// dual-mode NIC inspection, and live "Boot HermjollOS" mode.
 /// </summary>
 internal sealed partial class MainWindow : Window, IDisposable
 {
     private readonly WorkbenchViewModel _viewModel;
+    private readonly HermjollOsHostOptions _startupOsOptions;
+    private readonly DispatcherTimer _osTickTimer;
+    private DisplayEdgeActor _boundDisplay;
     private WriteableBitmap? _framebufferBitmap;
+    private bool _osDarkTheme;
     private bool _disposed;
 
     public MainWindow()
+        : this(new HermjollOsHostOptions())
+    {
+    }
+
+    public MainWindow(HermjollOsHostOptions startupOsOptions)
     {
         InitializeComponent();
+        _startupOsOptions = startupOsOptions ?? new HermjollOsHostOptions();
         _viewModel = new WorkbenchViewModel(DispatchToUiThread);
         DataContext = _viewModel;
 
-        _viewModel.Display.FramePresented += OnDisplayFramePresented;
+        _boundDisplay = _viewModel.ActiveDisplay;
+        _boundDisplay.FramePresented += OnDisplayFramePresented;
+        _viewModel.ActiveDisplayChanged += OnActiveDisplayChanged;
         Deactivated += OnWindowDeactivated;
         Activated += OnWindowActivated;
         Closed += OnWindowClosed;
+
+        _osTickTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(33), DispatcherPriority.Background, (_, _) => _viewModel.TickOs(33));
+
+        if (_startupOsOptions.BootOsOnStartup)
+        {
+            _viewModel.BootHermjollOs(_startupOsOptions);
+        }
 
         BlitFramebufferToBitmap(hasDirtyRect: false, dirtyRect: default);
     }
@@ -61,9 +82,28 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
     }
 
+    private void OnActiveDisplayChanged(object? sender, EventArgs e)
+    {
+        _boundDisplay.FramePresented -= OnDisplayFramePresented;
+        _boundDisplay = _viewModel.ActiveDisplay;
+        _boundDisplay.FramePresented += OnDisplayFramePresented;
+
+        if (_viewModel.IsOsBooted)
+        {
+            _osTickTimer.Start();
+        }
+        else
+        {
+            _osTickTimer.Stop();
+        }
+
+        BlitFramebufferToBitmap(hasDirtyRect: false, dirtyRect: default);
+    }
+
     private void BlitFramebufferToBitmap(bool hasDirtyRect, DirtyRect dirtyRect)
     {
-        var mode = _viewModel.Display.ActiveMode;
+        var activeDisplay = _viewModel.ActiveDisplay;
+        var mode = activeDisplay.ActiveMode;
         if (mode.PixelFormat != Laeradr.Peripherals.Display.PixelFormat.Rgba8888Srgb)
         {
             return;
@@ -87,7 +127,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             hasDirtyRect = false;
         }
 
-        var frontPixels = _viewModel.Display.FrontBufferSpan.ToArray();
+        var frontPixels = activeDisplay.FrontBufferSpan.ToArray();
         using (var locked = _framebufferBitmap.Lock())
         {
             var dstStride = locked.RowBytes;
@@ -131,7 +171,9 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         _disposed = true;
-        _viewModel.Display.FramePresented -= OnDisplayFramePresented;
+        _osTickTimer.Stop();
+        _viewModel.ActiveDisplayChanged -= OnActiveDisplayChanged;
+        _boundDisplay.FramePresented -= OnDisplayFramePresented;
         _framebufferBitmap?.Dispose();
         _framebufferBitmap = null;
         _viewModel.Dispose();
@@ -146,6 +188,13 @@ internal sealed partial class MainWindow : Window, IDisposable
     private void OnViewportPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         ViewportHost.Focus();
+        if (_viewModel.IsOsBooted && FramebufferImage.Bounds.Width > 0 && FramebufferImage.Bounds.Height > 0)
+        {
+            var pos = e.GetPosition(FramebufferImage);
+            _viewModel.OnOsViewportClick(pos.X / FramebufferImage.Bounds.Width, pos.Y / FramebufferImage.Bounds.Height);
+            return;
+        }
+
         var props = e.GetCurrentPoint(ViewportHost).Properties;
         var buttonId = props.IsRightButtonPressed ? (ushort)1 : props.IsMiddleButtonPressed ? (ushort)2 : (ushort)0;
         _viewModel.OnPointerButton(buttonId, isDown: true);
@@ -193,6 +242,50 @@ internal sealed partial class MainWindow : Window, IDisposable
             _viewModel.OnKeyEvent(hidUsage, KeyAction.Up, HidKeyMapper.MapModifiers(e.KeyModifiers));
         }
     }
+
+    private void OnToggleBootOsClick(object? sender, RoutedEventArgs e) =>
+        _viewModel.ToggleBootHermjollOs(_startupOsOptions);
+
+    private void OnOsPassphraseKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            _viewModel.UnlockOsVault();
+            e.Handled = true;
+        }
+    }
+
+    private void OnUnlockOsVaultClick(object? sender, RoutedEventArgs e) => _viewModel.UnlockOsVault();
+
+    private void OnLockOsVaultClick(object? sender, RoutedEventArgs e) => _viewModel.LockOsVault();
+
+    private void OnOsRotateLeftClick(object? sender, RoutedEventArgs e) => _viewModel.RotateOsGallery(-30f);
+
+    private void OnOsRotateRightClick(object? sender, RoutedEventArgs e) => _viewModel.RotateOsGallery(30f);
+
+    private void OnOsProfileDesktopClick(object? sender, RoutedEventArgs e) => _viewModel.SetOsDeviceProfile(DeviceProfile.Desktop);
+
+    private void OnOsProfilePhoneClick(object? sender, RoutedEventArgs e) => _viewModel.SetOsDeviceProfile(DeviceProfile.Phone);
+
+    private void OnOsProfileArClick(object? sender, RoutedEventArgs e) => _viewModel.SetOsDeviceProfile(DeviceProfile.ArPassThrough);
+
+    private void OnOsToggleThemeClick(object? sender, RoutedEventArgs e)
+    {
+        _osDarkTheme = !_osDarkTheme;
+        _viewModel.SetOsTheme(_osDarkTheme ? ThemeTokenSet.DarkDrafting : ThemeTokenSet.LightAtelier);
+    }
+
+    private void OnOsToggleStructureClick(object? sender, RoutedEventArgs e) => _viewModel.ToggleOsStructureOverlay();
+
+    private void OnOsRunVerdandiClick(object? sender, RoutedEventArgs e) => _viewModel.RunOsVerdandiApp();
+
+    private async void OnOsConnectPeerClick(object? sender, RoutedEventArgs e) => await _viewModel.ConnectOsPeerAsync().ConfigureAwait(true);
+
+    private async void OnOsPingPeerClick(object? sender, RoutedEventArgs e) => await _viewModel.PingOsPeerAsync().ConfigureAwait(true);
+
+    private async void OnOsSendMessageClick(object? sender, RoutedEventArgs e) => await _viewModel.SendOsPeerMessageAsync().ConfigureAwait(true);
+
+    private async void OnOsShareNoteClick(object? sender, RoutedEventArgs e) => await _viewModel.ShareOsSignedNoteAsync().ConfigureAwait(true);
 
     private void OnStepSimulationClick(object? sender, RoutedEventArgs e) => _viewModel.StepSimulation(16);
 

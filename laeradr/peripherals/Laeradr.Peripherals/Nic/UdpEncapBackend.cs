@@ -13,6 +13,7 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
 {
     private readonly UdpClient _udp;
     private readonly ConcurrentDictionary<ulong, IPEndPoint> _peers = new();
+    private readonly ConcurrentDictionary<IPEndPoint, byte> _bootstrapEndPoints = new();
     private readonly ConcurrentDictionary<ulong, Action<NicFrameHeader, ReadOnlyMemory<byte>>> _endpoints = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _receiveLoopTask;
@@ -34,6 +35,12 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
 
     public uint LinkSpeedMbps { get; set; }
 
+    /// <summary>
+    /// When enabled (default), incoming unicast source hardware addresses are automatically
+    /// associated with the sender's UDP <see cref="IPEndPoint"/> (L2 MAC learning over UDP).
+    /// </summary>
+    public bool AutoLearnPeers { get; set; } = true;
+
     public void AddPeer(ulong peerHwAddr, IPEndPoint remoteEndPoint)
     {
         ArgumentNullException.ThrowIfNull(remoteEndPoint);
@@ -41,6 +48,30 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
     }
 
     public bool RemovePeer(ulong peerHwAddr) => _peers.TryRemove(peerHwAddr, out _);
+
+    public bool TryGetPeerEndPoint(ulong peerHwAddr, out IPEndPoint? remoteEndPoint) =>
+        _peers.TryGetValue(peerHwAddr, out remoteEndPoint);
+
+    /// <summary>
+    /// Registers a remote UDP endpoint to receive L2 broadcast/multicast discovery frames even before
+    /// its 64-bit NIC hardware address is known.
+    /// </summary>
+    public void AddBootstrapEndPoint(IPEndPoint remoteEndPoint)
+    {
+        ArgumentNullException.ThrowIfNull(remoteEndPoint);
+        if (!remoteEndPoint.Equals(LocalEndPoint))
+        {
+            _bootstrapEndPoints[remoteEndPoint] = 0;
+        }
+    }
+
+    public bool RemoveBootstrapEndPoint(IPEndPoint remoteEndPoint)
+    {
+        ArgumentNullException.ThrowIfNull(remoteEndPoint);
+        return _bootstrapEndPoints.TryRemove(remoteEndPoint, out _);
+    }
+
+    public IReadOnlyCollection<IPEndPoint> SnapshotBootstrapEndPoints() => [.. _bootstrapEndPoints.Keys];
 
     public void AttachEndpoint(
         ulong hwAddr,
@@ -71,6 +102,7 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
         {
             if (header.IsBroadcast || header.IsMulticast)
             {
+                HashSet<IPEndPoint>? sent = null;
                 foreach (var pair in _peers)
                 {
                     if (pair.Key == header.SrcAddr)
@@ -78,7 +110,25 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
                         continue;
                     }
 
-                    _udp.Send(datagram, datagram.Length, pair.Value);
+                    sent ??= [];
+                    if (sent.Add(pair.Value))
+                    {
+                        _udp.Send(datagram, datagram.Length, pair.Value);
+                    }
+                }
+
+                foreach (var remoteBoot in _bootstrapEndPoints.Keys)
+                {
+                    if (remoteBoot.Equals(LocalEndPoint))
+                    {
+                        continue;
+                    }
+
+                    sent ??= [];
+                    if (sent.Add(remoteBoot))
+                    {
+                        _udp.Send(datagram, datagram.Length, remoteBoot);
+                    }
                 }
 
                 return TxStatus.Sent;
@@ -160,6 +210,14 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
             if (header.PayloadLength != buffer.Length - NicFrameHeader.ByteSize)
             {
                 continue;
+            }
+
+            if (AutoLearnPeers
+                && header.SrcAddr != 0
+                && header.SrcAddr != NicConstants.BroadcastAddress
+                && (header.SrcAddr & NicConstants.MulticastBitMask) == 0)
+            {
+                _peers[header.SrcAddr] = result.RemoteEndPoint;
             }
 
             ReadOnlyMemory<byte> payload = header.PayloadLength == 0

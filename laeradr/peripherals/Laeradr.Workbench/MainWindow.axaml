@@ -2,6 +2,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:Laeradr.Workbench"
         xmlns:bus="clr-namespace:Laeradr.Peripherals.Bus;assembly=Laeradr.Peripherals"
+        xmlns:host="clr-namespace:Hermjoll.OS.Host;assembly=Hermjoll.OS.Host"
         x:Class="Laeradr.Workbench.MainWindow"
         x:DataType="local:WorkbenchViewModel"
         Title="Laeradr Hardware Simulator Workbench"
@@ -24,6 +25,10 @@
         </StackPanel>
 
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+          <Button Content="{Binding OsBootButtonLabel}"
+                  Click="OnToggleBootOsClick"
+                  Background="#2D6A4F"
+                  FontWeight="SemiBold" />
           <Button Content="Step 16 Cycles" Click="OnStepSimulationClick" />
           <Button Content="Render Full Frame" Click="OnRenderFullFrameClick" />
           <Button Content="Render Dirty Rect" Click="OnRenderDirtyRectClick" />
@@ -65,9 +70,73 @@
         <Image Name="FramebufferImage" Stretch="Uniform" />
       </Border>
 
-      <!-- Right Sidebar: 6-Axis IMU, Hot-Plug Devices, Tile Heatmap, Dual-Mode NIC -->
+      <!-- Right Sidebar: HermjollOS Runtime (when booted), 6-Axis IMU, NIC, Audio DSP, Hot-Plug, Tile Heatmap -->
       <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="10">
+          <!-- HermjollOS Runtime & Live FLIP Peers Panel (visible when Boot HermjollOS is active) -->
+          <Border Background="#1E2630" BorderBrush="#2D6A4F" BorderThickness="1" CornerRadius="6" Padding="10" IsVisible="{Binding IsOsBooted}">
+            <StackPanel Spacing="6">
+              <TextBlock Text="HermjollOS Runtime &amp; PQ-FLIP Peers" FontWeight="SemiBold" Foreground="#98C379" />
+              <TextBlock Text="{Binding OsEndpointSummary}" FontFamily="Monospace" FontSize="11" Foreground="#61AFEF" TextWrapping="Wrap" />
+
+              <!-- Vault Unlock / Lock -->
+              <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsOsVaultLocked}">
+                <TextBox Text="{Binding OsVaultPassphraseInput, Mode=TwoWay}"
+                         PasswordChar="•"
+                         Watermark="Vault passphrase (default: hermjoll)"
+                         KeyDown="OnOsPassphraseKeyDown"
+                         Margin="0,0,6,0" />
+                <Button Grid.Column="1" Content="Unlock Vault" Click="OnUnlockOsVaultClick" Background="#2D6A4F" />
+              </Grid>
+
+              <WrapPanel Orientation="Horizontal" IsVisible="{Binding IsOsVaultUnlocked}">
+                <Button Content="&lt; Rotate" Click="OnOsRotateLeftClick" Margin="0,2,4,2" />
+                <Button Content="Rotate &gt;" Click="OnOsRotateRightClick" Margin="0,2,4,2" />
+                <Button Content="Desktop" Click="OnOsProfileDesktopClick" Margin="0,2,4,2" />
+                <Button Content="Phone" Click="OnOsProfilePhoneClick" Margin="0,2,4,2" />
+                <Button Content="AR" Click="OnOsProfileArClick" Margin="0,2,4,2" />
+                <Button Content="Light/Dark" Click="OnOsToggleThemeClick" Margin="0,2,4,2" />
+                <Button Content="Overlay" Click="OnOsToggleStructureClick" Margin="0,2,4,2" />
+                <Button Content="Run Verdandi" Click="OnOsRunVerdandiClick" Margin="0,2,4,2" />
+                <Button Content="Lock Vault" Click="OnLockOsVaultClick" Background="#7A2E3A" Margin="0,2,0,2" />
+              </WrapPanel>
+
+              <!-- Connect Peer -->
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBox Text="{Binding OsPeerEndPointInput, Mode=TwoWay}" Watermark="127.0.0.1:4319" Margin="0,0,6,0" />
+                <Button Grid.Column="1" Content="Connect Peer" Click="OnOsConnectPeerClick" />
+              </Grid>
+
+              <ListBox ItemsSource="{Binding OsPeers}"
+                       SelectedItem="{Binding SelectedOsPeer, Mode=TwoWay}"
+                       MaxHeight="90"
+                       Background="#14171D">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="host:ConnectedPeerInfo">
+                    <TextBlock Text="{Binding SummaryLine}" FontSize="10" TextWrapping="Wrap" />
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+
+              <TextBox Text="{Binding OsPeerMessageInput, Mode=TwoWay}" Watermark="Message / note to peer..." />
+              <WrapPanel Orientation="Horizontal">
+                <Button Content="Ping RTT" Click="OnOsPingPeerClick" Margin="0,2,4,2" />
+                <Button Content="Send FLIP Msg" Click="OnOsSendMessageClick" Margin="0,2,4,2" />
+                <Button Content="Push HJOB Note" Click="OnOsShareNoteClick" Margin="0,2,0,2" />
+              </WrapPanel>
+
+              <ItemsControl ItemsSource="{Binding OsPeerFeed}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="host:PeerFeedEntry">
+                    <Border Background="#252A34" CornerRadius="3" Padding="4,2" Margin="0,1">
+                      <TextBlock Text="{Binding DisplayLine}" FontSize="10" TextWrapping="Wrap" />
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
           <!-- 6-Axis Virtual IMU Panel -->
           <Border Background="#1E222A" CornerRadius="6" Padding="10">
             <StackPanel Spacing="6">

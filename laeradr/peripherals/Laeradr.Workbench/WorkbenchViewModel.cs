@@ -6,6 +6,8 @@ using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
+using Hermjoll.OS.Host;
+using Hermjoll.OS.UxShell.Scene;
 using Laeradr.Isa.Codec;
 using Laeradr.Isa.Model;
 using Laeradr.Peripherals.Audio.Core;
@@ -109,6 +111,11 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
     private string _statusMessage = "Ready";
     private int _extraDeviceCounter = 1;
     private int _demoFrameCounter;
+    private HermjollOsHostSession? _osSession;
+    private string _osVaultPassphraseInput = "hermjoll";
+    private string _osPeerEndPointInput = "127.0.0.1:4319";
+    private string _osPeerMessageInput = "Hello from Laeradr Workbench HermjollOS!";
+    private ConnectedPeerInfo? _selectedOsPeer;
     private bool _disposed;
 
     public WorkbenchViewModel(Action<Action>? uiDispatcher = null)
@@ -254,6 +261,52 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
+    public event EventHandler? ActiveDisplayChanged;
+
+    public HermjollOsHostSession? OsSession => _osSession;
+
+    public bool IsOsBooted => _osSession is not null;
+
+    public string OsBootButtonLabel => IsOsBooted ? "Shut Down HermjollOS" : "Boot HermjollOS";
+
+    public bool IsOsVaultLocked => _osSession is not null && !_osSession.IsVaultUnlocked;
+
+    public bool IsOsVaultUnlocked => _osSession is not null && _osSession.IsVaultUnlocked;
+
+    public string OsEndpointSummary => _osSession is null
+        ? "Bare-metal hardware mode"
+        : $"{_osSession.MachineName} @ UDP {_osSession.LocalUdpEndPoint} [{_osSession.FlipNodeId.ToString()[..12]}]";
+
+    public string OsVaultPassphraseInput
+    {
+        get => _osVaultPassphraseInput;
+        set => SetField(ref _osVaultPassphraseInput, value);
+    }
+
+    public string OsPeerEndPointInput
+    {
+        get => _osPeerEndPointInput;
+        set => SetField(ref _osPeerEndPointInput, value);
+    }
+
+    public string OsPeerMessageInput
+    {
+        get => _osPeerMessageInput;
+        set => SetField(ref _osPeerMessageInput, value);
+    }
+
+    public ConnectedPeerInfo? SelectedOsPeer
+    {
+        get => _selectedOsPeer;
+        set => SetField(ref _selectedOsPeer, value);
+    }
+
+    public ObservableCollection<ConnectedPeerInfo> OsPeers { get; } = [];
+
+    public ObservableCollection<PeerFeedEntry> OsPeerFeed { get; } = [];
+
+    public DisplayEdgeActor ActiveDisplay => _osSession?.Display ?? Display;
+
     public ChipSimulator Simulator { get; }
 
     public PeripheralBus Bus { get; }
@@ -316,9 +369,9 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public string AudioBackendMode => _isHostAudioBridgeEnabled ? "HostAudioBridge (Live Ring)" : "VirtualClock (Headless)";
 
-    public uint DisplayWidth => Display.ActiveMode.Width;
+    public uint DisplayWidth => ActiveDisplay.ActiveMode.Width;
 
-    public uint DisplayHeight => Display.ActiveMode.Height;
+    public uint DisplayHeight => ActiveDisplay.ActiveMode.Height;
 
     public ulong PresentedFrames
     {
@@ -480,7 +533,9 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
         private set => SetField(ref _manifestEpoch, value);
     }
 
-    public string NicBackendMode => _useUdpBackend ? "UdpEncap (Loopback)" : "VirtualSwitch (L2)";
+    public string NicBackendMode => _osSession is not null
+        ? $"HermjollOS Live UDP ({_osSession.LocalUdpEndPoint})"
+        : (_useUdpBackend ? "UdpEncap (Loopback)" : "VirtualSwitch (L2)");
 
     public bool IsSwitchPartitioned
     {
@@ -514,6 +569,14 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public void RenderDemoFrame(bool useDirtyRect = false)
     {
+        if (_osSession is not null)
+        {
+            var report = _osSession.RenderNow();
+            PresentedFrames++;
+            FramebufferSha256 = report.FramebufferSha256.ToString()[..16];
+            return;
+        }
+
         var mode = Display.ActiveMode;
         var expectedBytes = (ulong)mode.StrideBytes * mode.Height;
         if (_activeFramebuffer.ByteLength < expectedBytes
@@ -620,6 +683,13 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public void OnKeyEvent(ushort hidUsage, KeyAction action, KeyModifiers modifiers = KeyModifiers.None, uint utf8Codepoint = 0)
     {
+        if (_osSession is not null)
+        {
+            _osSession.HandleKeyEvent(hidUsage, action, modifiers, utf8Codepoint);
+            CapturedKeyCount++;
+            return;
+        }
+
         Keyboard.InjectKeyEvent(hidUsage, action, modifiers, utf8Codepoint);
         ReplenishCreditsIfLow(_keyboardCap, Keyboard.Subscription, KeyboardStreamMask.KeyEvents);
     }
@@ -665,8 +735,268 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public void OnPointerWheel(double deltaX, double deltaY)
     {
+        if (_osSession is not null)
+        {
+            _osSession.HandlePointerWheel(deltaX, deltaY);
+            CapturedPointerEventCount++;
+            return;
+        }
+
         PointerDevice.InjectScroll((int)Math.Round(deltaX * 1000.0), (int)Math.Round(deltaY * 1000.0));
         ReplenishCreditsIfLow(_pointerCap, PointerDevice.Subscription, PointerStreamMask.All);
+    }
+
+    public void OnOsViewportClick(double normX, double normY)
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        var hit = _osSession.HandlePointerClick(normX, normY);
+        CapturedPointerEventCount++;
+        if (hit.Hit)
+        {
+            StatusMessage = $"HermjollOS hit {hit.Layer} (target={hit.TargetId}, hud={hit.HudControl})";
+        }
+    }
+
+    public void BootHermjollOs(HermjollOsHostOptions? options = null)
+    {
+        if (_osSession is not null)
+        {
+            return;
+        }
+
+        var effectiveOptions = options ?? new HermjollOsHostOptions(
+            VaultPassphrase: _osVaultPassphraseInput,
+            StartLocked: true);
+        _osSession = new HermjollOsHostSession(effectiveOptions);
+        _osVaultPassphraseInput = effectiveOptions.VaultPassphrase;
+        _osPeerEndPointInput = _osSession.LocalUdpEndPoint.Port == 4318 ? "127.0.0.1:4319" : "127.0.0.1:4318";
+        _osSession.StateChanged += OnOsSessionStateChanged;
+
+        ActiveDisplayChanged?.Invoke(this, EventArgs.Empty);
+        RefreshOsReadouts();
+        RefreshDevices();
+        RefreshTileHeatmap();
+        RefreshNicStats();
+        StatusMessage = _osSession.IsVaultUnlocked
+            ? $"Booted HermjollOS ({_osSession.MachineName} @ {_osSession.LocalUdpEndPoint})."
+            : $"Booted HermjollOS ({_osSession.MachineName} @ {_osSession.LocalUdpEndPoint}) — Vault Locked (passphrase: \"{_osVaultPassphraseInput}\").";
+    }
+
+    public void ShutdownHermjollOs()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        _osSession.StateChanged -= OnOsSessionStateChanged;
+        _osSession.Dispose();
+        _osSession = null;
+        OsPeers.Clear();
+        OsPeerFeed.Clear();
+        SelectedOsPeer = null;
+
+        ActiveDisplayChanged?.Invoke(this, EventArgs.Empty);
+        NotifyOsProperties();
+        RefreshDevices();
+        RefreshTileHeatmap();
+        RefreshNicStats();
+        RenderDemoFrame(useDirtyRect: false);
+        StatusMessage = "HermjollOS shut down — returned to bare-metal Laeradr workbench.";
+    }
+
+    public void ToggleBootHermjollOs(HermjollOsHostOptions? options = null)
+    {
+        if (IsOsBooted)
+        {
+            ShutdownHermjollOs();
+        }
+        else
+        {
+            BootHermjollOs(options);
+        }
+    }
+
+    public void TickOs(long elapsedMs = 33)
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        _osSession.Tick(elapsedMs);
+        RefreshNicStats();
+    }
+
+    public void UnlockOsVault()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        _osSession.TryUnlockVault(_osVaultPassphraseInput, out var msg);
+        StatusMessage = msg;
+        RefreshOsReadouts();
+    }
+
+    public void LockOsVault()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        _osSession.LockVault();
+        StatusMessage = "HermjollOS Vault locked & compositor surfaces zeroized.";
+        RefreshOsReadouts();
+    }
+
+    public void RotateOsGallery(float deltaDeg) => _osSession?.RotateGallery(deltaDeg);
+
+    public void SetOsDeviceProfile(DeviceProfile profile)
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        _osSession.SetDeviceProfile(profile);
+        StatusMessage = $"HermjollOS display profile: {profile}";
+    }
+
+    public void SetOsTheme(ThemeTokenSet theme)
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        _osSession.SetTheme(theme);
+        StatusMessage = $"HermjollOS theme: {theme.Kind}";
+    }
+
+    public void ToggleOsStructureOverlay() => _osSession?.ToggleStructureOverlay();
+
+    public void RunOsVerdandiApp()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        var (_, summary, _) = _osSession.CompileAndRunVerdandiApp();
+        StatusMessage = $"Verdandi on HermjollOS 4x4 chip: {summary}";
+        RefreshTileHeatmap();
+        RefreshOsReadouts();
+    }
+
+    public async Task ConnectOsPeerAsync()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        if (!HermjollOsHostOptions.TryParseEndPoint(_osPeerEndPointInput, out var ep))
+        {
+            StatusMessage = $"Invalid peer endpoint \"{_osPeerEndPointInput}\" (expected host:port).";
+            return;
+        }
+
+        StatusMessage = $"Discovering & handshaking PQ-FLIP with {ep}...";
+        var peer = await _osSession.ConnectPeerAsync(ep).ConfigureAwait(false);
+        _uiDispatcher(() =>
+        {
+            RefreshOsReadouts();
+            RefreshNicStats();
+            StatusMessage = peer is not null
+                ? $"Connected PQ-FLIP with {peer.MachineName} @ {peer.EndPointLabel} ({peer.SessionSuite})"
+                : $"No response from {ep} within 5 s.";
+        });
+    }
+
+    public async Task PingOsPeerAsync()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        var target = SelectedOsPeer ?? OsPeers.FirstOrDefault();
+        if (target is null)
+        {
+            StatusMessage = "No connected HermjollOS peer yet.";
+            return;
+        }
+
+        var rtt = await _osSession.PingPeerAsync(target.NodeId).ConfigureAwait(false);
+        _uiDispatcher(() =>
+        {
+            RefreshOsReadouts();
+            RefreshNicStats();
+            StatusMessage = rtt.HasValue
+                ? $"Encrypted FLIP Ping to {target.MachineName}: {rtt.Value} ms"
+                : $"Ping to {target.MachineName} timed out.";
+        });
+    }
+
+    public async Task SendOsPeerMessageAsync()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        var target = SelectedOsPeer ?? OsPeers.FirstOrDefault();
+        if (target is null || string.IsNullOrWhiteSpace(_osPeerMessageInput))
+        {
+            StatusMessage = "Select a connected peer and enter a message first.";
+            return;
+        }
+
+        var ok = await _osSession.SendPeerMessageAsync(target.NodeId, _osPeerMessageInput).ConfigureAwait(false);
+        _uiDispatcher(() =>
+        {
+            RefreshOsReadouts();
+            RefreshNicStats();
+            StatusMessage = ok
+                ? $"Sent encrypted FLIP ActorMessage to {target.MachineName}."
+                : $"Failed to deliver message to {target.MachineName}.";
+        });
+    }
+
+    public async Task ShareOsSignedNoteAsync()
+    {
+        if (_osSession is null)
+        {
+            return;
+        }
+
+        var target = SelectedOsPeer ?? OsPeers.FirstOrDefault();
+        if (target is null)
+        {
+            StatusMessage = "No connected HermjollOS peer yet.";
+            return;
+        }
+
+        var (ok, hash, decision) = await _osSession.ShareSignedNoteAsync(
+            target.NodeId,
+            "Workbench Shared Note",
+            string.IsNullOrWhiteSpace(_osPeerMessageInput) ? "Signed HJOB note from Laeradr Workbench." : _osPeerMessageInput)
+            .ConfigureAwait(false);
+        _uiDispatcher(() =>
+        {
+            RefreshOsReadouts();
+            RefreshNicStats();
+            StatusMessage = ok
+                ? $"Pushed signed HJOB note #{hash.ToString()[..12]} to {target.MachineName} ({decision})."
+                : $"Note share to {target.MachineName} failed ({decision}).";
+        });
     }
 
     public void OnWindowFocusLost()
@@ -750,6 +1080,16 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public void StepSimulation(int cycles = 16)
     {
+        if (_osSession is not null)
+        {
+            _osSession.StepChipCycles(cycles);
+            RefreshTileHeatmap();
+            StatusMessage = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Stepped HermjollOS {cycles} cycles (global step {GlobalStep}, {TotalInteractions} ops)");
+            return;
+        }
+
         for (var i = 0; i < cycles; i++)
         {
             Simulator.StepCycle(out _);
@@ -882,7 +1222,8 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public void RefreshDevices()
     {
-        var resp = Bus.Send(Bus.RootDirectoryCap, PeripheralCommandIds.ListDevices);
+        var activeBus = _osSession?.Bus ?? Bus;
+        var resp = activeBus.Send(activeBus.RootDirectoryCap, PeripheralCommandIds.ListDevices);
         if (!resp.Succeeded)
         {
             return;
@@ -896,19 +1237,23 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
             Devices.Add(manifest.Devices[i]);
         }
 
-        ReplenishCreditsIfLow(Bus.RootDirectoryCap, Bus.Directory.Subscription, DeviceDirectoryStreamMask.All);
+        if (_osSession is null)
+        {
+            ReplenishCreditsIfLow(Bus.RootDirectoryCap, Bus.Directory.Subscription, DeviceDirectoryStreamMask.All);
+        }
     }
 
     public void RefreshTileHeatmap()
     {
-        GlobalStep = Simulator.GlobalStep;
+        var activeSim = _osSession?.Chip ?? Simulator;
+        GlobalStep = activeSim.GlobalStep;
         ulong maxOps = 1;
         ulong total = 0;
-        var raw = new (TileCounters Counters, int LiveSlots)[Simulator.TileCount];
+        var raw = new (TileCounters Counters, int LiveSlots)[activeSim.TileCount];
 
-        for (ushort i = 0; i < Simulator.TileCount; i++)
+        for (ushort i = 0; i < activeSim.TileCount; i++)
         {
-            var tile = Simulator.GetTile(i);
+            var tile = activeSim.GetTile(i);
             var c = tile.GetCounters();
             raw[i] = (c, tile.LiveSlotCount);
             total += c.TotalInteractions;
@@ -930,6 +1275,15 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
 
     public void RefreshNicStats()
     {
+        if (_osSession is not null)
+        {
+            var osStats = _osSession.Nic.StatsSnapshot;
+            NicTxFrames = osStats.TxFrames;
+            NicRxFrames = osStats.RxFrames;
+            NicDroppedFrames = osStats.TxDropped + osStats.RxDroppedNoCredit + osStats.RxDroppedNoBuffer;
+            return;
+        }
+
         if (_useUdpBackend && _udpNicA is not null && _udpNicB is not null)
         {
             var txStats = _udpNicA.StatsSnapshot;
@@ -1032,8 +1386,77 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
         }
 
         _disposed = true;
+        if (_osSession is not null)
+        {
+            _osSession.StateChanged -= OnOsSessionStateChanged;
+            _osSession.Dispose();
+            _osSession = null;
+        }
+
         _udpBackendA?.Dispose();
         _udpBackendB?.Dispose();
+    }
+
+    private void OnOsSessionStateChanged(object? sender, EventArgs e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _uiDispatcher(() =>
+        {
+            RefreshOsReadouts();
+            RefreshNicStats();
+        });
+    }
+
+    private void RefreshOsReadouts()
+    {
+        if (_osSession is null || _disposed)
+        {
+            NotifyOsProperties();
+            return;
+        }
+
+        var selectedId = _selectedOsPeer?.NodeId;
+        var peers = _osSession.SnapshotPeers();
+        OsPeers.Clear();
+        foreach (var p in peers)
+        {
+            OsPeers.Add(p);
+        }
+
+        if (selectedId.HasValue)
+        {
+            SelectedOsPeer = OsPeers.FirstOrDefault(p => p.NodeId == selectedId.Value) ?? OsPeers.FirstOrDefault();
+        }
+        else if (SelectedOsPeer is null && OsPeers.Count > 0)
+        {
+            SelectedOsPeer = OsPeers[0];
+        }
+
+        var feed = _osSession.SnapshotPeerFeed();
+        OsPeerFeed.Clear();
+        for (var i = feed.Count - 1; i >= 0; i--)
+        {
+            OsPeerFeed.Add(feed[i]);
+        }
+
+        FramebufferSha256 = _osSession.LastFrameReport.FramebufferSha256.ToString()[..16];
+        NotifyOsProperties();
+    }
+
+    private void NotifyOsProperties()
+    {
+        OnPropertyChanged(nameof(IsOsBooted));
+        OnPropertyChanged(nameof(OsBootButtonLabel));
+        OnPropertyChanged(nameof(IsOsVaultLocked));
+        OnPropertyChanged(nameof(IsOsVaultUnlocked));
+        OnPropertyChanged(nameof(OsEndpointSummary));
+        OnPropertyChanged(nameof(DisplayWidth));
+        OnPropertyChanged(nameof(DisplayHeight));
+        OnPropertyChanged(nameof(NicBackendMode));
     }
 
     private void EnsureUdpLoopbackReady()
@@ -1088,6 +1511,7 @@ internal sealed class WorkbenchViewModel : INotifyPropertyChanged, IDisposable
         _imuAccelY = ay;
         _imuAccelZ = az;
         Imu.SetSensorState(ax, ay, az, (float)_imuGyroX, (float)_imuGyroY, (float)_imuGyroZ);
+        _osSession?.UpdateImuPose(_imuPitchDegrees, _imuRollDegrees, _imuYawDegrees, _imuGyroX, _imuGyroY, _imuGyroZ);
         OnPropertyChanged(nameof(ImuAccelX));
         OnPropertyChanged(nameof(ImuAccelY));
         OnPropertyChanged(nameof(ImuAccelZ));
