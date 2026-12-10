@@ -66,7 +66,7 @@ internal static class Program
         public object Prepare(int size)
         {
             var clock = new ClockEdgeActor();
-            var bus = new PeripheralBus(new ActorDirectory(), clock);
+            var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
             var backend = new VirtualAudioClockBackend();
             backend.ConfigureCaptureGenerator(VirtualAudioClockBackend.DefaultInputEndpointId, new CaptureGeneratorConfig
             {
@@ -143,7 +143,7 @@ internal static class Program
         public object Prepare(int size)
         {
             var clock = new ClockEdgeActor();
-            var bus = new PeripheralBus(new ActorDirectory(), clock);
+            var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
             var backend = new VirtualAudioClockBackend();
             backend.ConfigureCaptureGenerator(VirtualAudioClockBackend.DefaultInputEndpointId, new CaptureGeneratorConfig
             {
@@ -228,7 +228,7 @@ internal static class Program
         public object Prepare(int size)
         {
             var clock = new ClockEdgeActor();
-            var bus = new PeripheralBus(new ActorDirectory(), clock);
+            var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
             var backend = new VirtualAudioClockBackend();
             backend.ConfigureCaptureGenerator(VirtualAudioClockBackend.DefaultInputEndpointId, new CaptureGeneratorConfig
             {

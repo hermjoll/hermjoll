@@ -329,13 +329,13 @@ internal static class Program
             try
             {
                 var srvClock = new ClockEdgeActor();
-                srvBus = new PeripheralBus(new ActorDirectory(), srvClock);
+                srvBus = new PeripheralBus(new ActorDirectory(), srvClock, enableReplayRecording: false);
                 var srvNic = new NicEdgeActor(srvBus.Directory.AllocatePeripheralActorId(), 0x0000_0001_0000_0001UL, srvBus.Buffers, srvClock, vswitch, edgeTileId: 0, maxCredits: 1024);
                 (srvNicDeviceId, var srvCap) = AttachAndClaim(srvBus, srvNic);
                 srvUnderlay = new BenchNicFlipUnderlay(srvBus, srvCap, sinkActorId: 80_001);
 
                 var cliClock = new ClockEdgeActor();
-                cliBus = new PeripheralBus(new ActorDirectory(), cliClock);
+                cliBus = new PeripheralBus(new ActorDirectory(), cliClock, enableReplayRecording: false);
                 var cliNic = new NicEdgeActor(cliBus.Directory.AllocatePeripheralActorId(), 0x0000_0001_0000_0002UL, cliBus.Buffers, cliClock, vswitch, edgeTileId: 1, maxCredits: 1024);
                 (cliNicDeviceId, var cliCap) = AttachAndClaim(cliBus, cliNic);
                 cliUnderlay = new BenchNicFlipUnderlay(cliBus, cliCap, sinkActorId: 80_002);
@@ -455,7 +455,7 @@ internal static class Program
         public object Prepare(int size)
         {
             var clock = new ClockEdgeActor();
-            var bus = new PeripheralBus(new ActorDirectory(), clock);
+            var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
 
             const uint sinkId = 81_000;
             var sinkCap = bus.RegisterSink(sinkId);
@@ -625,7 +625,7 @@ internal static class Program
                 for (var i = 0; i < nodeCount; i++)
                 {
                     var clock = new ClockEdgeActor();
-                    var bus = new PeripheralBus(new ActorDirectory(), clock);
+                    var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
                     buses[i] = bus;
                     var nic = new NicEdgeActor(
                         bus.Directory.AllocatePeripheralActorId(),

@@ -59,7 +59,7 @@ internal static class Program
         public object Prepare(int size)
         {
             var clock = new ClockEdgeActor();
-            var bus = new PeripheralBus(new ActorDirectory(), clock);
+            var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
             var display = new DisplayEdgeActor(bus.Directory.AllocatePeripheralActorId(), bus.Buffers, clock);
             var dispCap = AttachAndClaim(bus, display);
 
@@ -123,7 +123,7 @@ internal static class Program
         public long Run(int size, object? state)
         {
             var clock = new ClockEdgeActor();
-            var bus = new PeripheralBus(new ActorDirectory(), clock);
+            var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
             long delivered = 0;
             var sinkCap = bus.RegisterSink(70_000, onEvent: _ => delivered++);
 
@@ -186,7 +186,7 @@ internal static class Program
         {
             var payload = (byte[])state!;
             var clock = new ClockEdgeActor();
-            var bus = new PeripheralBus(new ActorDirectory(), clock);
+            var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
             var vswitch = new VirtualSwitchBackend();
 
             const ulong addrA = 0x0000_0000_0000_0001UL;
@@ -253,7 +253,7 @@ internal static class Program
         public long Run(int size, object? state)
         {
             var clock = new ClockEdgeActor();
-            var bus = new PeripheralBus(new ActorDirectory(), clock);
+            var bus = new PeripheralBus(new ActorDirectory(), clock, enableReplayRecording: false);
             long checksum = 0;
 
             for (var i = 0; i < size; i++)
