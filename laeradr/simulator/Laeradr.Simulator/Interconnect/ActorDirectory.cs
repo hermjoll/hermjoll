@@ -153,4 +153,14 @@ public sealed class ActorDirectory
 
         return current;
     }
+
+    internal void ResetForContainer()
+    {
+        foreach (var entry in _actors.Values)
+        {
+            entry.MailboxSlot = -1;
+        }
+
+        _forwardingTable.Clear();
+    }
 }

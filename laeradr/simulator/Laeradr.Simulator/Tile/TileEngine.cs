@@ -30,7 +30,7 @@ public sealed partial class TileEngine
     private readonly Dictionary<uint, List<InterconnectMessage>> _replayMergeBuffer = [];
     private int[] _expandSlotMap = new int[64];
 
-    private readonly LaeradrContainer _container;
+    private LaeradrContainer _container;
     private readonly MemoryHierarchy _memory;
     private readonly MeshRouter _router;
     private readonly ActorDirectory _actors;
@@ -206,6 +206,40 @@ public sealed partial class TileEngine
     /// </summary>
     public void LoadTemplateWithRoots(uint templateIndex, ReadOnlySpan<PortValue> externalRoots, byte regionId = 0) =>
         ExpandTemplateInternal(templateIndex, externalRoots, regionId, checkBreakpoint: false);
+
+    /// <summary>
+    /// Binds a newly validated <see cref="LaeradrContainer"/> to this tile and resets volatile slot/queue state
+    /// while optionally preserving cumulative hardware telemetry counters.
+    /// </summary>
+    internal void ResetForContainer(LaeradrContainer container, bool preserveCounters = true)
+    {
+        ArgumentNullException.ThrowIfNull(container);
+        _container = container;
+
+        for (var i = 0; i < _highWaterSlot; i++)
+        {
+            _slots[i] = default;
+            _slots[i].KindRaw = NodeSlot.FreeKind;
+        }
+
+        _freeTop = 0;
+        _highWaterSlot = 0;
+        _liveSlotCount = 0;
+        _activePairs.Clear(resetPeak: !preserveCounters);
+        _chunkPool.Reset();
+        _extendedRefTargets.Clear();
+        _replayMergeBuffer.Clear();
+        Array.Fill(_rootPorts, PortValue.Unwired);
+        _regions.Clear();
+        GetOrCreateRegion(0);
+        _entryRegionId = 0;
+        LastBreakpointHit = null;
+
+        if (!preserveCounters)
+        {
+            _counters = default;
+        }
+    }
 
     /// <summary>
     /// Allocates a local PROXY slot pointing to a remote (TileId, RemoteSlot, RemotePort).

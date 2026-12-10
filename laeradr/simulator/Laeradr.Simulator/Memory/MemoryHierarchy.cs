@@ -141,6 +141,16 @@ public sealed class MemoryHierarchy
         }
     }
 
+    internal void Reset()
+    {
+        _clusterSram.Clear();
+        _offChip.Clear();
+        _extWords.Clear();
+        _extChunks.Clear();
+        ClusterSramUsedBytes = 0;
+        OffChipUsedBytes = 0;
+    }
+
     private void RemoveExisting((ushort TileId, byte RegionId) key)
     {
         if (_clusterSram.Remove(key, out var existingCluster))

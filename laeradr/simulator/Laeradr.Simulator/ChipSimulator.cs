@@ -112,7 +112,7 @@ public sealed class ChipSimulator
         }
     }
 
-    public LaeradrContainer Container { get; }
+    public LaeradrContainer Container { get; private set; }
 
     public SimulatorConfig Config { get; }
 
@@ -131,6 +131,30 @@ public sealed class ChipSimulator
     public ulong GlobalStep => _globalStep;
 
     public int TileCount => _tiles.Length;
+
+    /// <summary>
+    /// Returns true if any tile has queued active pairs or the mesh interconnect has pending messages.
+    /// </summary>
+    public bool HasPendingWork
+    {
+        get
+        {
+            if (Router.PendingMessageCount > 0)
+            {
+                return true;
+            }
+
+            for (var i = 0; i < _tiles.Length; i++)
+            {
+                if (_tiles[i].HasWork)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
 
     public TileEngine GetTile(ushort tileId) => _tiles[tileId];
 
@@ -186,6 +210,41 @@ public sealed class ChipSimulator
 
         _tiles[tileId].RestoreRegion(image);
         return true;
+    }
+
+    /// <summary>
+    /// Validates and binds a new <see cref="LaeradrContainer"/> onto the existing chip mesh, preserving
+    /// registered edge actors, topology, and (by default) cumulative tile telemetry counters.
+    /// </summary>
+    public void LoadContainer(LaeradrContainer container, bool preserveCounters = true)
+    {
+        ArgumentNullException.ThrowIfNull(container);
+        if (Config.ValidateContainer)
+        {
+            var validation = IsaValidator.Validate(
+                container,
+                new ValidationOptions(AllowPrivilegedCapConstruction: Config.AllowPrivilegedBootCaps));
+            if (!validation.IsSuccess)
+            {
+                var summary = string.Join("; ", validation.Diagnostics.Select(static d => $"{d.Code}: {d.Message}"));
+                throw new InvalidOperationException($"Invalid Laeradr container: {summary}");
+            }
+        }
+
+        Container = container;
+        Router.Reset();
+        Memory.Reset();
+        Actors.ResetForContainer();
+        _entryTileId = 0;
+        for (var i = 0; i < _tiles.Length; i++)
+        {
+            _tiles[i].ResetForContainer(container, preserveCounters);
+        }
+
+        if (!preserveCounters)
+        {
+            _globalStep = 0;
+        }
     }
 
     /// <summary>

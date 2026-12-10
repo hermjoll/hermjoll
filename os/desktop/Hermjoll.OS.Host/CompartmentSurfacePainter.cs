@@ -1,5 +1,7 @@
+using System.Collections.Immutable;
 using Hermjoll.OS.UxShell.Renderer;
 using Hermjoll.OS.UxShell.Scene;
+using Hermjoll.OS.UxShell.Shell;
 
 namespace Hermjoll.OS.Host;
 
@@ -82,6 +84,177 @@ public static class CompartmentSurfacePainter
         }
 
         return builder.ToArray();
+    }
+
+    /// <summary>
+    /// Paints a standard tactile card surface and registers an interactive Content Well footer button
+    /// matching the exact painted rectangle <c>(8, 218, 400, 28)</c> when <paramref name="footerControlId"/> is provided.
+    /// </summary>
+    public static (byte[] CommandBytes, ImmutableArray<CompartmentControlRegion> Controls) BuildCardSurfaceWithControls(
+        HvgfFont font,
+        ThemeTokenSet theme,
+        string heading,
+        string subtitle,
+        IReadOnlyList<string> lines,
+        AttentionUrgency attention = AttentionUrgency.None,
+        string? footerBadge = null,
+        string? footerControlId = null)
+    {
+        var commandBytes = BuildCardSurface(font, theme, heading, subtitle, lines, attention, footerBadge);
+        if (!string.IsNullOrWhiteSpace(footerBadge) && !string.IsNullOrWhiteSpace(footerControlId))
+        {
+            var control = new CompartmentControlRegion(
+                ControlId: footerControlId,
+                Kind: CompartmentControlKind.Button,
+                LocalBounds: new RectF(8f, 218f, 400f, 28f),
+                Label: footerBadge);
+            return (commandBytes, [control]);
+        }
+
+        return (commandBytes, []);
+    }
+
+    /// <summary>
+    /// Paints the interactive 3D Persona Picker compartment surface with clickable Persona selection rows,
+    /// <c>[ON]</c>/<c>[OFF]</c> Gallery visibility toggle pills, and a <c>+ New Persona</c> footer action button.
+    /// </summary>
+    public static (byte[] CommandBytes, ImmutableArray<CompartmentControlRegion> Controls) BuildPersonaPickerSurface(
+        HvgfFont font,
+        ThemeTokenSet theme,
+        string machineDomainLabel,
+        string personalDomainLabel,
+        IReadOnlyList<PersonaPickerRow> rows,
+        AttentionUrgency attention = AttentionUrgency.None)
+    {
+        ArgumentNullException.ThrowIfNull(font);
+        ArgumentNullException.ThrowIfNull(theme);
+        ArgumentNullException.ThrowIfNull(machineDomainLabel);
+        ArgumentNullException.ThrowIfNull(personalDomainLabel);
+        ArgumentNullException.ThrowIfNull(rows);
+
+        var builder = new SurfaceCommandBuilder();
+        var controls = ImmutableArray.CreateBuilder<CompartmentControlRegion>((Math.Min(rows.Count, 4) * 2) + 1);
+
+        // Header card [8..56] & divider [y=62] across 416x256 Content Well.
+        builder.NineSliceTactile(8f, 8f, 400f, 48f, TactileStyleToken.Badge, TactileState.None);
+        builder.StrokeLine(10f, 62f, 406f, 62f, 1.5f, theme.BorderRgba);
+
+        var headingOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 14f, fontSizePx: 17f);
+        EmitTextBlocks(
+            builder,
+            font,
+            [new SemanticTextBlock("Persona Picker", NodeKind: 1, Depth: 0, StructureLabel: "H1")],
+            originX: 16f,
+            originY: headingOriginY,
+            maxWidthPx: 384f,
+            fontSizePx: 17f,
+            theme.PrimaryTextRgba);
+
+        var subOriginY = HvgfTextLayoutEngine.ComputeTopAlignedOriginY(font, capTopY: 36f, fontSizePx: 12f);
+        EmitTextBlocks(
+            builder,
+            font,
+            [new SemanticTextBlock(Truncate($"{machineDomainLabel} -> {personalDomainLabel}", 48), NodeKind: 2, Depth: 1, StructureLabel: "Meta")],
+            originX: 16f,
+            originY: subOriginY,
+            maxWidthPx: 384f,
+            fontSizePx: 12f,
+            theme.SecondaryTextRgba);
+
+        // Up to 4 interactive Persona rows [y=68..208], each 30px tall with 6px spacing.
+        var maxVisibleRows = Math.Min(rows.Count, 4);
+        for (var i = 0; i < maxVisibleRows; i++)
+        {
+            var row = rows[i];
+            var rowY = 68f + (i * 36f);
+            const float rowH = 30f;
+
+            var bodyRect = new RectF(8f, rowY, 324f, rowH);
+            var toggleRect = new RectF(338f, rowY, 70f, rowH);
+
+            builder.NineSliceTactile(
+                bodyRect.X,
+                bodyRect.Y,
+                bodyRect.Width,
+                bodyRect.Height,
+                TactileStyleToken.Button,
+                row.IsActiveCreationTarget ? TactileState.Focused : TactileState.None);
+
+            var activeMark = row.IsActiveCreationTarget ? "* " : "  ";
+            var rowLabel = Truncate($"{activeMark}{row.Petname} ({row.FormattedBalance}) [{row.CompartmentCount}]", 36);
+            var rowTextY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: rowY, boxHeight: rowH, fontSizePx: 12.5f);
+            EmitTextBlocks(
+                builder,
+                font,
+                [new SemanticTextBlock(rowLabel, NodeKind: 3, Depth: 1, StructureLabel: "PersonaRow")],
+                originX: bodyRect.X + 8f,
+                originY: rowTextY,
+                maxWidthPx: bodyRect.Width - 16f,
+                fontSizePx: 12.5f,
+                row.IsVisibleInGallery ? theme.PrimaryTextRgba : theme.SecondaryTextRgba);
+
+            var pidHex = row.PersonaId.ToString();
+            controls.Add(new CompartmentControlRegion(
+                ControlId: $"persona:select:{pidHex}",
+                Kind: CompartmentControlKind.Button,
+                LocalBounds: bodyRect,
+                Label: row.Petname,
+                Payload: pidHex));
+
+            builder.NineSliceTactile(
+                toggleRect.X,
+                toggleRect.Y,
+                toggleRect.Width,
+                toggleRect.Height,
+                TactileStyleToken.Button,
+                row.IsVisibleInGallery ? TactileState.Focused : TactileState.Disabled);
+
+            var toggleLabel = row.IsVisibleInGallery ? "[ON]" : "[OFF]";
+            var toggleTextY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: rowY, boxHeight: rowH, fontSizePx: 12f);
+            EmitTextBlocks(
+                builder,
+                font,
+                [new SemanticTextBlock(toggleLabel, NodeKind: 4, Depth: 1, StructureLabel: "Toggle")],
+                originX: toggleRect.X + 12f,
+                originY: toggleTextY,
+                maxWidthPx: toggleRect.Width - 16f,
+                fontSizePx: 12f,
+                row.IsVisibleInGallery ? theme.AccentRgba : theme.SecondaryTextRgba);
+
+            controls.Add(new CompartmentControlRegion(
+                ControlId: $"persona:toggle:{pidHex}",
+                Kind: CompartmentControlKind.Toggle,
+                LocalBounds: toggleRect,
+                Label: row.IsVisibleInGallery ? "ON" : "OFF",
+                Payload: pidHex));
+        }
+
+        // Footer button [8, 218, 400, 28]: + New Persona.
+        var footerRect = new RectF(8f, 218f, 400f, 28f);
+        builder.NineSliceTactile(footerRect.X, footerRect.Y, footerRect.Width, footerRect.Height, TactileStyleToken.Button, TactileState.Focused);
+        var footerOriginY = HvgfTextLayoutEngine.ComputeCenteredOriginY(font, boxY: footerRect.Y, boxHeight: footerRect.Height, fontSizePx: 13f);
+        EmitTextBlocks(
+            builder,
+            font,
+            [new SemanticTextBlock("+ New Persona", NodeKind: 4, Depth: 1, StructureLabel: "Action")],
+            originX: 18f,
+            originY: footerOriginY,
+            maxWidthPx: 380f,
+            fontSizePx: 13f,
+            theme.AccentRgba);
+
+        controls.Add(new CompartmentControlRegion(
+            ControlId: "persona:create",
+            Kind: CompartmentControlKind.Button,
+            LocalBounds: footerRect,
+            Label: "+ New Persona"));
+
+        if (attention != AttentionUrgency.None)
+        {
+            builder.SetAttentionHint(attention, theme.AttentionGlowRgba);
+        }
+
+        return (builder.ToArray(), controls.MoveToImmutable());
     }
 
     private static void EmitTextBlocks(

@@ -123,4 +123,14 @@ public sealed class MeshRouter
     public int GetInboxDepth(ushort tileId) => _tileInboxes[tileId].Count;
 
     public bool HasPendingForTile(ushort tileId) => _tileInboxes[tileId].Count > 0;
+
+    internal void Reset()
+    {
+        for (var i = 0; i < _tileInboxes.Length; i++)
+        {
+            _tileInboxes[i].Clear();
+        }
+
+        _delayed.Clear();
+    }
 }

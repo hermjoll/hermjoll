@@ -43,6 +43,7 @@ public sealed class DisplayEdgeActor : IPeripheralEdgeActor
     public const uint DefaultRefreshMhz = 60_000;
     public const ulong DefaultMaxBufferBytes = 64UL * 1024 * 1024;
 
+    private readonly Lock _frontBufferGate = new();
     private readonly BufferCapTable _buffers;
     private readonly ClockEdgeActor _clock;
     private readonly List<DisplayMode> _modes;
@@ -154,9 +155,34 @@ public sealed class DisplayEdgeActor : IPeripheralEdgeActor
 
     public CreditSubscriptionStream Subscription => _subscription;
 
-    public ContentHash ComputeFrontBufferSha256() => ContentHash.ComputeSha256(_frontBuffer);
+    public ContentHash ComputeFrontBufferSha256()
+    {
+        lock (_frontBufferGate)
+        {
+            return ContentHash.ComputeSha256(_frontBuffer);
+        }
+    }
 
-    public void CopyFrontBuffer(Span<byte> destination) => _frontBuffer.AsSpan().CopyTo(destination);
+    public void CopyFrontBuffer(Span<byte> destination)
+    {
+        lock (_frontBufferGate)
+        {
+            _frontBuffer.AsSpan().CopyTo(destination);
+        }
+    }
+
+    /// <summary>
+    /// Atomically snapshots the active <see cref="DisplayMode"/> and a copy of the front buffer
+    /// so UI threads never pair a resized mode with a stale backing buffer.
+    /// </summary>
+    public void CopyFrontBufferSnapshot(out DisplayMode mode, out byte[] pixels)
+    {
+        lock (_frontBufferGate)
+        {
+            mode = _activeMode;
+            pixels = _frontBuffer.ToArray();
+        }
+    }
 
     public void AttachEventDelivery(Func<CapabilityToken, PushedHardwareEvent, ushort>? deliverCallback) =>
         _deliverCallback = deliverCallback;
@@ -287,15 +313,19 @@ public sealed class DisplayEdgeActor : IPeripheralEdgeActor
         var presented = false;
         if (item is not null)
         {
-            var matchesActive = item.Request.Width == _activeMode.Width
-                && item.Request.Height == _activeMode.Height
-                && item.Request.PixelFormat == _activeMode.PixelFormat
-                && item.BackingBytes.Length >= (long)item.Request.StrideBytes * item.Request.Height
-                && _frontBuffer.Length >= (long)_activeMode.StrideBytes * _activeMode.Height;
-
-            if (matchesActive)
+            bool matchesActive;
+            lock (_frontBufferGate)
             {
-                BlitToFrontBuffer(item.Request, item.BackingBytes);
+                matchesActive = item.Request.Width == _activeMode.Width
+                    && item.Request.Height == _activeMode.Height
+                    && item.Request.PixelFormat == _activeMode.PixelFormat
+                    && item.BackingBytes.Length >= (long)item.Request.StrideBytes * item.Request.Height
+                    && _frontBuffer.Length >= (long)_activeMode.StrideBytes * _activeMode.Height;
+
+                if (matchesActive)
+                {
+                    BlitToFrontBuffer(item.Request, item.BackingBytes);
+                }
             }
 
             _buffers.TryReturnToCompute(item.Request.Buffer, out _);
@@ -349,18 +379,23 @@ public sealed class DisplayEdgeActor : IPeripheralEdgeActor
         }
 
         SupersedePendingPresents();
-        _activeMode = _activeMode with
+        DisplayMode nextMode;
+        lock (_frontBufferGate)
         {
-            Width = width,
-            Height = height,
-            StrideBytes = stride,
-        };
-        _dpiScaleMilli = dpiScaleMilli;
-        _frontBuffer = new byte[(int)frontBytes];
+            _activeMode = _activeMode with
+            {
+                Width = width,
+                Height = height,
+                StrideBytes = stride,
+            };
+            _dpiScaleMilli = dpiScaleMilli;
+            _frontBuffer = new byte[(int)frontBytes];
+            nextMode = _activeMode;
+        }
 
         EmitOrCoalesceModeOrLink(
             DisplayEventTag.ModeChanged,
-            new DisplayModeEvent(_activeMode, _dpiScaleMilli).Encode());
+            new DisplayModeEvent(nextMode, _dpiScaleMilli).Encode());
         return true;
     }
 
@@ -475,8 +510,12 @@ public sealed class DisplayEdgeActor : IPeripheralEdgeActor
         }
 
         SupersedePendingPresents();
-        _activeMode = matched.Value;
-        _frontBuffer = new byte[(int)nextFrontBytes];
+        lock (_frontBufferGate)
+        {
+            _activeMode = matched.Value;
+            _frontBuffer = new byte[(int)nextFrontBytes];
+        }
+
         return EdgeIoResponse.OkScalar(_activeMode.ModeId, _activeMode.Encode());
     }
 

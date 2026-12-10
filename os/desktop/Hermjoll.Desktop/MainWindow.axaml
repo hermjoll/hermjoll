@@ -44,6 +44,7 @@
             <Button Content="Structure (Alt)" Click="OnToggleStructureClick" />
             <Button Content="Notes" Click="OnToggleNotesClick" />
             <Button Content="Log" Click="OnToggleLogClick" />
+            <Button Content="Personas" Click="OnFocusPersonasClick" />
             <Button Content="Run Verdandi" Click="OnRunVerdandiClick" />
             <Button Content="Save Disk" Click="OnSaveDiskClick" IsVisible="{Binding IsDiskBacked}" />
             <Button Content="Lock Vault" Click="OnLockVaultClick" Background="#7A2E3A" />
@@ -75,11 +76,14 @@
               CornerRadius="6"
               Focusable="True"
               Name="ViewportHost"
+              SizeChanged="OnViewportSizeChanged"
               PointerPressed="OnViewportPointerPressed"
+              PointerMoved="OnViewportPointerMoved"
+              PointerReleased="OnViewportPointerReleased"
               PointerWheelChanged="OnViewportPointerWheelChanged"
               KeyDown="OnViewportKeyDown"
               KeyUp="OnViewportKeyUp">
-        <Image Name="FramebufferImage" Stretch="Uniform" />
+        <Image Name="FramebufferImage" Stretch="Fill" />
       </Border>
 
       <!-- Collapsible Network & FLIP Peers Side Drawer -->

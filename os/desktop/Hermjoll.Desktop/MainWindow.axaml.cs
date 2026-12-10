@@ -22,7 +22,13 @@ internal sealed partial class MainWindow : Window, IDisposable
 {
     private readonly DesktopViewModel _viewModel;
     private readonly DispatcherTimer _tickTimer;
+    private readonly DispatcherTimer _resizeDebounceTimer;
     private WriteableBitmap? _framebufferBitmap;
+    private bool _isMiddleDragging;
+    private double _lastMiddleDragX;
+    private int _pendingViewportWidth;
+    private int _pendingViewportHeight;
+    private bool _hasPendingViewportResize;
     private bool _disposed;
 
     public MainWindow()
@@ -32,6 +38,7 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     public MainWindow(HermjollOsHostOptions options)
     {
+        _resizeDebounceTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(40), DispatcherPriority.Render, OnResizeDebounceTick);
         InitializeComponent();
         _viewModel = new DesktopViewModel(options, DispatchToUiThread);
         DataContext = _viewModel;
@@ -53,8 +60,10 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         _disposed = true;
+        _resizeDebounceTimer.Stop();
         _tickTimer.Stop();
         _viewModel.Display.FramePresented -= OnDisplayFramePresented;
+        FramebufferImage.Source = null;
         _framebufferBitmap?.Dispose();
         _framebufferBitmap = null;
         _viewModel.Dispose();
@@ -98,7 +107,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             return;
         }
 
-        var mode = _viewModel.Display.ActiveMode;
+        _viewModel.Display.CopyFrontBufferSnapshot(out var mode, out var frontPixels);
         if (mode.PixelFormat != Laeradr.Peripherals.Display.PixelFormat.Rgba8888Srgb)
         {
             return;
@@ -108,6 +117,12 @@ internal sealed partial class MainWindow : Window, IDisposable
         var height = (int)mode.Height;
         var srcStride = (int)mode.StrideBytes;
         if (width <= 0 || height <= 0 || srcStride < width * 4)
+        {
+            return;
+        }
+
+        var requiredBytes = (long)srcStride * height;
+        if (requiredBytes <= 0 || requiredBytes > frontPixels.Length)
         {
             return;
         }
@@ -126,12 +141,6 @@ internal sealed partial class MainWindow : Window, IDisposable
             hasDirtyRect = false;
         }
 
-        var frontPixels = _viewModel.Display.FrontBufferSpan.ToArray();
-        if ((long)srcStride * height > frontPixels.Length)
-        {
-            return;
-        }
-
         using (var locked = _framebufferBitmap.Lock())
         {
             var dstStride = locked.RowBytes;
@@ -142,7 +151,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             var copyBytes = (endX - startX) * 4;
             var xByteOffset = startX * 4;
 
-            if (copyBytes <= 0 || endY <= startY || xByteOffset + copyBytes > dstStride)
+            if (copyBytes <= 0 || endY <= startY || xByteOffset + copyBytes > dstStride || xByteOffset + copyBytes > srcStride)
             {
                 return;
             }
@@ -158,9 +167,61 @@ internal sealed partial class MainWindow : Window, IDisposable
         FramebufferImage.InvalidateVisual();
     }
 
+    private void OnViewportSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (_disposed || _resizeDebounceTimer is null)
+        {
+            return;
+        }
+
+        var availW = Math.Max(320.0, e.NewSize.Width - 2.0);
+        var availH = Math.Max(200.0, e.NewSize.Height - 2.0);
+        var scale = Math.Min(1.0, Math.Min(1920.0 / availW, 1080.0 / availH));
+        var targetW = Math.Clamp((int)Math.Round(availW * scale) & ~1, 320, 1920);
+        var targetH = Math.Clamp((int)Math.Round(availH * scale) & ~1, 200, 1080);
+
+        if (targetW == _pendingViewportWidth && targetH == _pendingViewportHeight && _hasPendingViewportResize)
+        {
+            return;
+        }
+
+        _pendingViewportWidth = targetW;
+        _pendingViewportHeight = targetH;
+        _hasPendingViewportResize = true;
+        _resizeDebounceTimer.Stop();
+        _resizeDebounceTimer.Start();
+    }
+
+    private void OnResizeDebounceTick(object? sender, EventArgs e)
+    {
+        _resizeDebounceTimer.Stop();
+        if (_disposed || !_hasPendingViewportResize)
+        {
+            return;
+        }
+
+        _hasPendingViewportResize = false;
+        _viewModel.OnViewportResized(_pendingViewportWidth, _pendingViewportHeight);
+    }
+
     private void OnViewportPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         ViewportHost.Focus();
+        var props = e.GetCurrentPoint(ViewportHost).Properties;
+        if (props.IsMiddleButtonPressed)
+        {
+            _isMiddleDragging = true;
+            _lastMiddleDragX = e.GetPosition(ViewportHost).X;
+            e.Pointer.Capture(ViewportHost);
+            e.Handled = true;
+            return;
+        }
+
+        if (!props.IsLeftButtonPressed)
+        {
+            return;
+        }
+
         var bounds = FramebufferImage.Bounds;
         if (bounds.Width <= 0 || bounds.Height <= 0)
         {
@@ -169,6 +230,40 @@ internal sealed partial class MainWindow : Window, IDisposable
 
         var pos = e.GetPosition(FramebufferImage);
         _viewModel.OnViewportClick(pos.X / bounds.Width, pos.Y / bounds.Height);
+    }
+
+    private void OnViewportPointerMoved(object? sender, PointerEventArgs e)
+    {
+        if (!_isMiddleDragging)
+        {
+            return;
+        }
+
+        var currentX = e.GetPosition(ViewportHost).X;
+        var deltaX = currentX - _lastMiddleDragX;
+        _lastMiddleDragX = currentX;
+        if (Math.Abs(deltaX) > 0.01)
+        {
+            _viewModel.OnViewportMiddleDrag(deltaX);
+        }
+
+        e.Handled = true;
+    }
+
+    private void OnViewportPointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (!_isMiddleDragging)
+        {
+            return;
+        }
+
+        _isMiddleDragging = false;
+        if (Equals(e.Pointer.Captured, ViewportHost))
+        {
+            e.Pointer.Capture(null);
+        }
+
+        e.Handled = true;
     }
 
     private void OnViewportPointerWheelChanged(object? sender, PointerWheelEventArgs e) =>
@@ -225,6 +320,8 @@ internal sealed partial class MainWindow : Window, IDisposable
     private void OnToggleNotesClick(object? sender, RoutedEventArgs e) => _viewModel.ToggleCompanionSheet(CompanionSheetKind.Notes);
 
     private void OnToggleLogClick(object? sender, RoutedEventArgs e) => _viewModel.ToggleCompanionSheet(CompanionSheetKind.Log);
+
+    private void OnFocusPersonasClick(object? sender, RoutedEventArgs e) => _viewModel.FocusPersonaPicker();
 
     private void OnRunVerdandiClick(object? sender, RoutedEventArgs e) => _viewModel.RunVerdandiApp();
 

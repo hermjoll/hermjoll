@@ -83,7 +83,10 @@ public sealed class HermjollOsHostSession : IDisposable
     private readonly ulong _journalCompartmentId;
     private readonly ulong _contactsCompartmentId;
     private readonly ulong _liveCodeCompartmentId;
+    private readonly ulong _personaPickerCompartmentId;
     private readonly SigningKeyPair _shellActorKey;
+    private readonly List<PersistedPersonaEntry> _additionalPersonas = [];
+    private readonly LaeradrContainer _kernelBootServiceContainer;
 
     private string _lastVerdandiResultSummary = "Not run yet (click Run Verdandi App)";
     private string _lastVerdandiSource = DefaultDemoAppVerdandiSource;
@@ -91,6 +94,7 @@ public sealed class HermjollOsHostSession : IDisposable
     private long _lastDiskSaveMs;
     private ulong _signedNoteEpoch = 1;
     private ulong _clockMs = 20_000;
+    private bool _bootServiceExecutedOnChip;
     private bool _surfacesDirty = true;
     private bool _frameDirty = true;
     private bool _diskDirty;
@@ -260,8 +264,12 @@ public sealed class HermjollOsHostSession : IDisposable
             AudioDspDeviceId = Bus.AttachPeripheral(AudioDsp).DeviceId;
 
             // 5. Compile/store Stage-2 kernel service bundle & run verified Hybrid-PQ KernelBoot against persistent BootRootKey.
-            var (svcHash, _, _) = CompileAndStoreVerdandi(DefaultKernelServiceVerdandiSource);
+            var (svcHash, _, svcBundle) = CompileAndStoreVerdandi(DefaultKernelServiceVerdandiSource);
             ServiceCodeBundleHash = svcHash;
+            var decodedBootSvc = LbcCodec.Decode(svcBundle.Payload.Span);
+            _kernelBootServiceContainer = decodedBootSvc.IsSuccess && decodedBootSvc.Value is not null
+                ? decodedBootSvc.Value
+                : IdleContainer;
             BootRootKey = loadedDiskState is not null
                 ? loadedDiskState.BootRootKey.ToKeyPair()
                 : SigningKeyPair.Generate(SigAlg.HybridEd25519MlDsa65);
@@ -299,7 +307,8 @@ public sealed class HermjollOsHostSession : IDisposable
             Underlay = new NicFlipUnderlay(Bus, NicCap, sinkActorId: 79_500);
             Underlay.LinkDiscoveryFrameReceived += OnLinkDiscoveryFrameReceived;
 
-            // 7. IdentityService (Argon2id Vault Gate): cold-reload persisted vault.hvl OR initialize first-boot vault.
+            // 7. IdentityService (Argon2id Vault Gate): three-tier hierarchy
+            //    Machine Domain -> Personal Domain -> User Personas (cold-reloaded OR provisioned on first boot).
             Identity = new IdentityService(SystemNetworkClock.Instance, CryptoNetworkRng.Instance);
             var passBytes = Encoding.UTF8.GetBytes(Options.VaultPassphrase);
             try
@@ -311,9 +320,25 @@ public sealed class HermjollOsHostSession : IDisposable
                     DefaultDomainId = ContentHash.TryParseHex(loadedDiskState.DefaultDomainIdHex, out var domHash)
                         ? new PrincipalId(domHash)
                         : VaultOwner;
+                    MachineDomainId = !string.IsNullOrWhiteSpace(loadedDiskState.MachineDomainIdHex) &&
+                                      ContentHash.TryParseHex(loadedDiskState.MachineDomainIdHex, out var machDomHash)
+                        ? new PrincipalId(machDomHash)
+                        : DefaultDomainId;
                     DefaultPersonaId = ContentHash.TryParseHex(loadedDiskState.DefaultPersonaIdHex, out var persHash)
                         ? new PrincipalId(persHash)
                         : VaultOwner;
+                    SecondaryPersonaId = !string.IsNullOrWhiteSpace(loadedDiskState.SecondaryPersonaIdHex) &&
+                                         ContentHash.TryParseHex(loadedDiskState.SecondaryPersonaIdHex, out var secPersHash)
+                        ? new PrincipalId(secPersHash)
+                        : PrincipalId.Zero;
+
+                    if (loadedDiskState.AdditionalPersonas is not null)
+                    {
+                        for (var i = 0; i < loadedDiskState.AdditionalPersonas.Count; i++)
+                        {
+                            _additionalPersonas.Add(loadedDiskState.AdditionalPersonas[i]);
+                        }
+                    }
 
                     if (!Options.StartLocked)
                     {
@@ -330,16 +355,31 @@ public sealed class HermjollOsHostSession : IDisposable
                         throw new InvalidOperationException($"Initial vault unlock failed: 0x{initUnlock.ErrorCode:X4}.");
                     }
 
+                    // Tier 1: Machine Domain ({MachineName}.machine) owning hardware peripherals, system logs & admin caps.
+                    var machineDomRes = Identity.CreateDomain(
+                        autoIntroPolicy: AutoIntroPolicy.Deny,
+                        sigAlg: SigAlg.Ed25519,
+                        vaultOwner: VaultOwner);
+                    if (!machineDomRes.Succeeded || machineDomRes.Value is null)
+                    {
+                        throw new InvalidOperationException($"CreateDomain(Machine) failed: 0x{machineDomRes.ErrorCode:X4}.");
+                    }
+
+                    MachineDomainId = machineDomRes.Value.DomainId;
+
+                    // Tier 2: Personal Domain (DomainLabel) owning sovereign user journals, galleries & enrolled devices.
                     var domRes = Identity.CreateDomain(
                         autoIntroPolicy: AutoIntroPolicy.AllowMembersToContact,
                         sigAlg: SigAlg.Ed25519,
                         vaultOwner: VaultOwner);
                     if (!domRes.Succeeded || domRes.Value is null)
                     {
-                        throw new InvalidOperationException($"CreateDomain failed: 0x{domRes.ErrorCode:X4}.");
+                        throw new InvalidOperationException($"CreateDomain(Personal) failed: 0x{domRes.ErrorCode:X4}.");
                     }
 
                     DefaultDomainId = domRes.Value.DomainId;
+
+                    // Tier 3: Primary user Persona + secondary starter Persona ("Work") inside Personal Domain.
                     var persRes = Identity.CreatePersona(
                         DefaultDomainId,
                         ContactPolicy.AllowDirectAndSharedDomain,
@@ -348,7 +388,7 @@ public sealed class HermjollOsHostSession : IDisposable
                         vaultOwner: VaultOwner);
                     if (!persRes.Succeeded || persRes.Value is null)
                     {
-                        throw new InvalidOperationException($"CreatePersona failed: 0x{persRes.ErrorCode:X4}.");
+                        throw new InvalidOperationException($"CreatePersona(Primary) failed: 0x{persRes.ErrorCode:X4}.");
                     }
 
                     DefaultPersonaId = persRes.Value.PersonaId;
@@ -359,6 +399,25 @@ public sealed class HermjollOsHostSession : IDisposable
                         signingSubkeyLeaseTicks: 5_000_000UL,
                         sigAlg: SigAlg.Ed25519,
                         vaultOwner: VaultOwner);
+
+                    var workRes = Identity.CreatePersona(
+                        DefaultDomainId,
+                        ContactPolicy.AllowDirectAndSharedDomain,
+                        SigAlg.Ed25519,
+                        selfClaimName: "Work",
+                        vaultOwner: VaultOwner);
+                    if (!workRes.Succeeded || workRes.Value is null)
+                    {
+                        throw new InvalidOperationException($"CreatePersona(Work) failed: 0x{workRes.ErrorCode:X4}.");
+                    }
+
+                    SecondaryPersonaId = workRes.Value.PersonaId;
+                    _additionalPersonas.Add(new PersistedPersonaEntry(
+                        SecondaryPersonaId.Value.ToString(),
+                        DefaultDomainId.Value.ToString(),
+                        "Work",
+                        DomainLabel,
+                        InitialBalanceMicroJoules: 100_000L));
 
                     if (Options.StartLocked)
                     {
@@ -451,6 +510,37 @@ public sealed class HermjollOsHostSession : IDisposable
                 persistenceManager: Persistence,
                 compartmentManager: Microkernel);
 
+            // Seed initial EnergyCredit balances and register all Personal Domain Personas in PersonaPicker.
+            Shell.RoyaltyEngine.SetInitialBalance(DefaultPersonaId, 250_000L);
+            var registeredSecondary = false;
+            for (var i = 0; i < _additionalPersonas.Count; i++)
+            {
+                var p = _additionalPersonas[i];
+                if (!ContentHash.TryParseHex(p.PersonaIdHex, out var pHash))
+                {
+                    continue;
+                }
+
+                var pid = new PrincipalId(pHash);
+                var domId = ContentHash.TryParseHex(p.DomainIdHex, out var dHash)
+                    ? new PrincipalId(dHash)
+                    : DefaultDomainId;
+                var label = string.IsNullOrWhiteSpace(p.DomainLabel) ? DomainLabel : p.DomainLabel;
+                var petname = string.IsNullOrWhiteSpace(p.Petname) ? $"Persona-{i + 2}" : p.Petname;
+                Shell.PersonaPicker.RegisterPersona(pid, domId, petname, label);
+                Shell.RoyaltyEngine.SetInitialBalance(pid, p.InitialBalanceMicroJoules);
+                if (pid == SecondaryPersonaId)
+                {
+                    registeredSecondary = true;
+                }
+            }
+
+            if (!SecondaryPersonaId.IsZero && !registeredSecondary)
+            {
+                Shell.PersonaPicker.RegisterPersona(SecondaryPersonaId, DefaultDomainId, "Work", DomainLabel);
+                Shell.RoyaltyEngine.SetInitialBalance(SecondaryPersonaId, 100_000L);
+            }
+
             foreach (var dev in Boot.HardwareManifest.Devices)
             {
                 Shell.SystemStatus.UpdateDeviceStatus(
@@ -484,11 +574,24 @@ public sealed class HermjollOsHostSession : IDisposable
                 if (decodedGallery.Succeeded && decodedGallery.Value is not null)
                 {
                     Shell.SceneGraph.BindState(decodedGallery.Value);
+                    Shell.GalleryRegistry.SyncNextCompartmentId(decodedGallery.Value);
                     _systemStatusCompartmentId = loadedDiskState.SystemStatusCompartmentId;
                     _guideCompartmentId = loadedDiskState.GuideCompartmentId;
                     _journalCompartmentId = loadedDiskState.JournalCompartmentId;
                     _contactsCompartmentId = loadedDiskState.ContactsCompartmentId;
                     _liveCodeCompartmentId = loadedDiskState.LiveCodeCompartmentId;
+                    _personaPickerCompartmentId = loadedDiskState.PersonaPickerCompartmentId;
+                    if (_personaPickerCompartmentId == 0 ||
+                        !Shell.SceneGraph.State.Compartments.ContainsKey(_personaPickerCompartmentId))
+                    {
+                        _personaPickerCompartmentId = SpawnAppCompartment(
+                            "Persona Picker",
+                            "hermjoll/utility/persona-picker",
+                            new GallerySlot(Row: 2, ColIndex: 0),
+                            owningPersonaId: PrincipalId.Zero,
+                            owningDomainId: MachineDomainId);
+                    }
+
                     restoredGalleryFromDisk = true;
                 }
             }
@@ -506,7 +609,19 @@ public sealed class HermjollOsHostSession : IDisposable
 
                 _journalCompartmentId = SpawnAppCompartment("Journal & Mesh", "hermjoll/app/journal", new GallerySlot(Row: 1, ColIndex: 1));
                 _contactsCompartmentId = SpawnAppCompartment("Contacts & Peers", "hermjoll/app/contacts", new GallerySlot(Row: 1, ColIndex: 2));
-                _liveCodeCompartmentId = SpawnAppCompartment("Live Verdandi Code", "hermjoll/app/live-code", new GallerySlot(Row: 0, ColIndex: 0));
+                var liveCodeOwner = !SecondaryPersonaId.IsZero ? SecondaryPersonaId : DefaultPersonaId;
+                _liveCodeCompartmentId = SpawnAppCompartment(
+                    "Live Verdandi Code",
+                    "hermjoll/app/live-code",
+                    new GallerySlot(Row: 0, ColIndex: 0),
+                    owningPersonaId: liveCodeOwner,
+                    owningDomainId: DefaultDomainId);
+                _personaPickerCompartmentId = SpawnAppCompartment(
+                    "Persona Picker",
+                    "hermjoll/utility/persona-picker",
+                    new GallerySlot(Row: 2, ColIndex: 0),
+                    owningPersonaId: PrincipalId.Zero,
+                    owningDomainId: MachineDomainId);
             }
 
             Shell.SystemLog.Append(
@@ -519,6 +634,8 @@ public sealed class HermjollOsHostSession : IDisposable
 
             if (Shell.VaultGate.IsUnlocked)
             {
+                EnsurePersistedDomainsRestoredLocked();
+                EnsureKernelBootServiceExecutedOnChipLocked();
                 Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, _systemStatusCompartmentId));
             }
 
@@ -625,9 +742,19 @@ public sealed class HermjollOsHostSession : IDisposable
 
     public SealedVaultBlob? SealedVaultBlob { get; }
 
+    public PrincipalId MachineDomainId { get; }
+
+    public string MachineDomainLabel => $"{MachineName}.machine";
+
+    public PrincipalId PersonalDomainId => DefaultDomainId;
+
     public PrincipalId DefaultDomainId { get; }
 
     public PrincipalId DefaultPersonaId { get; }
+
+    public PrincipalId SecondaryPersonaId { get; }
+
+    public ulong PersonaPickerCompartmentId => _personaPickerCompartmentId;
 
     public ISettlementAdapter SettlementAdapter { get; }
 
@@ -654,6 +781,8 @@ public sealed class HermjollOsHostSession : IDisposable
     public bool IsVaultUnlocked => Shell.VaultGate.IsUnlocked;
 
     public string LastVerdandiResultSummary => _lastVerdandiResultSummary;
+
+    public string? LastControlActionSummary { get; private set; }
 
     public int ConnectedPeerCount => _peers.Count;
 
@@ -700,6 +829,12 @@ public sealed class HermjollOsHostSession : IDisposable
         ArgumentNullException.ThrowIfNull(passphrase);
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                message = "Session has been disposed.";
+                return false;
+            }
+
             if (Shell.VaultGate.IsUnlocked)
             {
                 message = "Vault is already unlocked.";
@@ -714,6 +849,8 @@ public sealed class HermjollOsHostSession : IDisposable
             }
 
             _lockedPassphraseBuffer.Clear();
+            EnsurePersistedDomainsRestoredLocked();
+            EnsureKernelBootServiceExecutedOnChipLocked();
             Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, _systemStatusCompartmentId));
             Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "VaultGate", "Device Vault unlocked via Argon2id.");
             _surfacesDirty = true;
@@ -734,6 +871,11 @@ public sealed class HermjollOsHostSession : IDisposable
     {
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             Shell.VaultGate.LockNow(
                 Shell.SceneGraph,
                 Shell.AudioDsp,
@@ -767,10 +909,38 @@ public sealed class HermjollOsHostSession : IDisposable
 
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             _clockMs += (ulong)step;
             Bus.Clock.Advance((ulong)step);
             Bus.AdvanceDelayedCommands();
             FlipNode.Tick();
+
+            // Step real interaction-net cycles on the 4x4 ChipSimulator whenever active work is queued.
+            if (Chip.HasPendingWork)
+            {
+                var steppedCycles = 0;
+                for (var c = 0; c < 8 && Chip.HasPendingWork; c++)
+                {
+                    if (Chip.StepCycle(out _))
+                    {
+                        steppedCycles++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
+                if (steppedCycles > 0)
+                {
+                    _surfacesDirty = true;
+                    _frameDirty = true;
+                }
+            }
 
             // Periodic L2 peer discovery beacon every 2 seconds so peers launched at any time find each other!
             var nowMs = SystemNetworkClock.Instance.NowMilliseconds;
@@ -816,6 +986,11 @@ public sealed class HermjollOsHostSession : IDisposable
         RenderedFrameReport report;
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return LastFrameReport;
+            }
+
             if (_surfacesDirty)
             {
                 RepaintAllCompartmentSurfacesLocked();
@@ -838,6 +1013,11 @@ public sealed class HermjollOsHostSession : IDisposable
     {
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             for (var i = 0; i < cycles; i++)
             {
                 Chip.StepCycle(out _);
@@ -882,6 +1062,11 @@ public sealed class HermjollOsHostSession : IDisposable
 
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
             SaveDiskStateLocked();
             _diskDirty = false;
             _lastDiskSaveMs = SystemNetworkClock.Instance.NowMilliseconds;
@@ -1169,26 +1354,27 @@ public sealed class HermjollOsHostSession : IDisposable
         var entryTemplate = container.Templates[(int)entryIdx];
         var returnRootIdx = entryTemplate.RootPortCount >= 2 ? 1u : 0u;
 
-        var sim = new ChipSimulator(
-            container,
-            new SimulatorConfig(
-                MeshWidth: Options.MeshWidth,
-                MeshHeight: Options.MeshHeight,
-                SlotsPerTile: 65_536,
-                ActiveQueueCapacity: 8_192,
-                MaxSteps: 500_000,
-                ValidateContainer: true));
-        sim.LoadEntry(tileId: 0, regionId: 0);
-        var runRes = sim.Run(500_000);
-        var val = sim.ReadRootValue(returnRootIdx, tileId: 0);
-        var renderedVal = val.Kind == SimValueKind.I32 ? val.AsI32().ToString(CultureInfo.InvariantCulture) : val.ToString();
-
         var bundle = HermjollObject.CreateCodeBundle([], compiled.LbcBytes.ToArray());
         T2Store.Put(bundle);
 
         lock (_sessionLock)
         {
-            _lastVerdandiResultSummary = $"Result={renderedVal} | {runRes.TotalInteractions} ops | {compiled.LbcBytes.Length} B | #{bundle.Hash.ToString()[..10]}";
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return (false, "Session has been disposed.", ContentHash.Zero);
+            }
+
+            var opsBefore = GetTotalChipInteractionsLocked();
+            Chip.LoadContainer(container, preserveCounters: true);
+            Chip.LoadEntry(tileId: 0, regionId: 0);
+            var runRes = Chip.Run(500_000);
+            var val = Chip.ReadRootValue(returnRootIdx, tileId: 0);
+            var renderedVal = val.Kind == SimValueKind.I32 ? val.AsI32().ToString(CultureInfo.InvariantCulture) : val.ToString();
+            var runOps = runRes.TotalInteractions >= opsBefore
+                ? runRes.TotalInteractions - opsBefore
+                : runRes.TotalInteractions;
+
+            _lastVerdandiResultSummary = $"Result={renderedVal} | {runOps} ops | {compiled.LbcBytes.Length} B | #{bundle.Hash.ToString()[..10]}";
             Shell.SystemLog.Append(
                 Bus.Clock.CurrentTicks,
                 LogSeverity.Info,
@@ -1198,18 +1384,167 @@ public sealed class HermjollOsHostSession : IDisposable
             _frameDirty = true;
             _diskDirty = true;
             RepaintAllCompartmentSurfacesLocked();
+            _surfacesDirty = false;
             LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
         }
 
         RaiseStateChanged();
         return (true, _lastVerdandiResultSummary, bundle.Hash);
     }
 
+    /// <summary>
+    /// Dynamically resizes the managed RGBA8888 <see cref="DisplayEdgeActor"/> viewport to match
+    /// the host window's exact pixel bounds (clamped to <c>[320..3840] x [200..2160]</c>, even dimensions).
+    /// </summary>
+    public bool ResizeViewport(int width, int height)
+    {
+        var clampedW = Math.Clamp(width, 320, 3840) & ~1;
+        var clampedH = Math.Clamp(height, 200, 2160) & ~1;
+        if (clampedW < 320)
+        {
+            clampedW = 320;
+        }
+
+        if (clampedH < 200)
+        {
+            clampedH = 200;
+        }
+
+        var resized = false;
+        lock (_sessionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            if (Display.ActiveMode.Width == (uint)clampedW && Display.ActiveMode.Height == (uint)clampedH)
+            {
+                return false;
+            }
+
+            if (!Display.SetDynamicViewportSize((uint)clampedW, (uint)clampedH))
+            {
+                return false;
+            }
+
+            _frameDirty = true;
+            LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
+            resized = true;
+        }
+
+        if (resized)
+        {
+            RaiseStateChanged();
+        }
+
+        return resized;
+    }
+
+    /// <summary>
+    /// Smoothly zooms the 3D Gallery camera horizontal FOV (smaller FOV = zoom in, larger FOV = zoom out).
+    /// </summary>
+    public void ZoomGallery(float deltaFovDeg)
+    {
+        lock (_sessionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !Shell.VaultGate.IsUnlocked)
+            {
+                return;
+            }
+
+            Shell.SceneGraph.ZoomBy(deltaFovDeg);
+            Shell.LockGuard.BeginLayoutTransition(_clockMs, Shell.Accessibility.ReducedMotion);
+            _frameDirty = true;
+            _diskDirty = true;
+            LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
+        }
+
+        RaiseStateChanged();
+    }
+
+    /// <summary>
+    /// Focuses and centers the interactive 3D Persona Picker compartment front-and-center in the Gallery.
+    /// </summary>
+    public bool FocusPersonaPicker() => FocusAndCenterCompartment(_personaPickerCompartmentId);
+
+    /// <summary>
+    /// Explicitly focuses a compartment and rotates the Gallery so it sits front-and-center.
+    /// </summary>
+    public bool FocusAndCenterCompartment(ulong compartmentId)
+    {
+        lock (_sessionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                !Shell.VaultGate.IsUnlocked ||
+                !Shell.SceneGraph.State.Compartments.TryGetValue(compartmentId, out var comp))
+            {
+                return false;
+            }
+
+            Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, compartmentId));
+            comp.AttentionUrgency = AttentionUrgency.None;
+            Shell.SceneGraph.CenterOnCompartment(compartmentId);
+            if (Shell.SceneGraph.State.DeviceProfile == DeviceProfile.Phone)
+            {
+                Shell.SceneGraph.State.ActivePhoneCompartmentId = compartmentId;
+                Shell.SceneGraph.State.PhoneOverviewMode = false;
+            }
+
+            _surfacesDirty = true;
+            RepaintAllCompartmentSurfacesLocked();
+            _surfacesDirty = false;
+            _frameDirty = true;
+            _diskDirty = true;
+            LastFrameReport = RenderFrameLocked();
+            _frameDirty = false;
+        }
+
+        RaiseStateChanged();
+        return true;
+    }
+
+    /// <summary>
+    /// Creates a real cryptographic Persona inside the user's Personal Domain, registers it in
+    /// <see cref="HermjollUxShell.PersonaPicker"/> with a starter EnergyCredit balance, persists it in
+    /// <see cref="MachineDiskState.AdditionalPersonas"/>, and repaints the Persona Picker compartment.
+    /// </summary>
+    public PrincipalId? CreateUserPersona(string? petname = null)
+    {
+        PrincipalId? created;
+        lock (_sessionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return null;
+            }
+
+            created = CreateUserPersonaLocked(petname, out _, out _);
+            if (created is not null)
+            {
+                RepaintAllCompartmentSurfacesLocked();
+                _surfacesDirty = false;
+                LastFrameReport = RenderFrameLocked();
+                _frameDirty = false;
+            }
+        }
+
+        if (created is not null)
+        {
+            RaiseStateChanged();
+        }
+
+        return created;
+    }
+
     public void RotateGallery(float deltaYawDeg)
     {
         lock (_sessionLock)
         {
-            if (!Shell.VaultGate.IsUnlocked)
+            if (Volatile.Read(ref _disposed) != 0 || !Shell.VaultGate.IsUnlocked)
             {
                 return;
             }
@@ -1228,6 +1563,11 @@ public sealed class HermjollOsHostSession : IDisposable
     {
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             Shell.SceneGraph.State.DeviceProfile = profile;
             Shell.SceneGraph.State.Revision++;
             if (profile == DeviceProfile.Phone && Shell.SceneGraph.State.ActivePhoneCompartmentId is null)
@@ -1250,6 +1590,11 @@ public sealed class HermjollOsHostSession : IDisposable
         ArgumentNullException.ThrowIfNull(theme);
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             Shell.Theme = theme;
             Shell.Accessibility = Shell.Accessibility with { HighContrast = theme.Kind == ThemeKind.HighContrast };
             _surfacesDirty = true;
@@ -1266,7 +1611,7 @@ public sealed class HermjollOsHostSession : IDisposable
     {
         lock (_sessionLock)
         {
-            if (!Shell.VaultGate.IsUnlocked)
+            if (Volatile.Read(ref _disposed) != 0 || !Shell.VaultGate.IsUnlocked)
             {
                 return;
             }
@@ -1283,7 +1628,7 @@ public sealed class HermjollOsHostSession : IDisposable
     {
         lock (_sessionLock)
         {
-            if (!Shell.VaultGate.IsUnlocked)
+            if (Volatile.Read(ref _disposed) != 0 || !Shell.VaultGate.IsUnlocked)
             {
                 return;
             }
@@ -1292,16 +1637,7 @@ public sealed class HermjollOsHostSession : IDisposable
                 ? Shell.Focus.FocusedTarget.TargetId
                 : _systemStatusCompartmentId;
 
-            var existing = Shell.SceneGraph.State.TransientSheets.FirstOrDefault(s => s.ParentCompartmentId == targetId && s.Kind == kind && s.IsVisible);
-            if (existing is not null)
-            {
-                Shell.SceneGraph.CloseCompanionSheet(existing.SheetId);
-                Shell.Focus.CloseSheetAndRestoreParent(existing.SheetId, targetId, Shell.SceneGraph.State);
-            }
-            else
-            {
-                Shell.SceneGraph.OpenCompanionSheet(targetId, kind);
-            }
+            ToggleCompanionSheetLocked(targetId, kind);
 
             _frameDirty = true;
             LastFrameReport = RenderFrameLocked();
@@ -1314,6 +1650,11 @@ public sealed class HermjollOsHostSession : IDisposable
     {
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             var pitchRad = pitchDeg * Math.PI / 180.0;
             var rollRad = rollDeg * Math.PI / 180.0;
             const float g = ImuEdgeActor.StandardGravityMps2;
@@ -1338,13 +1679,21 @@ public sealed class HermjollOsHostSession : IDisposable
 
     /// <summary>
     /// Routes a live pointer click from the Avalonia viewport through <see cref="PointerEdgeActor"/>
-    /// and <see cref="InputRouter.HitTestScreenPoint"/> into the 4-layer 3D Gallery.
+    /// and <see cref="InputRouter.HitTestScreenPoint"/> into the 4-layer 3D Gallery, dispatching
+    /// in-3D Compositor Chrome triggers and Content Well interactive controls.
     /// </summary>
     public RaycastHit HandlePointerClick(double normX, double normY)
     {
         RaycastHit hit;
+        var shouldRunVerdandi = false;
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return RaycastHit.Miss;
+            }
+
+            LastControlActionSummary = null;
             var w = (int)Display.ActiveMode.Width;
             var h = (int)Display.ActiveMode.Height;
             var sx = (float)(Math.Clamp(normX, 0.0, 1.0) * w);
@@ -1375,21 +1724,31 @@ public sealed class HermjollOsHostSession : IDisposable
                         {
                             case HudControlKind.RotateLeftArrow:
                                 Shell.SceneGraph.RotateYaw(-Shell.SceneGraph.State.SlotAngularWidthDeg);
+                                LastControlActionSummary = "Rotated Gallery left.";
                                 break;
                             case HudControlKind.RotateRightArrow:
                                 Shell.SceneGraph.RotateYaw(Shell.SceneGraph.State.SlotAngularWidthDeg);
+                                LastControlActionSummary = "Rotated Gallery right.";
                                 break;
                             case HudControlKind.StructureOverlayButton:
                                 Shell.KeyboardController.ToggleStructureOverlayLatch();
+                                LastControlActionSummary = Shell.KeyboardController.IsStructureOverlayActive
+                                    ? "Structure Overlay enabled."
+                                    : "Structure Overlay disabled.";
                                 break;
                             case HudControlKind.GallerySwitcher:
                                 CycleGalleryLocked();
+                                LastControlActionSummary = $"Switched to {Shell.GalleryRegistry.ActiveGallery.Name}.";
                                 break;
                         }
 
                         break;
 
                     case ZLayer.GalleryCylinderLayer:
+                        var previouslyFocusedId = Shell.Focus.FocusedTarget.Kind == FocusTargetKind.Compartment
+                            ? Shell.Focus.FocusedTarget.TargetId
+                            : 0UL;
+
                         Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, hit.TargetId));
                         if (Shell.SceneGraph.State.Compartments.TryGetValue(hit.TargetId, out var comp))
                         {
@@ -1398,6 +1757,24 @@ public sealed class HermjollOsHostSession : IDisposable
                             {
                                 Shell.SceneGraph.State.ActivePhoneCompartmentId = hit.TargetId;
                                 Shell.SceneGraph.State.PhoneOverviewMode = false;
+                            }
+
+                            var ctrlHit = InputRouter.HitTestCompartmentControl(
+                                comp,
+                                hit.LocalU,
+                                hit.LocalV,
+                                CompartmentChromeLayout.DefaultHeaderHeightPx,
+                                Shell.SceneGraph.State);
+
+                            if (ctrlHit.Hit)
+                            {
+                                DispatchCompartmentControlLocked(comp, ctrlHit.Control, ref shouldRunVerdandi);
+                            }
+                            else if (previouslyFocusedId != hit.TargetId)
+                            {
+                                Shell.SceneGraph.CenterOnCompartment(hit.TargetId);
+                                _diskDirty = true;
+                                LastControlActionSummary = $"Focused & centered {comp.Title}.";
                             }
                         }
 
@@ -1413,7 +1790,15 @@ public sealed class HermjollOsHostSession : IDisposable
 
                 _frameDirty = true;
                 LastFrameReport = RenderFrameLocked();
+                _frameDirty = false;
             }
+        }
+
+        if (shouldRunVerdandi)
+        {
+            var (_, summary, _) = CompileAndRunVerdandiApp();
+            LastControlActionSummary = $"Verdandi on 4x4 chip: {summary}";
+            return hit;
         }
 
         if (hit.Hit)
@@ -1426,14 +1811,27 @@ public sealed class HermjollOsHostSession : IDisposable
 
     public void HandlePointerWheel(double deltaX, double deltaY)
     {
-        var delta = Math.Abs(deltaX) > Math.Abs(deltaY) ? deltaX : deltaY;
-        if (Math.Abs(delta) < 1e-4)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
         PointerDevice.InjectScroll((int)(deltaX * 120.0), (int)(deltaY * 120.0));
-        RotateGallery((float)(-delta * 10.0));
+
+        if (Math.Abs(deltaX) > Math.Abs(deltaY))
+        {
+            if (Math.Abs(deltaX) >= 1e-4)
+            {
+                RotateGallery((float)(-deltaX * 6.0));
+            }
+
+            return;
+        }
+
+        if (Math.Abs(deltaY) >= 1e-4)
+        {
+            ZoomGallery((float)(-deltaY * 5.0));
+        }
     }
 
     /// <summary>
@@ -1442,12 +1840,22 @@ public sealed class HermjollOsHostSession : IDisposable
     /// </summary>
     public KeyboardDispatchResult HandleKeyEvent(ushort hidUsage, KeyAction action, KeyModifiers modifiers, uint codepoint = 0)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return new KeyboardDispatchResult(KeyboardActionKind.None, default, StructureOverlayActive: false, Consumed: false);
+        }
+
         Keyboard.InjectKeyEvent(hidUsage, action, modifiers, codepoint);
 
         KeyboardDispatchResult dispatch;
         var shouldRaise = false;
         lock (_sessionLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return new KeyboardDispatchResult(KeyboardActionKind.None, default, StructureOverlayActive: false, Consumed: false);
+            }
+
             var evt = new KeyEvent(
                 new InputEventHeader(Bus.Clock.CurrentTicks, 1UL, (ushort)KeyboardDeviceId, InputEventAttributes.None, 0U),
                 hidUsage,
@@ -1465,6 +1873,8 @@ public sealed class HermjollOsHostSession : IDisposable
                     var res = Shell.VaultGate.TryUnlock(candidate);
                     if (res.Succeeded)
                     {
+                        EnsurePersistedDomainsRestoredLocked();
+                        EnsureKernelBootServiceExecutedOnChipLocked();
                         Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, _systemStatusCompartmentId));
                         _surfacesDirty = true;
                     }
@@ -1513,36 +1923,37 @@ public sealed class HermjollOsHostSession : IDisposable
             return;
         }
 
-        // Flush persistent disk state cleanly on shutdown (leaving volatile chip SRAM & RAM unpersisted).
-        if (!string.IsNullOrWhiteSpace(PersistentDirectory) && Shell is not null && T2Store is not null && FlipIdentity is not null && BootRootKey is not null)
+        // Acquire _sessionLock so any in-flight Tick/mutator completes before tearing down shared resources.
+        lock (_sessionLock)
         {
-            try
+            // Flush persistent disk state cleanly on shutdown (leaving volatile chip SRAM & RAM unpersisted).
+            if (!string.IsNullOrWhiteSpace(PersistentDirectory) && Shell is not null && T2Store is not null && FlipIdentity is not null && BootRootKey is not null)
             {
-                lock (_sessionLock)
+                try
                 {
                     SaveDiskStateLocked();
                 }
+                catch (IOException)
+                {
+                    // Best-effort flush during shutdown.
+                }
             }
-            catch (IOException)
+
+            if (Underlay is not null)
             {
-                // Best-effort flush during shutdown.
+                Underlay.LinkDiscoveryFrameReceived -= OnLinkDiscoveryFrameReceived;
             }
-        }
 
-        if (Underlay is not null)
-        {
-            Underlay.LinkDiscoveryFrameReceived -= OnLinkDiscoveryFrameReceived;
-        }
+            FlipNode?.Dispose();
+            Underlay?.Dispose();
+            if (Bus is not null && NicDeviceId != 0)
+            {
+                Bus.DetachPeripheral(NicDeviceId);
+            }
 
-        FlipNode?.Dispose();
-        Underlay?.Dispose();
-        if (Bus is not null && NicDeviceId != 0)
-        {
-            Bus.DetachPeripheral(NicDeviceId);
+            UdpBackend?.Dispose();
+            Identity?.Dispose();
         }
-
-        UdpBackend?.Dispose();
-        Identity?.Dispose();
     }
 
     private void SaveDiskStateLocked()
@@ -1603,7 +2014,11 @@ public sealed class HermjollOsHostSession : IDisposable
             SavedPeerEndPoints: [.. _savedPeerEndPoints],
             PeerFeed: feedList,
             LastVerdandiSource: _lastVerdandiSource,
-            LastVerdandiResultSummary: _lastVerdandiResultSummary);
+            LastVerdandiResultSummary: _lastVerdandiResultSummary,
+            MachineDomainIdHex: MachineDomainId.Value.ToString(),
+            SecondaryPersonaIdHex: SecondaryPersonaId.IsZero ? null : SecondaryPersonaId.Value.ToString(),
+            PersonaPickerCompartmentId: _personaPickerCompartmentId,
+            AdditionalPersonas: [.. _additionalPersonas]);
 
         MachineDiskState.SaveAtomic(PersistentDirectory, manifest, SealedVaultBlob);
     }
@@ -1623,12 +2038,229 @@ public sealed class HermjollOsHostSession : IDisposable
         Shell.SwitchGallery(nextId, _clockMs);
     }
 
-    private ulong SpawnAppCompartment(string title, string appKind, GallerySlot slot)
+    private ulong SpawnAppCompartment(
+        string title,
+        string appKind,
+        GallerySlot slot,
+        PrincipalId? owningPersonaId = null,
+        PrincipalId? owningDomainId = null)
     {
         var id = Shell.GalleryRegistry.AllocateCompartmentId();
-        var node = new CompartmentNode(id, title, DefaultPersonaId, DefaultDomainId, slot, appKind);
+        var node = new CompartmentNode(
+            id,
+            title,
+            owningPersonaId ?? DefaultPersonaId,
+            owningDomainId ?? DefaultDomainId,
+            slot,
+            appKind);
         Shell.SceneGraph.TryPlaceCompartment(node, slot, allowDisplace: true);
         return id;
+    }
+
+    private void ToggleCompanionSheetLocked(ulong targetId, CompanionSheetKind kind)
+    {
+        var existing = Shell.SceneGraph.State.TransientSheets.FirstOrDefault(s => s.ParentCompartmentId == targetId && s.Kind == kind && s.IsVisible);
+        if (existing is not null)
+        {
+            Shell.SceneGraph.CloseCompanionSheet(existing.SheetId);
+            Shell.Focus.CloseSheetAndRestoreParent(existing.SheetId, targetId, Shell.SceneGraph.State);
+        }
+        else
+        {
+            Shell.SceneGraph.OpenCompanionSheet(targetId, kind);
+        }
+    }
+
+    private void DispatchCompartmentControlLocked(
+        CompartmentNode comp,
+        CompartmentControlRegion control,
+        ref bool shouldRunVerdandi)
+    {
+        switch (control.Kind)
+        {
+            case CompartmentControlKind.ChromeNotesTrigger:
+                ToggleCompanionSheetLocked(comp.CompartmentId, CompanionSheetKind.Notes);
+                LastControlActionSummary = $"Toggled Notes sheet for {comp.Title}.";
+                return;
+            case CompartmentControlKind.ChromeLogTrigger:
+                ToggleCompanionSheetLocked(comp.CompartmentId, CompanionSheetKind.Log);
+                LastControlActionSummary = $"Toggled Log sheet for {comp.Title}.";
+                return;
+            case CompartmentControlKind.ChromeCodeTrigger:
+                ToggleCompanionSheetLocked(comp.CompartmentId, CompanionSheetKind.Code);
+                LastControlActionSummary = $"Toggled Code sheet for {comp.Title}.";
+                return;
+            case CompartmentControlKind.ChromeHistoryTrigger:
+                ToggleCompanionSheetLocked(comp.CompartmentId, CompanionSheetKind.History);
+                LastControlActionSummary = $"Toggled History sheet for {comp.Title}.";
+                return;
+            case CompartmentControlKind.ChromePersonaBadge:
+                if (Shell.SceneGraph.State.Compartments.TryGetValue(_personaPickerCompartmentId, out var pickerComp))
+                {
+                    Shell.Focus.FocusExplicitly(new FocusTarget(FocusTargetKind.Compartment, _personaPickerCompartmentId));
+                    pickerComp.AttentionUrgency = AttentionUrgency.None;
+                    Shell.SceneGraph.CenterOnCompartment(_personaPickerCompartmentId);
+                    _diskDirty = true;
+                    LastControlActionSummary = "Focused Persona Picker.";
+                }
+
+                return;
+        }
+
+        if (string.Equals(control.ControlId, "run-verdandi", StringComparison.Ordinal))
+        {
+            shouldRunVerdandi = true;
+            return;
+        }
+
+        if (string.Equals(control.ControlId, "step-chip", StringComparison.Ordinal))
+        {
+            for (var i = 0; i < 16; i++)
+            {
+                Chip.StepCycle(out _);
+            }
+
+            Microkernel.RunSchedulingEpoch();
+            _surfacesDirty = true;
+            LastControlActionSummary = $"Stepped 4x4 Chip 16 cycles ({GetTotalChipInteractionsLocked()} ops).";
+            return;
+        }
+
+        if (string.Equals(control.ControlId, "persona:create", StringComparison.Ordinal))
+        {
+            var created = CreateUserPersonaLocked(null, out var createdName, out var createErr);
+            LastControlActionSummary = created is not null
+                ? $"Created Persona '{createdName}' in {DomainLabel}."
+                : createErr ?? "Unable to create Persona.";
+            return;
+        }
+
+        if (control.ControlId.StartsWith("persona:toggle:", StringComparison.Ordinal))
+        {
+            var pidText = !string.IsNullOrWhiteSpace(control.Payload)
+                ? control.Payload
+                : control.ControlId["persona:toggle:".Length..];
+            if (ContentHash.TryParseHex(pidText, out var pidHash))
+            {
+                var targetPid = new PrincipalId(pidHash);
+                if (!targetPid.IsZero)
+                {
+                    var nowVisible = Shell.PersonaPickerApp.TogglePersonaVisibility(targetPid, Shell.SceneGraph, AudioDsp, Shell.Focus);
+                    var badge = Shell.PersonaPicker.BuildBadge(targetPid);
+                    _surfacesDirty = true;
+                    _diskDirty = true;
+                    LastControlActionSummary = $"Persona {badge.Petname} {(nowVisible ? "shown in Gallery" : "filtered OFF")}.";
+                }
+            }
+
+            return;
+        }
+
+        if (control.ControlId.StartsWith("persona:select:", StringComparison.Ordinal))
+        {
+            var pidText = !string.IsNullOrWhiteSpace(control.Payload)
+                ? control.Payload
+                : control.ControlId["persona:select:".Length..];
+            if (ContentHash.TryParseHex(pidText, out var pidHash))
+            {
+                var targetPid = new PrincipalId(pidHash);
+                if (!targetPid.IsZero)
+                {
+                    Shell.PersonaPickerApp.SetActiveCreationPersona(targetPid);
+                    var badge = Shell.PersonaPicker.BuildBadge(targetPid);
+                    _surfacesDirty = true;
+                    _diskDirty = true;
+                    LastControlActionSummary = $"Active creation Persona set to {badge.Petname}.";
+                }
+            }
+        }
+    }
+
+    private PrincipalId? CreateUserPersonaLocked(string? petname, out string resolvedName, out string? errorMessage)
+    {
+        resolvedName = string.Empty;
+        errorMessage = null;
+        if (!Shell.VaultGate.IsUnlocked)
+        {
+            errorMessage = "Unable to create Persona while Vault is locked.";
+            return null;
+        }
+
+        EnsurePersistedDomainsRestoredLocked();
+        var nextIndex = _additionalPersonas.Count + 2;
+        resolvedName = string.IsNullOrWhiteSpace(petname) ? $"Persona-{nextIndex}" : petname.Trim();
+        var persRes = Identity.CreatePersona(
+            DefaultDomainId,
+            ContactPolicy.AllowDirectAndSharedDomain,
+            SigAlg.Ed25519,
+            selfClaimName: resolvedName,
+            vaultOwner: VaultOwner);
+        if (!persRes.Succeeded || persRes.Value is null)
+        {
+            errorMessage = $"Failed to create Persona '{resolvedName}' (0x{persRes.ErrorCode:X4}).";
+            return null;
+        }
+
+        var createdId = persRes.Value.PersonaId;
+        const long initialBalance = 50_000L;
+        Shell.PersonaPicker.RegisterPersona(createdId, DefaultDomainId, resolvedName, DomainLabel);
+        Shell.RoyaltyEngine.SetInitialBalance(createdId, initialBalance);
+        Shell.PersonaPickerApp.SetActiveCreationPersona(createdId);
+        _additionalPersonas.Add(new PersistedPersonaEntry(
+            createdId.Value.ToString(),
+            DefaultDomainId.Value.ToString(),
+            resolvedName,
+            DomainLabel,
+            initialBalance));
+        Shell.SystemLog.Append(Bus.Clock.CurrentTicks, LogSeverity.Info, "Identity", $"Created Persona '{resolvedName}' in domain '{DomainLabel}'.");
+        _surfacesDirty = true;
+        _frameDirty = true;
+        _diskDirty = true;
+        return createdId;
+    }
+
+    private void EnsurePersistedDomainsRestoredLocked()
+    {
+        if (!Shell.VaultGate.IsUnlocked)
+        {
+            return;
+        }
+
+        if (!MachineDomainId.IsZero)
+        {
+            _ = Identity.RestoreDomain(MachineDomainId, AutoIntroPolicy.Deny, SigAlg.Ed25519, VaultOwner);
+        }
+
+        if (!DefaultDomainId.IsZero)
+        {
+            _ = Identity.RestoreDomain(DefaultDomainId, AutoIntroPolicy.AllowMembersToContact, SigAlg.Ed25519, VaultOwner);
+        }
+    }
+
+    private void EnsureKernelBootServiceExecutedOnChipLocked()
+    {
+        if (_bootServiceExecutedOnChip)
+        {
+            return;
+        }
+
+        _bootServiceExecutedOnChip = true;
+        Chip.LoadContainer(_kernelBootServiceContainer, preserveCounters: true);
+        Chip.LoadEntry(tileId: 0, regionId: 0);
+        _ = Chip.Run(10_000);
+        Microkernel.RunSchedulingEpoch();
+        _surfacesDirty = true;
+    }
+
+    private ulong GetTotalChipInteractionsLocked()
+    {
+        ulong totalOps = 0;
+        for (ushort t = 0; t < Chip.TileCount; t++)
+        {
+            totalOps += Chip.GetTile(t).GetCounters().TotalInteractions;
+        }
+
+        return totalOps;
     }
 
     private RenderedFrameReport RenderFrameLocked() => Shell.RenderFrame(triggerVBlank: true);
@@ -1638,45 +2270,44 @@ public sealed class HermjollOsHostSession : IDisposable
         var state = Shell.SceneGraph.State;
         var peers = SnapshotPeers();
         var pqPeers = peers.Count(static p => p.HasFlipSession);
+        var personaRows = Shell.PersonaPickerApp.BuildRows(state);
+        var activePersonaCount = personaRows.Count(static r => r.IsVisibleInGallery);
 
         if (state.Compartments.TryGetValue(_systemStatusCompartmentId, out var sysNode))
         {
-            ulong totalOps = 0;
-            for (ushort t = 0; t < Chip.TileCount; t++)
-            {
-                totalOps += Chip.GetTile(t).GetCounters().TotalInteractions;
-            }
-
+            var totalOps = GetTotalChipInteractionsLocked();
             var lines = new List<string>
             {
-                $"Node: {FlipNodeId.ToString()[..16]}",
-                $"UDP:  {LocalUdpEndPoint}",
-                $"Chip: {Options.MeshWidth}x{Options.MeshHeight} tiles ({totalOps} ops)",
-                $"NIC:  TX {Underlay.TxFramesSent} / RX {Underlay.RxFramesDelivered}",
-                $"FLIP: {peers.Count} peers ({pqPeers} PQ sessions)",
-                $"T2:   {T2Store.Count} objs ({T2Store.TotalBytes} B)",
+                $"Machine:  {MachineDomainLabel}",
+                $"Personal: {DomainLabel} ({activePersonaCount}/{personaRows.Length} active)",
+                $"UDP:      {LocalUdpEndPoint}",
+                $"Chip:     {Options.MeshWidth}x{Options.MeshHeight} tiles ({totalOps} ops)",
+                $"FLIP:     {peers.Count} peers ({pqPeers} PQ) TX/RX {Underlay.TxFramesSent}/{Underlay.RxFramesDelivered}",
+                $"T2:       {T2Store.Count} objs ({T2Store.TotalBytes} B)",
             };
             var diskTag = string.IsNullOrWhiteSpace(PersistentDirectory) ? "Ephemeral RAM" : $"Disk Boot #{BootCount}";
-            SetSurfaceCommands(sysNode, CompartmentSurfacePainter.BuildCardSurface(
+            var (sysCmds, sysCtrls) = CompartmentSurfacePainter.BuildCardSurfaceWithControls(
                 Shell.Font,
                 Shell.Theme,
                 "System Status",
                 $"{MachineName} ({DomainLabel}) [{diskTag}]",
                 lines,
                 sysNode.AttentionUrgency,
-                "Boot: Hybrid PQ Verified"));
+                footerBadge: "Boot: Hybrid PQ Verified (Step Chip)",
+                footerControlId: "step-chip");
+            SetSurfaceCommands(sysNode, sysCmds, sysCtrls);
         }
 
         if (state.Compartments.TryGetValue(_guideCompartmentId, out var guideNode))
         {
             var lines = new List<string>
             {
-                "Click a window to focus it",
-                "Wheel or Arrows: rotate 3D arc",
+                "Click a window to focus & center",
+                "Middle-drag / Arrows: rotate 3D arc",
+                "Mouse wheel: zoom FOV in/out",
                 "Alt: toggle Structure Overlay",
                 "Ctrl+N/L/K/H: companion sheets",
                 "Super+L: lock Argon2id Vault",
-                "Run 2 instances -> auto-mesh!",
             };
             SetSurfaceCommands(guideNode, CompartmentSurfacePainter.BuildCardSurface(
                 Shell.Font,
@@ -1761,20 +2392,38 @@ public sealed class HermjollOsHostSession : IDisposable
                 "end",
                 $"Out: {_lastVerdandiResultSummary}",
             };
-            SetSurfaceCommands(codeNode, CompartmentSurfacePainter.BuildCardSurface(
+            var (codeCmds, codeCtrls) = CompartmentSurfacePainter.BuildCardSurfaceWithControls(
                 Shell.Font,
                 Shell.Theme,
                 "Live Verdandi Code",
                 "Verdandi -> .lbc -> Laeradr",
                 lines,
                 codeNode.AttentionUrgency,
-                "Click Run Verdandi App"));
+                footerBadge: "Click Run Verdandi App",
+                footerControlId: "run-verdandi");
+            SetSurfaceCommands(codeNode, codeCmds, codeCtrls);
+        }
+
+        if (state.Compartments.TryGetValue(_personaPickerCompartmentId, out var pickerNode))
+        {
+            var (pickerCmds, pickerCtrls) = CompartmentSurfacePainter.BuildPersonaPickerSurface(
+                Shell.Font,
+                Shell.Theme,
+                MachineDomainLabel,
+                DomainLabel,
+                personaRows,
+                pickerNode.AttentionUrgency);
+            SetSurfaceCommands(pickerNode, pickerCmds, pickerCtrls);
         }
     }
 
-    private static void SetSurfaceCommands(CompartmentNode node, byte[] commands)
+    private static void SetSurfaceCommands(
+        CompartmentNode node,
+        byte[] commands,
+        ImmutableArray<CompartmentControlRegion> controls = default)
     {
         node.SurfaceCommandBytes = commands;
+        node.InteractiveControls = controls.IsDefault ? [] : controls;
         node.SurfaceRevision++;
     }
 

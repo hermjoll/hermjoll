@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using Hermjoll.OS.Host;
+using Hermjoll.OS.UxShell.Input;
 using Hermjoll.OS.UxShell.Scene;
 using Laeradr.Peripherals.Display;
 using Laeradr.Peripherals.Input;
@@ -171,6 +172,15 @@ internal sealed class DesktopViewModel : INotifyPropertyChanged, IDisposable
 
     public void ToggleCompanionSheet(CompanionSheetKind kind) => Session.ToggleCompanionSheet(kind);
 
+    public void FocusPersonaPicker()
+    {
+        if (Session.FocusPersonaPicker())
+        {
+            StatusMessage = "Focused Persona Picker.";
+            RefreshReadouts();
+        }
+    }
+
     public void RunVerdandiApp()
     {
         var (_, summary, _) = Session.CompileAndRunVerdandiApp();
@@ -274,10 +284,51 @@ internal sealed class DesktopViewModel : INotifyPropertyChanged, IDisposable
         });
     }
 
+    public void OnViewportResized(double widthPx, double heightPx)
+    {
+        if (!double.IsFinite(widthPx) || !double.IsFinite(heightPx) || widthPx <= 0 || heightPx <= 0)
+        {
+            return;
+        }
+
+        Session.ResizeViewport((int)Math.Round(widthPx), (int)Math.Round(heightPx));
+    }
+
+    public void OnViewportMiddleDrag(double deltaX)
+    {
+        if (!double.IsFinite(deltaX) || Math.Abs(deltaX) < 1e-4)
+        {
+            return;
+        }
+
+        Session.RotateGallery((float)(-deltaX * 0.25));
+    }
+
     public void OnViewportClick(double normX, double normY)
     {
         var hit = Session.HandlePointerClick(normX, normY);
-        if (hit.Hit)
+        if (!hit.Hit)
+        {
+            return;
+        }
+
+        if (hit.HudControl == HudControlKind.VaultUnlockCard && !Session.IsVaultUnlocked)
+        {
+            var mode = Session.Display.ActiveMode;
+            var cardW = MathF.Min(360f, mode.Width * 0.6f);
+            if (hit.LocalU >= 20f && hit.LocalU <= cardW - 20f && hit.LocalV >= 124f && hit.LocalV <= 158f)
+            {
+                UnlockVault();
+                return;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(Session.LastControlActionSummary))
+        {
+            StatusMessage = Session.LastControlActionSummary;
+            RefreshReadouts();
+        }
+        else
         {
             StatusMessage = $"Hit {hit.Layer} (target={hit.TargetId}, hud={hit.HudControl}).";
         }

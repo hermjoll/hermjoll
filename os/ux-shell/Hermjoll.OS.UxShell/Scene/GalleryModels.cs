@@ -1279,4 +1279,34 @@ public sealed class GalleryRegistry
     }
 
     public ulong AllocateCompartmentId() => _nextCompartmentId++;
+
+    /// <summary>
+    /// Advances the monotonic compartment ID allocator strictly past all existing IDs in
+    /// <paramref name="state"/> so newly spawned compartments never collide after deserialization.
+    /// </summary>
+    public void SyncNextCompartmentId(GalleryState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ulong maxId = 0;
+        foreach (var id in state.Compartments.Keys)
+        {
+            if (id > maxId)
+            {
+                maxId = id;
+            }
+        }
+
+        ReserveCompartmentIdsThrough(maxId);
+    }
+
+    /// <summary>
+    /// Ensures subsequent <see cref="AllocateCompartmentId"/> calls return strictly greater than <paramref name="maxExistingId"/>.
+    /// </summary>
+    public void ReserveCompartmentIdsThrough(ulong maxExistingId)
+    {
+        if (maxExistingId >= _nextCompartmentId)
+        {
+            _nextCompartmentId = maxExistingId + 1;
+        }
+    }
 }

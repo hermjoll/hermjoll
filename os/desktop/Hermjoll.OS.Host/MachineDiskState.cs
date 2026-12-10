@@ -67,6 +67,16 @@ public sealed record PersistedPeerFeedEntry(
 }
 
 /// <summary>
+/// Serializable metadata for an additional user Persona created within the Personal Domain.
+/// </summary>
+public sealed record PersistedPersonaEntry(
+    string PersonaIdHex,
+    string DomainIdHex,
+    string Petname,
+    string DomainLabel,
+    long InitialBalanceMicroJoules);
+
+/// <summary>
 /// Persistent disk-only state manifest for a single Hermjoll machine (<c>machine.json</c> + <c>vault.hvl</c>
 /// alongside <c>t2/</c>, <c>roots.hsrj</c>, and <c>delta.hdlt</c>). Volatile chip SRAM and RAM are NEVER
 /// serialized — restarting from this manifest performs a genuine cold boot into fresh silicon/microkernel state.
@@ -95,7 +105,11 @@ public sealed record MachineDiskState(
     IReadOnlyList<string> SavedPeerEndPoints,
     IReadOnlyList<PersistedPeerFeedEntry> PeerFeed,
     string LastVerdandiSource,
-    string LastVerdandiResultSummary)
+    string LastVerdandiResultSummary,
+    string? MachineDomainIdHex = null,
+    string? SecondaryPersonaIdHex = null,
+    ulong PersonaPickerCompartmentId = 0,
+    IReadOnlyList<PersistedPersonaEntry>? AdditionalPersonas = null)
 {
     public const int CurrentVersion = 1;
     public const string ManifestFileName = "machine.json";

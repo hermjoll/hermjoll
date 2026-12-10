@@ -101,7 +101,7 @@ internal sealed class ActivePairRing
         return false;
     }
 
-    public void Clear()
+    public void Clear(bool resetPeak = false)
     {
         _head = 0;
         _tail = 0;
@@ -109,6 +109,10 @@ internal sealed class ActivePairRing
         _overflowHead = 0;
         _overflowTail = 0;
         _overflowCount = 0;
+        if (resetPeak)
+        {
+            PeakCount = 0;
+        }
     }
 
     private void EnqueueOverflow(int slotA, int slotB)

@@ -520,6 +520,70 @@ public sealed class IdentityService : IDisposable
     }
 
     /// <summary>
+    /// Re-registers a persisted Domain principal in the local identity directory after a cold reboot
+    /// (requires an unlocked vault owned by <paramref name="vaultOwner"/>). No-ops cleanly if already present.
+    /// </summary>
+    public IdentityResult<DomainManifest> RestoreDomain(
+        PrincipalId domainId,
+        AutoIntroPolicy autoIntroPolicy = AutoIntroPolicy.AllowMembersToContact,
+        SigAlg sigAlg = SigAlg.Ed25519,
+        PrincipalId? vaultOwner = null)
+    {
+        var owner = ResolveVaultOwner(vaultOwner);
+        var lockCheck = EnsureVaultUnlocked(owner);
+        if (!lockCheck.Succeeded)
+        {
+            return IdentityResult.Fail<DomainManifest>(lockCheck.ErrorCode);
+        }
+
+        if (domainId.IsZero)
+        {
+            return IdentityResult.Fail<DomainManifest>(IdentityErrorCodes.UnknownPrincipal);
+        }
+
+        lock (_gate)
+        {
+            if (_domains.TryGetValue(domainId, out var existing))
+            {
+                if (existing.VaultOwner != owner)
+                {
+                    return IdentityResult.Fail<DomainManifest>(IdentityErrorCodes.VaultLocked);
+                }
+
+                return IdentityResult.Ok(existing.Manifest);
+            }
+
+            var now = _clock.NowTicks;
+            var rootKey = SigningKeyPair.Generate(sigAlg);
+            var recoverySeed = new byte[32];
+            _rng.Fill(recoverySeed);
+
+            var manifest = new DomainManifest(
+                domainId,
+                PrincipalId.Zero,
+                ContentHash.Zero,
+                sigAlg,
+                rootKey.GetPublicKeyCopy(),
+                keyEpoch: 1,
+                revocationEpoch: 1,
+                autoIntroPolicy,
+                seqEpoch: 1,
+                clockTicks: now,
+                directoryEntries: [],
+                revokedMembershipIds: []);
+
+            var signedRoot = HermjollObject.CreateSignedRoot(manifest.ComputeHash(), [], seqEpoch: 1, now, rootKey);
+            var record = new DomainRecord(domainId, owner, PrincipalId.Zero, null, rootKey, manifest, signedRoot, recoverySeed)
+            {
+                AutoIntroPolicy = autoIntroPolicy,
+            };
+
+            _domains[domainId] = record;
+            return IdentityResult.Ok(manifest);
+        }
+    }
+
+    /// <summary>
     /// Validates and updates a Domain's parent link, rejecting cycles (e.g., A -> B -> A) and depth > 16 with ERR(DomainCycle).
     /// </summary>
     public IdentityResult SetDomainParent(PrincipalId childDomainId, PrincipalId newParentDomainId, PrincipalId? vaultOwner = null)
