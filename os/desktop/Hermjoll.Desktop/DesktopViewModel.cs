@@ -306,8 +306,8 @@ internal sealed class DesktopViewModel : INotifyPropertyChanged, IDisposable
         }
 
         Session.OrbitAndPanGallery(
-            hasX ? (float)(-deltaX * 0.25) : 0f,
-            hasY ? (float)(deltaY * 0.0028) : 0f);
+            hasX ? (float)(-deltaX * 0.10) : 0f,
+            hasY ? (float)(deltaY * 0.0034) : 0f);
     }
 
     public void OnViewportClick(double normX, double normY)

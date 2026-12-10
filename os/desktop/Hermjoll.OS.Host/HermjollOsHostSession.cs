@@ -585,15 +585,27 @@ public sealed class HermjollOsHostSession : IDisposable
                 var decodedGallery = GallerySceneGraph.DeserializeState(hgalObj.Payload.Span);
                 if (decodedGallery.Succeeded && decodedGallery.Value is not null)
                 {
-                    // Upgrade legacy 36 deg / 420x280 persisted galleries to the 4:3 Atelier proportions cleanly.
-                    if (MathF.Abs(decodedGallery.Value.SlotAngularWidthDeg - 36f) < 0.01f)
+                    // Upgrade legacy 1.8m / 36-45 deg / landscape persisted galleries to large-radius portrait Atelier proportions.
+                    if (MathF.Abs(decodedGallery.Value.CylinderRadiusMeters - 1.8f) < 0.05f)
+                    {
+                        decodedGallery.Value.CylinderRadiusMeters = GalleryState.DefaultCylinderRadiusMeters;
+                    }
+
+                    if (MathF.Abs(decodedGallery.Value.SlotAngularWidthDeg - 36f) < 0.01f ||
+                        MathF.Abs(decodedGallery.Value.SlotAngularWidthDeg - 45f) < 0.01f)
                     {
                         decodedGallery.Value.SlotAngularWidthDeg = GalleryState.DefaultSlotAngularWidthDeg;
                     }
 
+                    if (MathF.Abs(decodedGallery.Value.CameraFovDeg - 76f) < 0.01f)
+                    {
+                        decodedGallery.Value.CameraFovDeg = GalleryState.DefaultCameraFovDeg;
+                    }
+
                     foreach (var restoredComp in decodedGallery.Value.Compartments.Values)
                     {
-                        if (restoredComp.SurfaceWidthPx == 420 && restoredComp.SurfaceHeightPx == 280)
+                        if ((restoredComp.SurfaceWidthPx == 420 && restoredComp.SurfaceHeightPx == 280) ||
+                            (restoredComp.SurfaceWidthPx == 560 && restoredComp.SurfaceHeightPx == 420))
                         {
                             restoredComp.SurfaceWidthPx = DesktopCompartmentWidthPx;
                             restoredComp.SurfaceHeightPx = DesktopCompartmentHeightPx;
@@ -2420,8 +2432,8 @@ public sealed class HermjollOsHostSession : IDisposable
         Shell.SwitchGallery(nextId, _clockMs);
     }
 
-    private const int DesktopCompartmentWidthPx = 560;
-    private const int DesktopCompartmentHeightPx = 420;
+    private const int DesktopCompartmentWidthPx = 390;
+    private const int DesktopCompartmentHeightPx = 520;
 
     private ulong SpawnAppCompartment(
         string title,

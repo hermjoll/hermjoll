@@ -278,14 +278,15 @@ public sealed class SceneGraphAndAudioTests
         graph.TryPlaceCompartment(compB, compB.Slot, allowDisplace: false);
 
         // At yaw = 0°, compartment at theta = 0° maps to (0, 0, -R).
+        var r = gallery.CylinderRadiusMeters;
         var g0 = graph.ComputeSlotGeometry(compA);
         Assert.InRange(g0.CenterPosition3D.X, -0.01f, 0.01f);
-        Assert.InRange(g0.CenterPosition3D.Z, -1.81f, -1.79f);
+        Assert.InRange(g0.CenterPosition3D.Z, -r - 0.01f, -r + 0.01f);
 
         // Normative invariant: rotating Gallery by +90° shifts theta=0° to listener's left (x = -R, z = 0)!
         graph.RotateYaw(90f);
         var g90 = graph.ComputeSlotGeometry(compA);
-        Assert.InRange(g90.CenterPosition3D.X, -1.81f, -1.79f);
+        Assert.InRange(g90.CenterPosition3D.X, -r - 0.01f, -r + 0.01f);
         Assert.InRange(g90.CenterPosition3D.Z, -0.01f, 0.01f);
 
         var sentInitial = graph.SyncAudioDsp(dsp, imu);

@@ -347,7 +347,7 @@ public sealed class GalleryCompositor
         _h3dc.AddSetViewportScissor((int)dirtyRect.X, (int)dirtyRect.Y, (int)dirtyRect.Width, (int)dirtyRect.Height);
         _h3dc.AddClearColorDepth(theme.BackdropRgba, 1.0f);
 
-        var halfFovDeg = Math.Clamp(context.HorizontalFovDeg * 0.5f, 15f, 89f);
+        var halfFovDeg = Math.Clamp(context.HorizontalFovDeg * 0.5f, 10f, 89f);
         var focalLen = (targetW * 0.5f) / MathF.Tan(halfFovDeg * (MathF.PI / 180f));
 
         // LAYER 0: RealWorldAnchorLayer (AR pass-through only, strictly behind Gallery cylinder: z >= 0.85).
@@ -717,7 +717,7 @@ public sealed class GalleryCompositor
         var halfSpan = shadowAngularW * 0.5f;
         var shadowHeight = geom.HeightMeters * (1f + (padHeightRatio * 2f));
         var halfH = shadowHeight * 0.5f;
-        const float shadowDropY = -0.022f;
+        var shadowDropY = -geom.HeightMeters * 0.024f;
         var topY = geom.CenterYMeters + shadowDropY + halfH;
         var botY = geom.CenterYMeters + shadowDropY - halfH;
         var radius = state.CylinderRadiusMeters;

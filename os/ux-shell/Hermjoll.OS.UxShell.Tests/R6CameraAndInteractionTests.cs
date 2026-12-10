@@ -57,7 +57,7 @@ public sealed class R6CameraAndInteractionTests
 
         var state = new GalleryState(42, "AtelierFraming", rowCount: 3);
         Assert.Equal(GalleryState.DefaultCameraFovDeg, state.CameraFovDeg);
-        Assert.Equal(76f, GalleryState.DefaultCameraFovDeg);
+        Assert.Equal(48f, GalleryState.DefaultCameraFovDeg);
 
         var graph = new GallerySceneGraph(state);
         var comp = new CompartmentNode(10, "Verdandi Lab", persona, domain, new GallerySlot(1, 0, 1, 1))
@@ -69,10 +69,10 @@ public sealed class R6CameraAndInteractionTests
         };
         Assert.True(graph.TryPlaceCompartment(comp, comp.Slot, allowDisplace: false).Succeeded);
 
-        // ZoomBy & SetCameraFov clamp cleanly to [MinCameraFovDeg=42, MaxCameraFovDeg=118] and bump Revision.
+        // ZoomBy & SetCameraFov clamp cleanly to [MinCameraFovDeg=24, MaxCameraFovDeg=118] and bump Revision.
         var rev0 = state.Revision;
         graph.ZoomBy(-20f);
-        Assert.Equal(56f, state.CameraFovDeg, precision: 4);
+        Assert.Equal(GalleryState.DefaultCameraFovDeg - 20f, state.CameraFovDeg, precision: 4);
         Assert.Equal(rev0 + 1, state.Revision);
 
         graph.ZoomBy(-500f);
@@ -748,8 +748,8 @@ public sealed class R6CameraAndInteractionTests
             return changed;
         }
 
-        var centerChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 240, 560, 80, 320);
-        var leftChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 20, 180, 80, 320);
+        var centerChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 345, 455, 80, 320);
+        var leftChanged = CountChangedPixels(basePixels, centerOverlayPixels, stride, 210, 330, 80, 320);
         Assert.True(centerChanged > 50, $"Expected focused Center compartment to draw Structure Overlay, changed={centerChanged} px.");
         Assert.Equal(0, leftChanged);
 
@@ -761,8 +761,8 @@ public sealed class R6CameraAndInteractionTests
         comp.RenderFrame(graph, leftBaseCtx with { StructureOverlayActive = true });
         var leftOverlayPixels = comp.BackBufferSpan.ToArray();
 
-        var leftNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 20, 180, 80, 320);
-        var centerNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 240, 560, 80, 320);
+        var leftNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 210, 330, 80, 320);
+        var centerNowChanged = CountChangedPixels(leftBasePixels, leftOverlayPixels, stride, 345, 455, 80, 320);
         Assert.True(leftNowChanged > 50, $"Expected newly-focused Left compartment to draw Structure Overlay, changed={leftNowChanged} px.");
         Assert.Equal(0, centerNowChanged);
     }

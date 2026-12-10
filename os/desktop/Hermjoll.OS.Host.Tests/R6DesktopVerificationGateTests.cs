@@ -114,18 +114,29 @@ public sealed class R6DesktopVerificationGateTests
         var state = vm.Session.Shell.SceneGraph.State;
         var hashInitial = vm.Session.LastFrameReport.FramebufferSha256;
 
-        // 1. Horizontal middle-drag orbits yaw around +Y (-dx * 0.25 deg).
+        // 1. Horizontal middle-drag orbits yaw around +Y (-dx * 0.10 deg).
         vm.OnViewportMiddleDrag(deltaX: -60.0, deltaY: 0.0);
-        Assert.Equal(15f, state.YawOffsetDeg, precision: 3);
+        Assert.Equal(6f, state.YawOffsetDeg, precision: 3);
         Assert.Equal(0f, state.CameraYOffsetMeters, precision: 4);
         var hashAfterYaw = vm.Session.LastFrameReport.FramebufferSha256;
         Assert.NotEqual(hashInitial, hashAfterYaw);
 
         // 2. Vertical middle-drag translates vertically in Y (zero pitch rotation!).
         vm.OnViewportMiddleDrag(deltaX: 0.0, deltaY: 125.0);
-        Assert.Equal(0.35f, state.CameraYOffsetMeters, precision: 3);
+        Assert.Equal(0.425f, state.CameraYOffsetMeters, precision: 3);
         var hashAfterPanY = vm.Session.LastFrameReport.FramebufferSha256;
         Assert.NotEqual(hashAfterYaw, hashAfterPanY);
+
+        // Verify portrait 3:4 aspect & gentle large-radius perspective (side windows within <= 1.08x of center height!).
+        var statusForAspect = state.Compartments.Values.Single(static c => c.Title == "System Status");
+        var journalForAspect = state.Compartments.Values.Single(static c => c.Title == "Journal & Mesh");
+        Assert.True(statusForAspect.SurfaceHeightPx > statusForAspect.SurfaceWidthPx);
+        var gCenter = vm.Session.Shell.SceneGraph.ComputeSlotGeometry(statusForAspect);
+        var gSide = vm.Session.Shell.SceneGraph.ComputeSlotGeometry(journalForAspect);
+        var arcWidthM = state.CylinderRadiusMeters * (gCenter.AngularWidthDeg * (MathF.PI / 180f));
+        Assert.True(gCenter.HeightMeters > arcWidthM, $"Expected portrait 3D slot (height > arc width), got {arcWidthM:F2}m x {gCenter.HeightMeters:F2}m.");
+        var sidePerspectiveRatio = MathF.Abs(gCenter.CenterPosition3D.Z) / MathF.Abs(gSide.CenterPosition3D.Z);
+        Assert.InRange(sidePerspectiveRatio, 1.0f, 1.08f);
 
         // Verify zero pitch: screen center ray stays strictly horizontal (0, 0, -1).
         var centerRay = InputRouter.UnprojectScreenPoint(640f, 360f, 1280, 720, state.CameraFovDeg);
@@ -133,7 +144,7 @@ public sealed class R6DesktopVerificationGateTests
         Assert.InRange(centerRay.Direction.Y, -1e-5f, 1e-5f);
         Assert.InRange(centerRay.Direction.Z, -1.0001f, -0.9999f);
 
-        // Verify Y clamp bounds [-1.25, +1.25].
+        // Verify Y clamp bounds [MinCameraYOffsetMeters, MaxCameraYOffsetMeters].
         vm.OnViewportMiddleDrag(deltaX: 0.0, deltaY: 2000.0);
         Assert.Equal(GalleryState.MaxCameraYOffsetMeters, state.CameraYOffsetMeters, precision: 4);
         vm.OnViewportMiddleDrag(deltaX: 0.0, deltaY: -4000.0);
@@ -143,14 +154,14 @@ public sealed class R6DesktopVerificationGateTests
         vm.Session.FocusAndCenterCompartment(state.Compartments.Values.Single(static c => c.Title == "System Status").CompartmentId);
         var hashCentered = vm.Session.LastFrameReport.FramebufferSha256;
 
-        // 3. Mouse-wheel vertical zoom changes horizontal FOV within [42°, 118°].
+        // 3. Mouse-wheel vertical zoom changes horizontal FOV within [24°, 118°].
         Assert.Equal(GalleryState.DefaultCameraFovDeg, state.CameraFovDeg, precision: 3);
-        vm.OnViewportWheel(deltaX: 0.0, deltaY: 3.0); // Zoom in: -15 deg -> 61 deg
-        Assert.Equal(61f, state.CameraFovDeg, precision: 3);
+        vm.OnViewportWheel(deltaX: 0.0, deltaY: 3.0); // Zoom in: -15 deg -> 33 deg
+        Assert.Equal(GalleryState.DefaultCameraFovDeg - 15f, state.CameraFovDeg, precision: 3);
         var hashZoomedIn = vm.Session.LastFrameReport.FramebufferSha256;
         Assert.NotEqual(hashCentered, hashZoomedIn);
 
-        vm.OnViewportWheel(deltaX: 0.0, deltaY: 50.0); // Clamp to min 42 deg
+        vm.OnViewportWheel(deltaX: 0.0, deltaY: 50.0); // Clamp to min 24 deg
         Assert.Equal(GalleryState.MinCameraFovDeg, state.CameraFovDeg, precision: 3);
 
         vm.OnViewportWheel(deltaX: 0.0, deltaY: -50.0); // Clamp to max 118 deg

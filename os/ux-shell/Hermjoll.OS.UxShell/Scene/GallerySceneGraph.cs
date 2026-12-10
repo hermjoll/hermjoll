@@ -36,9 +36,9 @@ public sealed class GallerySceneGraph
 {
     public const float VisibleHalfArcDeg = 90f;
     public const float EdgeFadeStartDeg = 75f;
-    public const float RowHeightMeters = 0.94f;
-    public const float RowGapMeters = 0.14f;
-    public const float ColumnGapDeg = 4.5f;
+    public const float RowHeightMeters = 1.62f;
+    public const float RowGapMeters = 0.18f;
+    public const float ColumnGapDeg = 2.0f;
 
     private static ReadOnlySpan<byte> GalleryMagic => "HGAL"u8;
     private const ushort FormatVersionV1 = 1;
@@ -252,7 +252,7 @@ public sealed class GallerySceneGraph
 
         var pos = ComputeCylinderPoint(centerTheta, centerY);
         var halfSlot = angularWidth * 0.5f;
-        var clampedFov = Math.Clamp(visibleHalfFovDeg, 15f, VisibleHalfArcDeg);
+        var clampedFov = Math.Clamp(visibleHalfFovDeg, 10f, VisibleHalfArcDeg);
 
         var isInFrustum = State.DeviceProfile == DeviceProfile.Phone && !State.PhoneOverviewMode
             ? State.ActivePhoneCompartmentId == node.CompartmentId
@@ -302,7 +302,7 @@ public sealed class GallerySceneGraph
             State.ActivePhoneCompartmentId = firstId;
         }
 
-        var clampedFov = Math.Clamp(visibleHalfFovDeg, 15f, VisibleHalfArcDeg);
+        var clampedFov = Math.Clamp(visibleHalfFovDeg, 10f, VisibleHalfArcDeg);
         var isPhoneSingle = State.DeviceProfile == DeviceProfile.Phone && !State.PhoneOverviewMode;
         var activePhoneId = State.ActivePhoneCompartmentId;
 
@@ -636,7 +636,7 @@ public sealed class GallerySceneGraph
         var sheetH = Math.Clamp(vpH * 0.48f, 180f, 360f);
 
         // Project the parent compartment's 3D center into screen coordinates so the sheet centers directly over its parent!
-        var halfFovDeg = Math.Clamp(State.CameraFovDeg * 0.5f, 15f, 89f);
+        var halfFovDeg = Math.Clamp(State.CameraFovDeg * 0.5f, 10f, 89f);
         var focalLen = (vpW * 0.5f) / MathF.Tan(halfFovDeg * (MathF.PI / 180f));
         var geom = ComputeSlotGeometry(parent, halfFovDeg);
         var depth = MathF.Max(0.2f, -geom.CenterPosition3D.Z);

@@ -84,7 +84,7 @@ public sealed class InputRouter
     {
         var halfW = MathF.Max(1f, viewportWidth * 0.5f);
         var halfH = MathF.Max(1f, viewportHeight * 0.5f);
-        var halfFovRad = Math.Clamp(horizontalFovDeg * 0.5f, 15f, 89f) * (MathF.PI / 180f);
+        var halfFovRad = Math.Clamp(horizontalFovDeg * 0.5f, 10f, 89f) * (MathF.PI / 180f);
         var focalLen = halfW / MathF.Tan(halfFovRad);
 
         var dx = screenX - halfW;
@@ -279,7 +279,7 @@ public sealed class InputRouter
         // LAYER 0: RealWorldAnchorLayer (AR pass-through only, unobstructed behind Gallery cylinder).
         if (sceneGraph.State.DeviceProfile == DeviceProfile.ArPassThrough)
         {
-            var halfFovRad = Math.Clamp(effectiveFovDeg * 0.5f, 15f, 89f) * (MathF.PI / 180f);
+            var halfFovRad = Math.Clamp(effectiveFovDeg * 0.5f, 10f, 89f) * (MathF.PI / 180f);
             var focalLen = (viewportWidth * 0.5f) / MathF.Tan(halfFovRad);
             foreach (var anchor in sceneGraph.State.WorldAnchors.Values)
             {
@@ -349,7 +349,7 @@ public sealed class InputRouter
         var relThetaDeg = MathF.Atan2(hitPt.X, -hitPt.Z) * (180f / MathF.PI);
 
         var safeHalfFov = float.IsFinite(visibleHalfFovDeg)
-            ? Math.Clamp(visibleHalfFovDeg, 15f, 90f)
+            ? Math.Clamp(visibleHalfFovDeg, 10f, 90f)
             : GalleryState.DefaultCameraFovDeg * 0.5f;
 
         if (!ReferenceEquals(_cachedVisibleState, state) ||

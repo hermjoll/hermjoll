@@ -455,7 +455,7 @@ public static class CompartmentChromeLayout
     public const int MinTextureWidthPx = 64;
     public const int MaxTextureWidthPx = 640;
     public const int MinTextureHeightPx = 48;
-    public const int MaxTextureHeightPx = 480;
+    public const int MaxTextureHeightPx = 640;
 
     public static (int TexWidth, int TexHeight) ComputeClampedTextureSize(int surfaceWidthPx, int surfaceHeightPx) =>
         (Math.Clamp(surfaceWidthPx, MinTextureWidthPx, MaxTextureWidthPx),
@@ -953,13 +953,13 @@ public sealed record GuideOverlayItem(
 public sealed class GalleryState
 {
     public const int DefaultRowCount = 3;
-    public const float DefaultCylinderRadiusMeters = 1.8f;
-    public const float DefaultSlotAngularWidthDeg = 45f;
-    public const float DefaultCameraFovDeg = 76f;
-    public const float MinCameraFovDeg = 42f;
+    public const float DefaultCylinderRadiusMeters = 5.0f;
+    public const float DefaultSlotAngularWidthDeg = 16f;
+    public const float DefaultCameraFovDeg = 48f;
+    public const float MinCameraFovDeg = 24f;
     public const float MaxCameraFovDeg = 118f;
-    public const float MinCameraYOffsetMeters = -1.80f;
-    public const float MaxCameraYOffsetMeters = 1.80f;
+    public const float MinCameraYOffsetMeters = -3.00f;
+    public const float MaxCameraYOffsetMeters = 3.00f;
 
     private readonly Dictionary<ulong, CompartmentNode> _compartments = [];
     private readonly Dictionary<ulong, WorldAnchorNode> _worldAnchors = [];
