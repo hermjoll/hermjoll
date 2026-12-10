@@ -291,7 +291,9 @@ internal sealed class DesktopViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        Session.ResizeViewport((int)Math.Round(widthPx), (int)Math.Round(heightPx));
+        var safeW = (int)Math.Clamp(Math.Round(widthPx), 1.0, 16384.0);
+        var safeH = (int)Math.Clamp(Math.Round(heightPx), 1.0, 16384.0);
+        Session.ResizeViewport(safeW, safeH);
     }
 
     public void OnViewportMiddleDrag(double deltaX, double deltaY = 0.0)

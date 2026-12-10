@@ -1454,6 +1454,11 @@ public sealed class HermjollOsHostSession : IDisposable
     /// </summary>
     public void ZoomGallery(float deltaFovDeg)
     {
+        if (!float.IsFinite(deltaFovDeg) || MathF.Abs(deltaFovDeg) <= 1e-5f)
+        {
+            return;
+        }
+
         lock (_sessionLock)
         {
             if (Volatile.Read(ref _disposed) != 0 || !Shell.VaultGate.IsUnlocked)
@@ -1557,6 +1562,13 @@ public sealed class HermjollOsHostSession : IDisposable
     /// </summary>
     public void OrbitAndPanGallery(float deltaYawDeg, float deltaYMeters)
     {
+        var hasYaw = float.IsFinite(deltaYawDeg) && MathF.Abs(deltaYawDeg) > 1e-5f;
+        var hasY = float.IsFinite(deltaYMeters) && MathF.Abs(deltaYMeters) > 1e-5f;
+        if (!hasYaw && !hasY)
+        {
+            return;
+        }
+
         lock (_sessionLock)
         {
             if (Volatile.Read(ref _disposed) != 0 || !Shell.VaultGate.IsUnlocked)
@@ -1564,12 +1576,12 @@ public sealed class HermjollOsHostSession : IDisposable
                 return;
             }
 
-            if (float.IsFinite(deltaYawDeg) && MathF.Abs(deltaYawDeg) > 1e-5f)
+            if (hasYaw)
             {
                 Shell.SceneGraph.RotateYaw(deltaYawDeg);
             }
 
-            if (float.IsFinite(deltaYMeters) && MathF.Abs(deltaYMeters) > 1e-5f)
+            if (hasY)
             {
                 Shell.SceneGraph.PanVertical(deltaYMeters);
             }
@@ -1673,6 +1685,32 @@ public sealed class HermjollOsHostSession : IDisposable
 
     public void UpdateImuPose(double pitchDeg, double rollDeg, double yawDeg, double gx, double gy, double gz)
     {
+        if (!double.IsFinite(pitchDeg) || !double.IsFinite(rollDeg) || !double.IsFinite(yawDeg) ||
+            !double.IsFinite(gx) || !double.IsFinite(gy) || !double.IsFinite(gz))
+        {
+            return;
+        }
+
+        var yawF = (float)yawDeg;
+        var gxF = (float)gx;
+        var gyF = (float)gy;
+        var gzF = (float)gz;
+        if (!float.IsFinite(yawF) || !float.IsFinite(gxF) || !float.IsFinite(gyF) || !float.IsFinite(gzF))
+        {
+            return;
+        }
+
+        var pitchRad = pitchDeg * Math.PI / 180.0;
+        var rollRad = rollDeg * Math.PI / 180.0;
+        const float g = ImuEdgeActor.StandardGravityMps2;
+        var ax = (float)(-g * Math.Sin(pitchRad));
+        var ay = (float)(g * Math.Sin(rollRad) * Math.Cos(pitchRad));
+        var az = (float)(g * Math.Cos(rollRad) * Math.Cos(pitchRad));
+        if (!float.IsFinite(ax) || !float.IsFinite(ay) || !float.IsFinite(az))
+        {
+            return;
+        }
+
         lock (_sessionLock)
         {
             if (Volatile.Read(ref _disposed) != 0)
@@ -1680,18 +1718,11 @@ public sealed class HermjollOsHostSession : IDisposable
                 return;
             }
 
-            var pitchRad = pitchDeg * Math.PI / 180.0;
-            var rollRad = rollDeg * Math.PI / 180.0;
-            const float g = ImuEdgeActor.StandardGravityMps2;
-            var ax = (float)(-g * Math.Sin(pitchRad));
-            var ay = (float)(g * Math.Sin(rollRad) * Math.Cos(pitchRad));
-            var az = (float)(g * Math.Cos(rollRad) * Math.Cos(pitchRad));
-
-            Imu.SetSensorState(ax, ay, az, (float)gx, (float)gy, (float)gz);
+            Imu.SetSensorState(ax, ay, az, gxF, gyF, gzF);
 
             if (Shell.VaultGate.IsUnlocked && Shell.SceneGraph.State.DeviceProfile == DeviceProfile.ArPassThrough)
             {
-                Shell.SceneGraph.SetYaw((float)yawDeg);
+                Shell.SceneGraph.SetYaw(yawF);
                 _frameDirty = true;
                 LastFrameReport = RenderFrameLocked();
             }
@@ -1709,6 +1740,11 @@ public sealed class HermjollOsHostSession : IDisposable
     /// </summary>
     public RaycastHit HandlePointerClick(double normX, double normY)
     {
+        if (!double.IsFinite(normX) || !double.IsFinite(normY))
+        {
+            return RaycastHit.Miss;
+        }
+
         RaycastHit hit;
         var shouldRunVerdandi = false;
         lock (_sessionLock)
@@ -1869,6 +1905,11 @@ public sealed class HermjollOsHostSession : IDisposable
     /// </summary>
     public bool TryBeginCompartmentDrag(double normX, double normY)
     {
+        if (!double.IsFinite(normX) || !double.IsFinite(normY))
+        {
+            return false;
+        }
+
         var started = false;
         lock (_sessionLock)
         {
@@ -1959,6 +2000,11 @@ public sealed class HermjollOsHostSession : IDisposable
     /// </summary>
     public bool UpdateCompartmentDrag(double normX, double normY)
     {
+        if (!double.IsFinite(normX) || !double.IsFinite(normY))
+        {
+            return false;
+        }
+
         var moved = false;
         lock (_sessionLock)
         {
@@ -2085,7 +2131,7 @@ public sealed class HermjollOsHostSession : IDisposable
 
     public void HandlePointerWheel(double deltaX, double deltaY)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0 || !double.IsFinite(deltaX) || !double.IsFinite(deltaY))
         {
             return;
         }
