@@ -1,0 +1,317 @@
+// HermjollOS Native Hierarchical BudgetSlice & Deterministic Fair Scheduler (kernel/scheduler)
+// Normative Spec: SPEC-HERMJOLLOS-MICROKERNEL-ABI Section 3 & SPEC-OS-NATIVE-BOOT Section 1.2
+// 100% pure native Verdandi.
+
+func PriorityRealtimeUi yields u8 ret 0u8 end
+func PriorityInteractive yields u8 ret 1u8 end
+func PriorityBackground yields u8 ret 2u8 end
+
+func PlacementAutoSpread yields u8 ret 0u8 end
+func PlacementPinTile yields u8 ret 1u8 end
+func PlacementTileMask yields u8 ret 2u8 end
+
+func SchedOk yields u16 ret 0u16 end
+func ErrSchedQuotaExceeded yields u16 ret 0x8241u16 end
+func ErrSchedInvalidBudget yields u16 ret 0x8242u16 end
+
+// Hierarchical BudgetSlice covering 8x8 (tile_mask: 64 tiles) and 16x16+ (tile_mask_hi).
+struct BudgetSlice
+has
+    steps_per_epoch : u64
+    max_node_slots : u32
+    max_buffer_bytes : u64
+    max_actors : u32
+    max_mailbox_msgs : u32
+    priority_class : u8
+    tile_placement : u8
+    tile_mask : u64
+    tile_mask_hi : u64
+end
+
+func MakeBudget
+    steps_per_epoch : u64
+    max_node_slots : u32
+    max_buffer_bytes : u64
+    max_actors : u32
+    max_mailbox_msgs : u32
+    priority_class : u8
+    tile_placement : u8
+    tile_mask : u64
+    tile_mask_hi : u64
+yields BudgetSlice
+    ret BudgetSlice with
+        steps_per_epoch = steps_per_epoch
+        max_node_slots = max_node_slots
+        max_buffer_bytes = max_buffer_bytes
+        max_actors = max_actors
+        max_mailbox_msgs = max_mailbox_msgs
+        priority_class = priority_class
+        tile_placement = tile_placement
+        tile_mask = tile_mask
+        tile_mask_hi = tile_mask_hi
+    end
+end
+
+func NormalizeStepsPerEpoch
+    steps_per_epoch : u64
+yields u64
+    if steps_per_epoch == 0u64 then
+        ret 1024u64
+    end
+    ret steps_per_epoch
+end
+
+// Validates monotonic priority attenuation, joint 128-bit tile-mask subset invariant,
+// mailbox bounds, and strict hierarchical headroom conservation (with normalized steps_per_epoch).
+func ValidateChildBudget
+    parent : BudgetSlice
+    child : BudgetSlice
+yields u16
+    if (child.priority_class > 2u8) or (child.tile_placement > 2u8) then
+        ret 0x8242u16
+    end
+    if child.max_mailbox_msgs == 0u32 then
+        ret 0x8242u16
+    end
+    // Priority monotonicity: lower numeric value = higher priority (RealtimeUi=0 < Interactive=1 < Background=2).
+    if child.priority_class < parent.priority_class then
+        ret 0x8242u16
+    end
+    // Joint 128-bit tile-mask subset invariant: (0, 0) is wildcard only when parent is also (0, 0).
+    // Whenever parent restricts EITHER half, child cannot pass (0, 0) AND cannot set ANY bit outside parent's mask!
+    if (parent.tile_mask != 0u64) or (parent.tile_mask_hi != 0u64) then
+        if (child.tile_mask == 0u64) and (child.tile_mask_hi == 0u64) then
+            ret 0x8242u16
+        end
+        let escaped_lo = child.tile_mask.BitAnd(other = parent.tile_mask.BitNot())
+        let escaped_hi = child.tile_mask_hi.BitAnd(other = parent.tile_mask_hi.BitNot())
+        if (escaped_lo != 0u64) or (escaped_hi != 0u64) then
+            ret 0x8242u16
+        end
+    end
+    // Strict hierarchical resource conservation check against parent's available headroom.
+    let eff_child_steps = NormalizeStepsPerEpoch(steps_per_epoch = child.steps_per_epoch)
+    if eff_child_steps > parent.steps_per_epoch then
+        ret 0x8241u16
+    end
+    if child.max_node_slots > parent.max_node_slots then
+        ret 0x8241u16
+    end
+    if child.max_buffer_bytes > parent.max_buffer_bytes then
+        ret 0x8241u16
+    end
+    if child.max_actors > parent.max_actors then
+        ret 0x8241u16
+    end
+    if child.max_mailbox_msgs > parent.max_mailbox_msgs then
+        ret 0x8241u16
+    end
+    ret 0u16
+end
+
+func CarveChildBudget
+    parent : BudgetSlice
+    child : BudgetSlice
+yields (u16, BudgetSlice)
+    let status = ValidateChildBudget(parent = parent, child = child)
+    if status != 0u16 then
+        ret (status, parent)
+    end
+    let eff_child_steps = NormalizeStepsPerEpoch(steps_per_epoch = child.steps_per_epoch)
+    let remaining = BudgetSlice with
+        steps_per_epoch = parent.steps_per_epoch - eff_child_steps
+        max_node_slots = parent.max_node_slots - child.max_node_slots
+        max_buffer_bytes = parent.max_buffer_bytes - child.max_buffer_bytes
+        max_actors = parent.max_actors - child.max_actors
+        max_mailbox_msgs = parent.max_mailbox_msgs
+        priority_class = parent.priority_class
+        tile_placement = parent.tile_placement
+        tile_mask = parent.tile_mask
+        tile_mask_hi = parent.tile_mask_hi
+    end
+    ret (0u16, remaining)
+end
+
+func ReclaimChildBudget
+    parent : BudgetSlice
+    child : BudgetSlice
+yields BudgetSlice
+    let eff_child_steps = NormalizeStepsPerEpoch(steps_per_epoch = child.steps_per_epoch)
+    ret BudgetSlice with
+        steps_per_epoch = parent.steps_per_epoch.AddWrap(other = eff_child_steps)
+        max_node_slots = parent.max_node_slots.AddWrap(other = child.max_node_slots)
+        max_buffer_bytes = parent.max_buffer_bytes.AddWrap(other = child.max_buffer_bytes)
+        max_actors = parent.max_actors.AddWrap(other = child.max_actors)
+        max_mailbox_msgs = parent.max_mailbox_msgs
+        priority_class = parent.priority_class
+        tile_placement = parent.tile_placement
+        tile_mask = parent.tile_mask
+        tile_mask_hi = parent.tile_mask_hi
+    end
+end
+
+// Deterministic O(1) 3-tier priority epoch scheduler with step-quota preemption and duplicate-enqueue protection.
+struct FairScheduler
+has
+    q0_ids : Array[16, u32]
+    q0_head : i32
+    q0_tail : i32
+    q0_count : i32
+    q1_ids : Array[16, u32]
+    q1_head : i32
+    q1_tail : i32
+    q1_count : i32
+    q2_ids : Array[16, u32]
+    q2_head : i32
+    q2_tail : i32
+    q2_count : i32
+    enqueued_mask : u32
+    steps_quota : Array[16, u64]
+    steps_remaining : Array[16, u64]
+    epoch_number : u64
+    preemptions : u64
+
+    mut func RegisterQuota
+        comp_id : u32
+        steps_per_epoch : u64
+    yields bool
+        if comp_id >= 16u32 then
+            ret false
+        end
+        let idx = comp_id.ToI32()
+        let effective = NormalizeStepsPerEpoch(steps_per_epoch = steps_per_epoch)
+        steps_quota[idx] = effective
+        steps_remaining[idx] = effective
+        ret true
+    end
+
+    mut func Enqueue
+        comp_id : u32
+        priority_class : u8
+    yields bool
+        if (comp_id >= 16u32) or (priority_class > 2u8) then
+            ret false
+        end
+        let bit = 1u32.Shl(bits = comp_id)
+        if enqueued_mask.BitAnd(other = bit) != 0u32 then
+            ret false
+        end
+        if priority_class == 0u8 then
+            if q0_count >= 16 then
+                ret false
+            end
+            let tail0 = q0_tail
+            q0_ids[tail0] = comp_id
+            q0_tail = (tail0 + 1) % 16
+            q0_count = q0_count + 1
+            enqueued_mask = enqueued_mask.BitOr(other = bit)
+            ret true
+        elsif priority_class == 1u8 then
+            if q1_count >= 16 then
+                ret false
+            end
+            let tail1 = q1_tail
+            q1_ids[tail1] = comp_id
+            q1_tail = (tail1 + 1) % 16
+            q1_count = q1_count + 1
+            enqueued_mask = enqueued_mask.BitOr(other = bit)
+            ret true
+        else
+            if q2_count >= 16 then
+                ret false
+            end
+            let tail2 = q2_tail
+            q2_ids[tail2] = comp_id
+            q2_tail = (tail2 + 1) % 16
+            q2_count = q2_count + 1
+            enqueued_mask = enqueued_mask.BitOr(other = bit)
+            ret true
+        end
+    end
+
+    // Strict O(1) priority dispatch: RealtimeUi (0) -> Interactive (1) -> Background (2).
+    mut func DispatchNext yields (bool, u32, u8)
+        if q0_count > 0 then
+            let head0 = q0_head
+            let cid = q0_ids[head0]
+            q0_head = (head0 + 1) % 16
+            q0_count = q0_count - 1
+            let bit = 1u32.Shl(bits = cid)
+            enqueued_mask = enqueued_mask.BitAnd(other = bit.BitNot())
+            ret (true, cid, 0u8)
+        elsif q1_count > 0 then
+            let head1 = q1_head
+            let cid = q1_ids[head1]
+            q1_head = (head1 + 1) % 16
+            q1_count = q1_count - 1
+            let bit = 1u32.Shl(bits = cid)
+            enqueued_mask = enqueued_mask.BitAnd(other = bit.BitNot())
+            ret (true, cid, 1u8)
+        elsif q2_count > 0 then
+            let head2 = q2_head
+            let cid = q2_ids[head2]
+            q2_head = (head2 + 1) % 16
+            q2_count = q2_count - 1
+            let bit = 1u32.Shl(bits = cid)
+            enqueued_mask = enqueued_mask.BitAnd(other = bit.BitNot())
+            ret (true, cid, 2u8)
+        else
+            ret (false, 0u32, 0u8)
+        end
+    end
+
+    // Charges interaction steps against a compartment's epoch slice; preempts deterministically on exhaustion.
+    mut func ChargeSteps
+        comp_id : u32
+        steps : u64
+    yields u16
+        if comp_id >= 16u32 then
+            ret 0x8241u16
+        end
+        let idx = comp_id.ToI32()
+        let rem = steps_remaining[idx]
+        if steps > rem then
+            steps_remaining[idx] = 0u64
+            if preemptions < 0xFFFF_FFFF_FFFF_FFFFu64 then
+                preemptions = preemptions + 1u64
+            end
+            ret 0x8241u16
+        end
+        steps_remaining[idx] = rem - steps
+        ret 0u16
+    end
+
+    mut func BeginNextEpoch yields u64
+        if epoch_number < 0xFFFF_FFFF_FFFF_FFFFu64 then
+            epoch_number = epoch_number + 1u64
+        end
+        var i : i32 = 0
+        while i < 16 do
+            steps_remaining[i] = steps_quota[i]
+            i = i + 1
+        end
+        ret epoch_number
+    end
+end
+
+func NewFairScheduler yields mut FairScheduler
+    ret mut FairScheduler with
+        q0_ids = mut [0u32; 16]
+        q0_head = 0
+        q0_tail = 0
+        q0_count = 0
+        q1_ids = mut [0u32; 16]
+        q1_head = 0
+        q1_tail = 0
+        q1_count = 0
+        q2_ids = mut [0u32; 16]
+        q2_head = 0
+        q2_tail = 0
+        q2_count = 0
+        enqueued_mask = 0u32
+        steps_quota = mut [0u64; 16]
+        steps_remaining = mut [0u64; 16]
+        epoch_number = 0u64
+        preemptions = 0u64
+    end
+end

@@ -1,7 +1,11 @@
+using Laeradr.Simulator.Tile;
+
 namespace Laeradr.Simulator.Observability;
 
 /// <summary>
 /// Request delivered to an edge-tile hardware I/O actor over the universal CAP + SEND messaging fabric.
+/// <see cref="CapabilityPermissions"/> carries the authoritative hardware-verified permissions from
+/// the sender's tagged <c>CAP</c> at <c>SEND.p</c> (never attacker-controlled payload bytes).
 /// </summary>
 public readonly record struct EdgeIoRequest(
     uint ActorId,
@@ -10,7 +14,8 @@ public readonly record struct EdgeIoRequest(
     uint SenderId,
     ulong CommandOrTag,
     ulong Argument,
-    ReadOnlyMemory<byte> Payload);
+    ReadOnlyMemory<byte> Payload,
+    CapPermissions CapabilityPermissions = CapPermissions.None);
 
 /// <summary>
 /// Response returned by an edge-tile hardware I/O actor.

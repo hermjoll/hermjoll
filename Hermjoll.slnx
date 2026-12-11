@@ -14,6 +14,7 @@
     <Project Path="benchmarks/os-identity-payments/Hermjoll.OS.IdentityPayments.Benchmarks/Hermjoll.OS.IdentityPayments.Benchmarks.csproj" />
     <Project Path="benchmarks/os-integration/Hermjoll.OS.Integration.Benchmarks/Hermjoll.OS.Integration.Benchmarks.csproj" />
     <Project Path="benchmarks/os-microkernel/Hermjoll.OS.Microkernel.Benchmarks/Hermjoll.OS.Microkernel.Benchmarks.csproj" />
+    <Project Path="benchmarks/os-native-kernel/Hermjoll.Native.Kernel.Benchmarks/Hermjoll.Native.Kernel.Benchmarks.csproj" />
     <Project Path="benchmarks/os-persistence/Hermjoll.OS.Persistence.Benchmarks/Hermjoll.OS.Persistence.Benchmarks.csproj" />
     <Project Path="benchmarks/os-ux-shell/Hermjoll.OS.UxShell.Benchmarks/Hermjoll.OS.UxShell.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-compiler/Verdandi.Compiler.Benchmarks/Verdandi.Compiler.Benchmarks.csproj" />
@@ -49,6 +50,11 @@
     <Project Path="os/persistence/Hermjoll.OS.Persistence.Tests/Hermjoll.OS.Persistence.Tests.csproj" />
     <Project Path="os/ux-shell/Hermjoll.OS.UxShell/Hermjoll.OS.UxShell.csproj" />
     <Project Path="os/ux-shell/Hermjoll.OS.UxShell.Tests/Hermjoll.OS.UxShell.Tests.csproj" />
+  </Folder>
+  <Folder Name="/os-native/">
+    <Project Path="os-native/microkernel/Hermjoll.Native.Kernel.Tests/Hermjoll.Native.Kernel.Tests.csproj" />
+    <Project Path="os-native/microkernel/Hermjoll.Native.Microkernel/Hermjoll.Native.Microkernel.csproj" />
+    <Project Path="os-native/tcb/Hermjoll.Native.Tcb/Hermjoll.Native.Tcb.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/differential/Hermjoll.Differential.Tests/Hermjoll.Differential.Tests.csproj" />

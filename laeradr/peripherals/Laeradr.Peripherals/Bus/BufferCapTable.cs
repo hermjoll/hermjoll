@@ -99,7 +99,7 @@ public sealed class BufferCapTable : IBufferCapMemoryBackend
 
         public ulong ByteLength { get; }
 
-        public CapPermissions Permissions { get; }
+        public CapPermissions Permissions { get; set; }
 
         public uint OwnerActorId { get; }
 
@@ -590,5 +590,33 @@ public sealed class BufferCapTable : IBufferCapMemoryBackend
 
         errorCode = 0;
         return true;
+    }
+
+    /// <summary>
+    /// Monotonically seals a live compute-owned buffer's authoritative permissions in the table
+    /// to <see cref="CapPermissions.Read"/> (permanently stripping <see cref="CapPermissions.Write"/>).
+    /// </summary>
+    public bool TrySealReadOnly(BufferCap cap, out BufferCap readOnlyCap, out ushort errorCode)
+    {
+        lock (_sync)
+        {
+            if (!ValidateCapHeaderLocked(cap, out var entry, out errorCode))
+            {
+                readOnlyCap = default;
+                return false;
+            }
+
+            if (entry!.Ownership != BufferOwnership.ComputeOwned)
+            {
+                readOnlyCap = default;
+                errorCode = HardwareErrorCodes.BufferFault;
+                return false;
+            }
+
+            entry.Permissions &= CapPermissions.Read;
+            readOnlyCap = cap with { Permissions = entry.Permissions };
+            errorCode = 0;
+            return true;
+        }
     }
 }

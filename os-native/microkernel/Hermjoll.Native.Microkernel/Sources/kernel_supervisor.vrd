@@ -1,0 +1,442 @@
+// HermjollOS Native Erlang/OTP Supervision, DeviceDriver Binding, One-Shot MachineAdminCapSet & TcbHotSwap Watchdog (kernel/supervisor)
+// Normative Spec: SPEC-HERMJOLLOS-MICROKERNEL-ABI Section 4 & SPEC-OS-NATIVE-BOOT Section 2.3
+// 100% pure native Verdandi.
+
+// RestartPolicy constants (SPEC-HERMJOLLOS-MICROKERNEL-ABI Section 4.1).
+func PolicyOneForOne yields u8 ret 0u8 end
+func PolicyEscalate yields u8 ret 1u8 end
+func PolicyFreezeForDebug yields u8 ret 2u8 end
+func PolicyTerminateSilent yields u8 ret 3u8 end
+
+// Supervisor disposition actions.
+func ActionRestarted yields u8 ret 1u8 end
+func ActionEscalated yields u8 ret 2u8 end
+func ActionFrozenForDebug yields u8 ret 3u8 end
+func ActionTerminated yields u8 ret 4u8 end
+
+func SupOk yields u16 ret 0u16 end
+func ErrAlreadyClaimed yields u16 ret 0x8102u16 end
+func ErrSupRevoked yields u16 ret 0x0004u16 end
+func ErrSupPermissionDenied yields u16 ret 0x8200u16 end
+func ErrSupNonDelegatable yields u16 ret 0x8208u16 end
+func ErrSupTableFull yields u16 ret 0x8209u16 end
+func ErrAlreadyMinted yields u16 ret 0x820Bu16 end
+func ErrSupBootVerifyFailed yields u16 ret 0x8240u16 end
+func ErrSupInvalidBudget yields u16 ret 0x8242u16 end
+func ErrSupCompartmentNotFound yields u16 ret 0x8243u16 end
+func ErrSupPendingCommit yields u16 ret 0x8244u16 end
+func ErrSupInvalidCodeBundle yields u16 ret 0x8246u16 end
+func ErrRestartLimitExceeded yields u16 ret 0x8247u16 end
+
+// Default 15-second dead-man's-switch watchdog timeout (15_000_000_000 ns).
+func DefaultWatchdogTimeoutNs yields u64 ret 15_000_000_000u64 end
+
+struct FaultReport
+has
+    compartment_id : u32
+    fault_code : u16
+    clock_ticks : u64
+    code_hash : u64
+end
+
+struct SupervisorTable
+has
+    bound : Array[16, u8]
+    policies : Array[16, u8]
+    parent_ids : Array[16, u32]
+    restart_counts : Array[16, u16]
+    window_start : Array[16, u64]
+    window_active : Array[16, u8]
+    max_restarts : u16
+    window_ticks : u64
+    total_restarts : u32
+    total_escalations : u32
+    total_frozen : u32
+
+    // Binds supervision policy for comp_id (rejects root comp 0, out-of-range IDs, self-cycles, and invalid policies).
+    mut func BindPolicy
+        comp_id : u32
+        parent_id : u32
+        policy : u8
+    yields bool
+        if ((comp_id == 0u32) or (comp_id >= 16u32)) or ((parent_id >= 16u32) or ((comp_id == parent_id) or (policy > 3u8))) then
+            ret false
+        end
+        let idx = comp_id.ToI32()
+        bound[idx] = 1u8
+        policies[idx] = policy
+        parent_ids[idx] = parent_id
+        restart_counts[idx] = 0u16
+        window_start[idx] = 0u64
+        window_active[idx] = 0u8
+        ret true
+    end
+
+    // Returns (status_code, disposition_action, target_comp_id).
+    // Rejects unbound/unknown compartments fail-closed with 0x8243 and handles clock_ticks == 0 accurately via window_active.
+    mut func HandleFault
+        report : FaultReport
+    yields (u16, u8, u32)
+        if report.compartment_id >= 16u32 then
+            ret (0x8243u16, 4u8, 0u32)
+        end
+        let idx = report.compartment_id.ToI32()
+        if bound[idx] == 0u8 then
+            ret (0x8243u16, 4u8, 0u32)
+        end
+        let pol = policies[idx]
+        let parent = parent_ids[idx]
+
+        if pol == 0u8 then
+            // OneForOne with bounded sliding restart-storm window (safe at clock_ticks == 0 and monotonic against regression).
+            if window_active[idx] == 0u8 then
+                window_active[idx] = 1u8
+                window_start[idx] = report.clock_ticks
+                restart_counts[idx] = 0u16
+            elsif (report.clock_ticks >= window_start[idx]) and ((report.clock_ticks - window_start[idx]) > window_ticks) then
+                window_start[idx] = report.clock_ticks
+                restart_counts[idx] = 0u16
+            end
+            var next_count : u16 = restart_counts[idx]
+            if next_count < 0xFFFFu16 then
+                next_count = next_count + 1u16
+            end
+            restart_counts[idx] = next_count
+            if next_count > max_restarts then
+                if total_escalations < 0xFFFF_FFFFu32 then
+                    total_escalations = total_escalations + 1u32
+                end
+                ret (0x8247u16, 2u8, parent)
+            end
+            if total_restarts < 0xFFFF_FFFFu32 then
+                total_restarts = total_restarts + 1u32
+            end
+            ret (0u16, 1u8, report.compartment_id)
+        elsif pol == 1u8 then
+            if total_escalations < 0xFFFF_FFFFu32 then
+                total_escalations = total_escalations + 1u32
+            end
+            ret (0u16, 2u8, parent)
+        elsif pol == 2u8 then
+            if total_frozen < 0xFFFF_FFFFu32 then
+                total_frozen = total_frozen + 1u32
+            end
+            ret (0u16, 3u8, report.compartment_id)
+        else
+            ret (0u16, 4u8, report.compartment_id)
+        end
+    end
+end
+
+func NewSupervisorTable
+    max_restarts : u16
+    window_ticks : u64
+yields mut SupervisorTable
+    ret mut SupervisorTable with
+        bound = mut [0u8; 16]
+        policies = mut [0u8; 16]
+        parent_ids = mut [0u32; 16]
+        restart_counts = mut [0u16; 16]
+        window_start = mut [0u64; 16]
+        window_active = mut [0u8; 16]
+        max_restarts = max_restarts
+        window_ticks = window_ticks
+        total_restarts = 0u32
+        total_escalations = 0u32
+        total_frozen = 0u32
+    end
+end
+
+// Single-claim DeviceDirectory driver binding table with admin-authorized ReclaimAndReset and non-wrapping generation counters.
+struct DeviceBindingTable
+has
+    claimed_flag : Array[16, u8]
+    claimed_owner : Array[16, u32]
+    device_gen : Array[16, u32]
+
+    mut func ClaimDevice
+        device_id : u32
+        driver_comp_id : u32
+    yields (u16, u32)
+        if (device_id >= 16u32) or (driver_comp_id == 0u32) then
+            ret (0x8101u16, 0u32)
+        end
+        let idx = device_id.ToI32()
+        if claimed_flag[idx] == 1u8 then
+            ret (0x8102u16, 0u32)
+        end
+        if device_gen[idx] >= 0xFFFF_FFFEu32 then
+            ret (0x8209u16, 0u32)
+        end
+        let next_gen = device_gen[idx] + 1u32
+        claimed_flag[idx] = 1u8
+        claimed_owner[idx] = driver_comp_id
+        device_gen[idx] = next_gen
+        ret (0u16, next_gen)
+    end
+
+    // Crash recovery: strictly requires root/admin authority (caller_is_root_admin == true).
+    // Bumps device generation in O(1) without wrap-around (revoking crashed driver) and optionally rebinds.
+    mut func ReclaimAndReset
+        device_id : u32
+        new_driver_comp_id : u32
+        caller_is_root_admin : bool
+    yields (u16, u32)
+        if not caller_is_root_admin then
+            ret (0x8200u16, 0u32)
+        end
+        if device_id >= 16u32 then
+            ret (0x8101u16, 0u32)
+        end
+        let idx = device_id.ToI32()
+        if device_gen[idx] >= 0xFFFF_FFFFu32 then
+            ret (0x8209u16, 0u32)
+        end
+        let next_gen = device_gen[idx] + 1u32
+        device_gen[idx] = next_gen
+        if new_driver_comp_id == 0u32 then
+            claimed_flag[idx] = 0u8
+            claimed_owner[idx] = 0u32
+        else
+            claimed_flag[idx] = 1u8
+            claimed_owner[idx] = new_driver_comp_id
+        end
+        ret (0u16, next_gen)
+    end
+
+    func ValidateDriverAccess
+        device_id : u32
+        driver_comp_id : u32
+        cap_gen : u32
+    yields u16
+        if device_id >= 16u32 then
+            ret 0x0004u16
+        end
+        let idx = device_id.ToI32()
+        if claimed_flag[idx] == 0u8 then
+            ret 0x0004u16
+        end
+        if (claimed_owner[idx] != driver_comp_id) or (device_gen[idx] != cap_gen) then
+            ret 0x0004u16
+        end
+        ret 0u16
+    end
+end
+
+func NewDeviceBindingTable yields mut DeviceBindingTable
+    ret mut DeviceBindingTable with
+        claimed_flag = mut [0u8; 16]
+        claimed_owner = mut [0u32; 16]
+        device_gen = mut [0u32; 16]
+    end
+end
+
+// First-boot MachineAdminCapSet handed exclusively to the machine-owner Persona (SPEC-HERMJOLLOS-MICROKERNEL-ABI Section 4.4).
+struct MachineAdminCapSet
+has
+    owner_persona_id : u64
+    machine_config_cap : u64
+    system_code_admin_cap : u64
+    tcb_upgrade_cap : u64
+    system_log_admin_cap : u64
+    minted : bool
+
+    // Monotonically derives read-only SystemLogReadCap (Send | Read = 0x09) iff minted AND Attenuate (0x04) is held.
+    func DeriveSystemLogReadCap yields (u16, u64)
+        if not minted then
+            ret (0x8200u16, 0u64)
+        end
+        if system_log_admin_cap.BitAnd(other = 4u64) == 0u64 then
+            ret (0x8208u16, 0u64)
+        end
+        let keep = 0xFFFF_FFFF_FFFF_0009u64
+        ret (0u16, system_log_admin_cap.BitAnd(other = keep))
+    end
+end
+
+func EmptyMachineAdminCapSet yields MachineAdminCapSet
+    ret MachineAdminCapSet with
+        owner_persona_id = 0u64
+        machine_config_cap = 0u64
+        system_code_admin_cap = 0u64
+        tcb_upgrade_cap = 0u64
+        system_log_admin_cap = 0u64
+        minted = false
+    end
+end
+
+// Stateful one-shot boot authority latch: rejects repeat minting and invalid zero owner/epoch.
+struct MachineAdminTable
+has
+    minted : bool
+    owner_persona_id : u64
+    boot_epoch : u32
+
+    mut func MintFirstBoot
+        persona_id : u64
+        epoch : u32
+    yields (u16, MachineAdminCapSet)
+        if minted then
+            ret (0x820Bu16, EmptyMachineAdminCapSet())
+        end
+        if (persona_id == 0u64) or (epoch == 0u32) then
+            ret (0x8200u16, EmptyMachineAdminCapSet())
+        end
+        minted = true
+        owner_persona_id = persona_id
+        boot_epoch = epoch
+        let gen = epoch.ToU64().Shl(bits = 16u32)
+        let all_perms = 63u64
+        let cap_set = MachineAdminCapSet with
+            owner_persona_id = persona_id
+            machine_config_cap = (1u64.Shl(bits = 48u32)).BitOr(other = gen).BitOr(other = all_perms)
+            system_code_admin_cap = (2u64.Shl(bits = 48u32)).BitOr(other = gen).BitOr(other = all_perms)
+            tcb_upgrade_cap = (3u64.Shl(bits = 48u32)).BitOr(other = gen).BitOr(other = all_perms)
+            system_log_admin_cap = (4u64.Shl(bits = 48u32)).BitOr(other = gen).BitOr(other = all_perms)
+            minted = true
+        end
+        ret (0u16, cap_set)
+    end
+end
+
+func NewMachineAdminTable yields mut MachineAdminTable
+    ret mut MachineAdminTable with
+        minted = false
+        owner_persona_id = 0u64
+        boot_epoch = 0u32
+    end
+end
+
+// A/B TCB Hot-Swap state machine with TcbPreviewSandbox gate, pending-commit protection,
+// stage-to-commit hash binding (zero TOCTOU), clock-regression fail-closed guards,
+// and 15-second dead-man's-switch watchdog rollback.
+struct TcbHotSwapState
+has
+    active_slot : u8
+    previous_slot : u8
+    active_tcb_hash : u64
+    previous_tcb_hash : u64
+    staged_tcb_hash : u64
+    preview_passed : bool
+    commit_pending : bool
+    commit_started_ticks : u64
+    watchdog_timeout_ticks : u64
+    commit_count : u32
+    rollback_count : u32
+
+    // Stage candidate TCB and require nested TcbPreviewSandbox verification before A/B swap.
+    // Fails closed while commit_pending is true to preserve the active rollback slot!
+    mut func StageAndPreview
+        candidate_hash : u64
+        sandbox_verified : bool
+    yields u16
+        if commit_pending then
+            ret 0x8244u16
+        end
+        if (candidate_hash == 0u64) or (not sandbox_verified) then
+            staged_tcb_hash = 0u64
+            preview_passed = false
+            ret 0x8246u16
+        end
+        staged_tcb_hash = candidate_hash
+        preview_passed = true
+        ret 0u16
+    end
+
+    // Atomically flips Slot A <-> Slot B and arms the dead-man's-switch watchdog.
+    // Enforces !commit_pending, watchdog_timeout_ticks > 0, preview_passed, and expected_tcb_hash == staged_tcb_hash.
+    mut func BeginCommit
+        expected_tcb_hash : u64
+        now_ticks : u64
+    yields u16
+        if commit_pending then
+            ret 0x8244u16
+        end
+        if watchdog_timeout_ticks == 0u64 then
+            ret 0x8242u16
+        end
+        if ((not preview_passed) or (staged_tcb_hash == 0u64)) or (expected_tcb_hash != staged_tcb_hash) then
+            ret 0x8246u16
+        end
+        previous_slot = active_slot
+        previous_tcb_hash = active_tcb_hash
+        active_slot = active_slot.BitXor(other = 1u8)
+        active_tcb_hash = staged_tcb_hash
+        staged_tcb_hash = 0u64
+        preview_passed = false
+        commit_pending = true
+        commit_started_ticks = now_ticks
+        ret 0u16
+    end
+
+    // Watchdog check: returns (status_code, rolled_back).
+    // Fails closed on clock regression (now_ticks < commit_started_ticks -> 0x8240, does NOT commit).
+    // Auto-rolls back to previous slot if commit wasn't confirmed within watchdog_timeout_ticks.
+    mut func TickWatchdog
+        now_ticks : u64
+    yields (u16, bool)
+        if not commit_pending then
+            ret (0u16, false)
+        end
+        if now_ticks < commit_started_ticks then
+            ret (0x8240u16, false)
+        end
+        if (now_ticks - commit_started_ticks) >= watchdog_timeout_ticks then
+            active_slot = previous_slot
+            active_tcb_hash = previous_tcb_hash
+            commit_pending = false
+            if rollback_count < 0xFFFF_FFFFu32 then
+                rollback_count = rollback_count + 1u32
+            end
+            ret (0u16, true)
+        end
+        ret (0u16, false)
+    end
+
+    // Confirms healthy post-swap operation before watchdog expires.
+    // Fails closed on clock regression (now_ticks < commit_started_ticks -> 0x8240, does NOT commit!).
+    // If already expired, rolls back fail-closed and returns 0x8240.
+    mut func ConfirmHealthy
+        now_ticks : u64
+    yields u16
+        if not commit_pending then
+            ret 0x8246u16
+        end
+        if now_ticks < commit_started_ticks then
+            ret 0x8240u16
+        end
+        if (now_ticks - commit_started_ticks) >= watchdog_timeout_ticks then
+            active_slot = previous_slot
+            active_tcb_hash = previous_tcb_hash
+            commit_pending = false
+            if rollback_count < 0xFFFF_FFFFu32 then
+                rollback_count = rollback_count + 1u32
+            end
+            ret 0x8240u16
+        end
+        commit_pending = false
+        if commit_count < 0xFFFF_FFFFu32 then
+            commit_count = commit_count + 1u32
+        end
+        ret 0u16
+    end
+end
+
+func NewTcbHotSwapState
+    initial_tcb_hash : u64
+    watchdog_timeout_ticks : u64
+yields mut TcbHotSwapState
+    ret mut TcbHotSwapState with
+        active_slot = 0u8
+        previous_slot = 0u8
+        active_tcb_hash = initial_tcb_hash
+        previous_tcb_hash = initial_tcb_hash
+        staged_tcb_hash = 0u64
+        preview_passed = false
+        commit_pending = false
+        commit_started_ticks = 0u64
+        watchdog_timeout_ticks = watchdog_timeout_ticks
+        commit_count = 0u32
+        rollback_count = 0u32
+    end
+end

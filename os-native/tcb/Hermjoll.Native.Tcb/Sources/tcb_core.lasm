@@ -1,0 +1,789 @@
+; ============================================================================
+; HermjollOS Tier-0 Bare-Metal Trusted Computing Base (tcb_core.lasm)
+; Normative Spec: SPEC-OS-NATIVE-BOOT (ADR-002 / R7-04)
+;
+; Minimal formally auditable Laeradr interaction-net assembly exporting:
+;   1. Boot ROM reset entry (@tcb_boot) receiving the 4 root hardware CAPs
+;      (DeviceDirectory, Clock, BootRomBufferCap, BootTrustAnchorCap).
+;   2. All 8 Std.Io extern lasm link symbols (@tcb_io_send, @tcb_buf_load_u8,
+;      @tcb_buf_store_u8, @tcb_buf_load_u32, @tcb_buf_store_u32,
+;      @tcb_buf_load_u64, @tcb_buf_store_u64, @tcb_cap_attenuate).
+;   3. DMA bulk primitives (@tcb_extmem_copy, @tcb_extmem_fill_zero).
+;   4. Privileged kernel control trampolines (@tcb_spawn_actor,
+;      @tcb_revoke_generation, @tcb_freeze_resume_region, @tcb_hot_swap)
+;      authenticated exclusively via hardware-tagged TcbControlCap SEND.
+;   Zero ambient CAP literal nodes exist in tcb_core.lasm; all boot CAPs are
+;   injected by hardware Boot ROM reset onto Tile (0, 0).
+; ============================================================================
+
+entry @tcb_boot
+
+; ----------------------------------------------------------------------------
+; 1. @tcb_boot (roots 5)
+;    root.0 = DeviceDirectoryCap (actorId=0, Admin)
+;    root.1 = ClockCap           (actorId=1, Read | Admin)
+;    root.2 = BootRomBufferCap   (Read-only BufferCap holding HNBI image)
+;    root.3 = BootTrustAnchorCap (Read-only BufferCap holding rollback epoch)
+;    root.4 = Output: CON(dir_epoch, CON(boot_ticks, CON(hnbi_magic, trust_epoch)))
+;             or ERR.CONTRACT_VIOLATION on any failed check (fail-closed).
+; ----------------------------------------------------------------------------
+template @tcb_boot roots 5
+  seam width=5 work=64 slots=48 hint=@pin
+
+  ; A. SEND ListDevices (cmd=0, arg=0, payload=NONE) to DeviceDirectory (root.0)
+  node send_dir     : SEND
+  node dir_cmd      : NUM64.U64(0)
+  node dir_arg      : NUM64.U64(0)
+  node dir_pay      : IMM_NONE
+  node dir_msg_in   : CON
+  node dir_msg      : CON
+  node dir_rep_out  : CON
+  node dir_rep_in   : CON
+  node dir_pay_era  : ERA
+  node dir_swi      : SWI
+  node dir_br       : CON
+  node dir_err      : ERR.CONTRACT_VIOLATION
+
+  wire root.0       <-> send_dir.p
+  wire dir_arg.p    <-> dir_msg_in.a0
+  wire dir_pay.p    <-> dir_msg_in.a1
+  wire dir_cmd.p    <-> dir_msg.a0
+  wire dir_msg_in.p <-> dir_msg.a1
+  wire dir_msg.p    <-> send_dir.a0
+  wire send_dir.a1  <-> dir_rep_out.p
+  wire dir_rep_out.a1 <-> dir_rep_in.p
+  wire dir_rep_in.a1  <-> dir_pay_era.p
+  wire dir_rep_out.a0 <-> dir_swi.p
+  wire dir_br.p     <-> dir_swi.a0
+  wire dir_rep_in.a0 <-> dir_br.a0
+  wire dir_err.p    <-> dir_br.a1
+
+  ; B. SEND Clock.Now (cmd=0, arg=0, payload=NONE) to Clock (root.1)
+  node send_clk     : SEND
+  node clk_cmd      : NUM64.U64(0)
+  node clk_arg      : NUM64.U64(0)
+  node clk_pay      : IMM_NONE
+  node clk_msg_in   : CON
+  node clk_msg      : CON
+  node clk_rep_out  : CON
+  node clk_rep_in   : CON
+  node clk_pay_era  : ERA
+  node clk_swi      : SWI
+  node clk_br       : CON
+  node clk_err      : ERR.CONTRACT_VIOLATION
+
+  wire root.1       <-> send_clk.p
+  wire clk_arg.p    <-> clk_msg_in.a0
+  wire clk_pay.p    <-> clk_msg_in.a1
+  wire clk_cmd.p    <-> clk_msg.a0
+  wire clk_msg_in.p <-> clk_msg.a1
+  wire clk_msg.p    <-> send_clk.a0
+  wire send_clk.a1  <-> clk_rep_out.p
+  wire clk_rep_out.a1 <-> clk_rep_in.p
+  wire clk_rep_in.a1  <-> clk_pay_era.p
+  wire clk_rep_out.a0 <-> clk_swi.p
+  wire clk_br.p     <-> clk_swi.a0
+  wire clk_rep_in.a0 <-> clk_br.a0
+  wire clk_err.p    <-> clk_br.a1
+
+  ; C. EXT_MEM.LOAD_U32 offset 0 of BootRomBufferCap (root.2) == "HNBI" (0x49424E48 = 1229082184)
+  node rom_off      : IMM_U32(0)
+  node rom_desc     : CON
+  node rom_tok_in   : IMM_NONE
+  node rom_load     : EXT_MEM.LOAD_U32
+  node rom_out      : CON
+  node rom_tok_era  : ERA
+  node rom_dup      : DUP(1)
+  node rom_expect   : IMM_U32(1229082184)
+  node rom_eq       : OP_CMP.EQ
+  node rom_swi      : SWI
+  node rom_br       : CON
+  node rom_err      : ERR.CONTRACT_VIOLATION
+
+  wire root.2       <-> rom_desc.a0
+  wire rom_off.p    <-> rom_desc.a1
+  wire rom_desc.p   <-> rom_load.p
+  wire rom_tok_in.p <-> rom_load.a0
+  wire rom_load.a1  <-> rom_out.p
+  wire rom_out.a1   <-> rom_tok_era.p
+  wire rom_out.a0   <-> rom_dup.p
+  wire rom_dup.a0   <-> rom_eq.p
+  wire rom_expect.p <-> rom_eq.a0
+  wire rom_eq.a1    <-> rom_swi.p
+  wire rom_br.p     <-> rom_swi.a0
+  wire rom_err.p    <-> rom_br.a0
+  wire rom_dup.a1   <-> rom_br.a1
+
+  ; D. EXT_MEM.LOAD (u64) offset 0 of BootTrustAnchorCap (root.3) -> last_sealed_epoch
+  node tr_off       : IMM_U32(0)
+  node tr_desc      : CON
+  node tr_tok_in    : IMM_NONE
+  node tr_load      : EXT_MEM.LOAD
+  node tr_out       : CON
+  node tr_tok_era   : ERA
+
+  wire root.3       <-> tr_desc.a0
+  wire tr_off.p     <-> tr_desc.a1
+  wire tr_desc.p    <-> tr_load.p
+  wire tr_tok_in.p  <-> tr_load.a0
+  wire tr_load.a1   <-> tr_out.p
+  wire tr_out.a1    <-> tr_tok_era.p
+
+  ; E. Pack CON(dir_epoch, CON(boot_ticks, CON(hnbi_magic, trust_epoch))) -> root.4
+  node out_inner2   : CON
+  node out_inner1   : CON
+  node out_outer    : CON
+
+  wire rom_swi.a1   <-> out_inner2.a0
+  wire tr_out.a0    <-> out_inner2.a1
+  wire clk_swi.a1   <-> out_inner1.a0
+  wire out_inner2.p <-> out_inner1.a1
+  wire dir_swi.a1   <-> out_outer.a0
+  wire out_inner1.p <-> out_outer.a1
+  wire out_outer.p  <-> root.4
+end
+
+; ----------------------------------------------------------------------------
+; 2. @tcb_io_send (roots 2)
+;    Std.Io ABI: (cap_handle: u64, command: u64, argument: u64, payload_buf: u64) -> u64
+;    Forces command, argument, and payload_buf to reduced leaves before SEND.
+; ----------------------------------------------------------------------------
+template @tcb_io_send roots 2
+  seam width=2 work=16 slots=12 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node u2    : CON
+  node env_a : CON
+  node env_b : CON
+  node f1    : REF(@_tcb_io_send_f1, aux=2)
+
+  wire root.0  <-> u0.p
+  wire u0.a1   <-> u1.p
+  wire u1.a1   <-> u2.p
+  wire u2.a0   <-> env_b.a0
+  wire u2.a1   <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a0   <-> f1.p
+  wire env_a.p <-> f1.a0
+  wire f1.a1   <-> root.1
+end
+
+template @_tcb_io_send_f1 roots 3
+  seam width=3 work=8 slots=8 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node env_a : CON
+  node env_b : CON
+  node f2    : REF(@_tcb_io_send_f2, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  wire root.0  <-> env_b.a0
+  wire u1.a1   <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a0   <-> f2.p
+  wire env_a.p <-> f2.a0
+  wire f2.a1   <-> root.2
+end
+
+template @_tcb_io_send_f2 roots 3
+  seam width=3 work=8 slots=8 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node env_a : CON
+  node env_b : CON
+  node f3    : REF(@_tcb_io_send_f3, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  wire u1.a0   <-> env_b.a0
+  wire root.0  <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a1   <-> f3.p
+  wire env_a.p <-> f3.a0
+  wire f3.a1   <-> root.2
+end
+
+template @_tcb_io_send_f3 roots 3
+  seam width=3 work=16 slots=14 hint=@together
+  node u0      : CON
+  node u1      : CON
+  node msg_in  : CON
+  node msg     : CON
+  node send    : SEND
+  node rep_out : CON
+  node rep_in  : CON
+  node pay_era : ERA
+  node swi     : SWI
+  node br      : CON
+  node err     : ERR.CONTRACT_VIOLATION
+
+  wire root.1    <-> u0.p
+  wire u0.a1     <-> u1.p
+  wire u1.a1     <-> msg_in.a0
+  wire root.0    <-> msg_in.a1
+  wire u1.a0     <-> msg.a0
+  wire msg_in.p  <-> msg.a1
+  wire u0.a0     <-> send.p
+  wire msg.p     <-> send.a0
+  wire send.a1   <-> rep_out.p
+  wire rep_out.a1 <-> rep_in.p
+  wire rep_in.a1  <-> pay_era.p
+  wire rep_out.a0 <-> swi.p
+  wire br.p      <-> swi.a0
+  wire rep_in.a0 <-> br.a0
+  wire err.p     <-> br.a1
+  wire swi.a1    <-> root.2
+end
+
+; ----------------------------------------------------------------------------
+; 3. BufferCap EXT_MEM Load/Store Trampolines (Std.Io ABI, roots 2)
+;    Each forces (buf_handle, byte_offset) before wiring CON(buf, off) to EXT_MEM.
+; ----------------------------------------------------------------------------
+
+; --- Load U8: (buf_handle: u64, byte_offset: u32) -> u8 ---
+template @tcb_buf_load_u8 roots 2
+  seam width=2 work=8 slots=4 hint=@together
+  node u0 : CON
+  node f1 : REF(@_tcb_buf_load_u8_f1, aux=2)
+  wire root.0 <-> u0.p
+  wire u0.a0  <-> f1.p
+  wire u0.a1  <-> f1.a0
+  wire f1.a1  <-> root.1
+end
+
+template @_tcb_buf_load_u8_f1 roots 3
+  seam width=3 work=8 slots=4 hint=@together
+  node f2 : REF(@_tcb_buf_load_u8_f2, aux=2)
+  wire root.1 <-> f2.p
+  wire root.0 <-> f2.a0
+  wire f2.a1  <-> root.2
+end
+
+template @_tcb_buf_load_u8_f2 roots 3
+  seam width=3 work=12 slots=8 hint=@together
+  node desc    : CON
+  node tok_in  : IMM_NONE
+  node ext     : EXT_MEM.LOAD_U8
+  node out_p   : CON
+  node tok_era : ERA
+  wire root.1   <-> desc.a0
+  wire root.0   <-> desc.a1
+  wire desc.p   <-> ext.p
+  wire tok_in.p <-> ext.a0
+  wire ext.a1   <-> out_p.p
+  wire out_p.a0 <-> root.2
+  wire out_p.a1 <-> tok_era.p
+end
+
+; --- Store U8: (buf_handle: u64, byte_offset: u32, value: u8) -> u64 ---
+template @tcb_buf_store_u8 roots 2
+  seam width=2 work=8 slots=4 hint=@together
+  node u0 : CON
+  node f1 : REF(@_tcb_buf_store_u8_f1, aux=2)
+  wire root.0 <-> u0.p
+  wire u0.a0  <-> f1.p
+  wire u0.a1  <-> f1.a0
+  wire f1.a1  <-> root.1
+end
+
+template @_tcb_buf_store_u8_f1 roots 3
+  seam width=3 work=8 slots=6 hint=@together
+  node u1  : CON
+  node env : CON
+  node f2  : REF(@_tcb_buf_store_u8_f2, aux=2)
+  wire root.1 <-> u1.p
+  wire root.0 <-> env.a0
+  wire u1.a1  <-> env.a1
+  wire u1.a0  <-> f2.p
+  wire env.p  <-> f2.a0
+  wire f2.a1  <-> root.2
+end
+
+template @_tcb_buf_store_u8_f2 roots 3
+  seam width=3 work=12 slots=8 hint=@together
+  node uenv : CON
+  node desc : CON
+  node ext  : EXT_MEM.STORE_U8
+  node zext : OP_INT.ZERO_EXTEND
+  node w64  : IMM_U32(64)
+  wire root.1  <-> uenv.p
+  wire uenv.a0 <-> desc.a0
+  wire root.0  <-> desc.a1
+  wire desc.p  <-> ext.p
+  wire uenv.a1 <-> ext.a0
+  wire ext.a1  <-> zext.p
+  wire w64.p   <-> zext.a0
+  wire zext.a1 <-> root.2
+end
+
+; --- Load U32: (buf_handle: u64, byte_offset: u32) -> u32 ---
+template @tcb_buf_load_u32 roots 2
+  seam width=2 work=8 slots=4 hint=@together
+  node u0 : CON
+  node f1 : REF(@_tcb_buf_load_u32_f1, aux=2)
+  wire root.0 <-> u0.p
+  wire u0.a0  <-> f1.p
+  wire u0.a1  <-> f1.a0
+  wire f1.a1  <-> root.1
+end
+
+template @_tcb_buf_load_u32_f1 roots 3
+  seam width=3 work=8 slots=4 hint=@together
+  node f2 : REF(@_tcb_buf_load_u32_f2, aux=2)
+  wire root.1 <-> f2.p
+  wire root.0 <-> f2.a0
+  wire f2.a1  <-> root.2
+end
+
+template @_tcb_buf_load_u32_f2 roots 3
+  seam width=3 work=12 slots=8 hint=@together
+  node desc    : CON
+  node tok_in  : IMM_NONE
+  node ext     : EXT_MEM.LOAD_U32
+  node out_p   : CON
+  node tok_era : ERA
+  wire root.1   <-> desc.a0
+  wire root.0   <-> desc.a1
+  wire desc.p   <-> ext.p
+  wire tok_in.p <-> ext.a0
+  wire ext.a1   <-> out_p.p
+  wire out_p.a0 <-> root.2
+  wire out_p.a1 <-> tok_era.p
+end
+
+; --- Store U32: (buf_handle: u64, byte_offset: u32, value: u32) -> u64 ---
+template @tcb_buf_store_u32 roots 2
+  seam width=2 work=8 slots=4 hint=@together
+  node u0 : CON
+  node f1 : REF(@_tcb_buf_store_u32_f1, aux=2)
+  wire root.0 <-> u0.p
+  wire u0.a0  <-> f1.p
+  wire u0.a1  <-> f1.a0
+  wire f1.a1  <-> root.1
+end
+
+template @_tcb_buf_store_u32_f1 roots 3
+  seam width=3 work=8 slots=6 hint=@together
+  node u1  : CON
+  node env : CON
+  node f2  : REF(@_tcb_buf_store_u32_f2, aux=2)
+  wire root.1 <-> u1.p
+  wire root.0 <-> env.a0
+  wire u1.a1  <-> env.a1
+  wire u1.a0  <-> f2.p
+  wire env.p  <-> f2.a0
+  wire f2.a1  <-> root.2
+end
+
+template @_tcb_buf_store_u32_f2 roots 3
+  seam width=3 work=12 slots=8 hint=@together
+  node uenv : CON
+  node desc : CON
+  node ext  : EXT_MEM.STORE_U32
+  node zext : OP_INT.ZERO_EXTEND
+  node w64  : IMM_U32(64)
+  wire root.1  <-> uenv.p
+  wire uenv.a0 <-> desc.a0
+  wire root.0  <-> desc.a1
+  wire desc.p  <-> ext.p
+  wire uenv.a1 <-> ext.a0
+  wire ext.a1  <-> zext.p
+  wire w64.p   <-> zext.a0
+  wire zext.a1 <-> root.2
+end
+
+; --- Load U64: (buf_handle: u64, byte_offset: u32) -> u64 ---
+template @tcb_buf_load_u64 roots 2
+  seam width=2 work=8 slots=4 hint=@together
+  node u0 : CON
+  node f1 : REF(@_tcb_buf_load_u64_f1, aux=2)
+  wire root.0 <-> u0.p
+  wire u0.a0  <-> f1.p
+  wire u0.a1  <-> f1.a0
+  wire f1.a1  <-> root.1
+end
+
+template @_tcb_buf_load_u64_f1 roots 3
+  seam width=3 work=8 slots=4 hint=@together
+  node f2 : REF(@_tcb_buf_load_u64_f2, aux=2)
+  wire root.1 <-> f2.p
+  wire root.0 <-> f2.a0
+  wire f2.a1  <-> root.2
+end
+
+template @_tcb_buf_load_u64_f2 roots 3
+  seam width=3 work=12 slots=8 hint=@together
+  node desc    : CON
+  node tok_in  : IMM_NONE
+  node ext     : EXT_MEM.LOAD
+  node out_p   : CON
+  node tok_era : ERA
+  wire root.1   <-> desc.a0
+  wire root.0   <-> desc.a1
+  wire desc.p   <-> ext.p
+  wire tok_in.p <-> ext.a0
+  wire ext.a1   <-> out_p.p
+  wire out_p.a0 <-> root.2
+  wire out_p.a1 <-> tok_era.p
+end
+
+; --- Store U64: (buf_handle: u64, byte_offset: u32, value: u64) -> u64 ---
+template @tcb_buf_store_u64 roots 2
+  seam width=2 work=8 slots=4 hint=@together
+  node u0 : CON
+  node f1 : REF(@_tcb_buf_store_u64_f1, aux=2)
+  wire root.0 <-> u0.p
+  wire u0.a0  <-> f1.p
+  wire u0.a1  <-> f1.a0
+  wire f1.a1  <-> root.1
+end
+
+template @_tcb_buf_store_u64_f1 roots 3
+  seam width=3 work=8 slots=6 hint=@together
+  node u1  : CON
+  node env : CON
+  node f2  : REF(@_tcb_buf_store_u64_f2, aux=2)
+  wire root.1 <-> u1.p
+  wire root.0 <-> env.a0
+  wire u1.a1  <-> env.a1
+  wire u1.a0  <-> f2.p
+  wire env.p  <-> f2.a0
+  wire f2.a1  <-> root.2
+end
+
+template @_tcb_buf_store_u64_f2 roots 3
+  seam width=3 work=12 slots=8 hint=@together
+  node uenv : CON
+  node desc : CON
+  node ext  : EXT_MEM.STORE
+  node zext : OP_INT.ZERO_EXTEND
+  node w64  : IMM_U32(64)
+  wire root.1  <-> uenv.p
+  wire uenv.a0 <-> desc.a0
+  wire root.0  <-> desc.a1
+  wire desc.p  <-> ext.p
+  wire uenv.a1 <-> ext.a0
+  wire ext.a1  <-> zext.p
+  wire w64.p   <-> zext.a0
+  wire zext.a1 <-> root.2
+end
+
+; ----------------------------------------------------------------------------
+; 4. Bulk BufferCap DMA: @tcb_extmem_fill_zero & @tcb_extmem_copy (roots 2)
+; ----------------------------------------------------------------------------
+
+; FillZero: (buf_handle: u64, byte_offset: u32, length: u32) -> u64
+template @tcb_extmem_fill_zero roots 2
+  seam width=2 work=8 slots=4 hint=@together
+  node u0 : CON
+  node f1 : REF(@_tcb_extmem_fill_zero_f1, aux=2)
+  wire root.0 <-> u0.p
+  wire u0.a0  <-> f1.p
+  wire u0.a1  <-> f1.a0
+  wire f1.a1  <-> root.1
+end
+
+template @_tcb_extmem_fill_zero_f1 roots 3
+  seam width=3 work=8 slots=6 hint=@together
+  node u1  : CON
+  node env : CON
+  node f2  : REF(@_tcb_extmem_fill_zero_f2, aux=2)
+  wire root.1 <-> u1.p
+  wire root.0 <-> env.a0
+  wire u1.a1  <-> env.a1
+  wire u1.a0  <-> f2.p
+  wire env.p  <-> f2.a0
+  wire f2.a1  <-> root.2
+end
+
+template @_tcb_extmem_fill_zero_f2 roots 3
+  seam width=3 work=12 slots=8 hint=@together
+  node uenv : CON
+  node desc : CON
+  node ext  : EXT_MEM.FILL_ZERO
+  node zext : OP_INT.ZERO_EXTEND
+  node w64  : IMM_U32(64)
+  wire root.1  <-> uenv.p
+  wire uenv.a0 <-> desc.a0
+  wire root.0  <-> desc.a1
+  wire desc.p  <-> ext.p
+  wire uenv.a1 <-> ext.a0
+  wire ext.a1  <-> zext.p
+  wire w64.p   <-> zext.a0
+  wire zext.a1 <-> root.2
+end
+
+; CopyRange (intra-buffer): (buf_handle: u64, dst_offset: u32, src_offset: u32, length: u32) -> u64
+template @tcb_extmem_copy roots 2
+  seam width=2 work=12 slots=6 hint=@together
+  node u0 : CON
+  node f1 : REF(@_tcb_extmem_copy_f1, aux=2)
+  wire root.0 <-> u0.p
+  wire u0.a0  <-> f1.p
+  wire u0.a1  <-> f1.a0
+  wire f1.a1  <-> root.1
+end
+
+template @_tcb_extmem_copy_f1 roots 3
+  seam width=3 work=8 slots=6 hint=@together
+  node u1  : CON
+  node env : CON
+  node f2  : REF(@_tcb_extmem_copy_f2, aux=2)
+  wire root.1 <-> u1.p
+  wire root.0 <-> env.a0
+  wire u1.a1  <-> env.a1
+  wire u1.a0  <-> f2.p
+  wire env.p  <-> f2.a0
+  wire f2.a1  <-> root.2
+end
+
+template @_tcb_extmem_copy_f2 roots 3
+  seam width=3 work=16 slots=16 hint=@together
+  node uenv   : CON
+  node upair  : CON
+  node desc   : CON
+  node src64  : OP_INT.ZERO_EXTEND
+  node w64a   : IMM_U32(64)
+  node shl32  : OP_BIT.SHL
+  node c32    : IMM_U32(32)
+  node len64  : OP_INT.ZERO_EXTEND
+  node w64b   : IMM_U32(64)
+  node packed : OP_BIT.OR
+  node ext    : EXT_MEM.COPY_RANGE
+  node zext   : OP_INT.ZERO_EXTEND
+  node w64c   : IMM_U32(64)
+
+  wire root.1   <-> uenv.p
+  wire uenv.a1  <-> upair.p
+  wire uenv.a0  <-> desc.a0
+  wire root.0   <-> desc.a1
+  wire upair.a0 <-> src64.p
+  wire w64a.p   <-> src64.a0
+  wire src64.a1 <-> shl32.p
+  wire c32.p    <-> shl32.a0
+  wire upair.a1 <-> len64.p
+  wire w64b.p   <-> len64.a0
+  wire shl32.a1 <-> packed.p
+  wire len64.a1 <-> packed.a0
+  wire desc.p   <-> ext.p
+  wire packed.a1 <-> ext.a0
+  wire ext.a1   <-> zext.p
+  wire w64c.p   <-> zext.a0
+  wire zext.a1  <-> root.2
+end
+
+; ----------------------------------------------------------------------------
+; 5. @tcb_cap_attenuate (roots 2)
+;    Std.Io ABI: (cap_handle: CAP, perm_mask: u16) -> CAP
+;    Executes hardware CAP_ATTENUATE (OP_BIT.AND on a hardware-tagged CAP):
+;    - Rejects untagged/forged CAP with ERR.CONTRACT_VIOLATION.
+;    - Rejects CAP lacking CapPermissions.Attenuate (0x04) with ERR.REVOKED.
+;    - Returns a real hardware-tagged CAP with narrowed = current & (mask & 0x3F).
+; ----------------------------------------------------------------------------
+template @tcb_cap_attenuate roots 2
+  seam width=2 work=4 slots=4 hint=@together
+  node u0     : CON
+  node narrow : OP_BIT.AND
+
+  wire root.0    <-> u0.p
+  wire u0.a0     <-> narrow.p
+  wire u0.a1     <-> narrow.a0
+  wire narrow.a1 <-> root.1
+end
+
+; ----------------------------------------------------------------------------
+; 6. Privileged Kernel Control Trampolines (SPEC-OS-NATIVE-BOOT Section 2.3)
+;    All authenticate exclusively via hardware-tagged TcbControlCap SEND to
+;    TcbControlEdgeActor (ActorId 0xFFFF_0001). Plain u64 integers, untagged
+;    CAPs, revoked CAPs, and non-Admin CAPs all fail closed!
+; ----------------------------------------------------------------------------
+
+; Shared helper: forces packed argument leaf, then forwards to @_tcb_ctrl_send_go.
+; roots 3: root.0 = reduced arg: u64, root.1 = CON(tcb_control_cap, cmd: u64), root.2 = reply u64
+template @_tcb_ctrl_send roots 3
+  seam width=3 work=8 slots=6 hint=@together
+  node u0  : CON
+  node env : CON
+  node go  : REF(@_tcb_ctrl_send_go, aux=2)
+
+  wire root.1 <-> u0.p
+  wire u0.a1  <-> env.a0
+  wire root.0 <-> env.a1
+  wire u0.a0  <-> go.p
+  wire env.p  <-> go.a0
+  wire go.a1  <-> root.2
+end
+
+; Shared helper: sends privileged TCB control command directly on the hardware-tagged
+; CAP at root.0; TileEngine verifies CapTagBit + live generation + Send and propagates
+; authoritative CapabilityPermissions directly in EdgeIoRequest (never from payload bytes).
+template @_tcb_ctrl_send_go roots 3
+  seam width=3 work=16 slots=16 hint=@together
+  node u0      : CON
+  node none    : IMM_SINGLETON(0)
+  node msg_in  : CON
+  node msg     : CON
+  node send    : SEND
+  node rep_out : CON
+  node rep_in  : CON
+  node pay_era : ERA
+  node swi     : SWI
+  node br      : CON
+  node err     : ERR.CONTRACT_VIOLATION
+
+  wire root.1     <-> u0.p
+  wire root.0     <-> send.p
+  wire u0.a1      <-> msg_in.a0
+  wire none.p     <-> msg_in.a1
+  wire u0.a0      <-> msg.a0
+  wire msg_in.p   <-> msg.a1
+  wire msg.p      <-> send.a0
+  wire send.a1    <-> rep_out.p
+  wire rep_out.a1 <-> rep_in.p
+  wire rep_in.a1  <-> pay_era.p
+  wire rep_out.a0 <-> swi.p
+  wire br.p       <-> swi.a0
+  wire rep_in.a0  <-> br.a0
+  wire err.p      <-> br.a1
+  wire swi.a1     <-> root.2
+end
+
+; @tcb_spawn_actor: (tcb_control_cap: CAP, bundle_id: u32, tile_id: u16, region_id: u8) -> u64 (actor_id)
+template @tcb_spawn_actor roots 2
+  seam width=2 work=24 slots=24 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node u2    : CON
+  node b64   : OP_INT.ZERO_EXTEND
+  node w64a  : IMM_U32(64)
+  node t64   : OP_INT.ZERO_EXTEND
+  node w64b  : IMM_U32(64)
+  node t_shl : OP_BIT.SHL
+  node c32   : IMM_U32(32)
+  node r64   : OP_INT.ZERO_EXTEND
+  node w64c  : IMM_U32(64)
+  node r_shl : OP_BIT.SHL
+  node c48   : IMM_U32(48)
+  node or1   : OP_BIT.OR
+  node or2   : OP_BIT.OR
+  node cmd   : NUM64.U64(1)
+  node env   : CON
+  node go    : REF(@_tcb_ctrl_send, aux=2)
+
+  wire root.0   <-> u0.p
+  wire u0.a1    <-> u1.p
+  wire u1.a1    <-> u2.p
+  wire u1.a0    <-> b64.p
+  wire w64a.p   <-> b64.a0
+  wire u2.a0    <-> t64.p
+  wire w64b.p   <-> t64.a0
+  wire t64.a1   <-> t_shl.p
+  wire c32.p    <-> t_shl.a0
+  wire u2.a1    <-> r64.p
+  wire w64c.p   <-> r64.a0
+  wire r64.a1   <-> r_shl.p
+  wire c48.p    <-> r_shl.a0
+  wire r_shl.a1 <-> or1.p
+  wire t_shl.a1 <-> or1.a0
+  wire or1.a1   <-> or2.p
+  wire b64.a1   <-> or2.a0
+  wire u0.a0    <-> env.a0
+  wire cmd.p    <-> env.a1
+  wire or2.a1   <-> go.p
+  wire env.p    <-> go.a0
+  wire go.a1    <-> root.1
+end
+
+; @tcb_revoke_generation: (tcb_control_cap: CAP, target_actor_id: u32) -> u32 (new_generation)
+template @tcb_revoke_generation roots 2
+  seam width=2 work=12 slots=12 hint=@together
+  node u0    : CON
+  node a64   : OP_INT.ZERO_EXTEND
+  node w64   : IMM_U32(64)
+  node cmd   : NUM64.U64(2)
+  node env   : CON
+  node go    : REF(@_tcb_ctrl_send, aux=2)
+  node tr32  : OP_INT.TRUNCATE
+  node w32   : IMM_U32(32)
+
+  wire root.0  <-> u0.p
+  wire u0.a1   <-> a64.p
+  wire w64.p   <-> a64.a0
+  wire u0.a0   <-> env.a0
+  wire cmd.p   <-> env.a1
+  wire a64.a1  <-> go.p
+  wire env.p   <-> go.a0
+  wire go.a1   <-> tr32.p
+  wire w32.p   <-> tr32.a0
+  wire tr32.a1 <-> root.1
+end
+
+; @tcb_freeze_resume_region: (tcb_control_cap: CAP, region_id: u8, freeze_flag: u8) -> u64
+template @tcb_freeze_resume_region roots 2
+  seam width=2 work=14 slots=16 hint=@together
+  node u0     : CON
+  node u1     : CON
+  node r64    : OP_INT.ZERO_EXTEND
+  node w64a   : IMM_U32(64)
+  node r_shl  : OP_BIT.SHL
+  node c8     : IMM_U32(8)
+  node f64    : OP_INT.ZERO_EXTEND
+  node w64b   : IMM_U32(64)
+  node packed : OP_BIT.OR
+  node cmd    : NUM64.U64(3)
+  node env    : CON
+  node go     : REF(@_tcb_ctrl_send, aux=2)
+
+  wire root.0    <-> u0.p
+  wire u0.a1     <-> u1.p
+  wire u1.a0     <-> r64.p
+  wire w64a.p    <-> r64.a0
+  wire r64.a1    <-> r_shl.p
+  wire c8.p      <-> r_shl.a0
+  wire u1.a1     <-> f64.p
+  wire w64b.p    <-> f64.a0
+  wire r_shl.a1  <-> packed.p
+  wire f64.a1    <-> packed.a0
+  wire u0.a0     <-> env.a0
+  wire cmd.p     <-> env.a1
+  wire packed.a1 <-> go.p
+  wire env.p     <-> go.a0
+  wire go.a1     <-> root.1
+end
+
+; @tcb_hot_swap: (tcb_control_cap: CAP, active_slot: u8, preview_ok: u8) -> u64
+template @tcb_hot_swap roots 2
+  seam width=2 work=14 slots=16 hint=@together
+  node u0     : CON
+  node u1     : CON
+  node s64    : OP_INT.ZERO_EXTEND
+  node w64a   : IMM_U32(64)
+  node s_shl  : OP_BIT.SHL
+  node c8     : IMM_U32(8)
+  node p64    : OP_INT.ZERO_EXTEND
+  node w64b   : IMM_U32(64)
+  node packed : OP_BIT.OR
+  node cmd    : NUM64.U64(4)
+  node env    : CON
+  node go     : REF(@_tcb_ctrl_send, aux=2)
+
+  wire root.0    <-> u0.p
+  wire u0.a1     <-> u1.p
+  wire u1.a0     <-> s64.p
+  wire w64a.p    <-> s64.a0
+  wire s64.a1    <-> s_shl.p
+  wire c8.p      <-> s_shl.a0
+  wire u1.a1     <-> p64.p
+  wire w64b.p    <-> p64.a0
+  wire s_shl.a1  <-> packed.p
+  wire p64.a1    <-> packed.a0
+  wire u0.a0     <-> env.a0
+  wire cmd.p     <-> env.a1
+  wire packed.a1 <-> go.p
+  wire env.p     <-> go.a0
+  wire go.a1     <-> root.1
+end

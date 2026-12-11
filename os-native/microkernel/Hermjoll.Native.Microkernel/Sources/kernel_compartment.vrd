@@ -1,0 +1,516 @@
+// HermjollOS Native Compartment Lifecycle Manager (kernel/compartment)
+// Normative Spec: SPEC-HERMJOLLOS-MICROKERNEL-ABI Section 2 & 3
+// Enforces zero ambient authority confinement, strict hierarchical budget conservation,
+// capability-handle authorization on lifecycle mutations, subtree termination & reclamation,
+// freeze/resume, and versioned code upgrade with strict 1-step rollback.
+
+import kernel/scheduler as sched
+
+func CompFree yields u8 ret 0u8 end
+func CompRunning yields u8 ret 1u8 end
+func CompFrozen yields u8 ret 2u8 end
+func CompFrozenFault yields u8 ret 3u8 end
+func CompTerminated yields u8 ret 4u8 end
+
+func KernelOk yields u16 ret 0u16 end
+func ErrCompPermissionDenied yields u16 ret 0x8200u16 end
+func ErrCompQuotaExceeded yields u16 ret 0x8241u16 end
+func ErrCompInvalidBudget yields u16 ret 0x8242u16 end
+func ErrCompartmentNotFound yields u16 ret 0x8243u16 end
+func ErrCompartmentFrozen yields u16 ret 0x8244u16 end
+func ErrCompInvalidCodeBundle yields u16 ret 0x8246u16 end
+
+// Attenuated diagnostic & lifecycle capability ports returned by SpawnCompartment.
+struct SpawnReceipt
+has
+    status : u16
+    compartment_id : u32
+    generation : u32
+    control_cap_handle : u64
+    log_cap_handle : u64
+    inspect_cap_handle : u64
+    upgrade_cap_handle : u64
+    initial_cap_count : u32
+end
+
+func FailedSpawnReceipt
+    status : u16
+yields SpawnReceipt
+    ret SpawnReceipt with
+        status = status
+        compartment_id = 0u32
+        generation = 0u32
+        control_cap_handle = 0u64
+        log_cap_handle = 0u64
+        inspect_cap_handle = 0u64
+        upgrade_cap_handle = 0u64
+        initial_cap_count = 0u32
+    end
+end
+
+func PackPortHandle
+    comp_id : u32
+    generation : u32
+    port_kind : u16
+    perms : u16
+yields u64
+    let cid = comp_id.ToU64().BitAnd(other = 0xFFu64).Shl(bits = 56u32)
+    let pk = port_kind.ToU64().BitAnd(other = 0xFFu64).Shl(bits = 48u32)
+    let gen = generation.ToU64().Shl(bits = 16u32)
+    let prm = perms.ToU64().BitAnd(other = 63u64)
+    ret cid.BitOr(other = pk).BitOr(other = gen).BitOr(other = prm)
+end
+
+struct CompartmentManager
+has
+    states : Array[16, u8]
+    parents : Array[16, u32]
+    generations : Array[16, u32]
+    total_steps : Array[16, u64]
+    avail_steps : Array[16, u64]
+    total_slots : Array[16, u32]
+    avail_slots : Array[16, u32]
+    total_bytes : Array[16, u64]
+    avail_bytes : Array[16, u64]
+    total_actors : Array[16, u32]
+    avail_actors : Array[16, u32]
+    max_mailboxes : Array[16, u32]
+    priority_classes : Array[16, u8]
+    tile_placements : Array[16, u8]
+    tile_masks : Array[16, u64]
+    tile_masks_hi : Array[16, u64]
+    code_hashes : Array[16, u64]
+    prev_code_hashes : Array[16, u64]
+    code_revisions : Array[16, u32]
+    held_cap_counts : Array[16, u32]
+    control_caps : Array[16, u64]
+    upgrade_caps : Array[16, u64]
+    live_count : u32
+
+    func LiveCount yields u32
+        ret live_count
+    end
+
+    func GetState
+        comp_id : u32
+    yields u8
+        if comp_id >= 16u32 then
+            ret 0u8
+        end
+        ret states[comp_id.ToI32()]
+    end
+
+    func GetAvailableBudget
+        comp_id : u32
+    yields sched.BudgetSlice
+        if comp_id >= 16u32 then
+            ret sched.BudgetSlice with
+                steps_per_epoch = 0u64
+                max_node_slots = 0u32
+                max_buffer_bytes = 0u64
+                max_actors = 0u32
+                max_mailbox_msgs = 0u32
+                priority_class = 2u8
+                tile_placement = 0u8
+                tile_mask = 0u64
+                tile_mask_hi = 0u64
+            end
+        end
+        let idx = comp_id.ToI32()
+        ret sched.BudgetSlice with
+            steps_per_epoch = avail_steps[idx]
+            max_node_slots = avail_slots[idx]
+            max_buffer_bytes = avail_bytes[idx]
+            max_actors = avail_actors[idx]
+            max_mailbox_msgs = max_mailboxes[idx]
+            priority_class = priority_classes[idx]
+            tile_placement = tile_placements[idx]
+            tile_mask = tile_masks[idx]
+            tile_mask_hi = tile_masks_hi[idx]
+        end
+    end
+
+    // Spawns a strictly confined child compartment with carved hierarchical budget.
+    // Confinement invariant: child starts with ZERO capabilities except `delegated_cap_count` explicitly passed.
+    mut func SpawnCompartment
+        parent_id : u32
+        code_hash : u64
+        budget : sched.BudgetSlice
+        delegated_cap_count : u32
+    yields SpawnReceipt
+        if parent_id >= 16u32 then
+            ret FailedSpawnReceipt(status = 0x8243u16)
+        end
+        if code_hash == 0u64 then
+            ret FailedSpawnReceipt(status = 0x8246u16)
+        end
+        let p_idx = parent_id.ToI32()
+        if (states[p_idx] == 0u8) or (states[p_idx] == 4u8) then
+            ret FailedSpawnReceipt(status = 0x8243u16)
+        end
+        if (states[p_idx] == 2u8) or (states[p_idx] == 3u8) then
+            ret FailedSpawnReceipt(status = 0x8244u16)
+        end
+
+        let parent_avail = sched.BudgetSlice with
+            steps_per_epoch = avail_steps[p_idx]
+            max_node_slots = avail_slots[p_idx]
+            max_buffer_bytes = avail_bytes[p_idx]
+            max_actors = avail_actors[p_idx]
+            max_mailbox_msgs = max_mailboxes[p_idx]
+            priority_class = priority_classes[p_idx]
+            tile_placement = tile_placements[p_idx]
+            tile_mask = tile_masks[p_idx]
+            tile_mask_hi = tile_masks_hi[p_idx]
+        end
+        let (b_status, next_avail) = sched.CarveChildBudget(parent = parent_avail, child = budget)
+        if b_status != 0u16 then
+            ret FailedSpawnReceipt(status = b_status)
+        end
+
+        // Allocate first free/terminated compartment slot in 1..15 whose generation won't wrap 32-bit counter.
+        var slot : i32 = 1
+        var found : i32 = -1
+        while slot < 16 do
+            if ((states[slot] == 0u8) or (states[slot] == 4u8)) and (generations[slot] < 0xFFFF_FFFEu32) then
+                found = slot
+                slot = 16
+            else
+                slot = slot + 1
+            end
+        end
+        if found < 0 then
+            ret FailedSpawnReceipt(status = 0x8241u16)
+        end
+
+        // Commit carved parent headroom (with exact normalized steps_per_epoch).
+        let eff_steps = sched.NormalizeStepsPerEpoch(steps_per_epoch = budget.steps_per_epoch)
+        avail_steps[p_idx] = next_avail.steps_per_epoch
+        avail_slots[p_idx] = next_avail.max_node_slots
+        avail_bytes[p_idx] = next_avail.max_buffer_bytes
+        avail_actors[p_idx] = next_avail.max_actors
+
+        // Initialize confined child compartment.
+        let next_gen = generations[found] + 1u32
+        states[found] = 1u8
+        parents[found] = parent_id
+        generations[found] = next_gen
+        total_steps[found] = eff_steps
+        avail_steps[found] = eff_steps
+        total_slots[found] = budget.max_node_slots
+        avail_slots[found] = budget.max_node_slots
+        total_bytes[found] = budget.max_buffer_bytes
+        avail_bytes[found] = budget.max_buffer_bytes
+        total_actors[found] = budget.max_actors
+        avail_actors[found] = budget.max_actors
+        max_mailboxes[found] = budget.max_mailbox_msgs
+        priority_classes[found] = budget.priority_class
+        tile_placements[found] = budget.tile_placement
+        tile_masks[found] = budget.tile_mask
+        tile_masks_hi[found] = budget.tile_mask_hi
+        code_hashes[found] = code_hash
+        prev_code_hashes[found] = 0u64
+        code_revisions[found] = 1u32
+        held_cap_counts[found] = delegated_cap_count
+        live_count = live_count + 1u32
+
+        let cid = found.ToU32()
+        // Mint attenuated diagnostic & lifecycle ports: Control (Admin+Send+Read), Log (Send+Read), Inspect (Send+Read), Upgrade (Send+Admin).
+        let ctrl_cap = PackPortHandle(comp_id = cid, generation = next_gen, port_kind = 1u16, perms = 45u16)
+        let log_cap = PackPortHandle(comp_id = cid, generation = next_gen, port_kind = 2u16, perms = 9u16)
+        let insp_cap = PackPortHandle(comp_id = cid, generation = next_gen, port_kind = 3u16, perms = 9u16)
+        let upg_cap = PackPortHandle(comp_id = cid, generation = next_gen, port_kind = 4u16, perms = 33u16)
+        control_caps[found] = ctrl_cap
+        upgrade_caps[found] = upg_cap
+
+        ret SpawnReceipt with
+            status = 0u16
+            compartment_id = cid
+            generation = next_gen
+            control_cap_handle = ctrl_cap
+            log_cap_handle = log_cap
+            inspect_cap_handle = insp_cap
+            upgrade_cap_handle = upg_cap
+            initial_cap_count = delegated_cap_count
+        end
+    end
+
+    // Terminates the entire subtree rooted at comp_id (requiring matching control_cap_handle),
+    // bumping all generations and returning 100% of carved budget to parent.
+    mut func TerminateCompartment
+        comp_id : u32
+        control_cap_handle : u64
+    yields u16
+        if (comp_id == 0u32) or (comp_id >= 16u32) then
+            ret 0x8243u16
+        end
+        let root_idx = comp_id.ToI32()
+        if (states[root_idx] == 0u8) or (states[root_idx] == 4u8) then
+            ret 0x8243u16
+        end
+        if (control_cap_handle == 0u64) or (control_caps[root_idx] != control_cap_handle) then
+            ret 0x8200u16
+        end
+
+        // Mark entire subtree for termination using bounded fixed-point propagation (max tree depth <= 15).
+        var marked = mut [0u8; 16]
+        marked[root_idx] = 1u8
+        var pass : i32 = 0
+        while pass < 16 do
+            var changed : i32 = 0
+            var i : i32 = 1
+            while i < 16 do
+                if (marked[i] == 0u8) and ((states[i] == 1u8) or ((states[i] == 2u8) or (states[i] == 3u8))) then
+                    let p = parents[i].ToI32()
+                    if marked[p] == 1u8 then
+                        marked[i] = 1u8
+                        changed = 1
+                    end
+                end
+                i = i + 1
+            end
+            if changed == 0 then
+                pass = 16
+            else
+                pass = pass + 1
+            end
+        end
+
+        // Reclaim full carved budget of `comp_id` back to its parent (children's budgets were carved from comp_id's total).
+        let p_idx = parents[root_idx].ToI32()
+        avail_steps[p_idx] = avail_steps[p_idx].AddWrap(other = total_steps[root_idx])
+        avail_slots[p_idx] = avail_slots[p_idx].AddWrap(other = total_slots[root_idx])
+        avail_bytes[p_idx] = avail_bytes[p_idx].AddWrap(other = total_bytes[root_idx])
+        avail_actors[p_idx] = avail_actors[p_idx].AddWrap(other = total_actors[root_idx])
+
+        // Bump generation (without 32-bit wrap) and terminate every compartment in the marked subtree.
+        var k : i32 = 1
+        while k < 16 do
+            if marked[k] == 1u8 then
+                states[k] = 4u8
+                if generations[k] < 0xFFFF_FFFFu32 then
+                    generations[k] = generations[k] + 1u32
+                end
+                total_steps[k] = 0u64
+                avail_steps[k] = 0u64
+                total_slots[k] = 0u32
+                avail_slots[k] = 0u32
+                total_bytes[k] = 0u64
+                avail_bytes[k] = 0u64
+                total_actors[k] = 0u32
+                avail_actors[k] = 0u32
+                held_cap_counts[k] = 0u32
+                control_caps[k] = 0u64
+                upgrade_caps[k] = 0u64
+                if live_count > 0u32 then
+                    live_count = live_count - 1u32
+                end
+            end
+            k = k + 1
+        end
+        ret 0u16
+    end
+
+    mut func FreezeCompartment
+        comp_id : u32
+        control_cap_handle : u64
+    yields u16
+        if comp_id == 0u32 then
+            ret 0x8200u16
+        end
+        if comp_id >= 16u32 then
+            ret 0x8243u16
+        end
+        let idx = comp_id.ToI32()
+        if (states[idx] == 0u8) or (states[idx] == 4u8) then
+            ret 0x8243u16
+        end
+        if (control_cap_handle == 0u64) or (control_caps[idx] != control_cap_handle) then
+            ret 0x8200u16
+        end
+        if (states[idx] == 2u8) or (states[idx] == 3u8) then
+            ret 0x8244u16
+        end
+        states[idx] = 2u8
+        ret 0u16
+    end
+
+    mut func ResumeCompartment
+        comp_id : u32
+        control_cap_handle : u64
+    yields u16
+        if (comp_id == 0u32) or (comp_id >= 16u32) then
+            ret 0x8243u16
+        end
+        let idx = comp_id.ToI32()
+        if (states[idx] == 0u8) or (states[idx] == 4u8) then
+            ret 0x8243u16
+        end
+        if (control_cap_handle == 0u64) or (control_caps[idx] != control_cap_handle) then
+            ret 0x8200u16
+        end
+        if (states[idx] != 2u8) and (states[idx] != 3u8) then
+            ret 0x8243u16
+        end
+        states[idx] = 1u8
+        ret 0u16
+    end
+
+    // Versioned code upgrade retaining prev_code_hash for 1-step rollback (requires matching upgrade_cap_handle).
+    mut func UpgradeCode
+        comp_id : u32
+        new_code_hash : u64
+        upgrade_cap_handle : u64
+    yields (u16, u64, u32)
+        if comp_id >= 16u32 then
+            ret (0x8243u16, 0u64, 0u32)
+        end
+        if new_code_hash == 0u64 then
+            ret (0x8246u16, 0u64, 0u32)
+        end
+        let idx = comp_id.ToI32()
+        if (states[idx] == 0u8) or (states[idx] == 4u8) then
+            ret (0x8243u16, 0u64, 0u32)
+        end
+        if (upgrade_cap_handle == 0u64) or (upgrade_caps[idx] != upgrade_cap_handle) then
+            ret (0x8200u16, 0u64, 0u32)
+        end
+        let prev = code_hashes[idx]
+        prev_code_hashes[idx] = prev
+        code_hashes[idx] = new_code_hash
+        var next_rev : u32 = code_revisions[idx]
+        if next_rev < 0xFFFF_FFFFu32 then
+            next_rev = next_rev + 1u32
+        end
+        code_revisions[idx] = next_rev
+        ret (0u16, prev, next_rev)
+    end
+
+    // Strict 1-step atomic rollback to previous code bundle hash (clears prev_code_hash so double-rollback fails closed).
+    mut func RollbackCode
+        comp_id : u32
+        upgrade_cap_handle : u64
+    yields (u16, u64, u32)
+        if comp_id >= 16u32 then
+            ret (0x8243u16, 0u64, 0u32)
+        end
+        let idx = comp_id.ToI32()
+        if (states[idx] == 0u8) or (states[idx] == 4u8) then
+            ret (0x8243u16, 0u64, 0u32)
+        end
+        if (upgrade_cap_handle == 0u64) or (upgrade_caps[idx] != upgrade_cap_handle) then
+            ret (0x8200u16, 0u64, 0u32)
+        end
+        let prev = prev_code_hashes[idx]
+        if prev == 0u64 then
+            ret (0x8246u16, 0u64, 0u32)
+        end
+        code_hashes[idx] = prev
+        prev_code_hashes[idx] = 0u64
+        var next_rev : u32 = code_revisions[idx]
+        if next_rev < 0xFFFF_FFFFu32 then
+            next_rev = next_rev + 1u32
+        end
+        code_revisions[idx] = next_rev
+        ret (0u16, prev, next_rev)
+    end
+
+    // Verifies strict conservation invariant: sum(direct_children_total) + parent_avail == parent_total.
+    func CheckBudgetConservation
+        parent_id : u32
+    yields bool
+        if parent_id >= 16u32 then
+            ret false
+        end
+        let p_idx = parent_id.ToI32()
+        var sum_steps : u64 = avail_steps[p_idx]
+        var sum_slots : u32 = avail_slots[p_idx]
+        var sum_bytes : u64 = avail_bytes[p_idx]
+        var sum_actors : u32 = avail_actors[p_idx]
+        var i : i32 = 1
+        while i < 16 do
+            if ((states[i] == 1u8) or ((states[i] == 2u8) or (states[i] == 3u8))) and (parents[i] == parent_id) then
+                sum_steps = sum_steps.AddWrap(other = total_steps[i])
+                sum_slots = sum_slots.AddWrap(other = total_slots[i])
+                sum_bytes = sum_bytes.AddWrap(other = total_bytes[i])
+                sum_actors = sum_actors.AddWrap(other = total_actors[i])
+            end
+            i = i + 1
+        end
+        let ok_a = (sum_steps == total_steps[p_idx]) and (sum_slots == total_slots[p_idx])
+        let ok_b = (sum_bytes == total_bytes[p_idx]) and (sum_actors == total_actors[p_idx])
+        ret ok_a and ok_b
+    end
+end
+
+func NewCompartmentManager
+    root_budget : sched.BudgetSlice
+    root_code_hash : u64
+yields mut CompartmentManager
+    var states = mut [0u8; 16]
+    var gens = mut [0u32; 16]
+    var t_steps = mut [0u64; 16]
+    var a_steps = mut [0u64; 16]
+    var t_slots = mut [0u32; 16]
+    var a_slots = mut [0u32; 16]
+    var t_bytes = mut [0u64; 16]
+    var a_bytes = mut [0u64; 16]
+    var t_actors = mut [0u32; 16]
+    var a_actors = mut [0u32; 16]
+    var mboxes = mut [0u32; 16]
+    var prios = mut [0u8; 16]
+    var places = mut [0u8; 16]
+    var masks = mut [0u64; 16]
+    var masks_hi = mut [0u64; 16]
+    var hashes = mut [0u64; 16]
+    var revs = mut [0u32; 16]
+    var ctrl_caps = mut [0u64; 16]
+    var upg_caps = mut [0u64; 16]
+
+    let eff_root_steps = sched.NormalizeStepsPerEpoch(steps_per_epoch = root_budget.steps_per_epoch)
+    states[0] = 1u8
+    gens[0] = 1u32
+    t_steps[0] = eff_root_steps
+    a_steps[0] = eff_root_steps
+    t_slots[0] = root_budget.max_node_slots
+    a_slots[0] = root_budget.max_node_slots
+    t_bytes[0] = root_budget.max_buffer_bytes
+    a_bytes[0] = root_budget.max_buffer_bytes
+    t_actors[0] = root_budget.max_actors
+    a_actors[0] = root_budget.max_actors
+    mboxes[0] = root_budget.max_mailbox_msgs
+    prios[0] = root_budget.priority_class
+    places[0] = root_budget.tile_placement
+    masks[0] = root_budget.tile_mask
+    masks_hi[0] = root_budget.tile_mask_hi
+    hashes[0] = root_code_hash
+    revs[0] = 1u32
+    ctrl_caps[0] = PackPortHandle(comp_id = 0u32, generation = 1u32, port_kind = 1u16, perms = 45u16)
+    upg_caps[0] = PackPortHandle(comp_id = 0u32, generation = 1u32, port_kind = 4u16, perms = 33u16)
+
+    ret mut CompartmentManager with
+        states = states
+        parents = mut [0u32; 16]
+        generations = gens
+        total_steps = t_steps
+        avail_steps = a_steps
+        total_slots = t_slots
+        avail_slots = a_slots
+        total_bytes = t_bytes
+        avail_bytes = a_bytes
+        total_actors = t_actors
+        avail_actors = a_actors
+        max_mailboxes = mboxes
+        priority_classes = prios
+        tile_placements = places
+        tile_masks = masks
+        tile_masks_hi = masks_hi
+        code_hashes = hashes
+        prev_code_hashes = mut [0u64; 16]
+        code_revisions = revs
+        held_cap_counts = mut [0u32; 16]
+        control_caps = ctrl_caps
+        upgrade_caps = upg_caps
+        live_count = 1u32
+    end
+end

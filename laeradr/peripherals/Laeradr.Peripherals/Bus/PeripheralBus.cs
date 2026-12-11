@@ -295,7 +295,8 @@ public sealed class PeripheralBus
             senderActorId,
             commandOrTag,
             argument,
-            payload);
+            payload,
+            capability.Permissions);
 
         EdgeIoResponse response;
         if (_replayPlayer is not null && _replayPlayer.TryGetIoReply(edgeTileId, reqSeq, out var recorded))

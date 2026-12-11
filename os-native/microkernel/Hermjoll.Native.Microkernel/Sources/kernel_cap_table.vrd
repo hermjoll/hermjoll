@@ -1,0 +1,465 @@
+// HermjollOS Native Capability Table & Revocable Membranes (kernel/cap_table)
+// Normative Spec: SPEC-HERMJOLLOS-CAPABILITY-MODEL (R4-01) & ADR-002 (R7-04)
+// 100% pure native Verdandi — zero privileged CAP construction, strict POLA.
+
+// Hardware/OS CapPermissions bitmask constants.
+func PermNone yields u16 ret 0u16 end
+func PermSend yields u16 ret 1u16 end
+func PermReceive yields u16 ret 2u16 end
+func PermAttenuate yields u16 ret 4u16 end
+func PermRead yields u16 ret 8u16 end
+func PermWrite yields u16 ret 16u16 end
+func PermAdmin yields u16 ret 32u16 end
+func PermAll yields u16 ret 63u16 end
+
+// Standardized CapError status codes (SPEC-HERMJOLLOS-CAPABILITY-MODEL Section 5).
+func CapOk yields u16 ret 0u16 end
+func ErrCapRevoked yields u16 ret 0x0004u16 end
+func ErrPermissionDenied yields u16 ret 0x8200u16 end
+func ErrExpired yields u16 ret 0x8201u16 end
+func ErrExhausted yields u16 ret 0x8202u16 end
+func ErrCapQuotaExceeded yields u16 ret 0x8204u16 end
+func ErrNonDelegatable yields u16 ret 0x8208u16 end
+func ErrTableFull yields u16 ret 0x8209u16 end
+func ErrMembraneDepthExceeded yields u16 ret 0x820Au16 end
+
+// Caveat bitmask flags (composable strictly by monotonic bitwise OR).
+func CaveatNone yields u16 ret 0u16 end
+func CaveatNotAfter yields u16 ret 1u16 end
+func CaveatMaxUses yields u16 ret 2u16 end
+func CaveatRateLimit yields u16 ret 4u16 end
+func CaveatQuotaBytes yields u16 ret 8u16 end
+func CaveatReadOnlyNamespace yields u16 ret 16u16 end
+func CaveatMethodAllowlist yields u16 ret 32u16 end
+func CaveatBudgetCap yields u16 ret 64u16 end
+func CaveatDisplayRegion yields u16 ret 128u16 end
+
+// Unified OS capability handle stored by compartments.
+struct OsCap
+has
+    slot_id : u32
+    generation : u32
+    target_id : u32
+    perm_mask : u16
+    membrane_id : u32
+    child_membrane_id : u32
+    caveat_mask : u16
+
+    func PackRawHandle yields u64
+        let s = slot_id.ToU64().BitAnd(other = 0xFFFFu64).Shl(bits = 48u32)
+        let g = generation.ToU64().BitAnd(other = 0xFFFF_FFFFu64).Shl(bits = 16u32)
+        let p = perm_mask.ToU64()
+        ret s.BitOr(other = g).BitOr(other = p)
+    end
+end
+
+func EmptyOsCap yields OsCap
+    ret OsCap with
+        slot_id = 0u32
+        generation = 0u32
+        target_id = 0u32
+        perm_mask = 0u16
+        membrane_id = 0u32
+        child_membrane_id = 0u32
+        caveat_mask = 0u16
+    end
+end
+
+// Truthful non-authoritative introspection metadata (zero secret or raw target leakage).
+struct CapDescriptor
+has
+    resource_kind : u16
+    effective_perms : u16
+    membrane_id : u32
+    child_membrane_id : u32
+    caveat_mask : u16
+    is_revocable : bool
+    is_valid : bool
+end
+
+// Indexed O(1) capability table with 2-level nested revocable O(1) transitive membranes
+// and non-wrapping 32-bit generation/epoch counters (slots retire before 0xFFFF_FFFF wrap).
+struct CapTable
+has
+    occupied : Array[16, u8]
+    generations : Array[16, u32]
+    targets : Array[16, u32]
+    perms : Array[16, u16]
+    membranes : Array[16, u32]
+    membrane_gens : Array[16, u32]
+    child_membranes : Array[16, u32]
+    child_membrane_gens : Array[16, u32]
+    caveats : Array[16, u16]
+    resource_kinds : Array[16, u16]
+    mem_alive : Array[8, u8]
+    mem_epoch : Array[8, u32]
+    live_count : u32
+
+    func LiveCount yields u32
+        ret live_count
+    end
+
+    mut func CreateMembrane yields (u16, u32)
+        var i : i32 = 1
+        while i < 8 do
+            // Retire membrane slot permanently before 32-bit epoch wrap-around (needs +1 on create & +1 on revoke).
+            if (mem_alive[i] == 0u8) and (mem_epoch[i] < 0xFFFF_FFFEu32) then
+                mem_alive[i] = 1u8
+                mem_epoch[i] = mem_epoch[i] + 1u32
+                ret (0u16, i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (0x8209u16, 0u32)
+    end
+
+    // O(1) transitive membrane revocation (idempotent on double-revoke) + deterministic slot reclamation
+    // so live_count remains strictly accurate and invalidated slots are freed immediately.
+    mut func RevokeMembrane
+        membrane_id : u32
+    yields u16
+        if (membrane_id == 0u32) or (membrane_id >= 8u32) then
+            ret 0x0004u16
+        end
+        let idx = membrane_id.ToI32()
+        if mem_alive[idx] == 0u8 then
+            ret 0u16
+        end
+        mem_alive[idx] = 0u8
+        if mem_epoch[idx] < 0xFFFF_FFFFu32 then
+            mem_epoch[idx] = mem_epoch[idx] + 1u32
+        end
+
+        // Sweep & reclaim slots attached to the revoked membrane (either primary or nested child).
+        var s : i32 = 0
+        while s < 16 do
+            if (occupied[s] == 1u8) and ((membranes[s] == membrane_id) or (child_membranes[s] == membrane_id)) then
+                occupied[s] = 0u8
+                if generations[s] < 0xFFFF_FFFFu32 then
+                    generations[s] = generations[s] + 1u32
+                end
+                membranes[s] = 0u32
+                membrane_gens[s] = 0u32
+                child_membranes[s] = 0u32
+                child_membrane_gens[s] = 0u32
+                if live_count > 0u32 then
+                    live_count = live_count - 1u32
+                end
+            end
+            s = s + 1
+        end
+        ret 0u16
+    end
+
+    func IsMembraneAlive
+        membrane_id : u32
+    yields bool
+        if membrane_id == 0u32 then
+            ret true
+        end
+        if membrane_id >= 8u32 then
+            ret false
+        end
+        ret mem_alive[membrane_id.ToI32()] == 1u8
+    end
+
+    mut func AllocateCap
+        target_id : u32
+        perm_mask : u16
+        membrane_id : u32
+        caveat_mask : u16
+        resource_kind : u16
+    yields (u16, OsCap)
+        if membrane_id >= 8u32 then
+            ret (0x0004u16, EmptyOsCap())
+        end
+        var mem_gen : u32 = 0u32
+        if membrane_id != 0u32 then
+            let m_idx = membrane_id.ToI32()
+            if mem_alive[m_idx] == 0u8 then
+                ret (0x0004u16, EmptyOsCap())
+            end
+            mem_gen = mem_epoch[m_idx]
+        end
+
+        let clean_perms = perm_mask.BitAnd(other = 63u16)
+        var i : i32 = 0
+        while i < 16 do
+            if (occupied[i] == 0u8) and (generations[i] < 0xFFFF_FFFEu32) then
+                let next_gen = generations[i] + 1u32
+                occupied[i] = 1u8
+                generations[i] = next_gen
+                targets[i] = target_id
+                perms[i] = clean_perms
+                membranes[i] = membrane_id
+                membrane_gens[i] = mem_gen
+                child_membranes[i] = 0u32
+                child_membrane_gens[i] = 0u32
+                caveats[i] = caveat_mask
+                resource_kinds[i] = resource_kind
+                live_count = live_count + 1u32
+                let cap = OsCap with
+                    slot_id = i.ToU32()
+                    generation = next_gen
+                    target_id = target_id
+                    perm_mask = clean_perms
+                    membrane_id = membrane_id
+                    child_membrane_id = 0u32
+                    caveat_mask = caveat_mask
+                end
+                ret (0u16, cap)
+            end
+            i = i + 1
+        end
+        ret (0x8209u16, EmptyOsCap())
+    end
+
+    // Fail-closed O(1) capability validation (generation + both nested membranes + permission bitmask).
+    func ValidateAccess
+        cap : OsCap
+        required_perm : u16
+    yields u16
+        if cap.slot_id >= 16u32 then
+            ret 0x0004u16
+        end
+        let idx = cap.slot_id.ToI32()
+        if (occupied[idx] == 0u8) or (generations[idx] != cap.generation) then
+            ret 0x0004u16
+        end
+        let mem_id = membranes[idx]
+        if mem_id != 0u32 then
+            let m_idx = mem_id.ToI32()
+            if (mem_alive[m_idx] == 0u8) or (mem_epoch[m_idx] != membrane_gens[idx]) then
+                ret 0x0004u16
+            end
+        end
+        let c_mem_id = child_membranes[idx]
+        if c_mem_id != 0u32 then
+            let cm_idx = c_mem_id.ToI32()
+            if (mem_alive[cm_idx] == 0u8) or (mem_epoch[cm_idx] != child_membrane_gens[idx]) then
+                ret 0x0004u16
+            end
+        end
+        let held = perms[idx]
+        let masked = held.BitAnd(other = required_perm)
+        if masked != required_perm then
+            ret 0x8200u16
+        end
+        ret 0u16
+    end
+
+    // Strictly monotonic attenuation: NEVER widens permissions, NEVER removes caveats,
+    // NEVER escapes parent or child membranes, supports 2-level nested membranes,
+    // and fails closed with ErrMembraneDepthExceeded (0x820A) if a 3rd distinct membrane is requested.
+    mut func AttenuateCap
+        cap : OsCap
+        requested_perms : u16
+        added_caveats : u16
+        attach_membrane_id : u32
+    yields (u16, OsCap)
+        if cap.slot_id >= 16u32 then
+            ret (0x0004u16, EmptyOsCap())
+        end
+        let idx = cap.slot_id.ToI32()
+        if (occupied[idx] == 0u8) or (generations[idx] != cap.generation) then
+            ret (0x0004u16, EmptyOsCap())
+        end
+
+        let parent_mem = membranes[idx]
+        let parent_mem_gen = membrane_gens[idx]
+        if parent_mem != 0u32 then
+            let pm_idx = parent_mem.ToI32()
+            if (mem_alive[pm_idx] == 0u8) or (mem_epoch[pm_idx] != parent_mem_gen) then
+                ret (0x0004u16, EmptyOsCap())
+            end
+        end
+
+        let parent_child_mem = child_membranes[idx]
+        let parent_child_gen = child_membrane_gens[idx]
+        if parent_child_mem != 0u32 then
+            let pcm_idx = parent_child_mem.ToI32()
+            if (mem_alive[pcm_idx] == 0u8) or (mem_epoch[pcm_idx] != parent_child_gen) then
+                ret (0x0004u16, EmptyOsCap())
+            end
+        end
+
+        let held = perms[idx]
+        if held.BitAnd(other = 4u16) == 0u16 then
+            ret (0x8208u16, EmptyOsCap())
+        end
+
+        // Strictly reject any bit not already held (monotonicity invariant).
+        let disallowed = requested_perms.BitAnd(other = held.BitNot())
+        if disallowed != 0u16 then
+            ret (0x8200u16, EmptyOsCap())
+        end
+
+        // Validate requested membrane attachment & preserve full nested membrane chain.
+        if attach_membrane_id >= 8u32 then
+            ret (0x0004u16, EmptyOsCap())
+        end
+        var attach_gen : u32 = 0u32
+        if attach_membrane_id != 0u32 then
+            let am_idx = attach_membrane_id.ToI32()
+            if mem_alive[am_idx] == 0u8 then
+                ret (0x0004u16, EmptyOsCap())
+            end
+            attach_gen = mem_epoch[am_idx]
+        end
+
+        var eff_p_mem : u32 = parent_mem
+        var eff_p_gen : u32 = parent_mem_gen
+        var eff_c_mem : u32 = parent_child_mem
+        var eff_c_gen : u32 = parent_child_gen
+
+        if attach_membrane_id != 0u32 then
+            if parent_mem == 0u32 then
+                eff_p_mem = attach_membrane_id
+                eff_p_gen = attach_gen
+            elsif attach_membrane_id == parent_mem then
+                // Idempotent re-attachment to existing primary membrane.
+                eff_p_mem = parent_mem
+            elsif parent_child_mem == 0u32 then
+                eff_c_mem = attach_membrane_id
+                eff_c_gen = attach_gen
+            elsif attach_membrane_id == parent_child_mem then
+                // Idempotent re-attachment to existing child membrane.
+                eff_c_mem = parent_child_mem
+            else
+                // 3rd distinct membrane exceeds 2-level nested membrane capacity -> fail closed!
+                ret (0x820Au16, EmptyOsCap())
+            end
+        end
+
+        let eff_caveats = caveats[idx].BitOr(other = added_caveats)
+        let target = targets[idx]
+        let kind = resource_kinds[idx]
+        let clean_perms = requested_perms.BitAnd(other = 63u16)
+
+        var slot : i32 = 0
+        while slot < 16 do
+            if (occupied[slot] == 0u8) and (generations[slot] < 0xFFFF_FFFEu32) then
+                let next_gen = generations[slot] + 1u32
+                occupied[slot] = 1u8
+                generations[slot] = next_gen
+                targets[slot] = target
+                perms[slot] = clean_perms
+                membranes[slot] = eff_p_mem
+                membrane_gens[slot] = eff_p_gen
+                child_membranes[slot] = eff_c_mem
+                child_membrane_gens[slot] = eff_c_gen
+                caveats[slot] = eff_caveats
+                resource_kinds[slot] = kind
+                live_count = live_count + 1u32
+                let new_cap = OsCap with
+                    slot_id = slot.ToU32()
+                    generation = next_gen
+                    target_id = target
+                    perm_mask = clean_perms
+                    membrane_id = eff_p_mem
+                    child_membrane_id = eff_c_mem
+                    caveat_mask = eff_caveats
+                end
+                ret (0u16, new_cap)
+            end
+            slot = slot + 1
+        end
+        ret (0x8209u16, EmptyOsCap())
+    end
+
+    // O(1) direct slot revocation (bumps generation without wrap-around, idempotent on double-revoke).
+    mut func RevokeSlot
+        slot_id : u32
+    yields u16
+        if slot_id >= 16u32 then
+            ret 0x0004u16
+        end
+        let idx = slot_id.ToI32()
+        if occupied[idx] == 0u8 then
+            ret 0u16
+        end
+        occupied[idx] = 0u8
+        if generations[idx] < 0xFFFF_FFFFu32 then
+            generations[idx] = generations[idx] + 1u32
+        end
+        membranes[idx] = 0u32
+        membrane_gens[idx] = 0u32
+        child_membranes[idx] = 0u32
+        child_membrane_gens[idx] = 0u32
+        if live_count > 0u32 then
+            live_count = live_count - 1u32
+        end
+        ret 0u16
+    end
+
+    // Truthful read-only introspection (returns zero secrets or raw target IDs).
+    func InspectCap
+        cap : OsCap
+    yields CapDescriptor
+        if cap.slot_id >= 16u32 then
+            ret CapDescriptor with
+                resource_kind = 0u16
+                effective_perms = 0u16
+                membrane_id = 0u32
+                child_membrane_id = 0u32
+                caveat_mask = 0u16
+                is_revocable = false
+                is_valid = false
+            end
+        end
+        let idx = cap.slot_id.ToI32()
+        let mem_id = membranes[idx]
+        let c_mem_id = child_membranes[idx]
+        var alive = (occupied[idx] == 1u8) and (generations[idx] == cap.generation)
+        if alive and (mem_id != 0u32) then
+            let m_idx = mem_id.ToI32()
+            if (mem_alive[m_idx] == 0u8) or (mem_epoch[m_idx] != membrane_gens[idx]) then
+                alive = false
+            end
+        end
+        if alive and (c_mem_id != 0u32) then
+            let cm_idx = c_mem_id.ToI32()
+            if (mem_alive[cm_idx] == 0u8) or (mem_epoch[cm_idx] != child_membrane_gens[idx]) then
+                alive = false
+            end
+        end
+        if not alive then
+            ret CapDescriptor with
+                resource_kind = 0u16
+                effective_perms = 0u16
+                membrane_id = 0u32
+                child_membrane_id = 0u32
+                caveat_mask = 0u16
+                is_revocable = false
+                is_valid = false
+            end
+        end
+        ret CapDescriptor with
+            resource_kind = resource_kinds[idx]
+            effective_perms = perms[idx]
+            membrane_id = mem_id
+            child_membrane_id = c_mem_id
+            caveat_mask = caveats[idx]
+            is_revocable = (mem_id != 0u32) or (c_mem_id != 0u32)
+            is_valid = true
+        end
+    end
+end
+
+func NewCapTable yields mut CapTable
+    ret mut CapTable with
+        occupied = mut [0u8; 16]
+        generations = mut [0u32; 16]
+        targets = mut [0u32; 16]
+        perms = mut [0u16; 16]
+        membranes = mut [0u32; 16]
+        membrane_gens = mut [0u32; 16]
+        child_membranes = mut [0u32; 16]
+        child_membrane_gens = mut [0u32; 16]
+        caveats = mut [0u16; 16]
+        resource_kinds = mut [0u16; 16]
+        mem_alive = mut [0u8; 8]
+        mem_epoch = mut [0u32; 8]
+        live_count = 0u32
+    end
+end

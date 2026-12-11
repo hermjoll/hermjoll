@@ -1908,6 +1908,26 @@ public sealed partial class TileEngine
 
     private int EvalBinaryBitOp(BitOp op, in NodeSlot a, in NodeSlot b, byte regionId)
     {
+        // Hardware CAP_ATTENUATE: OP_BIT.AND on a hardware-tagged CAP monotonically narrows its permissions.
+        if (op == BitOp.And && a.Kind == NodeKind.Cap)
+        {
+            if (!a.IsCapabilityTagged || !TryExtractUInt64(b, out var permMask))
+            {
+                return AllocateSlot(NodeKind.Err, ErrCodes.ContractViolation, regionId);
+            }
+
+            var currentPerms = (CapPermissions)a.SubOpOrLabelRaw;
+            if ((currentPerms & CapPermissions.Attenuate) == 0)
+            {
+                return AllocateSlot(NodeKind.Err, ErrCodes.Revoked, regionId);
+            }
+
+            var narrowed = currentPerms & (CapPermissions)(permMask & 0x3Fu);
+            var capSlot = AllocateSlot(NodeKind.Cap, (ushort)narrowed, regionId, capTag: true);
+            _slots[capSlot].Payload64Raw = a.Payload64Raw;
+            return capSlot;
+        }
+
         if (!TryExtractUInt64(a, out var ua) || !TryExtractUInt64(b, out var ub))
         {
             return AllocateSlot(NodeKind.Err, ErrCodes.ContractViolation, regionId);

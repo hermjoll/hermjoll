@@ -2136,7 +2136,8 @@ public sealed partial class TileEngine
                 message.SenderActorId,
                 message.CommandOrTag,
                 message.Argument,
-                message.MessagePayloadBytes);
+                message.MessagePayloadBytes,
+                message.CapabilityPermissions);
 
             EdgeIoResponse response;
             if (_replayPlayer is not null && _replayPlayer.TryGetIoReply(edgeTileId, reqSeq, out var recordedReply))

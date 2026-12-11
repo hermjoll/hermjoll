@@ -1,0 +1,246 @@
+// HermjollOS Native RootMicrokernel Boot Service (kernel/boot)
+// Normative Spec: SPEC-OS-NATIVE-BOOT Section 2.2 & SPEC-HERMJOLLOS-MICROKERNEL-ABI Section 1.2
+// Pure native Verdandi orchestrating Stage 2 OS service bring-up (with real CapTable attenuation)
+// and live Std.Io hardware queries & hardware CAP_ATTENUATE execution.
+
+import std/io as io
+import kernel/cap_table as caps
+import kernel/scheduler as sched
+import kernel/compartment as comp
+import kernel/supervisor as sup
+
+// Stage 2 native Verdandi service bring-up matching SPEC-OS-NATIVE-BOOT Section 1.2 8x8 tile zones:
+//   1. PersistenceDaemon    — tiles (4,0)..(7,0) mask 0x0000_0000_0000_00F0, Interactive (1)
+//   2. FlipRouter           — tiles (0,1)..(3,1) mask 0x0000_0000_0000_0F00, Interactive (1)
+//   3. IdentityAndPayments  — tiles (4,1)..(7,1) mask 0x0000_0000_0000_F000, Interactive (1)
+//   4. UxShell              — tiles (0,2)..(7,3) mask 0x0000_0000_FFFF_0000, RealtimeUi (0)
+// Allocates and monotonically attenuates real CapTable entries inside per-service membranes!
+func RunStage2ServiceBringUp
+    root_steps : u64
+    root_slots : u32
+    root_bytes : u64
+yields (u16, u32, bool)
+    let root_budget = sched.MakeBudget(
+        steps_per_epoch = root_steps,
+        max_node_slots = root_slots,
+        max_buffer_bytes = root_bytes,
+        max_actors = 64u32,
+        max_mailbox_msgs = 256u32,
+        priority_class = sched.PriorityRealtimeUi(),
+        tile_placement = sched.PlacementAutoSpread(),
+        tile_mask = 0xFFFF_FFFF_FFFF_FFFFu64,
+        tile_mask_hi = 0u64)
+
+    let mgr = comp.NewCompartmentManager(root_budget = root_budget, root_code_hash = 0x0001_0000_0000_0001u64)
+    let sup_tbl = sup.NewSupervisorTable(max_restarts = 3u16, window_ticks = 60_000u64)
+    let dev_tbl = sup.NewDeviceBindingTable()
+    let cap_tbl = caps.NewCapTable()
+
+    // Allocate root hardware authority caps in CapTable (Clock=1, Display=2, Nic=4, Disk=6, Crypto=7).
+    let (rc_clk_st, root_clk) = cap_tbl.AllocateCap(target_id = 1u32, perm_mask = 13u16, membrane_id = 0u32, caveat_mask = 0u16, resource_kind = 1u16)
+    let (rc_dsp_st, root_dsp) = cap_tbl.AllocateCap(target_id = 2u32, perm_mask = 29u16, membrane_id = 0u32, caveat_mask = 0u16, resource_kind = 2u16)
+    let (rc_nic_st, root_nic) = cap_tbl.AllocateCap(target_id = 4u32, perm_mask = 29u16, membrane_id = 0u32, caveat_mask = 0u16, resource_kind = 4u16)
+    let (rc_dsk_st, root_dsk) = cap_tbl.AllocateCap(target_id = 6u32, perm_mask = 29u16, membrane_id = 0u32, caveat_mask = 0u16, resource_kind = 6u16)
+    let (rc_cry_st, root_cry) = cap_tbl.AllocateCap(target_id = 7u32, perm_mask = 13u16, membrane_id = 0u32, caveat_mask = 0u16, resource_kind = 7u16)
+    if ((((rc_clk_st != 0u16) or (rc_dsp_st != 0u16)) or ((rc_nic_st != 0u16) or (rc_dsk_st != 0u16))) or (rc_cry_st != 0u16)) then
+        ret (caps.ErrTableFull(), mgr.LiveCount(), false)
+    end
+
+    // 1. PersistenceDaemon: per-service membrane + attenuated Disk (Send|Read|Write) + Clock (Send|Read)
+    let (m1_st, m1) = cap_tbl.CreateMembrane()
+    let (p_dsk_st, p_dsk) = cap_tbl.AttenuateCap(cap = root_dsk, requested_perms = 25u16, added_caveats = caps.CaveatQuotaBytes(), attach_membrane_id = m1)
+    let (p_clk_st, p_clk) = cap_tbl.AttenuateCap(cap = root_clk, requested_perms = 9u16, added_caveats = 0u16, attach_membrane_id = m1)
+    if ((m1_st != 0u16) or ((p_dsk_st != 0u16) or (p_clk_st != 0u16))) then
+        ret (caps.ErrPermissionDenied(), mgr.LiveCount(), false)
+    end
+    let p_cap_ok = (cap_tbl.ValidateAccess(cap = p_dsk, required_perm = 25u16) == 0u16) and (cap_tbl.ValidateAccess(cap = p_clk, required_perm = 9u16) == 0u16)
+
+    let b_persist = sched.MakeBudget(
+        steps_per_epoch = 100_000u64,
+        max_node_slots = 4096u32,
+        max_buffer_bytes = 4_194_304u64,
+        max_actors = 8u32,
+        max_mailbox_msgs = 64u32,
+        priority_class = sched.PriorityInteractive(),
+        tile_placement = sched.PlacementTileMask(),
+        tile_mask = 0x0000_0000_0000_00F0u64,
+        tile_mask_hi = 0u64)
+    let r_persist = mgr.SpawnCompartment(parent_id = 0u32, code_hash = 0x1001u64, budget = b_persist, delegated_cap_count = 2u32)
+    if (r_persist.status != 0u16) or (not p_cap_ok) then
+        ret (r_persist.status, mgr.LiveCount(), false)
+    end
+    let _ = sup_tbl.BindPolicy(comp_id = r_persist.compartment_id, parent_id = 0u32, policy = sup.PolicyOneForOne())
+    let (disk_claim_st, _) = dev_tbl.ClaimDevice(device_id = 6u32, driver_comp_id = r_persist.compartment_id)
+    if disk_claim_st != 0u16 then
+        ret (disk_claim_st, mgr.LiveCount(), false)
+    end
+
+    // 2. FlipRouter: per-service membrane + attenuated Nic (Send|Read|Write) + Crypto (Send|Read) + Clock (Send|Read)
+    let (m2_st, m2) = cap_tbl.CreateMembrane()
+    let (f_nic_st, f_nic) = cap_tbl.AttenuateCap(cap = root_nic, requested_perms = 25u16, added_caveats = caps.CaveatRateLimit(), attach_membrane_id = m2)
+    let (f_cry_st, f_cry) = cap_tbl.AttenuateCap(cap = root_cry, requested_perms = 9u16, added_caveats = 0u16, attach_membrane_id = m2)
+    let (f_clk_st, f_clk) = cap_tbl.AttenuateCap(cap = root_clk, requested_perms = 9u16, added_caveats = 0u16, attach_membrane_id = m2)
+    if (((m2_st != 0u16) or (f_nic_st != 0u16)) or ((f_cry_st != 0u16) or (f_clk_st != 0u16))) then
+        ret (caps.ErrPermissionDenied(), mgr.LiveCount(), false)
+    end
+    let f_cap_ok = ((cap_tbl.ValidateAccess(cap = f_nic, required_perm = 25u16) == 0u16) and (cap_tbl.ValidateAccess(cap = f_cry, required_perm = 9u16) == 0u16)) and (cap_tbl.ValidateAccess(cap = f_clk, required_perm = 9u16) == 0u16)
+
+    let b_flip = sched.MakeBudget(
+        steps_per_epoch = 100_000u64,
+        max_node_slots = 4096u32,
+        max_buffer_bytes = 4_194_304u64,
+        max_actors = 8u32,
+        max_mailbox_msgs = 64u32,
+        priority_class = sched.PriorityInteractive(),
+        tile_placement = sched.PlacementTileMask(),
+        tile_mask = 0x0000_0000_0000_0F00u64,
+        tile_mask_hi = 0u64)
+    let r_flip = mgr.SpawnCompartment(parent_id = 0u32, code_hash = 0x1002u64, budget = b_flip, delegated_cap_count = 3u32)
+    if (r_flip.status != 0u16) or (not f_cap_ok) then
+        ret (r_flip.status, mgr.LiveCount(), false)
+    end
+    let _ = sup_tbl.BindPolicy(comp_id = r_flip.compartment_id, parent_id = 0u32, policy = sup.PolicyOneForOne())
+    let (nic_claim_st, _) = dev_tbl.ClaimDevice(device_id = 4u32, driver_comp_id = r_flip.compartment_id)
+    if nic_claim_st != 0u16 then
+        ret (nic_claim_st, mgr.LiveCount(), false)
+    end
+
+    // 3. IdentityAndPayments: per-service membrane + attenuated Crypto (Send|Read) + Clock (Send|Read)
+    let (m3_st, m3) = cap_tbl.CreateMembrane()
+    let (i_cry_st, i_cry) = cap_tbl.AttenuateCap(cap = root_cry, requested_perms = 9u16, added_caveats = 0u16, attach_membrane_id = m3)
+    let (i_clk_st, i_clk) = cap_tbl.AttenuateCap(cap = root_clk, requested_perms = 9u16, added_caveats = 0u16, attach_membrane_id = m3)
+    if ((m3_st != 0u16) or ((i_cry_st != 0u16) or (i_clk_st != 0u16))) then
+        ret (caps.ErrPermissionDenied(), mgr.LiveCount(), false)
+    end
+    let i_cap_ok = (cap_tbl.ValidateAccess(cap = i_cry, required_perm = 9u16) == 0u16) and (cap_tbl.ValidateAccess(cap = i_clk, required_perm = 9u16) == 0u16)
+
+    let b_id = sched.MakeBudget(
+        steps_per_epoch = 100_000u64,
+        max_node_slots = 4096u32,
+        max_buffer_bytes = 4_194_304u64,
+        max_actors = 8u32,
+        max_mailbox_msgs = 64u32,
+        priority_class = sched.PriorityInteractive(),
+        tile_placement = sched.PlacementTileMask(),
+        tile_mask = 0x0000_0000_0000_F000u64,
+        tile_mask_hi = 0u64)
+    let r_id = mgr.SpawnCompartment(parent_id = 0u32, code_hash = 0x1003u64, budget = b_id, delegated_cap_count = 2u32)
+    if (r_id.status != 0u16) or (not i_cap_ok) then
+        ret (r_id.status, mgr.LiveCount(), false)
+    end
+    let _ = sup_tbl.BindPolicy(comp_id = r_id.compartment_id, parent_id = 0u32, policy = sup.PolicyFreezeForDebug())
+
+    // 4. UxShell: per-service membrane + attenuated Display (Send|Read|Write + DisplayRegion caveat) + Clock (Send|Read)
+    let (m4_st, m4) = cap_tbl.CreateMembrane()
+    let (u_dsp_st, u_dsp) = cap_tbl.AttenuateCap(cap = root_dsp, requested_perms = 25u16, added_caveats = caps.CaveatDisplayRegion(), attach_membrane_id = m4)
+    let (u_clk_st, u_clk) = cap_tbl.AttenuateCap(cap = root_clk, requested_perms = 9u16, added_caveats = 0u16, attach_membrane_id = m4)
+    if ((m4_st != 0u16) or ((u_dsp_st != 0u16) or (u_clk_st != 0u16))) then
+        ret (caps.ErrPermissionDenied(), mgr.LiveCount(), false)
+    end
+    let u_cap_ok = (cap_tbl.ValidateAccess(cap = u_dsp, required_perm = 25u16) == 0u16) and (cap_tbl.ValidateAccess(cap = u_clk, required_perm = 9u16) == 0u16)
+
+    let b_ux = sched.MakeBudget(
+        steps_per_epoch = 250_000u64,
+        max_node_slots = 8192u32,
+        max_buffer_bytes = 16_777_216u64,
+        max_actors = 16u32,
+        max_mailbox_msgs = 128u32,
+        priority_class = sched.PriorityRealtimeUi(),
+        tile_placement = sched.PlacementTileMask(),
+        tile_mask = 0x0000_0000_FFFF_0000u64,
+        tile_mask_hi = 0u64)
+    let r_ux = mgr.SpawnCompartment(parent_id = 0u32, code_hash = 0x1004u64, budget = b_ux, delegated_cap_count = 2u32)
+    if (r_ux.status != 0u16) or (not u_cap_ok) then
+        ret (r_ux.status, mgr.LiveCount(), false)
+    end
+    let _ = sup_tbl.BindPolicy(comp_id = r_ux.compartment_id, parent_id = 0u32, policy = sup.PolicyOneForOne())
+    let (disp_claim_st, _) = dev_tbl.ClaimDevice(device_id = 2u32, driver_comp_id = r_ux.compartment_id)
+    if disp_claim_st != 0u16 then
+        ret (disp_claim_st, mgr.LiveCount(), false)
+    end
+
+    // Verify all 5 root caps + 9 attenuated service caps = 14 live CapTable entries.
+    let caps_valid = cap_tbl.LiveCount() == 14u32
+    let conserved = mgr.CheckBudgetConservation(parent_id = 0u32)
+    ret (0u16, mgr.LiveCount(), conserved and caps_valid)
+end
+
+// Executes real hardware DeviceDirectory.ListDevices + Clock.Now + BootRom EXT_MEM magic read
+// directly from native Verdandi through Std.Io -> @tcb_io_send & @tcb_buf_load_u32!
+func QueryHardwareBootState
+    dir_cap : io.DeviceCap
+    clock_cap : io.DeviceCap
+    rom_buf : io.BufferCap
+yields (u64, u64, u32)
+    let dir_epoch = dir_cap.Send(command = io.CmdListDevices(), argument = 0u64, payload_buf = 0u64)
+    let clock_ticks = clock_cap.Send(command = io.CmdClockNow(), argument = 0u64, payload_buf = 0u64)
+    let hnbi_magic = rom_buf.LoadU32(offset = 0u32)
+    let _ = dir_cap.Release()
+    let _ = clock_cap.Release()
+    let _ = rom_buf.Release()
+    ret (dir_epoch, clock_ticks, hnbi_magic)
+end
+
+// Exercises live BufferCap DMA load/store u8, u32, and u64 from native Verdandi through @tcb_buf_*.
+func ExerciseBufferCapDma
+    buf : io.BufferCap
+    v8 : u8
+    v32 : u32
+    v64 : u64
+yields (u8, u32, u64)
+    let s1 = buf.StoreU8(offset = 0u32, value = v8)
+    let s2 = buf.StoreU32(offset = 4u32, value = v32)
+    let s3 = buf.StoreU64(offset = 8u32, value = v64)
+    if ((s1 + s2) + s3) == 0u64 then
+        let r8 = buf.LoadU8(offset = 0u32)
+        let r32 = buf.LoadU32(offset = 4u32)
+        let r64 = buf.LoadU64(offset = 8u32)
+        let _ = buf.Release()
+        ret (r8, r32, r64)
+    end
+    let _ = buf.Release()
+    ret (0u8, 0u32, 0u64)
+end
+
+// Exercises Std.Io DeviceCap.Attenuate -> hardware CAP_ATTENUATE directly on silicon.
+func ExerciseCapAttenuation
+    cap : io.DeviceCap
+    perm_mask : u16
+yields u64
+    let narrowed = cap.Attenuate(perm_mask = perm_mask)
+    ret narrowed.Release()
+end
+
+// Attenuates a live hardware-tagged DeviceCap via @tcb_cap_attenuate and executes live SEND on it!
+func ExerciseAttenuatedDeviceSend
+    cap : io.DeviceCap
+    perm_mask : u16
+    command : u64
+yields u64
+    let narrowed = cap.Attenuate(perm_mask = perm_mask)
+    let reply = narrowed.Send(command = command, argument = 0u64, payload_buf = 0u64)
+    let _ = narrowed.Release()
+    ret reply
+end
+
+// Attenuates a hardware-tagged DeviceCap twice (tests re-attenuation rejection after stripping Attenuate bit).
+func ExerciseDoubleAttenuate
+    cap : io.DeviceCap
+    mask1 : u16
+    mask2 : u16
+yields u64
+    let first = cap.Attenuate(perm_mask = mask1)
+    let second = first.Attenuate(perm_mask = mask2)
+    ret second.Release()
+end
+
+func BootMain yields u32
+    let (status, live, conserved) = RunStage2ServiceBringUp(
+        root_steps = 1_000_000u64,
+        root_slots = 32_768u32,
+        root_bytes = 67_108_864u64)
+    if (status == 0u16) and conserved then
+        ret live
+    end
+    ret 0u32
+end
