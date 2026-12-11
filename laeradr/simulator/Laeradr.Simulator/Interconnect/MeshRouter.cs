@@ -51,6 +51,16 @@ public sealed class MeshRouter
 
     public ulong AllocateSequence() => _nextSequence++;
 
+    internal void RecordDirectFrameMetrics(ushort sourceTileId, ushort targetTileId, bool dropped = false)
+    {
+        TotalMessagesSent++;
+        TotalHops += (ulong)Topology.ManhattanDistance(sourceTileId, targetTileId);
+        if (dropped)
+        {
+            TotalMessagesDropped++;
+        }
+    }
+
     public bool Enqueue(InterconnectMessage message)
     {
         ArgumentNullException.ThrowIfNull(message);

@@ -28,4 +28,5 @@ public sealed record LinearNetGraph(
     ImmutableArray<LinearTemplate> Templates,
     ImmutableArray<ConstantChunk> ConstantChunks,
     uint? EntryTemplateIndex,
-    IReadOnlyDictionary<string, int> TemplateIndexByName);
+    IReadOnlyDictionary<string, int> TemplateIndexByName,
+    ImmutableArray<ImportEntry> Imports = default);

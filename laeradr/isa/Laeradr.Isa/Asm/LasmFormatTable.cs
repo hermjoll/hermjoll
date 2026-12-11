@@ -26,6 +26,9 @@ internal static class LasmFormatTable
         [IntOp.UAddSat] = "UADD_SAT",
         [IntOp.USubSat] = "USUB_SAT",
         [IntOp.UMulSat] = "UMUL_SAT",
+        [IntOp.SignExtend] = "SIGN_EXTEND",
+        [IntOp.ZeroExtend] = "ZERO_EXTEND",
+        [IntOp.Truncate] = "TRUNCATE",
     }.ToFrozenDictionary();
 
     public static readonly FrozenDictionary<string, IntOp> NameToIntOp =
@@ -41,6 +44,11 @@ internal static class LasmFormatTable
         [BitOp.Sar] = "SAR",
         [BitOp.Clz] = "CLZ",
         [BitOp.Popcnt] = "POPCNT",
+        [BitOp.Not] = "NOT",
+        [BitOp.Rotl] = "ROTL",
+        [BitOp.Rotr] = "ROTR",
+        [BitOp.Ctz] = "CTZ",
+        [BitOp.Bswap] = "BSWAP",
     }.ToFrozenDictionary();
 
     public static readonly FrozenDictionary<string, BitOp> NameToBitOp =
@@ -83,6 +91,11 @@ internal static class LasmFormatTable
         [FltOp.ToUInt] = "TO_UINT",
         [FltOp.F32ToF64] = "F32_TO_F64",
         [FltOp.F64ToF32] = "F64_TO_F32",
+        [FltOp.Abs] = "ABS",
+        [FltOp.Floor] = "FLOOR",
+        [FltOp.Ceil] = "CEIL",
+        [FltOp.Min] = "MIN",
+        [FltOp.Max] = "MAX",
     }.ToFrozenDictionary();
 
     public static readonly FrozenDictionary<string, FltOp> NameToFltOp =
@@ -106,6 +119,12 @@ internal static class LasmFormatTable
         [ExtMemOp.Store] = "STORE",
         [ExtMemOp.LoadChunk] = "LOAD_CHUNK",
         [ExtMemOp.StoreChunk] = "STORE_CHUNK",
+        [ExtMemOp.LoadU8] = "LOAD_U8",
+        [ExtMemOp.StoreU8] = "STORE_U8",
+        [ExtMemOp.LoadU32] = "LOAD_U32",
+        [ExtMemOp.StoreU32] = "STORE_U32",
+        [ExtMemOp.CopyRange] = "COPY_RANGE",
+        [ExtMemOp.FillZero] = "FILL_ZERO",
     }.ToFrozenDictionary();
 
     public static readonly FrozenDictionary<string, ExtMemOp> NameToExtMemOp =

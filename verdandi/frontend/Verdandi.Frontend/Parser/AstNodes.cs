@@ -115,7 +115,8 @@ public sealed record FuncDecl(
     TypeExpr? ReturnType,
     IReadOnlyList<TypeExpr> Effects,
     IReadOnlyList<Stmt>? Body,
-    TextSpan Span) : TopLevelDecl(Name, Span);
+    TextSpan Span,
+    string? ExternLasmTarget = null) : TopLevelDecl(Name, Span);
 
 public sealed record TypeAliasDecl(
     string Name,
@@ -279,9 +280,16 @@ public sealed record WildcardPattern(TextSpan Span) : Pattern(Span);
 
 public abstract record Expr(TextSpan Span);
 
-public sealed record IntLiteralExpr(long Value, TextSpan Span) : Expr(Span);
+public sealed record IntLiteralExpr(
+    long Value,
+    TextSpan Span,
+    string? TypeSuffix = null,
+    ulong? UnsignedValue = null) : Expr(Span);
 
-public sealed record FloatLiteralExpr(double Value, TextSpan Span) : Expr(Span);
+public sealed record FloatLiteralExpr(
+    double Value,
+    TextSpan Span,
+    string? TypeSuffix = null) : Expr(Span);
 
 public sealed record StringLiteralExpr(string Value, TextSpan Span) : Expr(Span);
 
@@ -306,6 +314,12 @@ public sealed record MemberAccessExpr(Expr Target, string Member, TextSpan Span)
 public sealed record TupleIndexExpr(Expr Target, int Index, TextSpan Span) : Expr(Span);
 
 public sealed record TupleExpr(IReadOnlyList<Expr> Elements, TextSpan Span) : Expr(Span);
+
+public sealed record ArrayLiteralExpr(IReadOnlyList<Expr> Elements, bool IsMutable, TextSpan Span) : Expr(Span);
+
+public sealed record ArrayRepeatExpr(Expr Value, Expr Count, bool IsMutable, TextSpan Span) : Expr(Span);
+
+public sealed record IndexExpr(Expr Target, Expr Index, TextSpan Span) : Expr(Span);
 
 public sealed record FieldInit(string Name, Expr Value, TextSpan Span);
 

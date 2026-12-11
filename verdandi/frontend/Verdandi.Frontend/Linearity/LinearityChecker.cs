@@ -41,23 +41,36 @@ public sealed class LinearityChecker
     private readonly List<Diagnostic> _diagnostics = [];
     private readonly List<LoweringOp> _loweringOps = [];
     private readonly IReadOnlyDictionary<string, TypeSymbol> _typeByQualifiedName;
+    private readonly bool _allowExternLasm;
+    private readonly IReadOnlySet<string>? _externLasmAllowedNamespaces;
 
-    private LinearityChecker(ResolveResult resolved, TypeCheckResult typed)
+    private LinearityChecker(
+        ResolveResult resolved,
+        TypeCheckResult typed,
+        bool allowExternLasm,
+        IReadOnlySet<string>? externLasmAllowedNamespaces)
     {
         _resolved = resolved;
         _typed = typed;
         _typeByQualifiedName = resolved.TypesByQualifiedName;
+        _allowExternLasm = allowExternLasm;
+        _externLasmAllowedNamespaces = externLasmAllowedNamespaces;
     }
 
     public static LinearityResult Check(ResolveResult resolved, TypeCheckResult typed, params CompilationUnit[] units) =>
-        Check(resolved, typed, (IEnumerable<CompilationUnit>)units);
+        Check(resolved, typed, (IEnumerable<CompilationUnit>)units, allowExternLasm: false, externLasmAllowedNamespaces: null);
 
-    public static LinearityResult Check(ResolveResult resolved, TypeCheckResult typed, IEnumerable<CompilationUnit> units)
+    public static LinearityResult Check(
+        ResolveResult resolved,
+        TypeCheckResult typed,
+        IEnumerable<CompilationUnit> units,
+        bool allowExternLasm = false,
+        IReadOnlySet<string>? externLasmAllowedNamespaces = null)
     {
         ArgumentNullException.ThrowIfNull(resolved);
         ArgumentNullException.ThrowIfNull(typed);
         ArgumentNullException.ThrowIfNull(units);
-        var checker = new LinearityChecker(resolved, typed);
+        var checker = new LinearityChecker(resolved, typed, allowExternLasm, externLasmAllowedNamespaces);
         foreach (var unit in units)
         {
             checker.CheckUnit(unit);
@@ -65,6 +78,9 @@ public sealed class LinearityChecker
 
         return new LinearityResult(new LoweringPlan(checker._loweringOps), checker._diagnostics);
     }
+
+    private bool IsExternLasmAllowedForNamespace(string namespaceName) =>
+        _allowExternLasm || (_externLasmAllowedNamespaces is not null && _externLasmAllowedNamespaces.Contains(namespaceName));
 
     public TypeUniverse ComputeUniverse(VerdandiType type)
     {
@@ -172,6 +188,19 @@ public sealed class LinearityChecker
             switch (decl)
             {
                 case FuncDecl fn:
+                    if (fn.ExternLasmTarget is not null && !IsExternLasmAllowedForNamespace(unit.NamespaceName))
+                    {
+                        ReportError(
+                            "VRD4020",
+                            string.Format(
+                                CultureInfo.InvariantCulture,
+                                "'extern lasm' declaration '{0}' (target '{1}') is forbidden in unprivileged modules; compile with AllowExternLasm = true only for @tcb or stdlib intrinsics.",
+                                fn.Name,
+                                fn.ExternLasmTarget),
+                            fn.Span,
+                            unit.SourcePath);
+                    }
+
                     CheckFunction(ns, null, fn, ns.Functions[fn.Name], unit.SourcePath);
                     break;
                 case StructDecl s:
@@ -715,31 +744,46 @@ public sealed class LinearityChecker
             return;
         }
 
-        if (target is MemberAccessExpr ma)
+        if (target is MemberAccessExpr or IndexExpr)
         {
-            var root = ExtractRootIdent(ma.Target);
+            CheckTargetIndexExpressions(target, state);
+
+            var root = ExtractRootIdent(target);
             if (root is not null)
             {
-                if (string.Equals(root, "self", StringComparison.Ordinal))
+                if (string.Equals(root, "self", StringComparison.Ordinal)
+                    || (state.OwnerType is not null && !state.TryLookup(root, out _) && state.OwnerType.Fields.ContainsKey(root)))
                 {
                     if (state.FuncDecl.Receiver == ReceiverMode.ReadOnly)
                     {
                         ReportError(
                             "VRD4004",
-                            string.Format(CultureInfo.InvariantCulture, "Cannot mutate 'self.{0}' in read-only 'func {1}'; use 'mut func'.", ma.Member, state.FuncDecl.Name),
+                            string.Format(CultureInfo.InvariantCulture, "Cannot mutate 'self' inside read-only 'func {0}'; use 'mut func'.", state.FuncDecl.Name),
                             span,
                             state.SourcePath);
                     }
                     else
                     {
-                        if (state.OwnerType is not null && state.OwnerType.Fields.TryGetValue(ma.Member, out var f) && f.IsImmutable)
+                        CheckImmutableFieldsInChain(target, state, span);
+                        state.MutatedSelf = true;
+                    }
+
+                    if (target is IndexExpr)
+                    {
+                        var selfElemType = UnwrapMutAndBorrow(GetExprType(target));
+                        if (ComputeUniverse(selfElemType) != TypeUniverse.Free)
                         {
-                            ReportError("VRD4003", string.Format(CultureInfo.InvariantCulture, "Cannot mutate 'let' field '{0}'.", ma.Member), span, state.SourcePath);
+                            ReportError(
+                                "VRD4022",
+                                "Cannot overwrite linear array element by index without consuming the previous element.",
+                                span,
+                                state.SourcePath);
                         }
-                        else
-                        {
-                            state.MutatedSelf = true;
-                        }
+                    }
+
+                    if (IsBorrowValue(value, state))
+                    {
+                        ReportError("VRD4008", "Lexical borrow cannot be stored in a struct field or array element.", span, state.SourcePath);
                     }
 
                     return;
@@ -747,17 +791,73 @@ public sealed class LinearityChecker
 
                 if (state.TryLookup(root, out var varInfo) && varInfo is not null)
                 {
-                    if (!varInfo.IsDataMutable)
+                    var isArrayTarget = target is IndexExpr;
+                    var canMutate = varInfo.IsDataMutable || (isArrayTarget && varInfo.IsVar);
+                    if (!canMutate)
                     {
+                        var desc = target is MemberAccessExpr maDesc ? $"field '{maDesc.Member}'" : "element";
                         ReportError(
                             "VRD4002",
-                            string.Format(CultureInfo.InvariantCulture, "Cannot mutate field '{0}' on immutable value '{1}'; type must be 'mut' or 'borrow!'.", ma.Member, root),
+                            string.Format(CultureInfo.InvariantCulture, "Cannot mutate {0} on immutable value '{1}'; type must be 'mut' or 'borrow!'.", desc, root),
                             span,
                             state.SourcePath);
                     }
 
-                    var targetType = UnwrapMutAndBorrow(GetExprType(ma.Target));
-                    if (targetType is NominalType nom
+                    CheckImmutableFieldsInChain(target, state, span);
+                }
+            }
+
+            if (target is IndexExpr)
+            {
+                var elemType = UnwrapMutAndBorrow(GetExprType(target));
+                if (ComputeUniverse(elemType) != TypeUniverse.Free)
+                {
+                    ReportError(
+                        "VRD4022",
+                        "Cannot overwrite linear array element by index without consuming the previous element.",
+                        span,
+                        state.SourcePath);
+                }
+            }
+
+            if (IsBorrowValue(value, state))
+            {
+                ReportError("VRD4008", "Lexical borrow cannot be stored in a struct field or array element.", span, state.SourcePath);
+            }
+        }
+    }
+
+    private void CheckTargetIndexExpressions(Expr target, LinearityState state)
+    {
+        switch (target)
+        {
+            case IndexExpr idx:
+                CheckTargetIndexExpressions(idx.Target, state);
+                CheckExpr(idx.Index, state, isBorrowContext: false);
+                break;
+            case MemberAccessExpr ma:
+                CheckTargetIndexExpressions(ma.Target, state);
+                break;
+        }
+    }
+
+    private void CheckImmutableFieldsInChain(Expr target, LinearityState state, TextSpan span)
+    {
+        switch (target)
+        {
+            case MemberAccessExpr ma:
+                CheckImmutableFieldsInChain(ma.Target, state, span);
+                if (ma.Target is IdentExpr { Name: "self" })
+                {
+                    if (state.OwnerType is not null && state.OwnerType.Fields.TryGetValue(ma.Member, out var sf) && sf.IsImmutable)
+                    {
+                        ReportError("VRD4003", string.Format(CultureInfo.InvariantCulture, "Cannot mutate 'let' field '{0}'.", ma.Member), span, state.SourcePath);
+                    }
+                }
+                else
+                {
+                    var ownerType = UnwrapMutAndBorrow(GetExprType(ma.Target));
+                    if (ownerType is NominalType nom
                         && _typeByQualifiedName.TryGetValue(nom.QualifiedName, out var sym)
                         && sym.Fields.TryGetValue(ma.Member, out var fieldSym)
                         && fieldSym.IsImmutable)
@@ -769,12 +869,19 @@ public sealed class LinearityChecker
                             state.SourcePath);
                     }
                 }
-            }
 
-            if (IsBorrowValue(value, state))
-            {
-                ReportError("VRD4008", "Lexical borrow cannot be stored in a struct field.", span, state.SourcePath);
-            }
+                break;
+
+            case IndexExpr idx:
+                CheckImmutableFieldsInChain(idx.Target, state, span);
+                break;
+
+            case IdentExpr id when state.OwnerType is not null
+                && !state.TryLookup(id.Name, out _)
+                && state.OwnerType.Fields.TryGetValue(id.Name, out var ownerField)
+                && ownerField.IsImmutable:
+                ReportError("VRD4003", string.Format(CultureInfo.InvariantCulture, "Cannot mutate 'let' field '{0}'.", id.Name), span, state.SourcePath);
+                break;
         }
     }
 
@@ -833,6 +940,57 @@ public sealed class LinearityChecker
             case TupleIndexExpr ti:
                 CheckExpr(ti.Target, state, isBorrowContext);
                 break;
+
+            case ArrayLiteralExpr arr:
+                foreach (var e in arr.Elements)
+                {
+                    CheckExpr(e, state, isBorrowContext: false);
+                    if (IsBorrowValue(e, state))
+                    {
+                        ReportError("VRD4008", "Lexical borrow cannot escape into an array literal.", e.Span, state.SourcePath);
+                    }
+                }
+
+                break;
+
+            case ArrayRepeatExpr rep:
+                {
+                    CheckExpr(rep.Value, state, isBorrowContext: false);
+                    CheckExpr(rep.Count, state, isBorrowContext: false);
+                    if (IsBorrowValue(rep.Value, state))
+                    {
+                        ReportError("VRD4008", "Lexical borrow cannot escape into an array repeat literal.", rep.Value.Span, state.SourcePath);
+                    }
+
+                    var repeatElemType = UnwrapMutAndBorrow(GetExprType(rep.Value));
+                    if (ComputeUniverse(repeatElemType) != TypeUniverse.Free)
+                    {
+                        ReportError(
+                            "VRD4021",
+                            string.Format(CultureInfo.InvariantCulture, "Cannot repeat linear value of type '{0}' in array repeat literal; linear values cannot be duplicated.", repeatElemType.CanonicalKey),
+                            rep.Span,
+                            state.SourcePath);
+                    }
+
+                    break;
+                }
+
+            case IndexExpr idx:
+                {
+                    CheckExpr(idx.Target, state, isBorrowContext: true);
+                    CheckExpr(idx.Index, state, isBorrowContext: false);
+                    var indexedElemType = UnwrapMutAndBorrow(GetExprType(idx));
+                    if (!isBorrowContext && ComputeUniverse(indexedElemType) != TypeUniverse.Free)
+                    {
+                        ReportError(
+                            "VRD4022",
+                            string.Format(CultureInfo.InvariantCulture, "Cannot copy owned linear element of type '{0}' out of indexed array.", indexedElemType.CanonicalKey),
+                            idx.Span,
+                            state.SourcePath);
+                    }
+
+                    break;
+                }
 
             case MemberAccessExpr ma:
                 CheckExpr(ma.Target, state, isBorrowContext: true);
@@ -982,6 +1140,20 @@ public sealed class LinearityChecker
         foreach (var ab in callBorrows)
         {
             state.ActiveBorrows.Remove(ab);
+        }
+
+        if (callee is not null
+            && callee.Declaration.ExternLasmTarget is not null
+            && !IsExternLasmAllowedForNamespace(state.Namespace.Name))
+        {
+            ReportError(
+                "VRD4020",
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Direct call to restricted 'extern lasm' function '{0}' is only permitted in privileged modules compiled with AllowExternLasm = true.",
+                    callee.Name),
+                call.Span,
+                state.SourcePath);
         }
 
         // If callee has any unhandled effect, this call is a potential abort point!
@@ -1369,6 +1541,10 @@ public sealed class LinearityChecker
                     parts.Add(ti.Index.ToString(CultureInfo.InvariantCulture));
                     current = ti.Target;
                     break;
+                case IndexExpr idx:
+                    parts.Add("[]");
+                    current = idx.Target;
+                    break;
                 default:
                     parts.Reverse();
                     return parts;
@@ -1382,6 +1558,7 @@ public sealed class LinearityChecker
             IdentExpr id => id.Name,
             MemberAccessExpr ma => ExtractRootIdent(ma.Target),
             TupleIndexExpr ti => ExtractRootIdent(ti.Target),
+            IndexExpr idx => ExtractRootIdent(idx.Target),
             _ => null,
         };
 

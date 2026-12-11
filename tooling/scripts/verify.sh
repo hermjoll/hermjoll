@@ -55,5 +55,9 @@ dotnet run --project benchmarks/os-integration/Hermjoll.OS.Integration.Benchmark
   --configuration Release --no-build
 dotnet run --project benchmarks/os-ux-shell/Hermjoll.OS.UxShell.Benchmarks/Hermjoll.OS.UxShell.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/laeradr-scaled-sim/Laeradr.ScaledSim.Benchmarks/Laeradr.ScaledSim.Benchmarks.csproj \
+  --configuration Release --no-build
+dotnet run --project benchmarks/verdandi-stdlib/Verdandi.Stdlib.Benchmarks/Verdandi.Stdlib.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

@@ -98,7 +98,9 @@ public sealed class DisplayEdgeActor : IPeripheralEdgeActor
         MaxInFlightPresents = maxInFlightPresents;
         MaxBufferBytes = maxBufferBytes;
         IsHotPluggable = isHotPluggable;
-        CmdSchemaVersion = cmdSchemaVersion;
+        CmdSchemaVersion = cmdSchemaVersion == 0 && features.HasFlag(DisplayFeatures.CommandList)
+            ? H3dcEdgeRasterizer.SchemaVersion
+            : cmdSchemaVersion;
 
         _subscription = new CreditSubscriptionStream(
             DisplayStreamMask.All,
@@ -630,7 +632,7 @@ public sealed class DisplayEdgeActor : IPeripheralEdgeActor
             return EdgeIoResponse.Fail(HardwareErrorCodes.QueueFull);
         }
 
-        if (!_buffers.TryTransferToDevice(req.Buffer, ActorId, out var backingBytes, out var transferErr))
+        if (!_buffers.TryTransferToDevice(req.Buffer, ActorId, CapPermissions.Read, out var backingBytes, out var transferErr))
         {
             return EdgeIoResponse.Fail(transferErr);
         }
@@ -673,20 +675,108 @@ public sealed class DisplayEdgeActor : IPeripheralEdgeActor
             return EdgeIoResponse.Fail(HardwareErrorCodes.ContractViolation);
         }
 
-        const int expectedLength = (BufferCap.ByteSize * 2) + 12;
-        if (payload.Length < expectedLength)
+        if (!SubmitCommandListRequest.TryDecode(payload, out var req))
         {
             return EdgeIoResponse.Fail(HardwareErrorCodes.ContractViolation);
         }
 
-        var version = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice((BufferCap.ByteSize * 2) + 4, 4));
-        if (version != CmdSchemaVersion)
+        if (req.CommandSchemaVersion != CmdSchemaVersion
+            || req.CommandSchemaVersion != H3dcEdgeRasterizer.SchemaVersion
+            || req.CommandByteLength < H3dcEdgeRasterizer.HeaderByteSize)
         {
             return EdgeIoResponse.Fail(HardwareErrorCodes.ContractViolation);
         }
 
-        // Command-list opcodes belong to R5-01; v1 hardware does not execute custom command lists yet.
-        return EdgeIoResponse.Fail(HardwareErrorCodes.ContractViolation);
+        if ((req.CommandBuffer.Permissions & CapPermissions.Read) == 0
+            || (req.TargetFramebuffer.Permissions & CapPermissions.Write) == 0)
+        {
+            return EdgeIoResponse.Fail(HardwareErrorCodes.PermissionDenied);
+        }
+
+        if (req.CommandBuffer.BufferId == req.TargetFramebuffer.BufferId
+            || req.CommandByteLength > req.CommandBuffer.ByteLength)
+        {
+            return EdgeIoResponse.Fail(HardwareErrorCodes.BufferFault);
+        }
+
+        if (!_buffers.TryTransferToDevice(req.CommandBuffer, ActorId, CapPermissions.Read, out var cmdBacking, out var cmdErr))
+        {
+            return EdgeIoResponse.Fail(cmdErr);
+        }
+
+        if (!_buffers.TryTransferToDevice(req.TargetFramebuffer, ActorId, CapPermissions.Write, out var fbBacking, out var fbErr))
+        {
+            _buffers.TryReturnToCompute(req.CommandBuffer, out _);
+            return EdgeIoResponse.Fail(fbErr);
+        }
+
+        try
+        {
+            if (req.CommandByteLength > (ulong)cmdBacking.Length)
+            {
+                return EdgeIoResponse.Fail(HardwareErrorCodes.BufferFault);
+            }
+
+            if (!H3dcEdgeRasterizer.TryExecute(
+                cmdBacking.AsSpan(0, (int)req.CommandByteLength),
+                fbBacking.AsSpan(),
+                out var targetWidth,
+                out var targetHeight,
+                out var targetStride,
+                out var commandsExecuted,
+                out var rasterErr))
+            {
+                return EdgeIoResponse.Fail(rasterErr);
+            }
+
+            if ((req.PresentFlags & SubmitCommandListRequest.PresentImmediateFlag) != 0 && _connected)
+            {
+                var presentedNow = false;
+                lock (_frontBufferGate)
+                {
+                    if (targetWidth == _activeMode.Width
+                        && targetHeight == _activeMode.Height
+                        && _activeMode.PixelFormat == PixelFormat.Rgba8888Srgb
+                        && (long)targetStride * targetHeight <= fbBacking.Length)
+                    {
+                        var syntheticPresent = new PresentBufferRequest(
+                            req.TargetFramebuffer,
+                            targetWidth,
+                            targetHeight,
+                            targetStride,
+                            PixelFormat.Rgba8888Srgb,
+                            PresentMode.Mailbox,
+                            HasDirtyRect: false,
+                            default);
+                        BlitToFrontBuffer(syntheticPresent, fbBacking);
+                        _frameSeq++;
+                        presentedNow = true;
+                    }
+                }
+
+                if (presentedNow)
+                {
+                    FramePresented?.Invoke(this, new DisplayFrameEventArgs(
+                        _frameSeq,
+                        targetWidth,
+                        targetHeight,
+                        targetStride,
+                        PixelFormat.Rgba8888Srgb,
+                        hasDirtyRect: false,
+                        default));
+                }
+            }
+
+            var outPayload = new byte[BufferCap.ByteSize * 2];
+            req.CommandBuffer.WriteTo(outPayload.AsSpan(0, BufferCap.ByteSize));
+            req.TargetFramebuffer.WriteTo(outPayload.AsSpan(BufferCap.ByteSize, BufferCap.ByteSize));
+            return EdgeIoResponse.OkScalar(commandsExecuted, outPayload);
+        }
+        finally
+        {
+            _buffers.TryReturnToCompute(req.CommandBuffer, out _);
+            _buffers.TryReturnToCompute(req.TargetFramebuffer, out _);
+        }
     }
 
     private bool IsPixelFormatSupported(PixelFormat format) => format switch

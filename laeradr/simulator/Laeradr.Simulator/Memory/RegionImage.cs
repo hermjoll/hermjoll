@@ -13,6 +13,7 @@ public sealed class RegionImage
     private readonly (int SlotA, int SlotB)[] _activePairs;
     private readonly (int SlotIndex, byte[] Data)[] _chunkPayloads;
     private readonly (int SlotIndex, uint RawTarget)[] _extendedRefTargets;
+    private readonly (int SlotIndex, ushort BundleId)[] _extendedRefBundleIds;
 
     public RegionImage(
         byte regionId,
@@ -26,7 +27,8 @@ public sealed class RegionImage
         ulong interactions,
         ulong residencySteps,
         ulong spillCount,
-        (int SlotIndex, uint RawTarget)[]? extendedRefTargets = null)
+        (int SlotIndex, uint RawTarget)[]? extendedRefTargets = null,
+        (int SlotIndex, ushort BundleId)[]? extendedRefBundleIds = null)
     {
         ArgumentNullException.ThrowIfNull(slots);
         ArgumentNullException.ThrowIfNull(activePairs);
@@ -41,6 +43,7 @@ public sealed class RegionImage
         _activePairs = activePairs;
         _chunkPayloads = chunkPayloads;
         _extendedRefTargets = extendedRefTargets ?? [];
+        _extendedRefBundleIds = extendedRefBundleIds ?? [];
         Interactions = interactions;
         ResidencySteps = residencySteps;
         SpillCount = spillCount;
@@ -63,6 +66,8 @@ public sealed class RegionImage
     public ReadOnlySpan<(int SlotIndex, byte[] Data)> ChunkPayloads => _chunkPayloads;
 
     public ReadOnlySpan<(int SlotIndex, uint RawTarget)> ExtendedRefTargets => _extendedRefTargets;
+
+    public ReadOnlySpan<(int SlotIndex, ushort BundleId)> ExtendedRefBundleIds => _extendedRefBundleIds;
 
     public int SlotCount => _slots.Length;
 

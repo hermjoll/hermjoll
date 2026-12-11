@@ -41,3 +41,13 @@ public interface IEdgeTileActor
 
     EdgeIoResponse HandleMessage(EdgeIoRequest request);
 }
+
+/// <summary>
+/// Optional extension implemented by DMA-capable edge-tile actors so deterministic <c>IoReply</c>
+/// replay applies recorded payload bytes directly into target <c>BufferCap</c>s without invoking
+/// non-deterministic live hardware backends.
+/// </summary>
+public interface IReplayableEdgeTileActor : IEdgeTileActor
+{
+    void ApplyRecordedReply(EdgeIoRequest request, EdgeIoResponse recordedResponse);
+}

@@ -20,7 +20,9 @@ public readonly record struct IoReply(
     ulong RequestSequence,
     ReadOnlyMemory<byte> PayloadBytes,
     bool Succeeded = true,
-    ushort ErrorCode = 0);
+    ushort ErrorCode = 0,
+    ulong ScalarResult = 0,
+    bool HasExplicitScalar = false);
 
 /// <summary>
 /// Immutable deterministic replay log containing only the two non-deterministic event streams:
@@ -53,10 +55,12 @@ public sealed class ReplayRecorder
         ulong requestSequence,
         ReadOnlySpan<byte> payloadBytes,
         bool succeeded = true,
-        ushort errorCode = 0)
+        ushort errorCode = 0,
+        ulong scalarResult = 0,
+        bool hasExplicitScalar = false)
     {
         var copy = payloadBytes.IsEmpty ? ReadOnlyMemory<byte>.Empty : payloadBytes.ToArray();
-        _ioReplies.Add(new IoReply(edgeTileId, requestSequence, copy, succeeded, errorCode));
+        _ioReplies.Add(new IoReply(edgeTileId, requestSequence, copy, succeeded, errorCode, scalarResult, hasExplicitScalar));
     }
 
     public ReplayLog ToReplayLog() =>

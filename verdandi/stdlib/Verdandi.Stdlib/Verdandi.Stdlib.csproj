@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Verdandi.Stdlib</AssemblyName>
+    <RootNamespace>Verdandi.Stdlib</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Sources\*.vrd" LogicalName="Verdandi.Stdlib.Sources.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\frontend\Verdandi.Frontend\Verdandi.Frontend.csproj" />
+    <ProjectReference Include="..\..\compiler\Verdandi.Compiler\Verdandi.Compiler.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+  </ItemGroup>
+</Project>

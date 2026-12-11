@@ -309,7 +309,11 @@ public static class AstCanonicalHasher
                     sb.Append(']');
                 }
 
-                if (fn.Body is not null)
+                if (fn.ExternLasmTarget is not null)
+                {
+                    sb.Append(" EXTERN_LASM(").Append(fn.ExternLasmTarget).Append(')');
+                }
+                else if (fn.Body is not null)
                 {
                     sb.Append('{');
                     env.PushScope();
@@ -661,10 +665,31 @@ public static class AstCanonicalHasher
         switch (expr)
         {
             case IntLiteralExpr i:
-                sb.Append("INT(").Append(i.Value.ToString(CultureInfo.InvariantCulture)).Append(')');
+                sb.Append("INT(");
+                if (i.UnsignedValue.HasValue)
+                {
+                    sb.Append(i.UnsignedValue.Value.ToString(CultureInfo.InvariantCulture));
+                }
+                else
+                {
+                    sb.Append(i.Value.ToString(CultureInfo.InvariantCulture));
+                }
+
+                if (i.TypeSuffix is not null)
+                {
+                    sb.Append(':').Append(i.TypeSuffix);
+                }
+
+                sb.Append(')');
                 break;
             case FloatLiteralExpr f:
-                sb.Append("FLT(").Append(f.Value.ToString("R", CultureInfo.InvariantCulture)).Append(')');
+                sb.Append("FLT(").Append(f.Value.ToString("R", CultureInfo.InvariantCulture));
+                if (f.TypeSuffix is not null)
+                {
+                    sb.Append(':').Append(f.TypeSuffix);
+                }
+
+                sb.Append(')');
                 break;
             case StringLiteralExpr s:
                 sb.Append("STR(").Append(s.Value.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(s.Value).Append(')');
@@ -733,6 +758,34 @@ public static class AstCanonicalHasher
                 }
 
                 sb.Append(')');
+                break;
+            case ArrayLiteralExpr arr:
+                sb.Append(arr.IsMutable ? "MARR(" : "ARR(");
+                for (var i = 0; i < arr.Elements.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append(',');
+                    }
+
+                    WriteExpr(sb, arr.Elements[i], env);
+                }
+
+                sb.Append(')');
+                break;
+            case ArrayRepeatExpr rep:
+                sb.Append(rep.IsMutable ? "MARR_REP(" : "ARR_REP(");
+                WriteExpr(sb, rep.Value, env);
+                sb.Append(';');
+                WriteExpr(sb, rep.Count, env);
+                sb.Append(')');
+                break;
+            case IndexExpr idx:
+                sb.Append("IDX(");
+                WriteExpr(sb, idx.Target, env);
+                sb.Append('[');
+                WriteExpr(sb, idx.Index, env);
+                sb.Append("])");
                 break;
             case StructConstructExpr sc:
                 sb.Append(sc.IsMutable ? "MNEW(" : "NEW(");

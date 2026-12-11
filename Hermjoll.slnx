@@ -8,6 +8,7 @@
     <Project Path="benchmarks/laeradr-audio/Laeradr.Peripherals.Audio.Benchmarks/Laeradr.Peripherals.Audio.Benchmarks.csproj" />
     <Project Path="benchmarks/laeradr-isa/Laeradr.Isa.Benchmarks/Laeradr.Isa.Benchmarks.csproj" />
     <Project Path="benchmarks/laeradr-peripherals/Laeradr.Peripherals.Benchmarks/Laeradr.Peripherals.Benchmarks.csproj" />
+    <Project Path="benchmarks/laeradr-scaled-sim/Laeradr.ScaledSim.Benchmarks/Laeradr.ScaledSim.Benchmarks.csproj" />
     <Project Path="benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/Laeradr.Simulator.Benchmarks.csproj" />
     <Project Path="benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/Hermjoll.Network.CacheEngine.Benchmarks.csproj" />
     <Project Path="benchmarks/os-identity-payments/Hermjoll.OS.IdentityPayments.Benchmarks/Hermjoll.OS.IdentityPayments.Benchmarks.csproj" />
@@ -18,6 +19,7 @@
     <Project Path="benchmarks/verdandi-compiler/Verdandi.Compiler.Benchmarks/Verdandi.Compiler.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj" />
     <Project Path="benchmarks/verdandi-interpreter/Verdandi.Interpreter.Benchmarks/Verdandi.Interpreter.Benchmarks.csproj" />
+    <Project Path="benchmarks/verdandi-stdlib/Verdandi.Stdlib.Benchmarks/Verdandi.Stdlib.Benchmarks.csproj" />
   </Folder>
   <Folder Name="/laeradr/">
     <Project Path="laeradr/isa/Laeradr.Isa/Laeradr.Isa.csproj" />
@@ -65,5 +67,7 @@
     <Project Path="verdandi/interpreter/Verdandi.Interpreter/Verdandi.Interpreter.csproj" />
     <Project Path="verdandi/interpreter/Verdandi.Interpreter.Cli/Verdandi.Interpreter.Cli.csproj" />
     <Project Path="verdandi/interpreter/Verdandi.Interpreter.Tests/Verdandi.Interpreter.Tests.csproj" />
+    <Project Path="verdandi/stdlib/Verdandi.Stdlib/Verdandi.Stdlib.csproj" />
+    <Project Path="verdandi/stdlib/Verdandi.Stdlib.Tests/Verdandi.Stdlib.Tests.csproj" />
   </Folder>
 </Solution>

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using Verdandi.Frontend.Lexer;
 using Verdandi.Frontend.Parser;
 using Verdandi.Frontend.TypeCheck;
@@ -410,7 +411,10 @@ public sealed class VerdandiEvaluator
                     }
 
                     // Clone copied Free mutable structs/arrays so bindings never silently alias.
-                    if (letStmt.Initializer is not IrStructConstruct and not IrCall { Callee: IrIdent { Name: "Array" or "freeze" } })
+                    if (letStmt.Initializer is not IrStructConstruct
+                        and not IrArrayLiteral
+                        and not IrArrayRepeat
+                        and not IrCall { Callee: IrIdent { Name: "Array" or "freeze" } })
                     {
                         val = val.CloneForValueCopy();
                     }
@@ -578,6 +582,17 @@ public sealed class VerdandiEvaluator
                     var unwrapped = UnwrapBorrow(rawTarget);
                     if (unwrapped is StructValue sv)
                     {
+                        if (sv.TryGetField(ma.Member, out var existingField) && existingField is not null)
+                        {
+                            var coercedField = CheckedArithmetic.CoerceToType(newVal, existingField.RuntimeType, assign.Span, out var coerceEff);
+                            if (coerceEff is not null)
+                            {
+                                return Signal.Abort(coerceEff);
+                            }
+
+                            newVal = coercedField!;
+                        }
+
                         if (!sv.TrySetField(ma.Member, newVal))
                         {
                             return Signal.Fail($"Cannot mutate field '{ma.Member}' on '{sv.QualifiedName}'.");
@@ -597,6 +612,71 @@ public sealed class VerdandiEvaluator
                     }
 
                     return Signal.Fail($"Cannot assign field '{ma.Member}' on '{unwrapped?.RuntimeType.CanonicalKey}'.");
+                }
+
+            case IrIndex idx:
+                {
+                    var targetSig = EvalExpr(idx.Target, scope, ctx);
+                    if (targetSig.IsAbrupt)
+                    {
+                        return targetSig;
+                    }
+
+                    var indexSig = EvalExpr(idx.Index, scope, ctx);
+                    if (indexSig.IsAbrupt)
+                    {
+                        return indexSig;
+                    }
+
+                    if (!TryAsInt64(UnwrapBorrow(indexSig.Value), out var index))
+                    {
+                        return Signal.Fail("Array index must be an integer.");
+                    }
+
+                    var rawTarget = targetSig.Value;
+                    if (rawTarget is BorrowRefValue br && !br.IsMutable)
+                    {
+                        return Signal.Fail("Cannot mutate array element through immutable borrow.");
+                    }
+
+                    var unwrapped = UnwrapBorrow(rawTarget);
+                    if (unwrapped is not ArrayValue av)
+                    {
+                        return Signal.Fail($"Cannot index-assign value of type '{unwrapped?.RuntimeType.CanonicalKey}'.");
+                    }
+
+                    var canMutate = av.IsMutable;
+                    if (!canMutate && idx.Target is IrIdent targetId && scope.TryLookup(targetId.Name, out var targetSlot) && targetSlot is not null && targetSlot.IsVar)
+                    {
+                        canMutate = true;
+                    }
+                    else if (!canMutate && idx.Target is IrMemberAccess)
+                    {
+                        // Field inside a mutable struct/self is already validated by LinearityChecker.
+                        canMutate = true;
+                    }
+
+                    if (!canMutate)
+                    {
+                        return Signal.Fail("Cannot mutate element of an immutable array.");
+                    }
+
+                    if (index < 0 || index >= av.Length)
+                    {
+                        return Signal.Abort(RuntimeEffect.ContractViolation(
+                            "Array.IndexAssign",
+                            string.Format(CultureInfo.InvariantCulture, "Index {0} out of bounds for length {1}.", index, av.Length),
+                            assign.Span));
+                    }
+
+                    var coercedElem = CheckedArithmetic.CoerceToType(newVal, av.ElementType, assign.Span, out var elemEff);
+                    if (elemEff is not null)
+                    {
+                        return Signal.Abort(elemEff);
+                    }
+
+                    av.SetAt((int)index, coercedElem!);
+                    return Signal.Normal();
                 }
 
             default:
@@ -983,6 +1063,12 @@ public sealed class VerdandiEvaluator
         switch (expr)
         {
             case IrIntLiteral il:
+                if (il.IntType.IsUnsignedInt)
+                {
+                    var uVal = il.UnsignedValue ?? unchecked((ulong)il.Value);
+                    return Signal.Normal(new UIntValue(uVal, il.IntType));
+                }
+
                 return Signal.Normal(new IntValue(il.Value, il.IntType));
 
             case IrFloatLiteral fl:
@@ -1002,6 +1088,17 @@ public sealed class VerdandiEvaluator
 
             case IrUnary u:
                 {
+                    if (u.Op == UnaryOp.Negate && u.Operand is IrIntLiteral negIl && negIl.IntType.IsSignedInt)
+                    {
+                        var negated = negIl.UnsignedValue == 9_223_372_036_854_775_808UL
+                            ? long.MinValue
+                            : unchecked(-negIl.Value);
+                        if (IntValue.IsInRange(negated, negIl.IntType))
+                        {
+                            return Signal.Normal(new IntValue(negated, negIl.IntType));
+                        }
+                    }
+
                     var opSig = EvalExpr(u.Operand, scope, ctx);
                     if (opSig.IsAbrupt)
                     {
@@ -1075,6 +1172,101 @@ public sealed class VerdandiEvaluator
                     }
 
                     return Signal.Normal(new TupleValue(elems));
+                }
+
+            case IrArrayLiteral arr:
+                {
+                    var elemType = (arr.ExprType is MutType am ? am.Inner : arr.ExprType) is NominalType { Kind: NominalKind.Array, Args.Count: >= 2 } an && an.Args[1].TypeValue is not null
+                        ? an.Args[1].TypeValue!
+                        : AnyType.Instance;
+                    var elems = new VerdandiValue[arr.Elements.Count];
+                    for (var i = 0; i < arr.Elements.Count; i++)
+                    {
+                        var es = EvalExpr(arr.Elements[i], scope, ctx);
+                        if (es.IsAbrupt)
+                        {
+                            return es;
+                        }
+
+                        var rawElem = es.Value ?? NoneValue.Instance;
+                        var coercedElem = CheckedArithmetic.CoerceToType(rawElem, elemType, arr.Span, out var elemEff);
+                        if (elemEff is not null)
+                        {
+                            return Signal.Abort(elemEff);
+                        }
+
+                        elems[i] = coercedElem!.CloneForValueCopy();
+                        if (i == 0 && elemType is AnyType)
+                        {
+                            elemType = elems[i].RuntimeType;
+                        }
+                    }
+
+                    return Signal.Normal(new ArrayValue(elemType, elems, arr.IsMutable));
+                }
+
+            case IrArrayRepeat rep:
+                {
+                    var valSig = EvalExpr(rep.Value, scope, ctx);
+                    if (valSig.IsAbrupt)
+                    {
+                        return valSig;
+                    }
+
+                    var cntSig = EvalExpr(rep.Count, scope, ctx);
+                    if (cntSig.IsAbrupt)
+                    {
+                        return cntSig;
+                    }
+
+                    if (!TryAsInt64(UnwrapBorrow(cntSig.Value), out var count) || count < 0 || count > int.MaxValue)
+                    {
+                        return Signal.Abort(RuntimeEffect.ContractViolation("ArrayRepeat", "Array repeat count must be a non-negative integer.", rep.Span));
+                    }
+
+                    var fill = UnwrapBorrow(valSig.Value) ?? NoneValue.Instance;
+                    var elems = new VerdandiValue[(int)count];
+                    for (var i = 0; i < elems.Length; i++)
+                    {
+                        elems[i] = fill.CloneForValueCopy();
+                    }
+
+                    return Signal.Normal(new ArrayValue(fill.RuntimeType, elems, rep.IsMutable));
+                }
+
+            case IrIndex idx:
+                {
+                    var targetSig = EvalExpr(idx.Target, scope, ctx);
+                    if (targetSig.IsAbrupt)
+                    {
+                        return targetSig;
+                    }
+
+                    var indexSig = EvalExpr(idx.Index, scope, ctx);
+                    if (indexSig.IsAbrupt)
+                    {
+                        return indexSig;
+                    }
+
+                    if (!TryAsInt64(UnwrapBorrow(indexSig.Value), out var index))
+                    {
+                        return Signal.Fail("Array index must be an integer.");
+                    }
+
+                    if (UnwrapBorrow(targetSig.Value) is not ArrayValue av)
+                    {
+                        return Signal.Fail($"Cannot index value of type '{targetSig.Value?.RuntimeType.CanonicalKey}'.");
+                    }
+
+                    if (index < 0 || index >= av.Length)
+                    {
+                        return Signal.Abort(RuntimeEffect.ContractViolation(
+                            "Array.Index",
+                            string.Format(CultureInfo.InvariantCulture, "Index {0} out of bounds for length {1}.", index, av.Length),
+                            idx.Span));
+                    }
+
+                    return Signal.Normal(av.GetAt((int)index));
                 }
 
             case IrTupleIndex ti:
@@ -1554,6 +1746,34 @@ public sealed class VerdandiEvaluator
             var rawReceiver = recvSig.Value;
             var receiver = UnwrapBorrow(rawReceiver);
 
+            // Built-in typed systems intrinsics on integer & float primitives
+            if (receiver is IntValue or UIntValue or FloatValue
+                && VerdandiIntrinsics.TryResolve(receiver.RuntimeType, ma.Member, out var numIntrinsic)
+                && numIntrinsic is not null)
+            {
+                VerdandiValue? arg0 = null;
+                if (numIntrinsic.Parameters.Count == 1)
+                {
+                    var pName = numIntrinsic.Parameters[0].Name;
+                    if (args.TryGetValue(pName, out var namedArg))
+                    {
+                        arg0 = UnwrapBorrow(namedArg);
+                    }
+                    else if (args.Count == 1)
+                    {
+                        arg0 = UnwrapBorrow(args.Values.First());
+                    }
+                }
+
+                var intrinsicRes = CheckedArithmetic.EvaluateNumericIntrinsic(numIntrinsic.Kind, receiver, arg0, out var intrinsicErr);
+                if (intrinsicErr is not null)
+                {
+                    return Signal.Fail(intrinsicErr);
+                }
+
+                return Signal.Normal(intrinsicRes ?? NoneValue.Instance);
+            }
+
             // Built-in methods on ArrayValue, LaterValue, StringValue
             if (receiver is ArrayValue av)
             {
@@ -1567,12 +1787,7 @@ public sealed class VerdandiEvaluator
 
             if (receiver is StringValue sv)
             {
-                if (ma.Member is "len" or "length")
-                {
-                    return Signal.Normal(new IntValue(sv.Value.Length, PrimitiveType.I32));
-                }
-
-                return Signal.Fail($"Unknown method '{ma.Member}' on string.");
+                return EvalStringMethod(sv, ma.Member, args, call.Span);
             }
 
             if (receiver is StructValue structVal)
@@ -1692,13 +1907,16 @@ public sealed class VerdandiEvaluator
     {
         switch (methodName)
         {
+            case "Len":
             case "len":
             case "length":
                 return Signal.Normal(new IntValue(av.Length, PrimitiveType.I32));
 
+            case "Get":
             case "get":
                 {
-                    if (!args.TryGetValue("index", out var idxVal) || !TryAsInt64(UnwrapBorrow(idxVal), out var idx))
+                    var rawIdx = args.TryGetValue("index", out var idxVal) ? idxVal : (args.Count == 1 ? args.Values.First() : null);
+                    if (rawIdx is null || !TryAsInt64(UnwrapBorrow(rawIdx), out var idx))
                     {
                         return Signal.Fail("Array.get requires integer 'index' argument.");
                     }
@@ -1714,6 +1932,7 @@ public sealed class VerdandiEvaluator
                     return Signal.Normal(av.GetAt((int)idx));
                 }
 
+            case "Set":
             case "set":
                 {
                     if (!av.IsMutable || rawReceiver is BorrowRefValue { IsMutable: false })
@@ -1743,6 +1962,7 @@ public sealed class VerdandiEvaluator
                     return Signal.Normal(NoneValue.Instance);
                 }
 
+            case "Slice":
             case "slice":
                 {
                     if (!args.TryGetValue("start", out var startVal) || !TryAsInt64(UnwrapBorrow(startVal), out var start)
@@ -1764,6 +1984,75 @@ public sealed class VerdandiEvaluator
 
             default:
                 return Signal.Fail($"Unknown method '{methodName}' on Array.");
+        }
+    }
+
+    private static Signal EvalStringMethod(
+        StringValue sv,
+        string methodName,
+        Dictionary<string, VerdandiValue> args,
+        TextSpan span)
+    {
+        switch (methodName)
+        {
+            case "len":
+            case "length":
+            case "ByteLen":
+                return Signal.Normal(new IntValue(Encoding.UTF8.GetByteCount(sv.Value), PrimitiveType.I32));
+
+            case "ByteAt":
+                {
+                    var rawIdx = args.TryGetValue("index", out var idxVal) ? idxVal : (args.Count == 1 ? args.Values.First() : null);
+                    if (rawIdx is null || !TryAsInt64(UnwrapBorrow(rawIdx), out var idx))
+                    {
+                        return Signal.Fail("string.ByteAt requires integer 'index' argument.");
+                    }
+
+                    var utf8 = Encoding.UTF8.GetBytes(sv.Value);
+                    if (idx < 0 || idx >= utf8.Length)
+                    {
+                        return Signal.Abort(RuntimeEffect.ContractViolation(
+                            "string.ByteAt",
+                            string.Format(CultureInfo.InvariantCulture, "Byte index {0} out of bounds for byte length {1}.", idx, utf8.Length),
+                            span));
+                    }
+
+                    return Signal.Normal(new UIntValue(utf8[(int)idx], PrimitiveType.U8));
+                }
+
+            case "Slice":
+                {
+                    if (!args.TryGetValue("start", out var startVal) || !TryAsInt64(UnwrapBorrow(startVal), out var start)
+                        || !args.TryGetValue("length", out var lenVal) || !TryAsInt64(UnwrapBorrow(lenVal), out var len))
+                    {
+                        return Signal.Fail("string.Slice requires integer 'start' and 'length' arguments.");
+                    }
+
+                    var utf8 = Encoding.UTF8.GetBytes(sv.Value);
+                    if (start < 0 || len < 0 || start + len > utf8.Length)
+                    {
+                        return Signal.Abort(RuntimeEffect.ContractViolation(
+                            "string.Slice",
+                            string.Format(CultureInfo.InvariantCulture, "Byte slice [{0}..+{1}] out of bounds for byte length {2}.", start, len, utf8.Length),
+                            span));
+                    }
+
+                    return Signal.Normal(new StringValue(Encoding.UTF8.GetString(utf8, (int)start, (int)len)));
+                }
+
+            case "Concat":
+                {
+                    var rawOther = args.TryGetValue("other", out var oVal) ? oVal : (args.Count == 1 ? args.Values.First() : null);
+                    if (UnwrapBorrow(rawOther) is not StringValue otherStr)
+                    {
+                        return Signal.Fail("string.Concat requires string 'other' argument.");
+                    }
+
+                    return Signal.Normal(new StringValue(string.Concat(sv.Value, otherStr.Value)));
+                }
+
+            default:
+                return Signal.Fail($"Unknown method '{methodName}' on string.");
         }
     }
 

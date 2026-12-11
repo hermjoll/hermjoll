@@ -501,7 +501,7 @@ public static class IsaValidator
 
             case NodeKind.OpInt:
                 ExpectArity(node, 2, nodeIndex, templateIndex, diagnostics);
-                if (node.SubOpOrLabel > (ushort)IntOp.UMulSat || node.Payload != 0)
+                if (node.SubOpOrLabel > (ushort)IntOp.Truncate || node.Payload != 0)
                 {
                     diagnostics.Add(new IsaDiagnostic(
                         "VAL014",
@@ -514,7 +514,7 @@ public static class IsaValidator
 
             case NodeKind.OpBit:
                 ExpectArity(node, 2, nodeIndex, templateIndex, diagnostics);
-                if (node.SubOpOrLabel > (ushort)BitOp.Popcnt || node.Payload != 0)
+                if (node.SubOpOrLabel > (ushort)BitOp.Bswap || node.Payload != 0)
                 {
                     diagnostics.Add(new IsaDiagnostic(
                         "VAL014",
@@ -540,7 +540,7 @@ public static class IsaValidator
 
             case NodeKind.OpFlt:
                 ExpectArity(node, 2, nodeIndex, templateIndex, diagnostics);
-                if (node.SubOpOrLabel > (ushort)FltOp.F64ToF32 || node.Payload != 0)
+                if (node.SubOpOrLabel > (ushort)FltOp.Max || node.Payload != 0)
                 {
                     diagnostics.Add(new IsaDiagnostic(
                         "VAL014",
@@ -610,7 +610,7 @@ public static class IsaValidator
 
             case NodeKind.ExtMem:
                 ExpectArity(node, 2, nodeIndex, templateIndex, diagnostics);
-                if (node.SubOpOrLabel > (ushort)ExtMemOp.StoreChunk || node.Payload != 0)
+                if (node.SubOpOrLabel > (ushort)ExtMemOp.FillZero || node.Payload != 0)
                 {
                     diagnostics.Add(new IsaDiagnostic(
                         "VAL014",

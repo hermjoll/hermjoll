@@ -1,0 +1,206 @@
+// Std.Io — Typed linear capability wrappers & hardware command-ID constants for Laeradr edge tiles.
+// Compiled exclusively with AllowExternLasm = true (privileged stdlib/TCB intrinsic boundary).
+
+// Restricted extern lasm TCB trampolines bound at link time to os-native/tcb templates.
+extern lasm func _TcbIoSend(cap_handle : u64, command : u64, argument : u64, payload_buf : u64) yields u64 = "@tcb_io_send"
+extern lasm func _TcbBufLoadU8(buf_handle : u64, byte_offset : u32) yields u8 = "@tcb_buf_load_u8"
+extern lasm func _TcbBufStoreU8(buf_handle : u64, byte_offset : u32, value : u8) yields u64 = "@tcb_buf_store_u8"
+extern lasm func _TcbBufLoadU32(buf_handle : u64, byte_offset : u32) yields u32 = "@tcb_buf_load_u32"
+extern lasm func _TcbBufStoreU32(buf_handle : u64, byte_offset : u32, value : u32) yields u64 = "@tcb_buf_store_u32"
+extern lasm func _TcbBufLoadU64(buf_handle : u64, byte_offset : u32) yields u64 = "@tcb_buf_load_u64"
+extern lasm func _TcbBufStoreU64(buf_handle : u64, byte_offset : u32, value : u64) yields u64 = "@tcb_buf_store_u64"
+extern lasm func _TcbCapAttenuate(cap_handle : u64, perm_mask : u16) yields u64 = "@tcb_cap_attenuate"
+
+// Canonical hardware DeviceKind discriminators (SPEC-HARDWARE-IO-CAP + ADR-002).
+func DeviceKindDirectory yields u16 ret 0x0000u16 end
+func DeviceKindClock yields u16 ret 0x0001u16 end
+func DeviceKindDisplay yields u16 ret 0x0002u16 end
+func DeviceKindInput yields u16 ret 0x0003u16 end
+func DeviceKindNic yields u16 ret 0x0004u16 end
+func DeviceKindEntropy yields u16 ret 0x0005u16 end
+func DeviceKindDisk yields u16 ret 0x0006u16 end
+func DeviceKindAudioDsp yields u16 ret 0x0007u16 end
+func DeviceKindCrypto yields u16 ret 0x0008u16 end
+
+// Shared DeviceDirectory & subscription command IDs (0x0000..0x0012).
+func CmdListDevices yields u64 ret 0x0000u64 end
+func CmdClaimDevice yields u64 ret 0x0001u64 end
+func CmdReclaimAndReset yields u64 ret 0x0002u64 end
+func CmdSubscribe yields u64 ret 0x0010u64 end
+func CmdGrantCredits yields u64 ret 0x0011u64 end
+func CmdUnsubscribe yields u64 ret 0x0012u64 end
+
+// Clock command IDs (DeviceKind = 0x0001).
+func CmdClockNow yields u64 ret 0x0000u64 end
+func CmdClockAfter yields u64 ret 0x0001u64 end
+func CmdClockJulianNow yields u64 ret 0x0002u64 end
+
+// Display / H3DC command IDs (DeviceKind = 0x0002).
+func CmdDisplayGetInfo yields u64 ret 0x0100u64 end
+func CmdDisplayListModes yields u64 ret 0x0101u64 end
+func CmdDisplaySetMode yields u64 ret 0x0102u64 end
+func CmdDisplayAllocFramebuffer yields u64 ret 0x0103u64 end
+func CmdDisplayFreeFramebuffer yields u64 ret 0x0104u64 end
+func CmdDisplayPresentBuffer yields u64 ret 0x0105u64 end
+func CmdDisplaySubmitCommandList yields u64 ret 0x0106u64 end
+
+// Keyboard / Pointer / IMU command IDs (DeviceKind = 0x0003).
+func CmdKeyboardGetInfo yields u64 ret 0x0200u64 end
+func CmdKeyboardSetLeds yields u64 ret 0x0201u64 end
+func CmdPointerGetInfo yields u64 ret 0x0210u64 end
+func CmdPointerSetMode yields u64 ret 0x0211u64 end
+func CmdImuGetInfo yields u64 ret 0x0220u64 end
+func CmdImuConfigure yields u64 ret 0x0221u64 end
+func CmdImuSampleNow yields u64 ret 0x0222u64 end
+
+// NIC command IDs (DeviceKind = 0x0004).
+func CmdNicGetInfo yields u64 ret 0x0300u64 end
+func CmdNicGetStats yields u64 ret 0x0301u64 end
+func CmdNicConfigure yields u64 ret 0x0302u64 end
+func CmdNicAllocPacketBuffer yields u64 ret 0x0303u64 end
+func CmdNicFreePacketBuffer yields u64 ret 0x0304u64 end
+func CmdNicTransmitBuffer yields u64 ret 0x0305u64 end
+func CmdNicTransmitInline yields u64 ret 0x0306u64 end
+func CmdNicPostRxBuffer yields u64 ret 0x0307u64 end
+func CmdNicDrainRxBuffers yields u64 ret 0x0308u64 end
+
+// AudioDsp command IDs (DeviceKind = 0x0007).
+func CmdAudioGetDspInfo yields u64 ret 0x0400u64 end
+func CmdAudioListEndpoints yields u64 ret 0x0401u64 end
+func CmdAudioConfigureDsp yields u64 ret 0x0402u64 end
+func CmdAudioAllocBuffer yields u64 ret 0x0403u64 end
+func CmdAudioFreeBuffer yields u64 ret 0x0404u64 end
+func CmdAudioCreateNode yields u64 ret 0x0405u64 end
+func CmdAudioDestroyNode yields u64 ret 0x0406u64 end
+func CmdAudioSetRoute yields u64 ret 0x0407u64 end
+func CmdAudioSetSpatialSource yields u64 ret 0x0409u64 end
+func CmdAudioSetListenerPose yields u64 ret 0x040Au64 end
+func CmdAudioSubmitInputBuffer yields u64 ret 0x040Cu64 end
+
+// Disk command IDs (DeviceKind = 0x0006, DiskCommandIds).
+func CmdDiskGetInfo yields u64 ret 0x0500u64 end
+func CmdDiskReadBlocks yields u64 ret 0x0501u64 end
+func CmdDiskWriteBlocks yields u64 ret 0x0502u64 end
+func CmdDiskFlushBarrier yields u64 ret 0x0503u64 end
+func CmdDiskTrimBlocks yields u64 ret 0x0504u64 end
+func CmdDiskAllocBuffer yields u64 ret 0x0505u64 end
+func CmdDiskFreeBuffer yields u64 ret 0x0506u64 end
+
+// Entropy command IDs (DeviceKind = 0x0005, EntropyCommandIds).
+func CmdEntropyGetInfo yields u64 ret 0x0580u64 end
+func CmdEntropyGetRandom yields u64 ret 0x0581u64 end
+func CmdEntropyAllocBuffer yields u64 ret 0x0582u64 end
+func CmdEntropyFreeBuffer yields u64 ret 0x0583u64 end
+
+// Crypto command IDs (DeviceKind = 0x0008, CryptoCommandIds).
+func CmdCryptoGetInfo yields u64 ret 0x0600u64 end
+func CmdCryptoSha256 yields u64 ret 0x0601u64 end
+func CmdCryptoAeadSeal yields u64 ret 0x0602u64 end
+func CmdCryptoAeadOpen yields u64 ret 0x0603u64 end
+func CmdCryptoEd25519Keygen yields u64 ret 0x0604u64 end
+func CmdCryptoEd25519Sign yields u64 ret 0x0605u64 end
+func CmdCryptoEd25519Verify yields u64 ret 0x0606u64 end
+func CmdCryptoX25519Keygen yields u64 ret 0x0607u64 end
+func CmdCryptoX25519Dh yields u64 ret 0x0608u64 end
+func CmdCryptoMlKemKeygen yields u64 ret 0x0609u64 end
+func CmdCryptoMlKemEncap yields u64 ret 0x060Au64 end
+func CmdCryptoMlKemDecap yields u64 ret 0x060Bu64 end
+func CmdCryptoMlDsaKeygen yields u64 ret 0x060Cu64 end
+func CmdCryptoMlDsaSign yields u64 ret 0x060Du64 end
+func CmdCryptoMlDsaVerify yields u64 ret 0x060Eu64 end
+func CmdCryptoArgon2id yields u64 ret 0x060Fu64 end
+func CmdCryptoAllocBuffer yields u64 ret 0x0610u64 end
+func CmdCryptoFreeBuffer yields u64 ret 0x0611u64 end
+
+// Linear hardware capability wrapper for any edge-tile device.
+// `_raw_handle` is namespace-private so unprivileged external modules cannot forge DeviceCap values.
+linear struct DeviceCap
+has
+    let _raw_handle : u64
+    let device_kind : u16
+
+    func Send
+        command : u64
+        argument : u64
+        payload_buf : u64
+    yields u64
+        ret _TcbIoSend(cap_handle = _raw_handle, command = command, argument = argument, payload_buf = payload_buf)
+    end
+
+    consume func Attenuate
+        perm_mask : u16
+    yields DeviceCap
+        let narrowed = _TcbCapAttenuate(cap_handle = _raw_handle, perm_mask = perm_mask)
+        ret DeviceCap with _raw_handle = narrowed, device_kind = device_kind end
+    end
+
+    consume func Release yields u64
+        ret _raw_handle
+    end
+end
+
+// Linear DMA BufferCap wrapper backed by capability-gated EXT_MEM.
+// `_raw_handle` is namespace-private so unprivileged external modules cannot forge BufferCap values.
+linear struct BufferCap
+has
+    let _raw_handle : u64
+    let byte_length : u32
+
+    func LoadU8
+        offset : u32
+    yields u8
+        ret _TcbBufLoadU8(buf_handle = _raw_handle, byte_offset = offset)
+    end
+
+    func StoreU8
+        offset : u32
+        value : u8
+    yields u64
+        ret _TcbBufStoreU8(buf_handle = _raw_handle, byte_offset = offset, value = value)
+    end
+
+    func LoadU32
+        offset : u32
+    yields u32
+        ret _TcbBufLoadU32(buf_handle = _raw_handle, byte_offset = offset)
+    end
+
+    func StoreU32
+        offset : u32
+        value : u32
+    yields u64
+        ret _TcbBufStoreU32(buf_handle = _raw_handle, byte_offset = offset, value = value)
+    end
+
+    func LoadU64
+        offset : u32
+    yields u64
+        ret _TcbBufLoadU64(buf_handle = _raw_handle, byte_offset = offset)
+    end
+
+    func StoreU64
+        offset : u32
+        value : u64
+    yields u64
+        ret _TcbBufStoreU64(buf_handle = _raw_handle, byte_offset = offset, value = value)
+    end
+
+    consume func Release yields u64
+        ret _raw_handle
+    end
+end
+
+// Namespace-private capability constructors reserved exclusively for privileged TCB / std/io internals.
+func _WrapDeviceCap
+    raw_handle : u64
+    device_kind : u16
+yields DeviceCap
+    ret DeviceCap with _raw_handle = raw_handle, device_kind = device_kind end
+end
+
+func _WrapBufferCap
+    raw_handle : u64
+    byte_length : u32
+yields BufferCap
+    ret BufferCap with _raw_handle = raw_handle, byte_length = byte_length end
+end

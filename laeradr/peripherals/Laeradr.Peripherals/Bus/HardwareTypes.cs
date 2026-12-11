@@ -41,6 +41,7 @@ public enum DeviceKind
     Entropy = 0x0005,
     LocalStorage = 0x0006,
     AudioDsp = 0x0007,
+    CryptoEngine = 0x0008,
     VendorTestBase = 0x8000,
 }
 

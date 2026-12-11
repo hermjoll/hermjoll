@@ -232,6 +232,19 @@ public sealed class VerdandiParser
             Advance();
         }
 
+        if (Current.Kind == TokenKind.Identifier
+            && string.Equals(Current.Text, "extern", StringComparison.Ordinal)
+            && Peek(1).Kind == TokenKind.Identifier
+            && string.Equals(Peek(1).Text, "lasm", StringComparison.Ordinal))
+        {
+            if (isLinear)
+            {
+                ReportError("VRD1004", "'linear' modifier is only valid on struct or singleton declarations.", startSpan);
+            }
+
+            return ParseExternLasmFuncDecl(annotations, startSpan);
+        }
+
         switch (Current.Kind)
         {
             case TokenKind.Struct:
@@ -541,6 +554,85 @@ public sealed class VerdandiParser
 
         var endSpan = methods.Count > 0 ? methods[^1].Span : ifaceType.Span;
         return new ImplementsBlock(ifaceType, methods, start.Merge(endSpan));
+    }
+
+    private FuncDecl ParseExternLasmFuncDecl(IReadOnlyList<Annotation> annotations, TextSpan startSpan)
+    {
+        Advance(); // 'extern'
+        Advance(); // 'lasm'
+        Expect(TokenKind.Func, "'func' after 'extern lasm'");
+        var nameTok = ExpectIdentifier("extern lasm function name");
+        SkipNewlines();
+
+        List<ParamDecl> parameters;
+        if (Match(TokenKind.LParen))
+        {
+            _parenDepth++;
+            SkipNewlines();
+            parameters = [];
+            while (Current.Kind is not TokenKind.RParen and not TokenKind.EndOfFile)
+            {
+                var pName = ExpectIdentifier("parameter name");
+                Expect(TokenKind.Colon, "':' after parameter name");
+                var pType = ParseTypeExpr();
+                parameters.Add(new ParamDecl(pName.Text, pType, pName.Span.Merge(pType.Span)));
+                SkipNewlines();
+                Match(TokenKind.Comma);
+                SkipNewlines();
+            }
+
+            Expect(TokenKind.RParen, "')' to close extern lasm parameter list");
+            _parenDepth--;
+        }
+        else
+        {
+            parameters = ParseParamList();
+        }
+
+        SkipNewlines();
+        var whereParams = Current.Kind == TokenKind.Where ? ParseWhereClause() : [];
+        SkipNewlines();
+
+        var needsClauses = Current.Kind == TokenKind.Needs ? ParseNeedsClause() : [];
+        SkipNewlines();
+
+        TypeExpr? returnType = null;
+        if (Match(TokenKind.Yields))
+        {
+            returnType = ParseTypeExpr();
+            SkipNewlines();
+        }
+
+        var effects = new List<TypeExpr>();
+        if (Match(TokenKind.Does))
+        {
+            effects.Add(ParseTypeExpr());
+            while (Match(TokenKind.Comma))
+            {
+                SkipNewlines();
+                effects.Add(ParseTypeExpr());
+            }
+
+            SkipNewlines();
+        }
+
+        Expect(TokenKind.Equal, "'=' before extern lasm template name");
+        SkipNewlines();
+        var targetTok = Expect(TokenKind.StringLiteral, "string literal template name (e.g. \"@tcb_io_send\")");
+        var targetName = targetTok.Value as string ?? string.Empty;
+
+        return new FuncDecl(
+            nameTok.Text,
+            ReceiverMode.None,
+            annotations,
+            parameters,
+            whereParams,
+            needsClauses,
+            returnType,
+            effects,
+            Body: null,
+            startSpan.Merge(targetTok.Span),
+            ExternLasmTarget: targetName);
     }
 
     private FuncDecl ParseFuncDecl(IReadOnlyList<Annotation> annotations, TextSpan startSpan, bool isMethod, bool isInterfaceMethod)
@@ -875,7 +967,7 @@ public sealed class VerdandiParser
         if (Current.Kind == TokenKind.IntLiteral)
         {
             var lit = Advance();
-            var expr = new IntLiteralExpr((long)lit.Value!, lit.Span);
+            var expr = MakeIntLiteralExpr(lit);
             return new TypeArgExpr(name, null, expr, start.Merge(lit.Span));
         }
 
@@ -1512,6 +1604,19 @@ public sealed class VerdandiParser
                 continue;
             }
 
+            if (Current.Kind == TokenKind.LBracket)
+            {
+                Advance(); // '['
+                _parenDepth++;
+                SkipNewlines();
+                var indexExpr = ParseExpr();
+                SkipNewlines();
+                var closeTok = Expect(TokenKind.RBracket, "']' to close index expression");
+                _parenDepth--;
+                expr = new IndexExpr(expr, indexExpr, expr.Span.Merge(closeTok.Span));
+                continue;
+            }
+
             if (Current.Kind == TokenKind.Dot)
             {
                 Advance(); // '.'
@@ -1557,13 +1662,13 @@ public sealed class VerdandiParser
             case TokenKind.IntLiteral:
                 {
                     var tok = Advance();
-                    return new IntLiteralExpr((long)tok.Value!, tok.Span);
+                    return MakeIntLiteralExpr(tok);
                 }
 
             case TokenKind.FloatLiteral:
                 {
                     var tok = Advance();
-                    return new FloatLiteralExpr((double)tok.Value!, tok.Span);
+                    return new FloatLiteralExpr((double)tok.Value!, tok.Span, tok.Suffix);
                 }
 
             case TokenKind.StringLiteral:
@@ -1585,9 +1690,17 @@ public sealed class VerdandiParser
                     return new BoolLiteralExpr(tok.Kind == TokenKind.True, tok.Span);
                 }
 
+            case TokenKind.LBracket:
+                return ParseArrayExpr(isMutable: false, Current.Span);
+
             case TokenKind.Mut:
                 {
                     var mutTok = Advance();
+                    if (Current.Kind == TokenKind.LBracket)
+                    {
+                        return ParseArrayExpr(isMutable: true, mutTok.Span);
+                    }
+
                     var structType = ParseNamedTypeExpr();
                     return ParseStructConstruct(structType, isMutable: true, mutTok.Span);
                 }
@@ -1680,6 +1793,62 @@ public sealed class VerdandiParser
 
         var endTok = Expect(TokenKind.End, "'end' to close struct construction");
         return new StructConstructExpr(structType, isMutable, fields, startSpan.Merge(endTok.Span));
+    }
+
+    private static IntLiteralExpr MakeIntLiteralExpr(Token tok)
+    {
+        if (tok.Value is ulong uVal)
+        {
+            return new IntLiteralExpr(unchecked((long)uVal), tok.Span, tok.Suffix, uVal);
+        }
+
+        var sVal = (long)tok.Value!;
+        ulong? unsigned = tok.Suffix is "u8" or "u16" or "u32" or "u64" ? (ulong)sVal : null;
+        return new IntLiteralExpr(sVal, tok.Span, tok.Suffix, unsigned);
+    }
+
+    private Expr ParseArrayExpr(bool isMutable, TextSpan startSpan)
+    {
+        Expect(TokenKind.LBracket, "'['");
+        _parenDepth++;
+        SkipNewlines();
+
+        if (Current.Kind == TokenKind.RBracket)
+        {
+            var closeEmpty = Advance();
+            _parenDepth--;
+            return new ArrayLiteralExpr([], isMutable, startSpan.Merge(closeEmpty.Span));
+        }
+
+        var first = ParseExpr();
+        SkipNewlines();
+
+        if (Match(TokenKind.Semicolon))
+        {
+            SkipNewlines();
+            var countExpr = ParseExpr();
+            SkipNewlines();
+            var closeRepeat = Expect(TokenKind.RBracket, "']' to close array repeat literal");
+            _parenDepth--;
+            return new ArrayRepeatExpr(first, countExpr, isMutable, startSpan.Merge(closeRepeat.Span));
+        }
+
+        var elements = new List<Expr> { first };
+        while (Match(TokenKind.Comma))
+        {
+            SkipNewlines();
+            if (Current.Kind == TokenKind.RBracket)
+            {
+                break;
+            }
+
+            elements.Add(ParseExpr());
+            SkipNewlines();
+        }
+
+        var closeTok = Expect(TokenKind.RBracket, "']' to close array literal");
+        _parenDepth--;
+        return new ArrayLiteralExpr(elements, isMutable, startSpan.Merge(closeTok.Span));
     }
 
     private Expr ParseParenOrTupleExpr()

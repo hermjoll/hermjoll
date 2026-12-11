@@ -125,8 +125,8 @@ public sealed class TypeChecker
         {
             if (f.DefaultValue is not null)
             {
-                var defType = CheckExpr(f.DefaultValue, emptyCtx);
                 var fieldType = sym.Fields[f.Name].ResolvedType;
+                var defType = CheckExpr(f.DefaultValue, emptyCtx, fieldType);
                 if (!_algebra.IsSubtype(defType, fieldType))
                 {
                     ReportError(
@@ -248,7 +248,17 @@ public sealed class TypeChecker
                     TypeParamKind.Linear => TypeUniverse.Linear,
                     _ => TypeUniverse.Polymorphic,
                 };
-                ctx.TypeParams[tp.Name] = new TypeVarType(tp.Name, univ);
+                if (ctx.TypeParams.TryGetValue(tp.Name, out var existing))
+                {
+                    if (tp.Kind != TypeParamKind.Type)
+                    {
+                        ctx.TypeParams[tp.Name] = existing with { Universe = univ };
+                    }
+                }
+                else
+                {
+                    ctx.TypeParams[tp.Name] = new TypeVarType(tp.Name, univ);
+                }
             }
         }
 
@@ -321,11 +331,13 @@ public sealed class TypeChecker
         {
             case LetStmt let:
                 {
-                    var initType = CheckExpr(let.Initializer, ctx);
+                    VerdandiType? declared = let.TypeAnnotation is not null
+                        ? ResolveLocalType(ctx.Namespace, let.TypeAnnotation, ctx)
+                        : null;
+                    var initType = CheckExpr(let.Initializer, ctx, declared);
                     var boundType = initType;
-                    if (let.TypeAnnotation is not null)
+                    if (declared is not null)
                     {
-                        var declared = ResolveLocalType(ctx.Namespace, let.TypeAnnotation, ctx);
                         if (!_algebra.IsSubtype(initType, declared))
                         {
                             ReportError(
@@ -354,8 +366,9 @@ public sealed class TypeChecker
             case AssignStmt assign:
                 {
                     var targetType = CheckExpr(assign.Target, ctx);
-                    var valType = CheckExpr(assign.Value, ctx);
-                    if (!_algebra.IsSubtype(valType, UnwrapMut(targetType)))
+                    var unwrappedTarget = UnwrapMut(targetType);
+                    var valType = CheckExpr(assign.Value, ctx, unwrappedTarget);
+                    if (!_algebra.IsSubtype(valType, unwrappedTarget))
                     {
                         ReportError(
                             "VRD3003",
@@ -389,7 +402,7 @@ public sealed class TypeChecker
                     }
                     else
                     {
-                        var valType = CheckExpr(ret.Value, ctx);
+                        var valType = CheckExpr(ret.Value, ctx, ctx.ExpectedReturnType);
                         if (!_algebra.IsSubtype(valType, ctx.ExpectedReturnType))
                         {
                             ReportError(
@@ -676,21 +689,21 @@ public sealed class TypeChecker
         }
     }
 
-    private VerdandiType CheckExpr(Expr expr, CheckContext ctx)
+    private VerdandiType CheckExpr(Expr expr, CheckContext ctx, VerdandiType? expectedType = null)
     {
-        var result = CheckExprCore(expr, ctx);
+        var result = CheckExprCore(expr, ctx, expectedType);
         _exprTypes[expr] = result;
         return result;
     }
 
-    private VerdandiType CheckExprCore(Expr expr, CheckContext ctx)
+    private VerdandiType CheckExprCore(Expr expr, CheckContext ctx, VerdandiType? expectedType)
     {
         switch (expr)
         {
-            case IntLiteralExpr:
-                return PrimitiveType.I32;
-            case FloatLiteralExpr:
-                return PrimitiveType.F64;
+            case IntLiteralExpr il:
+                return CheckIntLiteral(il, expectedType, isNegated: false, ctx);
+            case FloatLiteralExpr fl:
+                return CheckFloatLiteral(fl, expectedType);
             case StringLiteralExpr:
                 return PrimitiveType.Str;
             case CharLiteralExpr:
@@ -730,7 +743,14 @@ public sealed class TypeChecker
 
             case UnaryExpr u:
                 {
-                    var operand = CheckExpr(u.Operand, ctx);
+                    if (u.Op == UnaryOp.Negate && u.Operand is IntLiteralExpr negLit)
+                    {
+                        var litType = CheckIntLiteral(negLit, expectedType, isNegated: true, ctx);
+                        _exprTypes[negLit] = litType;
+                        return litType;
+                    }
+
+                    var operand = CheckExpr(u.Operand, ctx, u.Op == UnaryOp.Negate ? expectedType : null);
                     if (u.Op == UnaryOp.Not)
                     {
                         if (operand is not PrimitiveType { Name: "bool" } && operand is not AnyType)
@@ -755,12 +775,12 @@ public sealed class TypeChecker
                 }
 
             case BinaryExpr bin:
-                return CheckBinaryExpr(bin, ctx);
+                return CheckBinaryExpr(bin, ctx, expectedType);
 
             case RangeExpr rng:
                 {
                     var startT = CheckExpr(rng.Start, ctx);
-                    var endT = CheckExpr(rng.End, ctx);
+                    var endT = CheckExpr(rng.End, ctx, startT is PrimitiveType { IsInteger: true } ? startT : null);
                     if (startT is not PrimitiveType { IsInteger: true } && startT is not AnyType)
                     {
                         ReportError("VRD3004", "Range start must be an integer.", rng.Start.Span, ctx.SourcePath);
@@ -775,7 +795,28 @@ public sealed class TypeChecker
                 }
 
             case TupleExpr tup:
-                return _algebra.MakeTuple(tup.Elements.Select(e => CheckExpr(e, ctx)));
+                {
+                    var expectedTuple = expectedType is not null ? UnwrapMutAndBorrow(expectedType) as TupleType : null;
+                    var elemTypes = new List<VerdandiType>(tup.Elements.Count);
+                    for (var i = 0; i < tup.Elements.Count; i++)
+                    {
+                        var expElem = expectedTuple is not null && i < expectedTuple.Elements.Count
+                            ? expectedTuple.Elements[i]
+                            : null;
+                        elemTypes.Add(CheckExpr(tup.Elements[i], ctx, expElem));
+                    }
+
+                    return _algebra.MakeTuple(elemTypes);
+                }
+
+            case ArrayLiteralExpr arr:
+                return CheckArrayLiteral(arr, ctx, expectedType);
+
+            case ArrayRepeatExpr rep:
+                return CheckArrayRepeat(rep, ctx, expectedType);
+
+            case IndexExpr idx:
+                return CheckIndexExpr(idx, ctx);
 
             case TupleIndexExpr ti:
                 {
@@ -829,10 +870,267 @@ public sealed class TypeChecker
         }
     }
 
-    private VerdandiType CheckBinaryExpr(BinaryExpr bin, CheckContext ctx)
+    private PrimitiveType CheckIntLiteral(IntLiteralExpr il, VerdandiType? expectedType, bool isNegated, CheckContext ctx)
     {
-        var left = CheckExpr(bin.Left, ctx);
-        var right = CheckExpr(bin.Right, ctx);
+        PrimitiveType targetType;
+        if (il.TypeSuffix is not null)
+        {
+            if (PrimitiveType.TryFromName(il.TypeSuffix, out var suffixed) && suffixed is not null && suffixed.IsInteger)
+            {
+                targetType = suffixed;
+            }
+            else
+            {
+                ReportError("VRD3012", $"Unknown integer literal suffix '{il.TypeSuffix}'.", il.Span, ctx.SourcePath);
+                return PrimitiveType.I32;
+            }
+        }
+        else if (expectedType is not null && UnwrapMutAndBorrow(expectedType) is PrimitiveType { IsInteger: true } expectedInt)
+        {
+            targetType = expectedInt;
+        }
+        else
+        {
+            var fitsI32 = il.UnsignedValue is null or <= 2_147_483_648UL
+                && ((!isNegated && il.Value is >= int.MinValue and <= int.MaxValue)
+                    || (isNegated && il.Value is >= 0 and <= 2_147_483_648L));
+            targetType = fitsI32 ? PrimitiveType.I32 : PrimitiveType.I64;
+        }
+
+        if (!IsIntLiteralInRange(il, targetType, isNegated))
+        {
+            ReportError(
+                "VRD3012",
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Integer literal is out of range for type '{0}'.",
+                    targetType.Name),
+                il.Span,
+                ctx.SourcePath);
+        }
+
+        return targetType;
+    }
+
+    private static bool IsIntLiteralInRange(IntLiteralExpr il, PrimitiveType target, bool isNegated)
+    {
+        if (target.IsUnsignedInt)
+        {
+            if (isNegated)
+            {
+                return il.Value == 0 && (!il.UnsignedValue.HasValue || il.UnsignedValue.Value == 0);
+            }
+
+            var uVal = il.UnsignedValue ?? (il.Value >= 0 ? (ulong)il.Value : ulong.MaxValue);
+            if (!il.UnsignedValue.HasValue && il.Value < 0)
+            {
+                return false;
+            }
+
+            return target.Name switch
+            {
+                "u8" => uVal <= byte.MaxValue,
+                "u16" => uVal <= ushort.MaxValue,
+                "u32" => uVal <= uint.MaxValue,
+                "u64" => true,
+                _ => false,
+            };
+        }
+
+        if (il.UnsignedValue.HasValue && il.UnsignedValue.Value > (ulong)long.MaxValue)
+        {
+            return isNegated && target == PrimitiveType.I64 && il.UnsignedValue.Value == 9_223_372_036_854_775_808UL;
+        }
+
+        var v = il.Value;
+        return target.Name switch
+        {
+            "i8" => isNegated ? v <= 128L : v is >= sbyte.MinValue and <= sbyte.MaxValue,
+            "i16" => isNegated ? v <= 32768L : v is >= short.MinValue and <= short.MaxValue,
+            "i32" => isNegated ? v <= 2_147_483_648L : v is >= int.MinValue and <= int.MaxValue,
+            "i64" => true,
+            _ => false,
+        };
+    }
+
+    private static PrimitiveType CheckFloatLiteral(FloatLiteralExpr fl, VerdandiType? expectedType)
+    {
+        if (fl.TypeSuffix is not null && PrimitiveType.TryFromName(fl.TypeSuffix, out var suffixed) && suffixed is not null && suffixed.IsFloat)
+        {
+            return suffixed;
+        }
+
+        if (expectedType is not null && UnwrapMutAndBorrow(expectedType) is PrimitiveType { IsFloat: true } expectedFloat)
+        {
+            return expectedFloat;
+        }
+
+        return PrimitiveType.F64;
+    }
+
+    private static bool IsUnsuffixedNumericLiteral(Expr expr) =>
+        expr switch
+        {
+            IntLiteralExpr { TypeSuffix: null } => true,
+            FloatLiteralExpr { TypeSuffix: null } => true,
+            UnaryExpr { Op: UnaryOp.Negate, Operand: IntLiteralExpr { TypeSuffix: null } or FloatLiteralExpr { TypeSuffix: null } } => true,
+            _ => false,
+        };
+
+    private VerdandiType CheckArrayLiteral(ArrayLiteralExpr arr, CheckContext ctx, VerdandiType? expectedType)
+    {
+        VerdandiType? expectedElem = null;
+        if (expectedType is not null
+            && UnwrapMutAndBorrow(expectedType) is NominalType { Kind: NominalKind.Array, Args.Count: >= 2 } expectedArr
+            && expectedArr.Args[1].TypeValue is not null)
+        {
+            expectedElem = expectedArr.Args[1].TypeValue;
+        }
+
+        VerdandiType elemType = expectedElem ?? AnyType.Instance;
+        for (var i = 0; i < arr.Elements.Count; i++)
+        {
+            var t = CheckExpr(arr.Elements[i], ctx, expectedElem ?? (i > 0 && elemType is not AnyType ? elemType : null));
+            if (i == 0 && expectedElem is null)
+            {
+                elemType = UnwrapMut(t);
+            }
+            else if (!_algebra.IsSubtype(t, elemType) && elemType is not AnyType)
+            {
+                ReportError(
+                    "VRD3003",
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Array element of type '{0}' does not match array element type '{1}'.",
+                        t.CanonicalKey,
+                        elemType.CanonicalKey),
+                    arr.Elements[i].Span,
+                    ctx.SourcePath);
+            }
+        }
+
+        var nom = new NominalType(
+            "Array",
+            NominalKind.Array,
+            isDeclaredLinear: false,
+            [TypeArg.FromInt(arr.Elements.Count), TypeArg.FromType(elemType)]);
+        return arr.IsMutable ? new MutType(nom) : nom;
+    }
+
+    private VerdandiType CheckArrayRepeat(ArrayRepeatExpr rep, CheckContext ctx, VerdandiType? expectedType)
+    {
+        VerdandiType? expectedElem = null;
+        if (expectedType is not null
+            && UnwrapMutAndBorrow(expectedType) is NominalType { Kind: NominalKind.Array, Args.Count: >= 2 } expectedArr
+            && expectedArr.Args[1].TypeValue is not null)
+        {
+            expectedElem = expectedArr.Args[1].TypeValue;
+        }
+
+        var valType = UnwrapMut(CheckExpr(rep.Value, ctx, expectedElem));
+        if (expectedElem is not null && !_algebra.IsSubtype(valType, expectedElem))
+        {
+            ReportError(
+                "VRD3003",
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Array repeat element of type '{0}' does not match expected element type '{1}'.",
+                    valType.CanonicalKey,
+                    expectedElem.CanonicalKey),
+                rep.Value.Span,
+                ctx.SourcePath);
+        }
+
+        var countType = CheckExpr(rep.Count, ctx, PrimitiveType.I32);
+        if (countType is not PrimitiveType { IsInteger: true } && countType is not AnyType)
+        {
+            ReportError("VRD3004", "Array repeat count must be a non-negative integer.", rep.Count.Span, ctx.SourcePath);
+        }
+
+        TypeArg lenArg;
+        if (rep.Count is IntLiteralExpr il)
+        {
+            if (il.Value < 0)
+            {
+                ReportError("VRD3004", "Array repeat count cannot be negative.", rep.Count.Span, ctx.SourcePath);
+            }
+
+            lenArg = TypeArg.FromInt(Math.Max(0, il.Value));
+        }
+        else if (rep.Count is IdentExpr id)
+        {
+            lenArg = TypeArg.FromParam(id.Name);
+        }
+        else
+        {
+            lenArg = TypeArg.FromParam("_len");
+        }
+
+        var nom = new NominalType(
+            "Array",
+            NominalKind.Array,
+            isDeclaredLinear: false,
+            [lenArg, TypeArg.FromType(expectedElem ?? valType)]);
+        return rep.IsMutable ? new MutType(nom) : nom;
+    }
+
+    private VerdandiType CheckIndexExpr(IndexExpr idx, CheckContext ctx)
+    {
+        var rawTarget = CheckExpr(idx.Target, ctx);
+        var targetType = UnwrapMutAndBorrow(rawTarget);
+        var indexType = CheckExpr(idx.Index, ctx, PrimitiveType.I32);
+
+        if (indexType is not PrimitiveType { IsInteger: true } && indexType is not AnyType)
+        {
+            ReportError("VRD3004", "Array index must be an integer.", idx.Index.Span, ctx.SourcePath);
+        }
+
+        if (targetType is NominalType { Kind: NominalKind.Array, Args.Count: >= 2 } arr && arr.Args[1].TypeValue is not null)
+        {
+            return arr.Args[1].TypeValue!;
+        }
+
+        if (targetType is AnyType)
+        {
+            return AnyType.Instance;
+        }
+
+        ReportError(
+            "VRD3004",
+            string.Format(CultureInfo.InvariantCulture, "Cannot index value of type '{0}'; expected Array.", targetType.CanonicalKey),
+            idx.Span,
+            ctx.SourcePath);
+        return AnyType.Instance;
+    }
+
+    private VerdandiType CheckBinaryExpr(BinaryExpr bin, CheckContext ctx, VerdandiType? expectedType)
+    {
+        var arithExpected = bin.Op is BinaryOp.Add or BinaryOp.Subtract or BinaryOp.Multiply or BinaryOp.Divide or BinaryOp.Modulo
+            && expectedType is not null
+            && UnwrapMutAndBorrow(expectedType) is PrimitiveType { IsNumeric: true } expPrim
+                ? expPrim
+                : null;
+
+        VerdandiType left;
+        VerdandiType right;
+        var leftUnsuffixed = IsUnsuffixedNumericLiteral(bin.Left);
+        var rightUnsuffixed = IsUnsuffixedNumericLiteral(bin.Right);
+
+        if (leftUnsuffixed && !rightUnsuffixed)
+        {
+            right = CheckExpr(bin.Right, ctx, arithExpected);
+            left = CheckExpr(bin.Left, ctx, right is PrimitiveType { IsNumeric: true } ? right : arithExpected);
+        }
+        else if (!leftUnsuffixed && rightUnsuffixed)
+        {
+            left = CheckExpr(bin.Left, ctx, arithExpected);
+            right = CheckExpr(bin.Right, ctx, left is PrimitiveType { IsNumeric: true } ? left : arithExpected);
+        }
+        else
+        {
+            left = CheckExpr(bin.Left, ctx, arithExpected);
+            right = CheckExpr(bin.Right, ctx, arithExpected);
+        }
 
         switch (bin.Op)
         {
@@ -917,11 +1215,18 @@ public sealed class TypeChecker
         var sym = FindTypeSymbol(nom.QualifiedName);
         if (sym is not null)
         {
+            var structTypeSubst = BuildStructTypeParamMap(sym, nom);
             var fieldSubst = new Dictionary<string, Expr>(StringComparer.Ordinal);
             var provided = new HashSet<string>(StringComparer.Ordinal);
             foreach (var init in sc.Fields)
             {
-                var valType = CheckExpr(init.Value, ctx);
+                VerdandiType? expectedFieldType = null;
+                if (sym.Fields.TryGetValue(init.Name, out var preFieldSym))
+                {
+                    expectedFieldType = SubstituteType(preFieldSym.ResolvedType, structTypeSubst);
+                }
+
+                var valType = CheckExpr(init.Value, ctx, expectedFieldType);
                 provided.Add(init.Name);
                 fieldSubst[init.Name] = init.Value;
 
@@ -936,7 +1241,9 @@ public sealed class TypeChecker
                             ctx.SourcePath);
                     }
 
-                    if (!_algebra.IsSubtype(valType, fieldSym.ResolvedType) && fieldSym.ResolvedType is not TypeVarType)
+                    InferFromParam(fieldSym.ResolvedType, valType, structTypeSubst, new Dictionary<string, Expr>(StringComparer.Ordinal), init.Span);
+                    var concreteFieldType = SubstituteType(fieldSym.ResolvedType, structTypeSubst);
+                    if (!_algebra.IsSubtype(valType, concreteFieldType) && concreteFieldType is not TypeVarType)
                     {
                         ReportError(
                             "VRD3007",
@@ -944,7 +1251,7 @@ public sealed class TypeChecker
                                 CultureInfo.InvariantCulture,
                                 "Field '{0}' expects '{1}', got '{2}'.",
                                 init.Name,
-                                fieldSym.ResolvedType.CanonicalKey,
+                                concreteFieldType.CanonicalKey,
                                 valType.CanonicalKey),
                             init.Span,
                             ctx.SourcePath);
@@ -985,9 +1292,44 @@ public sealed class TypeChecker
 
                 CheckNeedsClauses(sym.Name, sDecl.NeedsClauses, fieldSubst, sc.Span, ctx);
             }
+
+            // If generic struct had inferred type args not explicitly written, attach them to the resulting NominalType.
+            if (nom.Args.Count == 0 && sym.Declaration is StructDecl genDecl && genDecl.WhereParams.Count > 0 && structTypeSubst.Count > 0)
+            {
+                var inferredArgs = new List<TypeArg>(genDecl.WhereParams.Count);
+                foreach (var wp in genDecl.WhereParams)
+                {
+                    if (wp is TypeWhereParam tp && structTypeSubst.TryGetValue(tp.Name, out var inferredT))
+                    {
+                        inferredArgs.Add(TypeArg.FromType(inferredT));
+                    }
+                }
+
+                if (inferredArgs.Count == genDecl.WhereParams.Count)
+                {
+                    nom = new NominalType(nom.QualifiedName, nom.Kind, nom.IsDeclaredLinear, inferredArgs);
+                }
+            }
         }
 
         return sc.IsMutable ? new MutType(nom) : nom;
+    }
+
+    private static Dictionary<string, VerdandiType> BuildStructTypeParamMap(TypeSymbol sym, NominalType nom)
+    {
+        var map = new Dictionary<string, VerdandiType>(StringComparer.Ordinal);
+        if (sym.Declaration is StructDecl sd && sd.WhereParams.Count > 0 && nom.Args.Count > 0)
+        {
+            for (var i = 0; i < Math.Min(sd.WhereParams.Count, nom.Args.Count); i++)
+            {
+                if (sd.WhereParams[i] is TypeWhereParam tp && nom.Args[i].TypeValue is not null)
+                {
+                    map[tp.Name] = nom.Args[i].TypeValue!;
+                }
+            }
+        }
+
+        return map;
     }
 
     private VerdandiType CheckMemberAccess(MemberAccessExpr ma, CheckContext ctx)
@@ -1017,6 +1359,15 @@ public sealed class TypeChecker
                         ctx.SourcePath);
                 }
 
+                if (nom.Args.Count > 0)
+                {
+                    var subst = BuildStructTypeParamMap(sym, nom);
+                    if (subst.Count > 0)
+                    {
+                        return SubstituteType(field.ResolvedType, subst);
+                    }
+                }
+
                 return field.ResolvedType;
             }
         }
@@ -1026,20 +1377,10 @@ public sealed class TypeChecker
 
     private VerdandiType CheckCallExpr(CallExpr call, CheckContext ctx)
     {
-        var argTypes = new Dictionary<string, VerdandiType>(StringComparer.Ordinal);
-        var argExprs = new Dictionary<string, Expr>(StringComparer.Ordinal);
-        foreach (var arg in call.Arguments)
-        {
-            var t = CheckExpr(arg.Value, ctx);
-            if (arg.Name is not null)
-            {
-                argTypes[arg.Name] = t;
-                argExprs[arg.Name] = arg.Value;
-            }
-        }
-
         FuncSymbol? callee = null;
         var isMethodCall = false;
+        Dictionary<string, VerdandiType>? ownerSubst = null;
+
         if (call.Callee is IdentExpr id)
         {
             ctx.Namespace.Functions.TryGetValue(id.Name, out callee);
@@ -1053,8 +1394,52 @@ public sealed class TypeChecker
             else
             {
                 var recvType = UnwrapMutAndBorrow(CheckExpr(ma.Target, ctx));
+                if (VerdandiIntrinsics.TryResolve(recvType, ma.Member, out var intrinsic) && intrinsic is not null)
+                {
+                    return CheckIntrinsicCall(intrinsic, call, ctx);
+                }
+
                 callee = LookupMethod(recvType, ma.Member, ctx, ma.Span);
                 isMethodCall = true;
+                if (recvType is NominalType recvNom && recvNom.Args.Count > 0)
+                {
+                    var recvSym = FindTypeSymbol(recvNom.QualifiedName);
+                    if (recvSym is not null)
+                    {
+                        ownerSubst = BuildStructTypeParamMap(recvSym, recvNom);
+                    }
+                }
+            }
+        }
+
+        // Map expected parameter types so unsuffixed numeric literals get contextual typing at call sites.
+        Dictionary<string, VerdandiType>? expectedParamTypes = null;
+        if (callee is not null && callee.ParameterTypes.Count > 0)
+        {
+            expectedParamTypes = new Dictionary<string, VerdandiType>(callee.ParameterTypes.Count, StringComparer.Ordinal);
+            foreach (var (pName, pType) in callee.ParameterTypes)
+            {
+                expectedParamTypes[pName] = ownerSubst is not null && ownerSubst.Count > 0
+                    ? SubstituteType(pType, ownerSubst)
+                    : pType;
+            }
+        }
+
+        var argTypes = new Dictionary<string, VerdandiType>(StringComparer.Ordinal);
+        var argExprs = new Dictionary<string, Expr>(StringComparer.Ordinal);
+        foreach (var arg in call.Arguments)
+        {
+            VerdandiType? expectedArg = null;
+            if (arg.Name is not null && expectedParamTypes is not null && expectedParamTypes.TryGetValue(arg.Name, out var expT))
+            {
+                expectedArg = expT;
+            }
+
+            var t = CheckExpr(arg.Value, ctx, expectedArg);
+            if (arg.Name is not null)
+            {
+                argTypes[arg.Name] = t;
+                argExprs[arg.Name] = arg.Value;
             }
         }
 
@@ -1070,7 +1455,9 @@ public sealed class TypeChecker
         }
 
         // Infer type & value parameters from arguments (including Array[n, t]).
-        var inferredTypes = new Dictionary<string, VerdandiType>(StringComparer.Ordinal);
+        var inferredTypes = ownerSubst is not null
+            ? new Dictionary<string, VerdandiType>(ownerSubst, StringComparer.Ordinal)
+            : new Dictionary<string, VerdandiType>(StringComparer.Ordinal);
         var inferredValues = new Dictionary<string, Expr>(StringComparer.Ordinal);
 
         foreach (var (pName, pType) in callee.ParameterTypes)
@@ -1163,6 +1550,143 @@ public sealed class TypeChecker
         }
 
         return SubstituteType(callee.ReturnType, inferredTypes);
+    }
+
+    private VerdandiType CheckIntrinsicCall(IntrinsicSignature intrinsic, CallExpr call, CheckContext ctx)
+    {
+        if (intrinsic.Parameters.Count == 0)
+        {
+            if (call.Arguments.Count > 0)
+            {
+                ReportError(
+                    "VRD2005",
+                    string.Format(CultureInfo.InvariantCulture, "Intrinsic '{0}' takes 0 arguments, got {1}.", intrinsic.MethodName, call.Arguments.Count),
+                    call.Span,
+                    ctx.SourcePath);
+            }
+
+            foreach (var arg in call.Arguments)
+            {
+                CheckExpr(arg.Value, ctx);
+            }
+
+            return intrinsic.ReturnType;
+        }
+
+        // Ergonomic single-arg intrinsic handling: accept either explicit `param = expr` or single-identifier punning.
+        if (intrinsic.Parameters.Count == 1 && intrinsic.AllowsSingleArgPunning && call.Arguments.Count == 1)
+        {
+            var arg = call.Arguments[0];
+            var param = intrinsic.Parameters[0];
+            if (arg.IsPunning || string.Equals(arg.Name, param.Name, StringComparison.Ordinal))
+            {
+                var actualType = CheckExpr(arg.Value, ctx, param.ExpectedType);
+                ValidateIntrinsicArgType(intrinsic.MethodName, param, actualType, arg.Value.Span, ctx);
+                return intrinsic.ReturnType;
+            }
+        }
+
+        var paramByName = new Dictionary<string, IntrinsicParam>(intrinsic.Parameters.Count, StringComparer.Ordinal);
+        foreach (var p in intrinsic.Parameters)
+        {
+            paramByName[p.Name] = p;
+        }
+
+        var provided = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var arg in call.Arguments)
+        {
+            if (arg.Name is not null && paramByName.TryGetValue(arg.Name, out var param))
+            {
+                if (!provided.Add(arg.Name))
+                {
+                    ReportError(
+                        "VRD2005",
+                        string.Format(CultureInfo.InvariantCulture, "Duplicate argument '{0}' in call to '{1}'.", arg.Name, intrinsic.MethodName),
+                        arg.Span,
+                        ctx.SourcePath);
+                }
+
+                var actualType = CheckExpr(arg.Value, ctx, param.ExpectedType);
+                ValidateIntrinsicArgType(intrinsic.MethodName, param, actualType, arg.Value.Span, ctx);
+            }
+            else
+            {
+                CheckExpr(arg.Value, ctx);
+                if (arg.Name is not null)
+                {
+                    var suggestion = intrinsic.Parameters.Count == 1
+                        ? string.Format(CultureInfo.InvariantCulture, " Did you mean '{0} = {1}'?", intrinsic.Parameters[0].Name, arg.Name)
+                        : string.Empty;
+                    ReportError(
+                        "VRD2005",
+                        string.Format(CultureInfo.InvariantCulture, "Unknown named argument '{0}' for '{1}'.{2}", arg.Name, intrinsic.MethodName, suggestion),
+                        arg.Span,
+                        ctx.SourcePath);
+                }
+            }
+        }
+
+        foreach (var p in intrinsic.Parameters)
+        {
+            if (!provided.Contains(p.Name))
+            {
+                ReportError(
+                    "VRD2005",
+                    string.Format(CultureInfo.InvariantCulture, "Missing required argument '{0}' in call to '{1}'.", p.Name, intrinsic.MethodName),
+                    call.Span,
+                    ctx.SourcePath);
+            }
+        }
+
+        return intrinsic.ReturnType;
+    }
+
+    private void ValidateIntrinsicArgType(
+        string methodName,
+        IntrinsicParam param,
+        VerdandiType actualType,
+        TextSpan span,
+        CheckContext ctx)
+    {
+        var unwrapped = UnwrapMutAndBorrow(actualType);
+        if (unwrapped is AnyType)
+        {
+            return;
+        }
+
+        if (param.AllowAnyInteger)
+        {
+            if (unwrapped is not PrimitiveType { IsInteger: true })
+            {
+                ReportError(
+                    "VRD3005",
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Argument '{0}' of type '{1}' must be an integer in call to '{2}'.",
+                        param.Name,
+                        actualType.CanonicalKey,
+                        methodName),
+                    span,
+                    ctx.SourcePath);
+            }
+
+            return;
+        }
+
+        if (!_algebra.IsSubtype(unwrapped, param.ExpectedType))
+        {
+            ReportError(
+                "VRD3005",
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Argument '{0}' of type '{1}' is not a subtype of parameter type '{2}' in call to '{3}'.",
+                    param.Name,
+                    actualType.CanonicalKey,
+                    param.ExpectedType.CanonicalKey,
+                    methodName),
+                span,
+                ctx.SourcePath);
+        }
     }
 
     private void ValidateMethodCallArguments(

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Verdandi.Stdlib.Benchmarks</AssemblyName>
+    <RootNamespace>Verdandi.Stdlib.Benchmarks</RootNamespace>
+    <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\verdandi\stdlib\Verdandi.Stdlib\Verdandi.Stdlib.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\interpreter\Verdandi.Interpreter\Verdandi.Interpreter.csproj" />
+    <ProjectReference Include="..\..\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>

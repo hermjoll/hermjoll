@@ -1,0 +1,259 @@
+// Std.Collections — Fixed-capacity RingBuf, open-addressed HashTable, S3-FIFO state, and binary search.
+
+struct RingBuf16
+has
+    data : Array[16, u64]
+    head : i32
+    tail : i32
+    count : i32
+
+    func Len yields i32
+        ret count
+    end
+
+    func IsEmpty yields bool
+        ret count == 0
+    end
+
+    func IsFull yields bool
+        ret count == 16
+    end
+
+    mut func Push
+        value : u64
+    yields bool
+        if count >= 16 then
+            ret false
+        end
+        data[tail] = value
+        tail = (tail + 1) % 16
+        count = count + 1
+        ret true
+    end
+
+    mut func Pop yields (bool, u64)
+        if count <= 0 then
+            ret (false, 0u64)
+        end
+        let item = data[head]
+        head = (head + 1) % 16
+        count = count - 1
+        ret (true, item)
+    end
+end
+
+func NewRingBuf16 yields mut RingBuf16
+    ret mut RingBuf16 with
+        data = mut [0u64; 16]
+        head = 0
+        tail = 0
+        count = 0
+    end
+end
+
+func ProbeSlot
+    key : u64
+    capacity_mask : u32
+yields i32
+    let mixed = key.BitXor(other = key.Shr(bits = 33u32)).MulWrap(other = 0xFF51_AFD7_ED55_8CCDu64)
+    let folded = mixed.BitXor(other = mixed.Shr(bits = 33u32)).ToU32()
+    ret folded.BitAnd(other = capacity_mask).ToI32()
+end
+
+struct HashTable16
+has
+    keys : Array[16, u64]
+    values : Array[16, u64]
+    occupied : Array[16, u8]
+    count : i32
+
+    func Len yields i32
+        ret count
+    end
+
+    mut func Insert
+        key : u64
+        value : u64
+    yields bool
+        let start = ProbeSlot(key = key, capacity_mask = 15u32)
+        var step : i32 = 0
+        while step < 16 do
+            let idx = (start + step) % 16
+            if occupied[idx] == 0u8 then
+                keys[idx] = key
+                values[idx] = value
+                occupied[idx] = 1u8
+                count = count + 1
+                ret true
+            elsif keys[idx] == key then
+                values[idx] = value
+                ret true
+            end
+            step = step + 1
+        end
+        ret false
+    end
+
+    func Lookup
+        key : u64
+    yields (bool, u64)
+        let start = ProbeSlot(key = key, capacity_mask = 15u32)
+        var step : i32 = 0
+        while step < 16 do
+            let idx = (start + step) % 16
+            if occupied[idx] == 0u8 then
+                ret (false, 0u64)
+            elsif keys[idx] == key then
+                ret (true, values[idx])
+            end
+            step = step + 1
+        end
+        ret (false, 0u64)
+    end
+
+    mut func Remove
+        key : u64
+    yields bool
+        let start = ProbeSlot(key = key, capacity_mask = 15u32)
+        var step : i32 = 0
+        var found_idx : i32 = -1
+        while step < 16 do
+            let idx = (start + step) % 16
+            if occupied[idx] == 0u8 then
+                ret false
+            elsif keys[idx] == key then
+                found_idx = idx
+                step = 16
+            else
+                step = step + 1
+            end
+        end
+        if found_idx < 0 then
+            ret false
+        end
+
+        var hole : i32 = found_idx
+        var shift_step : i32 = 1
+        while shift_step < 16 do
+            let cand = (hole + shift_step) % 16
+            if occupied[cand] == 0u8 then
+                shift_step = 16
+            else
+                let cand_home = ProbeSlot(key = keys[cand], capacity_mask = 15u32)
+                let dist_cand = ((cand - cand_home) + 16) % 16
+                let dist_hole = ((hole - cand_home) + 16) % 16
+                if dist_hole < dist_cand then
+                    keys[hole] = keys[cand]
+                    values[hole] = values[cand]
+                    occupied[hole] = 1u8
+                    hole = cand
+                    shift_step = 1
+                else
+                    shift_step = shift_step + 1
+                end
+            end
+        end
+        occupied[hole] = 0u8
+        keys[hole] = 0u64
+        values[hole] = 0u64
+        count = count - 1
+        ret true
+    end
+end
+
+func NewHashTable16 yields mut HashTable16
+    ret mut HashTable16 with
+        keys = mut [0u64; 16]
+        values = mut [0u64; 16]
+        occupied = mut [0u8; 16]
+        count = 0
+    end
+end
+
+struct S3FifoState
+has
+    small_len : i32
+    small_cap : i32
+    main_len : i32
+    main_cap : i32
+    ghost_len : i32
+    ghost_cap : i32
+    hits : u64
+    misses : u64
+    evictions : u64
+
+    mut func RecordHit yields None
+        hits = hits.AddWrap(other = 1u64)
+        ret
+    end
+
+    mut func Admit
+        in_ghost : bool
+    yields i32
+        misses = misses.AddWrap(other = 1u64)
+        if in_ghost then
+            if ghost_len > 0 then
+                ghost_len = ghost_len - 1
+            end
+            if main_len >= main_cap then
+                evictions = evictions.AddWrap(other = 1u64)
+            else
+                main_len = main_len + 1
+            end
+            ret 1
+        else
+            if small_len >= small_cap then
+                evictions = evictions.AddWrap(other = 1u64)
+                if ghost_len < ghost_cap then
+                    ghost_len = ghost_len + 1
+                end
+            else
+                small_len = small_len + 1
+            end
+            ret 0
+        end
+    end
+end
+
+func NewS3Fifo
+    small_cap : i32
+    main_cap : i32
+    ghost_cap : i32
+needs
+    (small_cap > 0) and (main_cap > 0) and (ghost_cap > 0)
+yields mut S3FifoState
+    ret mut S3FifoState with
+        small_len = 0
+        small_cap = small_cap
+        main_len = 0
+        main_cap = main_cap
+        ghost_len = 0
+        ghost_cap = ghost_cap
+        hits = 0u64
+        misses = 0u64
+        evictions = 0u64
+    end
+end
+
+func BinarySearchU64
+    arr : Array[16, u64]
+    count : i32
+    target : u64
+needs
+    (count >= 0) and (count <= 16)
+yields i32
+    var lo : i32 = 0
+    var hi : i32 = count - 1
+    while lo <= hi do
+        let mid = lo + ((hi - lo) / 2)
+        let val = arr[mid]
+        if val == target then
+            ret mid
+        elsif val < target then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    ret -1
+end

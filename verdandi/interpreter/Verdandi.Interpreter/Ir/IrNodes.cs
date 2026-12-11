@@ -53,7 +53,8 @@ public sealed record IrFunction(
     VerdandiType ReturnType,
     IReadOnlyList<VerdandiType> Effects,
     IReadOnlyList<IrStmt>? Body,
-    IReadOnlyList<LoweringOp> DupEraMarkers);
+    IReadOnlyList<LoweringOp> DupEraMarkers,
+    string? ExternLasmTarget = null);
 
 public sealed record IrStruct(
     string Name,
@@ -163,7 +164,8 @@ public abstract record IrExpr(VerdandiType Type, TextSpan Span);
 public sealed record IrIntLiteral(
     long Value,
     PrimitiveType IntType,
-    TextSpan Span) : IrExpr(IntType, Span);
+    TextSpan Span,
+    ulong? UnsignedValue = null) : IrExpr(IntType, Span);
 
 public sealed record IrFloatLiteral(
     double Value,
@@ -234,6 +236,25 @@ public sealed record IrTupleIndex(
 
 public sealed record IrTuple(
     IReadOnlyList<IrExpr> Elements,
+    VerdandiType ExprType,
+    TextSpan Span) : IrExpr(ExprType, Span);
+
+public sealed record IrArrayLiteral(
+    IReadOnlyList<IrExpr> Elements,
+    bool IsMutable,
+    VerdandiType ExprType,
+    TextSpan Span) : IrExpr(ExprType, Span);
+
+public sealed record IrArrayRepeat(
+    IrExpr Value,
+    IrExpr Count,
+    bool IsMutable,
+    VerdandiType ExprType,
+    TextSpan Span) : IrExpr(ExprType, Span);
+
+public sealed record IrIndex(
+    IrExpr Target,
+    IrExpr Index,
     VerdandiType ExprType,
     TextSpan Span) : IrExpr(ExprType, Span);
 

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Laeradr.Simulator.Memory;
 using Laeradr.Simulator.Tile;
 
 namespace Laeradr.Peripherals.Bus;
@@ -75,7 +76,7 @@ public readonly record struct BufferCap(
 /// Hardware memory-controller backing table enforcing 64-byte alignment, generation-based revocation,
 /// exclusive compute/device ownership handoff, bounds-checked EXT_MEM spans, and clean reclamation.
 /// </summary>
-public sealed class BufferCapTable
+public sealed class BufferCapTable : IBufferCapMemoryBackend
 {
     private sealed class BufferEntry
     {
@@ -225,6 +226,58 @@ public sealed class BufferCapTable
     /// Acquires a bounds-checked compute-tile EXT_MEM span over the buffer.
     /// Fails if the buffer is revoked, currently owned by an edge tile, unaligned, or lacks required permission.
     /// </summary>
+    public bool TryAccessComputeBuffer(
+        uint bufferId,
+        uint generation,
+        CapPermissions callerPermissions,
+        bool requireWrite,
+        int byteOffset,
+        int byteLength,
+        out Span<byte> slice,
+        out ushort errorCode)
+    {
+        slice = default;
+        if (byteOffset < 0 || byteLength < 0)
+        {
+            errorCode = HardwareErrorCodes.BufferFault;
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (!_entries.TryGetValue(bufferId, out var entry)
+                || entry.Generation != generation
+                || entry.Ownership == BufferOwnership.Freed)
+            {
+                errorCode = HardwareErrorCodes.Revoked;
+                return false;
+            }
+
+            if (entry.Ownership != BufferOwnership.ComputeOwned || entry.Data is null)
+            {
+                errorCode = HardwareErrorCodes.BufferFault;
+                return false;
+            }
+
+            var requiredPerm = requireWrite ? CapPermissions.Write : CapPermissions.Read;
+            if ((callerPermissions & requiredPerm) == 0 || (entry.Permissions & requiredPerm) == 0)
+            {
+                errorCode = HardwareErrorCodes.PermissionDenied;
+                return false;
+            }
+
+            if ((long)byteOffset + byteLength > entry.Data.Length)
+            {
+                errorCode = HardwareErrorCodes.BufferFault;
+                return false;
+            }
+
+            slice = entry.Data.AsSpan(byteOffset, byteLength);
+            errorCode = 0;
+            return true;
+        }
+    }
+
     public bool TryGetComputeSpan(
         BufferCap cap,
         bool requireWrite,
@@ -284,6 +337,18 @@ public sealed class BufferCapTable
         BufferCap cap,
         uint deviceActorId,
         out byte[] backingArray,
+        out ushort errorCode) =>
+        TryTransferToDevice(cap, deviceActorId, CapPermissions.None, out backingArray, out errorCode);
+
+    /// <summary>
+    /// Linearly transfers exclusive ownership of <paramref name="cap"/> from compute tiles to the target edge device,
+    /// verifying authoritative <paramref name="requiredPermissions"/> against the table entry.
+    /// </summary>
+    public bool TryTransferToDevice(
+        BufferCap cap,
+        uint deviceActorId,
+        CapPermissions requiredPermissions,
+        out byte[] backingArray,
         out ushort errorCode)
     {
         lock (_sync)
@@ -297,6 +362,14 @@ public sealed class BufferCapTable
             if (entry!.OwnerActorId != 0 && entry.OwnerActorId != deviceActorId)
             {
                 errorCode = HardwareErrorCodes.BufferFault;
+                return false;
+            }
+
+            if (requiredPermissions != CapPermissions.None
+                && ((entry.Permissions & requiredPermissions) != requiredPermissions
+                    || (cap.Permissions & requiredPermissions) != requiredPermissions))
+            {
+                errorCode = HardwareErrorCodes.PermissionDenied;
                 return false;
             }
 
@@ -506,6 +579,12 @@ public sealed class BufferCapTable
         if (cap.ByteLength != entry.ByteLength)
         {
             errorCode = HardwareErrorCodes.BufferFault;
+            return false;
+        }
+
+        if ((cap.Permissions & ~entry.Permissions) != 0)
+        {
+            errorCode = HardwareErrorCodes.PermissionDenied;
             return false;
         }
 

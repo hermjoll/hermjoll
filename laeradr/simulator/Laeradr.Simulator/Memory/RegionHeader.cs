@@ -51,6 +51,7 @@ public sealed class RegionHeader
 
     public ulong SpillCount { get; internal set; }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal void RecordSlotAllocated()
     {
         LiveSlots++;
@@ -60,6 +61,7 @@ public sealed class RegionHeader
         }
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal void RecordSlotFreed()
     {
         if (LiveSlots > 0)

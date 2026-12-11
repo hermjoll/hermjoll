@@ -60,7 +60,7 @@ public static class IsaCodeGenerator
         var container = new LaeradrContainer(
             FormatVersion: LbcFormat.CurrentVersion,
             FeatureFlags: 0,
-            Imports: [],
+            Imports: graph.Imports.IsDefault ? [] : graph.Imports,
             Templates: templates.MoveToImmutable(),
             ConstantChunks: graph.ConstantChunks,
             EntryTemplateIndex: graph.EntryTemplateIndex);

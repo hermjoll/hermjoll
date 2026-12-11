@@ -5,6 +5,7 @@ using Laeradr.Isa.Model;
 using Laeradr.Simulator.Interconnect;
 using Laeradr.Simulator.Memory;
 using Laeradr.Simulator.Observability;
+using Laeradr.Simulator.Scaled;
 
 namespace Laeradr.Simulator.Tile;
 
@@ -25,21 +26,27 @@ public sealed partial class TileEngine
     private readonly ActivePairRing _activePairs;
     private readonly ChunkPool _chunkPool;
     private readonly PortValue[] _rootPorts;
-    private readonly Dictionary<int, uint> _extendedRefTargets = [];
-    private readonly Dictionary<byte, RegionHeader> _regions = [];
+    private readonly Dictionary<int, (ushort BundleId, uint RawTarget)> _extendedRefTargets = [];
+    private readonly RegionHeader?[] _regions = new RegionHeader?[64];
+    private readonly List<byte> _activeRegionIds = new(8);
     private readonly Dictionary<uint, List<InterconnectMessage>> _replayMergeBuffer = [];
+    private readonly TileOutbox _outbox = new();
     private int[] _expandSlotMap = new int[64];
 
     private LaeradrContainer _container;
+    private readonly CodeBundleRegistry _bundles;
     private readonly MemoryHierarchy _memory;
+    private IBufferCapMemoryBackend? _bufferBackend;
     private readonly MeshRouter _router;
     private readonly ActorDirectory _actors;
     private readonly ReplayRecorder _replayRecorder;
     private readonly ReplayPlayer? _replayPlayer;
     private readonly FullTraceRecorder? _fullTrace;
+    private List<FullTraceEntry>? _localTrace;
     private readonly BreakpointSet _breakpoints;
     private readonly bool _allowPrivilegedBootCaps;
     private byte _entryRegionId;
+    private bool _bspMode;
 
     private MutableTileCounters _counters;
 
@@ -56,7 +63,8 @@ public sealed partial class TileEngine
         int slotCapacity = 32768,
         int activeQueueCapacity = 4096,
         int rootPortCount = 16,
-        bool allowPrivilegedBootCaps = false)
+        bool allowPrivilegedBootCaps = false,
+        CodeBundleRegistry? bundles = null)
     {
         ArgumentNullException.ThrowIfNull(container);
         ArgumentNullException.ThrowIfNull(memory);
@@ -68,6 +76,7 @@ public sealed partial class TileEngine
 
         TileId = tileId;
         _container = container;
+        _bundles = bundles ?? new CodeBundleRegistry(container, allowPrivilegedBootCaps);
         _memory = memory;
         _router = router;
         _actors = actors;
@@ -110,29 +119,73 @@ public sealed partial class TileEngine
 
     public BreakpointHit? LastBreakpointHit { get; private set; }
 
+    internal TileOutbox Outbox => _outbox;
+
+    internal void AttachBufferCapBackend(IBufferCapMemoryBackend? backend) => _bufferBackend = backend;
+
+    internal void SetBspMode(bool enabled)
+    {
+        _bspMode = enabled;
+        if (enabled && _fullTrace is not null && _localTrace is null)
+        {
+            _localTrace = [];
+        }
+    }
+
+    internal void FlushLocalTrace()
+    {
+        if (_localTrace is null || _localTrace.Count == 0 || _fullTrace is null)
+        {
+            return;
+        }
+
+        for (var i = 0; i < _localTrace.Count; i++)
+        {
+            var e = _localTrace[i];
+            _fullTrace.Record(e.TileId, e.LocalStep, e.KindA, e.KindB, e.RegionId);
+        }
+
+        _localTrace.Clear();
+    }
+
     public TileCounters GetCounters() => _counters.ToSnapshot(TileId, _activePairs.PeakCount);
 
     public IReadOnlyList<RegionCounters> GetRegionCounters()
     {
-        var list = new List<RegionCounters>(_regions.Count);
-        foreach (var region in _regions.Values)
+        var list = new List<RegionCounters>(_activeRegionIds.Count);
+        for (var i = 0; i < _activeRegionIds.Count; i++)
         {
-            list.Add(region.ToCounters());
+            var region = _regions[_activeRegionIds[i]];
+            if (region is not null)
+            {
+                list.Add(region.ToCounters());
+            }
         }
 
         return list;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public RegionHeader GetOrCreateRegion(byte regionId, PlacementHint hint = PlacementHint.None)
     {
-        if (!_regions.TryGetValue(regionId, out var header))
+        var header = _regions[regionId];
+        if (header is null)
         {
-            header = new RegionHeader(regionId, TileId, hint);
-            _regions[regionId] = header;
-            if (regionId > 0)
-            {
-                _counters.RegionSplits++;
-            }
+            header = CreateRegionSlow(regionId, hint);
+        }
+
+        return header;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RegionHeader CreateRegionSlow(byte regionId, PlacementHint hint)
+    {
+        var header = new RegionHeader(regionId, TileId, hint);
+        _regions[regionId] = header;
+        _activeRegionIds.Add(regionId);
+        if (regionId > 0)
+        {
+            _counters.RegionSplits++;
         }
 
         return header;
@@ -198,14 +251,26 @@ public sealed partial class TileEngine
             roots[i] = PortValue.FromRoot((uint)i);
         }
 
-        ExpandTemplateInternal(templateIndex, roots, regionId, checkBreakpoint: false);
+        ExpandTemplateInternal(CodeBundleRegistry.PrimaryBundleId, templateIndex, roots, regionId, checkBreakpoint: false);
     }
 
     /// <summary>
     /// Instantiates a template with custom external root connections (used for multi-tile placement and tests).
     /// </summary>
     public void LoadTemplateWithRoots(uint templateIndex, ReadOnlySpan<PortValue> externalRoots, byte regionId = 0) =>
-        ExpandTemplateInternal(templateIndex, externalRoots, regionId, checkBreakpoint: false);
+        ExpandTemplateInternal(CodeBundleRegistry.PrimaryBundleId, templateIndex, externalRoots, regionId, checkBreakpoint: false);
+
+    /// <summary>
+    /// Instantiates a template from any registered code bundle without resetting other resident state on this tile.
+    /// </summary>
+    public void LoadBundleTemplate(ushort bundleId, uint templateIndex, ReadOnlySpan<PortValue> externalRoots, byte regionId = 0) =>
+        ExpandTemplateInternal(bundleId, templateIndex, externalRoots, regionId, checkBreakpoint: false);
+
+    /// <summary>
+    /// Resets volatile slot, active-pair, region, and outbox graph state on this tile while keeping
+    /// the bound container and cumulative hardware telemetry counters intact.
+    /// </summary>
+    public void ResetTileGraph() => ResetForContainer(_container, preserveCounters: true);
 
     /// <summary>
     /// Binds a newly validated <see cref="LaeradrContainer"/> to this tile and resets volatile slot/queue state
@@ -229,8 +294,11 @@ public sealed partial class TileEngine
         _chunkPool.Reset();
         _extendedRefTargets.Clear();
         _replayMergeBuffer.Clear();
+        _outbox.Reset();
+        _localTrace?.Clear();
         Array.Fill(_rootPorts, PortValue.Unwired);
-        _regions.Clear();
+        Array.Clear(_regions);
+        _activeRegionIds.Clear();
         GetOrCreateRegion(0);
         _entryRegionId = 0;
         LastBreakpointHit = null;
@@ -263,6 +331,21 @@ public sealed partial class TileEngine
     {
         var slot = AllocateSlot(NodeKind.Tag, 0, regionId);
         _slots[slot].PayloadHiRaw = tagId;
+        return slot;
+    }
+
+    public int AllocateCombNode(ushort label = 0, byte regionId = 0) =>
+        AllocateSlot(NodeKind.Comb, label, regionId);
+
+    public int AllocateMergeNode(byte regionId = 0) =>
+        AllocateSlot(NodeKind.Merge, 0, regionId);
+
+    public int AllocateChunkNode(ReadOnlySpan<byte> bytes, byte regionId = 0)
+    {
+        var handle = _chunkPool.Allocate(bytes);
+        var slot = AllocateSlot(NodeKind.Chunk, (ushort)ChunkOp.Const, regionId);
+        _slots[slot].PayloadLoRaw = (uint)handle;
+        _slots[slot].PayloadHiRaw = (uint)Math.Min(bytes.Length, ChunkPool.ChunkSizeBytes);
         return slot;
     }
 
@@ -305,6 +388,215 @@ public sealed partial class TileEngine
         {
             _activePairs.Enqueue(portA.SlotIndex, portB.SlotIndex);
         }
+    }
+
+    /// <summary>
+    /// Executes up to <paramref name="maxSteps"/> purely tile-local interactions in a tight batch loop
+    /// for Bulk Synchronous Parallel (BSP) Phase A execution. Outbound cross-tile frames go to <see cref="Outbox"/>.
+    /// </summary>
+    internal int StepLocalBatch(int maxSteps, out bool hitBreakpoint)
+    {
+        LastBreakpointHit = null;
+        hitBreakpoint = false;
+
+        var executed = 0;
+        var hasBreakpoints = _breakpoints.HasAny;
+        var recordTrace = _fullTrace is not null;
+
+        if (!hasBreakpoints && !recordTrace)
+        {
+            // Hot fast-path: zero breakpoint/trace checks, zero heap allocations.
+            while (executed < maxSteps && _activePairs.TryDequeue(out var slotA, out var slotB))
+            {
+                ref var a = ref _slots[slotA];
+                ref var b = ref _slots[slotB];
+                if (a.IsFree || b.IsFree)
+                {
+                    continue;
+                }
+
+                if (a.PrincipalRaw != PortValue.FromSlot(slotB, PortSlot.Principal)
+                    || b.PrincipalRaw != PortValue.FromSlot(slotA, PortSlot.Principal))
+                {
+                    continue;
+                }
+
+                var regionId = a.RegionId;
+                _counters.TotalInteractions++;
+                var region = _regions[regionId];
+                if (region is not null)
+                {
+                    region.Interactions++;
+                    region.ResidencySteps++;
+                }
+
+                DispatchInteraction(slotA, slotB, regionId);
+                executed++;
+            }
+
+            return executed;
+        }
+
+        while (executed < maxSteps && _activePairs.TryDequeue(out var slotA, out var slotB))
+        {
+            ref var a = ref _slots[slotA];
+            ref var b = ref _slots[slotB];
+            if (a.IsFree || b.IsFree)
+            {
+                continue;
+            }
+
+            if (a.PrincipalRaw != PortValue.FromSlot(slotB, PortSlot.Principal)
+                || b.PrincipalRaw != PortValue.FromSlot(slotA, PortSlot.Principal))
+            {
+                continue;
+            }
+
+            var kindA = a.Kind;
+            var kindB = b.Kind;
+            var regionId = a.RegionId;
+
+            if (hasBreakpoints && _breakpoints.MatchesRule(kindA, kindB))
+            {
+                _activePairs.Enqueue(slotA, slotB);
+                LastBreakpointHit = new BreakpointHit(
+                    BreakpointKind.Rule,
+                    TileId,
+                    _counters.TotalInteractions,
+                    KindA: kindA,
+                    KindB: kindB);
+                hitBreakpoint = true;
+                return executed;
+            }
+
+            if (hasBreakpoints)
+            {
+                if (kindA == NodeKind.Ref && kindB != NodeKind.Era && CheckTemplateBreakpoint(slotA))
+                {
+                    _activePairs.Enqueue(slotA, slotB);
+                    hitBreakpoint = true;
+                    return executed;
+                }
+
+                if (kindB == NodeKind.Ref && kindA != NodeKind.Era && CheckTemplateBreakpoint(slotB))
+                {
+                    _activePairs.Enqueue(slotA, slotB);
+                    hitBreakpoint = true;
+                    return executed;
+                }
+            }
+
+            _counters.TotalInteractions++;
+            var region = GetOrCreateRegion(regionId);
+            region.Interactions++;
+            region.ResidencySteps++;
+
+            if (recordTrace)
+            {
+                if (_bspMode)
+                {
+                    (_localTrace ??= []).Add(new FullTraceEntry(TileId, _counters.TotalInteractions, kindA, kindB, regionId));
+                }
+                else
+                {
+                    _fullTrace!.Record(TileId, _counters.TotalInteractions, kindA, kindB, regionId);
+                }
+            }
+
+            DispatchInteraction(slotA, slotB, regionId);
+            executed++;
+        }
+
+        return executed;
+    }
+
+    /// <summary>
+    /// Processes an incoming BSP Phase B <c>INTERACT</c> value-struct frame directly with zero heap allocations.
+    /// </summary>
+    internal void ProcessIncomingInteractFrame(in OutboxFrame frame, TileOutbox sourceOutbox)
+    {
+        var target = frame.TargetProxy;
+        var proxySlotIdx = (int)target.RemoteSlot;
+        if (proxySlotIdx < 0 || proxySlotIdx >= _slots.Length || _slots[proxySlotIdx].IsFree)
+        {
+            return;
+        }
+
+        var regionId = _slots[proxySlotIdx].RegionId;
+        var localPartner = _slots[proxySlotIdx].GetPort(target.RemotePort);
+        FreeSlot(proxySlotIdx);
+
+        var shipped = frame.ShippedSlot;
+        var newSlot = AllocateSlot(
+            shipped.Kind,
+            shipped.SubOpOrLabelRaw,
+            regionId,
+            shipped.IsCurried,
+            shipped.IsCapabilityTagged);
+
+        if (IsZeroArityLeaf(shipped))
+        {
+            _slots[newSlot].Payload64Raw = shipped.Payload64Raw;
+            if (shipped.Kind == NodeKind.Chunk
+                && shipped.SubOpOrLabelRaw == (ushort)ChunkOp.Const
+                && frame.ChunkPayloadSlot >= 0)
+            {
+                var handle = _chunkPool.Allocate(sourceOutbox.GetStagedChunk(frame.ChunkPayloadSlot, frame.ChunkPayloadLength));
+                _slots[newSlot].PayloadLoRaw = (uint)handle;
+                _slots[newSlot].PayloadHiRaw = (uint)frame.ChunkPayloadLength;
+            }
+        }
+        else
+        {
+            if (shipped.Kind == NodeKind.Tag)
+            {
+                _slots[newSlot].PayloadHiRaw = shipped.PayloadHiRaw;
+            }
+            else if (shipped.Kind == NodeKind.Proxy)
+            {
+                _slots[newSlot].PayloadHiRaw = shipped.PayloadHiRaw;
+                GetOrCreateRegion(regionId).ProxyCount++;
+            }
+            else if (shipped.Kind == NodeKind.Ref)
+            {
+                SetRefTarget(newSlot, frame.ShippedRefBundleId, frame.ShippedRefTarget);
+            }
+
+            if (shipped.IsCurried && frame.HasCurriedOperand)
+            {
+                var captured = frame.ShippedCurriedOperand;
+                var capSlot = AllocateSlot(
+                    captured.Kind,
+                    captured.SubOpOrLabelRaw,
+                    regionId,
+                    isCurried: false,
+                    capTag: captured.IsCapabilityTagged);
+                _slots[capSlot].Payload64Raw = captured.Payload64Raw;
+                if (captured.Kind == NodeKind.Chunk
+                    && captured.SubOpOrLabelRaw == (ushort)ChunkOp.Const
+                    && frame.CurriedChunkPayloadSlot >= 0)
+                {
+                    var handle = _chunkPool.Allocate(sourceOutbox.GetStagedChunk(frame.CurriedChunkPayloadSlot, frame.CurriedChunkPayloadLength));
+                    _slots[capSlot].PayloadLoRaw = (uint)handle;
+                    _slots[capSlot].PayloadHiRaw = (uint)frame.CurriedChunkPayloadLength;
+                }
+
+                _slots[newSlot].Aux0Raw = PortValue.FromSlot(capSlot, PortSlot.Principal);
+            }
+            else if (frame.HasAux0Proxy)
+            {
+                var destProxy0 = AllocateProxySlot(frame.ShippedAux0Proxy, regionId);
+                LinkPorts(PortValue.FromSlot(newSlot, PortSlot.Aux0), PortValue.FromSlot(destProxy0, PortSlot.Principal));
+            }
+
+            if (frame.HasAux1Proxy)
+            {
+                var destProxy1 = AllocateProxySlot(frame.ShippedAux1Proxy, regionId);
+                LinkPorts(PortValue.FromSlot(newSlot, PortSlot.Aux1), PortValue.FromSlot(destProxy1, PortSlot.Principal));
+            }
+        }
+
+        LinkPorts(PortValue.FromSlot(newSlot, PortSlot.Principal), localPartner);
     }
 
     /// <summary>
@@ -423,7 +715,8 @@ public sealed partial class TileEngine
     /// </summary>
     public RegionImage? SpillRegion(byte regionId)
     {
-        if (!_regions.TryGetValue(regionId, out var header) || header.Tier != MemoryTier.TileSram || header.LiveSlots == 0)
+        var header = _regions[regionId];
+        if (header is null || header.Tier != MemoryTier.TileSram || header.LiveSlots == 0)
         {
             return null;
         }
@@ -453,6 +746,7 @@ public sealed partial class TileEngine
         var slotCopy = new NodeSlot[spanLen];
         var chunkList = new List<(int SlotIndex, byte[] Data)>();
         var extRefList = new List<(int SlotIndex, uint RawTarget)>();
+        var extRefBundleList = new List<(int SlotIndex, ushort BundleId)>();
 
         for (var i = 0; i < spanLen; i++)
         {
@@ -468,9 +762,13 @@ public sealed partial class TileEngine
                 }
                 else if (_slots[idx].Kind == NodeKind.Ref && _slots[idx].SubOpOrLabelRaw == ExtendedRefSentinel)
                 {
-                    if (_extendedRefTargets.Remove(idx, out var rawTarget))
+                    if (_extendedRefTargets.Remove(idx, out var extEntry))
                     {
-                        extRefList.Add((idx, rawTarget));
+                        extRefList.Add((idx, extEntry.RawTarget));
+                        if (extEntry.BundleId != CodeBundleRegistry.PrimaryBundleId)
+                        {
+                            extRefBundleList.Add((idx, extEntry.BundleId));
+                        }
                     }
                 }
 
@@ -523,7 +821,8 @@ public sealed partial class TileEngine
             header.Interactions,
             header.ResidencySteps,
             header.SpillCount,
-            [.. extRefList]);
+            [.. extRefList],
+            extRefBundleList.Count > 0 ? [.. extRefBundleList] : null);
     }
 
     /// <summary>
@@ -531,9 +830,16 @@ public sealed partial class TileEngine
     /// when target slot indices are free, and cleanly relocates/remaps local slot indices
     /// without overwriting live slots when a collision occurs on a destination tile.
     /// </summary>
-    public void RestoreRegion(RegionImage image)
+    public void RestoreRegion(RegionImage image) => RestoreRegion(image, out _);
+
+    /// <summary>
+    /// Restores a spilled or migrated region onto this tile, returning the old-to-new slot relocation
+    /// map when a collision required relocating slots onto free SRAM indices.
+    /// </summary>
+    public void RestoreRegion(RegionImage image, out Dictionary<int, int>? slotRemap)
     {
         ArgumentNullException.ThrowIfNull(image);
+        slotRemap = null;
 
         var header = GetOrCreateRegion(image.RegionId, image.PlacementHint);
         var slots = image.Slots;
@@ -545,10 +851,16 @@ public sealed partial class TileEngine
             chunkMap[slotIdx] = data;
         }
 
-        var extRefMap = new Dictionary<int, uint>(image.ExtendedRefTargets.Length);
+        var extRefMap = new Dictionary<int, (ushort BundleId, uint RawTarget)>(image.ExtendedRefTargets.Length);
+        var bundleBySlot = new Dictionary<int, ushort>(image.ExtendedRefBundleIds.Length);
+        foreach (var (slotIdx, bId) in image.ExtendedRefBundleIds)
+        {
+            bundleBySlot[slotIdx] = bId;
+        }
+
         foreach (var (slotIdx, rawTarget) in image.ExtendedRefTargets)
         {
-            extRefMap[slotIdx] = rawTarget;
+            extRefMap[slotIdx] = (bundleBySlot.GetValueOrDefault(slotIdx, CodeBundleRegistry.PrimaryBundleId), rawTarget);
         }
 
         // Check whether zero-fixup in-place restore is collision-free.
@@ -601,9 +913,9 @@ public sealed partial class TileEngine
                     _slots[idx].PayloadLoRaw = (uint)newHandle;
                 }
 
-                if (extRefMap.TryGetValue(idx, out var rawTarget))
+                if (extRefMap.TryGetValue(idx, out var extRef))
                 {
-                    _extendedRefTargets[idx] = rawTarget;
+                    _extendedRefTargets[idx] = extRef;
                 }
 
                 _liveSlotCount++;
@@ -688,15 +1000,27 @@ public sealed partial class TileEngine
             {
                 _slots[newIdx].Aux0Raw = RemapPort(src.Aux0Raw, remap);
                 _slots[newIdx].Aux1Raw = RemapPort(src.Aux1Raw, remap);
-                if (extRefMap.TryGetValue(oldIdx, out var rawTarget))
+                if (extRefMap.TryGetValue(oldIdx, out var extRef))
                 {
-                    _extendedRefTargets[newIdx] = rawTarget;
+                    _extendedRefTargets[newIdx] = extRef;
+                }
+            }
+
+            // Rebind any tile root ports that referenced this relocated slot.
+            RebindRootPortIfMatches(newIdx, PortSlot.Principal, _slots[newIdx].PrincipalRaw);
+            if (!IsZeroArityLeaf(src))
+            {
+                RebindRootPortIfMatches(newIdx, PortSlot.Aux0, _slots[newIdx].Aux0Raw);
+                if (src.Kind is not NodeKind.Tag and not NodeKind.Proxy)
+                {
+                    RebindRootPortIfMatches(newIdx, PortSlot.Aux1, _slots[newIdx].Aux1Raw);
                 }
             }
         }
 
         header.OwnerTileId = TileId;
         header.Tier = MemoryTier.TileSram;
+        slotRemap = remap;
 
         foreach (var (slotA, slotB) in image.ActivePairs)
         {
@@ -704,6 +1028,14 @@ public sealed partial class TileEngine
             {
                 _activePairs.Enqueue(newA, newB);
             }
+        }
+    }
+
+    private void RebindRootPortIfMatches(int newSlotIndex, PortSlot slotPort, PortValue targetPort)
+    {
+        if (targetPort.IsRoot && targetPort.RootIndex < (uint)_rootPorts.Length)
+        {
+            _rootPorts[targetPort.RootIndex] = PortValue.FromSlot(newSlotIndex, slotPort);
         }
     }
 
@@ -1320,26 +1652,42 @@ public sealed partial class TileEngine
 
     private void ExpandRefNode(int refSlot, int partnerSlot, byte regionId)
     {
-        var rawTarget = GetRefTarget(refSlot);
-        if (RefTarget.IsExternal(rawTarget))
-        {
-            // External imports cannot expand without an external bundle resolver.
-            var aux0 = _slots[refSlot].Aux0Raw;
-            var aux1 = _slots[refSlot].Aux1Raw;
-            FreeSlot(refSlot);
-            var err = AllocateSlot(NodeKind.Err, ErrCodes.ContractViolation, regionId);
-            LinkPorts(PortValue.FromSlot(err, PortSlot.Principal), PortValue.FromSlot(partnerSlot, PortSlot.Principal));
-            AttachEra(aux0, regionId);
-            AttachEra(aux1, regionId);
-            return;
-        }
-
-        var templateIndex = RefTarget.GetIndex(rawTarget);
-        var template = _container.Templates[(int)templateIndex];
-
+        var (ownerBundleId, rawTarget) = GetRefTargetWithBundle(refSlot);
         var aux0Port = _slots[refSlot].Aux0Raw;
         var aux1Port = _slots[refSlot].Aux1Raw;
         FreeSlot(refSlot);
+
+        ushort targetBundleId;
+        uint templateIndex;
+        if (RefTarget.IsExternal(rawTarget))
+        {
+            var importIndex = RefTarget.GetIndex(rawTarget);
+            var ownerContainer = _bundles.GetContainer(ownerBundleId);
+            if (importIndex >= (uint)ownerContainer.Imports.Length)
+            {
+                EmitRefResolutionError(partnerSlot, aux0Port, aux1Port, regionId);
+                return;
+            }
+
+            var import = ownerContainer.Imports[(int)importIndex];
+            if (!_bundles.TryGetByHash(import.Hash, out targetBundleId, out var importedContainer)
+                || importedContainer is null
+                || import.MemberIndex >= (uint)importedContainer.Templates.Length)
+            {
+                EmitRefResolutionError(partnerSlot, aux0Port, aux1Port, regionId);
+                return;
+            }
+
+            templateIndex = import.MemberIndex;
+        }
+        else
+        {
+            targetBundleId = ownerBundleId;
+            templateIndex = RefTarget.GetIndex(rawTarget);
+        }
+
+        var targetContainer = _bundles.GetContainer(targetBundleId);
+        var template = targetContainer.Templates[(int)templateIndex];
 
         Span<PortValue> roots = stackalloc PortValue[3];
         roots[0] = PortValue.FromSlot(partnerSlot, PortSlot.Principal);
@@ -1347,16 +1695,37 @@ public sealed partial class TileEngine
         roots[2] = aux1Port;
 
         _counters.TemplateExpansions++;
-        ExpandTemplateInternal(templateIndex, roots[..(int)Math.Min(template.RootPortCount, 3u)], regionId, checkBreakpoint: false);
+        ExpandTemplateInternal(targetBundleId, templateIndex, roots[..(int)Math.Min(template.RootPortCount, 3u)], regionId, checkBreakpoint: false);
+    }
+
+    private void EmitRefResolutionError(int partnerSlot, PortValue aux0Port, PortValue aux1Port, byte regionId)
+    {
+        var errPartner = AllocateSlot(NodeKind.Err, ErrCodes.ContractViolation, regionId);
+        LinkPorts(PortValue.FromSlot(errPartner, PortSlot.Principal), PortValue.FromSlot(partnerSlot, PortSlot.Principal));
+
+        if (!aux0Port.IsUnwired)
+        {
+            var errAux0 = AllocateSlot(NodeKind.Err, ErrCodes.ContractViolation, regionId);
+            LinkPorts(PortValue.FromSlot(errAux0, PortSlot.Principal), aux0Port);
+        }
+
+        if (!aux1Port.IsUnwired)
+        {
+            var errAux1 = AllocateSlot(NodeKind.Err, ErrCodes.ContractViolation, regionId);
+            LinkPorts(PortValue.FromSlot(errAux1, PortSlot.Principal), aux1Port);
+        }
     }
 
     private void ExpandTemplateInternal(
+        ushort bundleId,
         uint templateIndex,
         ReadOnlySpan<PortValue> externalRoots,
         byte regionId,
         bool checkBreakpoint)
     {
-        var template = _container.Templates[(int)templateIndex];
+        var container = _bundles.GetContainer(bundleId);
+        var allowPrivCaps = _bundles.AllowsPrivilegedCaps(bundleId);
+        var template = container.Templates[(int)templateIndex];
         if (checkBreakpoint && _breakpoints.HasAny && _breakpoints.MatchesTemplate(templateIndex, template.Name))
         {
             LastBreakpointHit = new BreakpointHit(
@@ -1377,7 +1746,7 @@ public sealed partial class TileEngine
         for (var i = 0; i < nodes.Length; i++)
         {
             var desc = nodes[i];
-            var capTag = desc.Kind == NodeKind.Cap && _allowPrivilegedBootCaps;
+            var capTag = desc.Kind == NodeKind.Cap && allowPrivCaps;
             var slot = AllocateSlot(desc.Kind, desc.SubOpOrLabel, regionId, isCurried: false, capTag: capTag);
             _expandSlotMap[i] = slot;
 
@@ -1405,13 +1774,13 @@ public sealed partial class TileEngine
                     break;
 
                 case NodeKind.Ref:
-                    SetRefTarget(slot, unchecked((uint)desc.Payload));
+                    SetRefTarget(slot, bundleId, unchecked((uint)desc.Payload));
                     break;
 
                 case NodeKind.Chunk when desc.SubOpOrLabel == (ushort)ChunkOp.Const:
                     {
                         var chunkIdx = (int)desc.Payload;
-                        var data = _container.ConstantChunks[chunkIdx].Data.Span;
+                        var data = container.ConstantChunks[chunkIdx].Data.Span;
                         var handle = _chunkPool.Allocate(data);
                         _slots[slot].PayloadLoRaw = (uint)handle;
                         _slots[slot].PayloadHiRaw = (uint)Math.Min(data.Length, ChunkPool.ChunkSizeBytes);
@@ -1451,16 +1820,99 @@ public sealed partial class TileEngine
         var target = ProxyAddress.FromTileAndSlotPort(proxy.SubOpOrLabelRaw, proxy.PayloadHiRaw);
         var shipped = _slots[nodeSlot];
         var regionId = proxy.RegionId;
-        ReadOnlyMemory<byte> chunkData = default;
+        ushort refBundleId = CodeBundleRegistry.PrimaryBundleId;
         uint refTarget = 0;
 
+        if (shipped.Kind == NodeKind.Ref)
+        {
+            (refBundleId, refTarget) = GetRefTargetWithBundle(nodeSlot);
+        }
+
+        if (_bspMode)
+        {
+            var chunkSlot = -1;
+            var chunkLen = 0;
+            if (shipped.Kind == NodeKind.Chunk && shipped.SubOpOrLabelRaw == (ushort)ChunkOp.Const)
+            {
+                chunkLen = (int)shipped.PayloadHiRaw;
+                chunkSlot = _outbox.StageChunk(_chunkPool.GetReadOnlySpan((int)shipped.PayloadLoRaw)[..chunkLen]);
+            }
+
+            var auxCountBsp = GetDynamicAuxCount(shipped);
+            var hasAux0 = false;
+            ProxyAddress aux0Bsp = default;
+            var hasAux1 = false;
+            ProxyAddress aux1Bsp = default;
+            var hasCurried = false;
+            NodeSlot curriedOpBsp = default;
+            var curriedChunkSlot = -1;
+            var curriedChunkLen = 0;
+
+            if (shipped.IsCurried && shipped.Aux0Raw.IsLocalNode)
+            {
+                var capturedIdx = shipped.Aux0Raw.SlotIndex;
+                var captured = _slots[capturedIdx];
+                if (captured.Kind == NodeKind.Chunk && captured.SubOpOrLabelRaw == (ushort)ChunkOp.Const)
+                {
+                    curriedChunkLen = (int)captured.PayloadHiRaw;
+                    curriedChunkSlot = _outbox.StageChunk(_chunkPool.GetReadOnlySpan((int)captured.PayloadLoRaw)[..curriedChunkLen]);
+                }
+
+                hasCurried = true;
+                curriedOpBsp = captured;
+                FreeSlot(capturedIdx);
+            }
+            else if (auxCountBsp >= 1 && !shipped.Aux0Raw.IsUnwired)
+            {
+                var revProxy0 = AllocateSlot(NodeKind.Proxy, target.TileId, regionId);
+                LinkPorts(PortValue.FromSlot(revProxy0, PortSlot.Aux0), shipped.Aux0Raw);
+                hasAux0 = true;
+                aux0Bsp = new ProxyAddress(TileId, (uint)revProxy0, PortSlot.Aux0);
+            }
+
+            if (auxCountBsp >= 2 && !shipped.Aux1Raw.IsUnwired)
+            {
+                var revProxy1 = AllocateSlot(NodeKind.Proxy, target.TileId, regionId);
+                LinkPorts(PortValue.FromSlot(revProxy1, PortSlot.Aux0), shipped.Aux1Raw);
+                hasAux1 = true;
+                aux1Bsp = new ProxyAddress(TileId, (uint)revProxy1, PortSlot.Aux0);
+            }
+
+            FreeSlot(proxySlot);
+            FreeSlot(nodeSlot);
+
+            var frame = new OutboxFrame
+            {
+                Kind = InterconnectMessageKind.Interact,
+                SourceTileId = TileId,
+                TargetTileId = target.TileId,
+                LocalSeq = _outbox.NextLocalSeq(),
+                TargetProxy = target,
+                ShippedSlot = shipped,
+                ChunkPayloadSlot = chunkSlot,
+                ChunkPayloadLength = chunkLen,
+                HasAux0Proxy = hasAux0,
+                ShippedAux0Proxy = aux0Bsp,
+                HasAux1Proxy = hasAux1,
+                ShippedAux1Proxy = aux1Bsp,
+                ShippedRefTarget = refTarget,
+                ShippedRefBundleId = refBundleId,
+                HasCurriedOperand = hasCurried,
+                ShippedCurriedOperand = curriedOpBsp,
+                CurriedChunkPayloadSlot = curriedChunkSlot,
+                CurriedChunkPayloadLength = curriedChunkLen,
+            };
+
+            _counters.CrossTileMessages++;
+            GetOrCreateRegion(regionId).CrossTileTraffic++;
+            _outbox.Add(in frame);
+            return;
+        }
+
+        ReadOnlyMemory<byte> chunkData = default;
         if (shipped.Kind == NodeKind.Chunk && shipped.SubOpOrLabelRaw == (ushort)ChunkOp.Const)
         {
-            chunkData = _chunkPool.GetReadOnlySpan((int)shipped.PayloadLoRaw).ToArray();
-        }
-        else if (shipped.Kind == NodeKind.Ref)
-        {
-            refTarget = GetRefTarget(nodeSlot);
+            chunkData = _chunkPool.GetReadOnlySpan((int)shipped.PayloadLoRaw)[..(int)shipped.PayloadHiRaw].ToArray();
         }
 
         var auxCount = GetDynamicAuxCount(shipped);
@@ -1477,7 +1929,7 @@ public sealed partial class TileEngine
             var captured = _slots[capturedIdx];
             if (captured.Kind == NodeKind.Chunk && captured.SubOpOrLabelRaw == (ushort)ChunkOp.Const)
             {
-                curriedChunkData = _chunkPool.GetReadOnlySpan((int)captured.PayloadLoRaw).ToArray();
+                curriedChunkData = _chunkPool.GetReadOnlySpan((int)captured.PayloadLoRaw)[..(int)captured.PayloadHiRaw].ToArray();
             }
 
             curriedOperand = captured;
@@ -1514,6 +1966,7 @@ public sealed partial class TileEngine
             ShippedAux0Proxy = aux0Proxy,
             ShippedAux1Proxy = aux1Proxy,
             ShippedRefTarget = refTarget,
+            ShippedRefBundleId = refBundleId,
             ShippedCurriedOperand = curriedOperand,
             ShippedCurriedChunkData = curriedChunkData,
         };
@@ -1535,6 +1988,17 @@ public sealed partial class TileEngine
         var regionId = _slots[proxySlotIdx].RegionId;
         var localPartner = _slots[proxySlotIdx].GetPort(target.RemotePort);
         FreeSlot(proxySlotIdx);
+
+        if (message.ReplyStructured)
+        {
+            var replyRoot = AllocateStructuredReplyTuple(
+                message.ReplyStatusCode,
+                message.ReplyScalarResult,
+                message.ReplyPayloadBytes.Span,
+                regionId);
+            LinkPorts(PortValue.FromSlot(replyRoot, PortSlot.Principal), localPartner);
+            return;
+        }
 
         var shipped = message.ShippedSlot;
         var newSlot = AllocateSlot(
@@ -1568,7 +2032,7 @@ public sealed partial class TileEngine
             }
             else if (shipped.Kind == NodeKind.Ref)
             {
-                SetRefTarget(newSlot, message.ShippedRefTarget);
+                SetRefTarget(newSlot, message.ShippedRefBundleId, message.ShippedRefTarget);
             }
 
             if (shipped.IsCurried && message.ShippedCurriedOperand is NodeSlot captured)
@@ -1647,8 +2111,9 @@ public sealed partial class TileEngine
         // Edge-tile hardware I/O actor path.
         if (actor.EdgeActor is not null)
         {
-            var reqSeq = actor.NextIoRequestSequence++;
             var edgeTileId = actor.EdgeActor.EdgeTileId;
+            var reqSeq = _actors.AllocateEdgeIoSequence(edgeTileId);
+            actor.NextIoRequestSequence++;
 
             if (_router.FaultInjector.ShouldFailIo(edgeTileId, reqSeq, out var faultErrCode))
             {
@@ -1664,6 +2129,15 @@ public sealed partial class TileEngine
                 return true;
             }
 
+            var req = new EdgeIoRequest(
+                actor.ActorId,
+                edgeTileId,
+                reqSeq,
+                message.SenderActorId,
+                message.CommandOrTag,
+                message.Argument,
+                message.MessagePayloadBytes);
+
             EdgeIoResponse response;
             if (_replayPlayer is not null && _replayPlayer.TryGetIoReply(edgeTileId, reqSeq, out var recordedReply))
             {
@@ -1673,22 +2147,21 @@ public sealed partial class TileEngine
                 }
                 else
                 {
-                    var scalar = recordedReply.PayloadBytes.Length >= 8
-                        ? BinaryPrimitives.ReadUInt64LittleEndian(recordedReply.PayloadBytes.Span)
-                        : 0UL;
+                    var scalar = recordedReply.HasExplicitScalar
+                        ? recordedReply.ScalarResult
+                        : recordedReply.PayloadBytes.Length >= 8
+                            ? BinaryPrimitives.ReadUInt64LittleEndian(recordedReply.PayloadBytes.Span)
+                            : 0UL;
                     response = EdgeIoResponse.OkScalar(scalar, recordedReply.PayloadBytes);
+                }
+
+                if (actor.EdgeActor is IReplayableEdgeTileActor replayable)
+                {
+                    replayable.ApplyRecordedReply(req, response);
                 }
             }
             else
             {
-                var req = new EdgeIoRequest(
-                    actor.ActorId,
-                    edgeTileId,
-                    reqSeq,
-                    message.SenderActorId,
-                    message.CommandOrTag,
-                    message.Argument,
-                    message.MessagePayloadBytes);
                 response = actor.EdgeActor.HandleMessage(req);
             }
 
@@ -1697,10 +2170,20 @@ public sealed partial class TileEngine
                 reqSeq,
                 response.PayloadBytes.Span,
                 response.Succeeded,
-                response.ErrorCode);
+                response.ErrorCode,
+                response.ScalarResult,
+                hasExplicitScalar: true);
             _counters.ActorMerges++;
 
-            if (response.Succeeded)
+            if (message.StructuredReply)
+            {
+                DeliverStructuredReplyToSender(
+                    message,
+                    response.Succeeded ? 0U : response.ErrorCode,
+                    response.Succeeded ? response.ScalarResult : 0UL,
+                    response.Succeeded ? response.PayloadBytes : ReadOnlyMemory<byte>.Empty);
+            }
+            else if (response.Succeeded)
             {
                 var replySlot = new NodeSlot
                 {
@@ -1782,8 +2265,21 @@ public sealed partial class TileEngine
             var deliveredPort = _slots[mailbox].Aux0Raw;
             var nextMailboxPort = _slots[mailbox].Aux1Raw;
 
-            var payloadSlot = AllocateSlot(NodeKind.Num64, (ushort)Num64SubKind.U64, regionId);
-            _slots[payloadSlot].Payload64Raw = message.Argument;
+            int payloadSlot;
+            if (!message.MessagePayloadBytes.IsEmpty || message.StructuredReply)
+            {
+                payloadSlot = AllocateStructuredReplyTuple(
+                    unchecked((uint)message.CommandOrTag),
+                    message.Argument,
+                    message.MessagePayloadBytes.Span,
+                    regionId);
+            }
+            else
+            {
+                payloadSlot = AllocateSlot(NodeKind.Num64, (ushort)Num64SubKind.U64, regionId);
+                _slots[payloadSlot].Payload64Raw = message.Argument;
+            }
+
             LinkPorts(PortValue.FromSlot(payloadSlot, PortSlot.Principal), deliveredPort);
 
             actor.MailboxSlot = nextMailboxPort.IsLocalNode && _slots[nextMailboxPort.SlotIndex].Kind == NodeKind.Merge
@@ -1803,6 +2299,81 @@ public sealed partial class TileEngine
             };
             DeliverReplyToSender(message, replySlot);
         }
+    }
+
+    private void DeliverStructuredReplyToSender(
+        InterconnectMessage originalSend,
+        uint statusCode,
+        ulong scalarResult,
+        ReadOnlyMemory<byte> payloadBytes)
+    {
+        if (!originalSend.HasReplyTarget)
+        {
+            return;
+        }
+
+        var interact = new InterconnectMessage(
+            InterconnectMessageKind.Interact,
+            TileId,
+            originalSend.ReplyTarget.TileId,
+            _router.AllocateSequence())
+        {
+            TargetProxy = originalSend.ReplyTarget,
+            ReplyStructured = true,
+            ReplyStatusCode = statusCode,
+            ReplyScalarResult = scalarResult,
+            ReplyPayloadBytes = payloadBytes,
+        };
+
+        _counters.CrossTileMessages++;
+        _router.Enqueue(interact);
+    }
+
+    private int AllocateStructuredReplyTuple(
+        uint statusOrTag,
+        ulong scalarResult,
+        ReadOnlySpan<byte> payloadBytes,
+        byte regionId)
+    {
+        var outer = AllocateSlot(NodeKind.Comb, 0, regionId);
+        var inner = AllocateSlot(NodeKind.Comb, 0, regionId);
+        var statusNode = AllocateImmU32(statusOrTag, regionId);
+        var scalarNode = AllocateNum64U64(scalarResult, regionId);
+        var payloadNode = AllocatePayloadBytesNode(payloadBytes, regionId);
+
+        LinkPorts(PortValue.FromSlot(outer, PortSlot.Aux0), PortValue.FromSlot(statusNode, PortSlot.Principal));
+        LinkPorts(PortValue.FromSlot(outer, PortSlot.Aux1), PortValue.FromSlot(inner, PortSlot.Principal));
+        LinkPorts(PortValue.FromSlot(inner, PortSlot.Aux0), PortValue.FromSlot(scalarNode, PortSlot.Principal));
+        LinkPorts(PortValue.FromSlot(inner, PortSlot.Aux1), PortValue.FromSlot(payloadNode, PortSlot.Principal));
+        return outer;
+    }
+
+    private int AllocatePayloadBytesNode(ReadOnlySpan<byte> payloadBytes, byte regionId)
+    {
+        if (payloadBytes.IsEmpty)
+        {
+            return AllocateImmSingleton(0, regionId);
+        }
+
+        if (payloadBytes.Length <= ChunkPool.ChunkSizeBytes)
+        {
+            return AllocateChunkNode(payloadBytes, regionId);
+        }
+
+        // Right-nested CON chain of 64-byte chunks preserving arbitrary-size responses (e.g. DeviceManifest).
+        var chunkCount = (payloadBytes.Length + ChunkPool.ChunkSizeBytes - 1) / ChunkPool.ChunkSizeBytes;
+        var lastOffset = (chunkCount - 1) * ChunkPool.ChunkSizeBytes;
+        var current = AllocateChunkNode(payloadBytes[lastOffset..], regionId);
+        for (var i = chunkCount - 2; i >= 0; i--)
+        {
+            var chunkSlot = AllocateChunkNode(payloadBytes.Slice(i * ChunkPool.ChunkSizeBytes, ChunkPool.ChunkSizeBytes), regionId);
+            var pair = AllocateSlot(NodeKind.Comb, 0, regionId);
+            LinkPorts(PortValue.FromSlot(pair, PortSlot.Aux0), PortValue.FromSlot(chunkSlot, PortSlot.Principal));
+            LinkPorts(PortValue.FromSlot(pair, PortSlot.Aux1), PortValue.FromSlot(current, PortSlot.Principal));
+            current = pair;
+        }
+
+        return current;
     }
 
     private void DeliverReplyToSender(InterconnectMessage originalSend, NodeSlot replyNode)
@@ -1834,9 +2405,12 @@ public sealed partial class TileEngine
         }
 
         // Find a stealable child region (not root/entry region, not Pin/Frozen, has active work).
-        foreach (var (regionId, header) in _regions)
+        for (var i = 0; i < _activeRegionIds.Count; i++)
         {
-            if (regionId == 0
+            var regionId = _activeRegionIds[i];
+            var header = _regions[regionId];
+            if (header is null
+                || regionId == 0
                 || regionId == _entryRegionId
                 || header.Tier != MemoryTier.TileSram
                 || header.PlacementHint is PlacementHint.Pin or PlacementHint.Frozen
@@ -1925,19 +2499,20 @@ public sealed partial class TileEngine
 
     private bool CheckTemplateBreakpoint(int refSlot)
     {
-        var rawTarget = GetRefTarget(refSlot);
+        var (bundleId, rawTarget) = GetRefTargetWithBundle(refSlot);
         if (RefTarget.IsExternal(rawTarget))
         {
             return false;
         }
 
         var idx = RefTarget.GetIndex(rawTarget);
-        if (idx >= (uint)_container.Templates.Length)
+        var container = _bundles.GetContainer(bundleId);
+        if (idx >= (uint)container.Templates.Length)
         {
             return false;
         }
 
-        var name = _container.Templates[(int)idx].Name;
+        var name = container.Templates[(int)idx].Name;
         if (_breakpoints.MatchesTemplate(idx, name))
         {
             LastBreakpointHit = new BreakpointHit(
@@ -1982,25 +2557,27 @@ public sealed partial class TileEngine
         return clone;
     }
 
-    private void SetRefTarget(int slot, uint rawTarget)
+    private void SetRefTarget(int slot, ushort bundleId, uint rawTarget)
     {
-        if (rawTarget < ExtendedRefSentinel)
+        if (bundleId == CodeBundleRegistry.PrimaryBundleId && rawTarget < ExtendedRefSentinel)
         {
             _slots[slot].SubOpOrLabelRaw = (ushort)rawTarget;
         }
         else
         {
             _slots[slot].SubOpOrLabelRaw = ExtendedRefSentinel;
-            _extendedRefTargets[slot] = rawTarget;
+            _extendedRefTargets[slot] = (bundleId, rawTarget);
         }
     }
 
-    private uint GetRefTarget(int slot)
+    private uint GetRefTarget(int slot) => GetRefTargetWithBundle(slot).RawTarget;
+
+    private (ushort BundleId, uint RawTarget) GetRefTargetWithBundle(int slot)
     {
         var sub = _slots[slot].SubOpOrLabelRaw;
         return sub == ExtendedRefSentinel && _extendedRefTargets.TryGetValue(slot, out var ext)
             ? ext
-            : sub;
+            : (CodeBundleRegistry.PrimaryBundleId, sub);
     }
 
     private void RemoveFromFreeStackIfPresent(int slotIndex)

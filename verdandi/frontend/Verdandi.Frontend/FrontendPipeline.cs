@@ -8,7 +8,8 @@ namespace Verdandi.Frontend;
 
 public sealed record FrontendOptions(
     string DefaultNamespace = "main",
-    bool ComputeHashes = true);
+    bool ComputeHashes = true,
+    bool AllowExternLasm = false);
 
 public sealed record CompilationResult(
     CompilationUnit Ast,
@@ -17,7 +18,8 @@ public sealed record CompilationResult(
     string UnitHash,
     ResolveResult? Resolved,
     TypeCheckResult? TypeChecked,
-    LinearityResult? Linearity)
+    LinearityResult? Linearity,
+    IReadOnlyList<CompilationUnit>? AllUnits = null)
 {
     public bool HasErrors => Diagnostics.Any(static d => d.Severity == DiagnosticSeverity.Error);
 }
@@ -47,7 +49,8 @@ public static class FrontendPipeline
     public static CompilationResult CompileMultiNamespace(
         IReadOnlyDictionary<string, string> namespaceSources,
         string entryNamespace,
-        FrontendOptions? options = null)
+        FrontendOptions? options = null,
+        IReadOnlySet<string>? externLasmAllowedNamespaces = null)
     {
         ArgumentNullException.ThrowIfNull(namespaceSources);
         ArgumentNullException.ThrowIfNull(entryNamespace);
@@ -59,13 +62,14 @@ public static class FrontendPipeline
             map[kv.Key] = (kv.Value, $"{kv.Key}.vrd");
         }
 
-        return CompileUnits(map, entryNamespace, opts);
+        return CompileUnits(map, entryNamespace, opts, externLasmAllowedNamespaces);
     }
 
     private static CompilationResult CompileUnits(
         Dictionary<string, (string Source, string? Path)> sources,
         string entryNamespace,
-        FrontendOptions options)
+        FrontendOptions options,
+        IReadOnlySet<string>? externLasmAllowedNamespaces = null)
     {
         var diagnostics = new List<Diagnostic>();
         var units = new List<CompilationUnit>(sources.Count);
@@ -103,7 +107,7 @@ public static class FrontendPipeline
         var typed = TypeChecker.Check(resolved, units);
         diagnostics.AddRange(typed.Diagnostics);
 
-        var linearity = LinearityChecker.Check(resolved, typed, units);
+        var linearity = LinearityChecker.Check(resolved, typed, units, options.AllowExternLasm, externLasmAllowedNamespaces);
         diagnostics.AddRange(linearity.Diagnostics);
 
         return new CompilationResult(
@@ -113,6 +117,7 @@ public static class FrontendPipeline
             unitHash,
             resolved,
             typed,
-            linearity);
+            linearity,
+            units);
     }
 }

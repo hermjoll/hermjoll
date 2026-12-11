@@ -5,6 +5,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\linking\**\*.cs" LinkBase="Linking" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\frontend\Verdandi.Frontend\Verdandi.Frontend.csproj" />
     <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
   </ItemGroup>

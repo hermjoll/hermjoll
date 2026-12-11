@@ -481,15 +481,36 @@ public sealed class VerdandiLexer
             }
         }
 
+        var digitsEnd = _index;
+        var suffix = TryScanNumericSuffix();
+
         var text = _source[start.._index];
-        var cleaned = text.Replace("_", string.Empty, StringComparison.Ordinal);
+        var cleaned = _source[start..digitsEnd].Replace("_", string.Empty, StringComparison.Ordinal);
         var span = new TextSpan(start, _index - start, startLine, startCol);
+
+        if (suffix is "f32" or "f64")
+        {
+            isFloat = true;
+        }
+        else if (isFloat && suffix is not null)
+        {
+            ReportError("VRD0006", $"Invalid integer type suffix '{suffix}' on floating-point literal.", span);
+            _tokens.Add(new Token(TokenKind.Error, text, span));
+            return;
+        }
 
         if (isFloat)
         {
             if (double.TryParse(cleaned, NumberStyles.Float, CultureInfo.InvariantCulture, out var floatValue) && double.IsFinite(floatValue))
             {
-                _tokens.Add(new Token(TokenKind.FloatLiteral, text, span, floatValue));
+                if (suffix == "f32" && !float.IsFinite((float)floatValue))
+                {
+                    ReportError("VRD0006", "Floating-point literal overflows 32-bit IEEE 754 range.", span);
+                    _tokens.Add(new Token(TokenKind.Error, text, span));
+                    return;
+                }
+
+                _tokens.Add(new Token(TokenKind.FloatLiteral, text, span, floatValue, suffix));
             }
             else
             {
@@ -499,15 +520,7 @@ public sealed class VerdandiLexer
         }
         else
         {
-            if (long.TryParse(cleaned, NumberStyles.Integer, CultureInfo.InvariantCulture, out var intValue))
-            {
-                _tokens.Add(new Token(TokenKind.IntLiteral, text, span, intValue));
-            }
-            else
-            {
-                ReportError("VRD0007", "Integer literal overflows 64-bit signed range.", span);
-                _tokens.Add(new Token(TokenKind.Error, text, span));
-            }
+            EmitIntegerLiteralToken(cleaned, radix: 10, text, span, suffix);
         }
     }
 
@@ -519,9 +532,12 @@ public sealed class VerdandiLexer
             Advance();
         }
 
+        var digitEnd = _index;
+        var suffix = TryScanNumericSuffix();
+
         var text = _source[start.._index];
         var span = new TextSpan(start, _index - start, startLine, startCol);
-        var digits = _source[digitStart.._index].Replace("_", string.Empty, StringComparison.Ordinal);
+        var digits = _source[digitStart..digitEnd].Replace("_", string.Empty, StringComparison.Ordinal);
 
         if (digits.Length == 0)
         {
@@ -530,14 +546,164 @@ public sealed class VerdandiLexer
             return;
         }
 
+        if (suffix is "f32" or "f64")
+        {
+            ReportError("VRD0007", $"Floating-point suffix '{suffix}' is not valid on radix integer literal.", span);
+            _tokens.Add(new Token(TokenKind.Error, text, span));
+            return;
+        }
+
+        EmitIntegerLiteralToken(digits, radix, text, span, suffix);
+    }
+
+    private string? TryScanNumericSuffix()
+    {
+        if (_index >= _source.Length || !IsIdentifierStart(_source[_index]))
+        {
+            return null;
+        }
+
+        var suffixStart = _index;
+        var scan = _index;
+        while (scan < _source.Length && IsIdentifierPart(_source[scan]))
+        {
+            scan++;
+        }
+
+        var candidate = _source.AsSpan(suffixStart, scan - suffixStart);
+        string? matched = candidate switch
+        {
+            "i8" => "i8",
+            "i16" => "i16",
+            "i32" => "i32",
+            "i64" => "i64",
+            "u8" => "u8",
+            "u16" => "u16",
+            "u32" => "u32",
+            "u64" => "u64",
+            "f32" => "f32",
+            "f64" => "f64",
+            _ => null,
+        };
+
+        if (matched is null)
+        {
+            return null;
+        }
+
+        while (_index < scan)
+        {
+            Advance();
+        }
+
+        return matched;
+    }
+
+    private void EmitIntegerLiteralToken(string digits, int radix, string text, TextSpan span, string? suffix)
+    {
+        if (suffix is "u8" or "u16" or "u32" or "u64")
+        {
+            ulong uVal;
+            try
+            {
+                uVal = radix == 10
+                    ? ulong.Parse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture)
+                    : Convert.ToUInt64(digits, radix);
+            }
+            catch (OverflowException)
+            {
+                ReportError("VRD0007", $"Integer literal overflows '{suffix}' range.", span);
+                _tokens.Add(new Token(TokenKind.Error, text, span));
+                return;
+            }
+            catch (FormatException)
+            {
+                ReportError("VRD0007", "Invalid integer literal.", span);
+                _tokens.Add(new Token(TokenKind.Error, text, span));
+                return;
+            }
+
+            var maxAllowed = suffix switch
+            {
+                "u8" => (ulong)byte.MaxValue,
+                "u16" => ushort.MaxValue,
+                "u32" => uint.MaxValue,
+                _ => ulong.MaxValue,
+            };
+
+            if (uVal > maxAllowed)
+            {
+                ReportError("VRD0007", $"Integer literal '{text}' overflows '{suffix}' range.", span);
+                _tokens.Add(new Token(TokenKind.Error, text, span));
+                return;
+            }
+
+            object boxed = uVal <= long.MaxValue ? (long)uVal : uVal;
+            _tokens.Add(new Token(TokenKind.IntLiteral, text, span, boxed, suffix));
+            return;
+        }
+
         try
         {
-            var value = Convert.ToInt64(digits, radix);
-            _tokens.Add(new Token(TokenKind.IntLiteral, text, span, value));
+            var value = radix == 10
+                ? long.Parse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture)
+                : Convert.ToInt64(digits, radix);
+
+            if (suffix is "i8" or "i16" or "i32")
+            {
+                // Note: negative sign is parsed as UnaryExpr(Negate, IntLiteralExpr); allow |MinValue| here
+                // so `-128i8`, `-32768i16`, `-2147483648i32` lex cleanly and range-check in TypeChecker.
+                var maxAbs = suffix switch
+                {
+                    "i8" => (long)sbyte.MaxValue + 1,
+                    "i16" => (long)short.MaxValue + 1,
+                    _ => (long)int.MaxValue + 1,
+                };
+
+                if (value > maxAbs)
+                {
+                    ReportError("VRD0007", $"Integer literal '{text}' overflows '{suffix}' range.", span);
+                    _tokens.Add(new Token(TokenKind.Error, text, span));
+                    return;
+                }
+            }
+
+            _tokens.Add(new Token(TokenKind.IntLiteral, text, span, value, suffix));
         }
         catch (OverflowException)
         {
+            // Allow `9223372036854775808` (`|long.MinValue|`) for `i64` / unsuffixed literals so
+            // `-9223372036854775808i64` lexes cleanly and is range-checked by TypeChecker.
+            if (suffix is null or "i64")
+            {
+                ulong uVal;
+                bool ok;
+                try
+                {
+                    uVal = radix == 10
+                        ? ulong.Parse(digits, NumberStyles.None, CultureInfo.InvariantCulture)
+                        : Convert.ToUInt64(digits, radix);
+                    ok = uVal == 9_223_372_036_854_775_808UL;
+                }
+                catch (Exception ex) when (ex is OverflowException or FormatException)
+                {
+                    uVal = 0;
+                    ok = false;
+                }
+
+                if (ok)
+                {
+                    _tokens.Add(new Token(TokenKind.IntLiteral, text, span, uVal, suffix));
+                    return;
+                }
+            }
+
             ReportError("VRD0007", "Integer literal overflows 64-bit signed range.", span);
+            _tokens.Add(new Token(TokenKind.Error, text, span));
+        }
+        catch (FormatException)
+        {
+            ReportError("VRD0007", "Invalid integer literal.", span);
             _tokens.Add(new Token(TokenKind.Error, text, span));
         }
     }
@@ -609,6 +775,10 @@ public sealed class VerdandiLexer
             case ',':
                 kind = TokenKind.Comma;
                 text = ",";
+                break;
+            case ';':
+                kind = TokenKind.Semicolon;
+                text = ";";
                 break;
             case ':':
                 kind = TokenKind.Colon;

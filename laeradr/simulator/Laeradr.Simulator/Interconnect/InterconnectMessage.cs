@@ -41,7 +41,7 @@ public sealed class InterconnectMessage
     public int RemainingDelaySteps { get; internal set; }
 
     // INTERACT payload: ships an active node across a PROXY wire.
-    public ProxyAddress TargetProxy { get; init; }
+    public ProxyAddress TargetProxy { get; set; }
 
     public NodeSlot ShippedSlot { get; init; }
 
@@ -53,9 +53,20 @@ public sealed class InterconnectMessage
 
     public uint ShippedRefTarget { get; init; }
 
+    public ushort ShippedRefBundleId { get; init; }
+
     public NodeSlot? ShippedCurriedOperand { get; init; }
 
     public ReadOnlyMemory<byte> ShippedCurriedChunkData { get; init; }
+
+    // Structured EdgeIoResponse reply payload (delivered directly to sender's Later[T] proxy).
+    public bool ReplyStructured { get; init; }
+
+    public uint ReplyStatusCode { get; init; }
+
+    public ulong ReplyScalarResult { get; init; }
+
+    public ReadOnlyMemory<byte> ReplyPayloadBytes { get; init; }
 
     // SEND_MSG payload: delivers an actor message to a target actor's MERGE mailbox or edge I/O actor.
     public uint TargetActorId { get; init; }
@@ -75,6 +86,8 @@ public sealed class InterconnectMessage
     public ProxyAddress ReplyTarget { get; init; }
 
     public bool HasReplyTarget { get; init; }
+
+    public bool StructuredReply { get; init; }
 
     // MIGRATE / MERGE_REQ payload: moves a whole region image to another tile.
     public byte RegionId { get; init; }

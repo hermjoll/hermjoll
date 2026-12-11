@@ -40,12 +40,25 @@ public sealed class ActorDirectory
 {
     private readonly Dictionary<uint, ActorEntry> _actors = [];
     private readonly Dictionary<(ushort OldTileId, uint ActorId), ushort> _forwardingTable = [];
+    private readonly Dictionary<ushort, ulong> _edgeIoSequences = [];
+    private long _totalForwardedDeliveries;
 
     public int Count => _actors.Count;
 
     public ulong TotalMigrations { get; private set; }
 
-    public ulong TotalForwardedDeliveries { get; private set; }
+    public ulong TotalForwardedDeliveries => (ulong)Volatile.Read(ref _totalForwardedDeliveries);
+
+    /// <summary>
+    /// Allocates a strictly monotonic per-edge-tile I/O request sequence (0, 1, 2, ...) so multiple
+    /// edge actors hosted on the same <paramref name="edgeTileId"/> never collide in <c>ReplayLog.IoReplies</c>.
+    /// </summary>
+    public ulong AllocateEdgeIoSequence(ushort edgeTileId)
+    {
+        var seq = _edgeIoSequences.GetValueOrDefault(edgeTileId);
+        _edgeIoSequences[edgeTileId] = seq + 1;
+        return seq;
+    }
 
     public ActorEntry RegisterActor(uint actorId, ushort hostTileId, uint initialGeneration = 1)
     {
@@ -137,7 +150,7 @@ public sealed class ActorDirectory
 
         if (wasForwarded)
         {
-            TotalForwardedDeliveries++;
+            Interlocked.Increment(ref _totalForwardedDeliveries);
         }
 
         if (_actors.TryGetValue(actorId, out var entry))
@@ -145,7 +158,7 @@ public sealed class ActorDirectory
             if (entry.HostTileId != current)
             {
                 wasForwarded = true;
-                TotalForwardedDeliveries++;
+                Interlocked.Increment(ref _totalForwardedDeliveries);
             }
 
             return entry.HostTileId;

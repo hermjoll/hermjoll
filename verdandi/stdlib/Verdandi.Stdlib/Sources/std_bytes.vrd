@@ -1,0 +1,120 @@
+// Std.Bytes — Native Verdandi systems byte-buffer & endianness utilities.
+
+func ReadU16Le
+    buf : Array[64, u8]
+    offset : i32
+needs
+    (offset >= 0) and (offset <= 62)
+yields u16
+    let b0 = buf[offset].ToU16()
+    let b1 = buf[offset + 1].ToU16().Shl(bits = 8u32)
+    ret b0.BitOr(other = b1)
+end
+
+func ReadU32Le
+    buf : Array[64, u8]
+    offset : i32
+needs
+    (offset >= 0) and (offset <= 60)
+yields u32
+    let b0 = buf[offset].ToU32()
+    let b1 = buf[offset + 1].ToU32().Shl(bits = 8u32)
+    let b2 = buf[offset + 2].ToU32().Shl(bits = 16u32)
+    let b3 = buf[offset + 3].ToU32().Shl(bits = 24u32)
+    ret b0.BitOr(other = b1).BitOr(other = b2).BitOr(other = b3)
+end
+
+func ReadU64Le
+    buf : Array[64, u8]
+    offset : i32
+needs
+    (offset >= 0) and (offset <= 56)
+yields u64
+    let lo = ReadU32Le(buf = buf, offset = offset).ToU64()
+    let hi = ReadU32Le(buf = buf, offset = offset + 4).ToU64().Shl(bits = 32u32)
+    ret lo.BitOr(other = hi)
+end
+
+func WriteU16Le
+    buf : borrow! Array[64, u8]
+    offset : i32
+    value : u16
+needs
+    (offset >= 0) and (offset <= 62)
+yields None
+    buf[offset] = value.ToU8()
+    buf[offset + 1] = value.Shr(bits = 8u32).ToU8()
+    ret
+end
+
+func WriteU32Le
+    buf : borrow! Array[64, u8]
+    offset : i32
+    value : u32
+needs
+    (offset >= 0) and (offset <= 60)
+yields None
+    buf[offset] = value.ToU8()
+    buf[offset + 1] = value.Shr(bits = 8u32).ToU8()
+    buf[offset + 2] = value.Shr(bits = 16u32).ToU8()
+    buf[offset + 3] = value.Shr(bits = 24u32).ToU8()
+    ret
+end
+
+func WriteU64Le
+    buf : borrow! Array[64, u8]
+    offset : i32
+    value : u64
+needs
+    (offset >= 0) and (offset <= 56)
+yields None
+    WriteU32Le(buf = borrow! buf, offset = offset, value = value.ToU32())
+    WriteU32Le(buf = borrow! buf, offset = offset + 4, value = value.Shr(bits = 32u32).ToU32())
+    ret
+end
+
+func CompareBytes
+    a : Array[64, u8]
+    b : Array[64, u8]
+    length : i32
+needs
+    (length >= 0) and (length <= 64)
+yields i32
+    var i : i32 = 0
+    while i < length do
+        let ba = a[i]
+        let bb = b[i]
+        if ba < bb then
+            ret -1
+        elsif ba > bb then
+            ret 1
+        end
+        i = i + 1
+    end
+    ret 0
+end
+
+func HexNibble
+    nibble : u8
+yields u8
+    let masked = nibble.BitAnd(other = 0x0Fu8)
+    if masked < 10u8 then
+        ret masked.AddWrap(other = 48u8)
+    else
+        ret masked.SubWrap(other = 10u8).AddWrap(other = 97u8)
+    end
+end
+
+func FromHexNibble
+    ch : u8
+yields i32
+    if (ch >= 48u8) and (ch <= 57u8) then
+        ret (ch.SubWrap(other = 48u8)).ToI32()
+    elsif (ch >= 97u8) and (ch <= 102u8) then
+        ret (ch.SubWrap(other = 87u8)).ToI32()
+    elsif (ch >= 65u8) and (ch <= 70u8) then
+        ret (ch.SubWrap(other = 55u8)).ToI32()
+    else
+        ret -1
+    end
+end

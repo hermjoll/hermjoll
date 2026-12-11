@@ -86,6 +86,9 @@ public enum IntOp
     UAddSat = 16,
     USubSat = 17,
     UMulSat = 18,
+    SignExtend = 19,
+    ZeroExtend = 20,
+    Truncate = 21,
 }
 
 public enum BitOp
@@ -98,6 +101,11 @@ public enum BitOp
     Sar = 5,
     Clz = 6,
     Popcnt = 7,
+    Not = 8,
+    Rotl = 9,
+    Rotr = 10,
+    Ctz = 11,
+    Bswap = 12,
 }
 
 public enum CmpOp
@@ -134,6 +142,11 @@ public enum FltOp
     ToUInt = 9,
     F32ToF64 = 10,
     F64ToF32 = 11,
+    Abs = 12,
+    Floor = 13,
+    Ceil = 14,
+    Min = 15,
+    Max = 16,
 }
 
 public enum ChunkOp
@@ -151,4 +164,10 @@ public enum ExtMemOp
     Store = 1,
     LoadChunk = 2,
     StoreChunk = 3,
+    LoadU8 = 4,
+    StoreU8 = 5,
+    LoadU32 = 6,
+    StoreU32 = 7,
+    CopyRange = 8,
+    FillZero = 9,
 }

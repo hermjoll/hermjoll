@@ -92,6 +92,7 @@ public sealed class PeripheralBus
             enableReplayRecording)
     {
         Simulator = simulator;
+        Simulator.AttachBufferCapBackend(Buffers);
     }
 
     public PeripheralBus(
@@ -295,23 +296,39 @@ public sealed class PeripheralBus
             commandOrTag,
             argument,
             payload);
-        var liveResponse = edgeActor.HandleMessage(request);
 
         EdgeIoResponse response;
         if (_replayPlayer is not null && _replayPlayer.TryGetIoReply(edgeTileId, reqSeq, out var recorded))
         {
             response = ToEdgeIoResponse(recorded);
+            if (edgeActor is IReplayableEdgeTileActor replayable)
+            {
+                // Replayable DMA/non-deterministic edge actors apply recorded DMA bytes without invoking live hardware.
+                replayable.ApplyRecordedReply(request, response);
+            }
+            else
+            {
+                // Legacy stateful edge actors (e.g., Directory/IMU subscriptions) still advance deterministic local state.
+                _ = edgeActor.HandleMessage(request);
+            }
         }
         else
         {
-            response = liveResponse;
+            response = edgeActor.HandleMessage(request);
         }
 
         if (_enableReplayRecording)
         {
             lock (_busLock)
             {
-                _replayRecorder.RecordIoReply(edgeTileId, reqSeq, response.PayloadBytes.Span, response.Succeeded, response.ErrorCode);
+                _replayRecorder.RecordIoReply(
+                    edgeTileId,
+                    reqSeq,
+                    response.PayloadBytes.Span,
+                    response.Succeeded,
+                    response.ErrorCode,
+                    response.ScalarResult,
+                    hasExplicitScalar: true);
             }
         }
 
@@ -563,8 +580,10 @@ public sealed class PeripheralBus
             return HardwareErrorCodes.PermissionDenied;
         }
 
-        Action<PushedHardwareEvent>? callback;
+        Action<PushedHardwareEvent>? callback = null;
         PushedHardwareEvent effectiveEvent;
+        var hasLegacySink = false;
+        ulong ioSeq;
         lock (_busLock)
         {
             if (!_actors.IsCapabilityValid(sinkCap.TargetActorId, sinkCap.Generation))
@@ -572,20 +591,67 @@ public sealed class PeripheralBus
                 return HardwareErrorCodes.Revoked;
             }
 
-            if (!_sinks.TryGetValue(sinkCap.TargetActorId, out var mailbox))
+            hasLegacySink = _sinks.ContainsKey(sinkCap.TargetActorId);
+            if (!hasLegacySink && Simulator is null)
             {
                 return HardwareErrorCodes.Revoked;
             }
 
-            var ioSeq = AllocateEdgeSequenceLocked(evt.EdgeTileId);
+            ioSeq = AllocateEdgeSequenceLocked(evt.EdgeTileId);
             effectiveEvent = evt;
             if (_replayPlayer is not null && _replayPlayer.TryGetIoReply(evt.EdgeTileId, ioSeq, out var recorded))
             {
                 effectiveEvent = evt with { Payload = recorded.PayloadBytes };
             }
+        }
 
-            var mergeSeq = mailbox.NextMergeSequence++;
-            if (_enableReplayRecording)
+        // Live bridge into ChipSimulator: inject a real SEND_MSG frame into the target actor's tile MERGE mailbox.
+        // Check the return value BEFORE committing sink delivery so failed/backpressured pushes do not consume credits.
+        if (Simulator is not null)
+        {
+            var enqueued = Simulator.EnqueueExternalSendMessage(
+                targetActorId: sinkCap.TargetActorId,
+                senderActorId: effectiveEvent.SourceActorId,
+                capabilityGeneration: sinkCap.Generation,
+                permissions: sinkCap.Permissions,
+                eventTag: effectiveEvent.EventTag,
+                eventSequence: effectiveEvent.EventSequence,
+                payload: effectiveEvent.Payload,
+                sourceEdgeTileId: effectiveEvent.EdgeTileId);
+            if (!enqueued)
+            {
+                return Simulator.Actors.IsCapabilityValid(sinkCap.TargetActorId, sinkCap.Generation)
+                    ? HardwareErrorCodes.QueueFull
+                    : HardwareErrorCodes.Revoked;
+            }
+        }
+
+        lock (_busLock)
+        {
+            if (_sinks.TryGetValue(sinkCap.TargetActorId, out var mailbox))
+            {
+                var mergeSeq = mailbox.NextMergeSequence++;
+                if (_enableReplayRecording)
+                {
+                    _replayRecorder.RecordIoReply(
+                        effectiveEvent.EdgeTileId,
+                        ioSeq,
+                        effectiveEvent.Payload.Span,
+                        succeeded: true,
+                        errorCode: 0);
+
+                    var msgHash = ContentHash.ComputeSha256(effectiveEvent.Payload.Span);
+                    _replayRecorder.RecordMergeChoice(
+                        mailbox.ActorId,
+                        mergeSeq,
+                        effectiveEvent.SourceActorId,
+                        msgHash);
+                }
+
+                mailbox.Events.Enqueue(effectiveEvent);
+                callback = mailbox.Callback;
+            }
+            else if (_enableReplayRecording)
             {
                 _replayRecorder.RecordIoReply(
                     effectiveEvent.EdgeTileId,
@@ -593,17 +659,7 @@ public sealed class PeripheralBus
                     effectiveEvent.Payload.Span,
                     succeeded: true,
                     errorCode: 0);
-
-                var msgHash = ContentHash.ComputeSha256(effectiveEvent.Payload.Span);
-                _replayRecorder.RecordMergeChoice(
-                    mailbox.ActorId,
-                    mergeSeq,
-                    effectiveEvent.SourceActorId,
-                    msgHash);
             }
-
-            mailbox.Events.Enqueue(effectiveEvent);
-            callback = mailbox.Callback;
         }
 
         callback?.Invoke(effectiveEvent);
@@ -632,11 +688,13 @@ public sealed class PeripheralBus
             return EdgeIoResponse.Fail(recorded.ErrorCode);
         }
 
-        var scalar = recorded.PayloadBytes.Length >= 8
-            ? BinaryPrimitives.ReadUInt64LittleEndian(recorded.PayloadBytes.Span)
-            : recorded.PayloadBytes.Length >= 4
-                ? BinaryPrimitives.ReadUInt32LittleEndian(recorded.PayloadBytes.Span)
-                : 0UL;
+        var scalar = recorded.HasExplicitScalar
+            ? recorded.ScalarResult
+            : recorded.PayloadBytes.Length >= 8
+                ? BinaryPrimitives.ReadUInt64LittleEndian(recorded.PayloadBytes.Span)
+                : recorded.PayloadBytes.Length >= 4
+                    ? BinaryPrimitives.ReadUInt32LittleEndian(recorded.PayloadBytes.Span)
+                    : 0UL;
         return EdgeIoResponse.OkScalar(scalar, recorded.PayloadBytes);
     }
 }

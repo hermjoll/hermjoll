@@ -148,6 +148,16 @@ internal sealed class LinearTemplateBuilder
     }
 
     /// <summary>
+    /// Emits a REF call to an external imported 2-root template (root.0 = args, root.1 = result).
+    /// </summary>
+    public PortRef EmitExternalRefCall(uint importIndex, PortRef argPort)
+    {
+        var refNode = AddNode(NodeDescriptor.Ref(RefTarget.ExternalImport(importIndex), auxCount: 1));
+        AddWire(PortRef.Node(refNode, PortSlot.Principal), argPort);
+        return PortRef.Node(refNode, PortSlot.Aux0);
+    }
+
+    /// <summary>
     /// Wraps a 2-root template REF as a Lafont closure CON(ref.p, ref.a0) whose principal port can be routed through SWI.
     /// </summary>
     public PortRef EmitRefClosure(uint localTemplateIndex)

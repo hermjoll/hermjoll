@@ -4,7 +4,8 @@ public readonly record struct Token(
     TokenKind Kind,
     string Text,
     TextSpan Span,
-    object? Value = null);
+    object? Value = null,
+    string? Suffix = null);
 
 public sealed record LexResult(
     IReadOnlyList<Token> Tokens,

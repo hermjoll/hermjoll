@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using Laeradr.Isa.Model;
 using Verdandi.Frontend;
@@ -11,161 +12,327 @@ using Verdandi.Frontend.TypeCheck;
 
 namespace Verdandi.Compiler.Linearize;
 
+public readonly record struct ExternalTemplateRef(
+    ContentHash ModuleHash,
+    uint MemberIndex,
+    string Alias);
+
+public sealed class ExternalModuleRegistry
+{
+    private readonly Dictionary<string, ExternalTemplateRef> _byKey = new(StringComparer.Ordinal);
+
+    public void Register(string namespaceName, string symbolName, ContentHash moduleHash, uint memberIndex, string? alias = null)
+    {
+        ArgumentNullException.ThrowIfNull(namespaceName);
+        ArgumentNullException.ThrowIfNull(symbolName);
+        var key = MakeKey(namespaceName, symbolName);
+        _byKey[key] = new ExternalTemplateRef(moduleHash, memberIndex, alias ?? $"{namespaceName}.{symbolName}");
+    }
+
+    public void RegisterExternLasm(string targetName, ContentHash moduleHash, uint memberIndex)
+    {
+        ArgumentNullException.ThrowIfNull(targetName);
+        _byKey[targetName] = new ExternalTemplateRef(moduleHash, memberIndex, targetName);
+    }
+
+    public bool TryGet(string namespaceName, string symbolName, out ExternalTemplateRef target) =>
+        _byKey.TryGetValue(MakeKey(namespaceName, symbolName), out target);
+
+    public bool TryGetExternLasm(string targetName, out ExternalTemplateRef target) =>
+        _byKey.TryGetValue(targetName, out target);
+
+    private static string MakeKey(string namespaceName, string symbolName) => $"{namespaceName}::{symbolName}";
+}
+
+/// <summary>
+/// Immutable cross-project symbol and declaration index built once in O(total declarations)
+/// and shared across all per-module <see cref="VerdandiLinearizer"/> runs in <see cref="VerdandiCompiler.CompileProject"/>.
+/// </summary>
+public sealed class ProjectSymbolIndex
+{
+    internal IReadOnlyDictionary<string, TypeSymbol> TypesByShortName { get; }
+
+    internal IReadOnlyDictionary<string, (string NamespaceName, StructDecl Decl)> StructDeclsByQualifiedName { get; }
+
+    internal IReadOnlyDictionary<string, (string NamespaceName, SingletonDecl Decl)> SingletonDeclsByQualifiedName { get; }
+
+    internal IReadOnlyDictionary<string, (string NamespaceName, FuncDecl Decl)> FuncDeclsByQualifiedName { get; }
+
+    private ProjectSymbolIndex(
+        Dictionary<string, TypeSymbol> typesByShortName,
+        Dictionary<string, (string NamespaceName, StructDecl Decl)> structDeclsByQualifiedName,
+        Dictionary<string, (string NamespaceName, SingletonDecl Decl)> singletonDeclsByQualifiedName,
+        Dictionary<string, (string NamespaceName, FuncDecl Decl)> funcDeclsByQualifiedName)
+    {
+        TypesByShortName = typesByShortName;
+        StructDeclsByQualifiedName = structDeclsByQualifiedName;
+        SingletonDeclsByQualifiedName = singletonDeclsByQualifiedName;
+        FuncDeclsByQualifiedName = funcDeclsByQualifiedName;
+    }
+
+    public static ProjectSymbolIndex Build(CompilationResult frontend)
+    {
+        ArgumentNullException.ThrowIfNull(frontend);
+        var typesByShortName = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+        if (frontend.Resolved is not null)
+        {
+            foreach (var ns in frontend.Resolved.Namespaces.Values)
+            {
+                foreach (var kv in ns.Types)
+                {
+                    typesByShortName.TryAdd(kv.Key, kv.Value);
+                }
+            }
+        }
+
+        var structs = new Dictionary<string, (string, StructDecl)>(StringComparer.Ordinal);
+        var singletons = new Dictionary<string, (string, SingletonDecl)>(StringComparer.Ordinal);
+        var funcs = new Dictionary<string, (string, FuncDecl)>(StringComparer.Ordinal);
+        var allUnits = frontend.AllUnits ?? [frontend.Ast];
+
+        foreach (var u in allUnits)
+        {
+            foreach (var decl in u.Declarations)
+            {
+                switch (decl)
+                {
+                    case StructDecl s:
+                        structs[$"{u.NamespaceName}.{s.Name}"] = (u.NamespaceName, s);
+                        break;
+                    case SingletonDecl sg:
+                        singletons[$"{u.NamespaceName}.{sg.Name}"] = (u.NamespaceName, sg);
+                        break;
+                    case FuncDecl fn:
+                        funcs[$"{u.NamespaceName}.{fn.Name}"] = (u.NamespaceName, fn);
+                        break;
+                }
+            }
+        }
+
+        return new ProjectSymbolIndex(typesByShortName, structs, singletons, funcs);
+    }
+}
+
 /// <summary>
 /// Lowers a type-checked and linearity-checked Verdandi <see cref="CompilationResult"/>
 /// into a strictly linear <see cref="LinearNetGraph"/> of Laeradr net templates and 64-byte chunks.
 /// </summary>
-public sealed class VerdandiLinearizer
+public sealed partial class VerdandiLinearizer
 {
     private readonly CompilationResult _frontend;
+    private readonly CompilationUnit _targetUnit;
+    private readonly ExternalModuleRegistry? _externalModules;
     private readonly ResolveResult? _resolved;
     private readonly TypeCheckResult? _typed;
     private readonly IReadOnlyDictionary<string, TypeSymbol> _typesByQualifiedName;
-    private readonly Dictionary<string, TypeSymbol> _typesByShortName = new(StringComparer.Ordinal);
+    private readonly IReadOnlyDictionary<string, TypeSymbol> _typesByShortName;
 
     private readonly List<LinearTemplate?> _templates = [];
     private readonly Dictionary<string, int> _templateIndexByName = new(StringComparer.Ordinal);
+    private readonly List<ImportEntry> _imports = [];
+    private readonly Dictionary<(ContentHash Hash, uint MemberIndex, string? Alias), uint> _importIndexByKey = [];
     private readonly List<ConstantChunk> _chunks = [];
     private readonly Dictionary<ContentHash, uint> _chunkIndexByHash = [];
 
     private readonly Dictionary<string, uint> _typeTagIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<uint, string> _typeTagKeyById = [];
     private readonly Dictionary<string, uint> _singletonTagIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<uint, string> _singletonTagKeyById = [];
     private readonly Dictionary<string, ushort> _effectErrorCodes = new(StringComparer.Ordinal);
     private readonly Dictionary<(string ActorName, string MethodName), uint> _actorMethodIndices = [];
     private readonly Dictionary<string, FuncDecl> _funcDeclsByName = new(StringComparer.Ordinal);
+    private readonly IReadOnlyDictionary<string, (string NamespaceName, FuncDecl Decl)> _funcDeclsByQualifiedName;
+    private readonly Dictionary<string, FuncDecl> _externLasmByName = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _handledTemplateIndexByName = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _monomorphizedTemplates = new(StringComparer.Ordinal);
+    private readonly IReadOnlyDictionary<string, (string NamespaceName, StructDecl Decl)> _structDeclsByQualifiedName;
+    private readonly IReadOnlyDictionary<string, (string NamespaceName, SingletonDecl Decl)> _singletonDeclsByQualifiedName;
 
-    private uint _nextTypeTagId = 1;
-    private uint _nextSingletonTagId = 1;
     private ushort _nextUserErrorCode = ErrCodes.UserBase;
     private ushort _nextDupLabel = 1;
     private int _nextChildTemplateId;
 
-    private VerdandiLinearizer(CompilationResult frontend)
+    private VerdandiLinearizer(
+        CompilationResult frontend,
+        CompilationUnit? targetUnit,
+        ExternalModuleRegistry? externalModules,
+        ProjectSymbolIndex? sharedIndex)
     {
         _frontend = frontend;
+        _targetUnit = targetUnit ?? frontend.Ast;
+        _externalModules = externalModules;
         _resolved = frontend.Resolved;
         _typed = frontend.TypeChecked;
         _typesByQualifiedName = _resolved?.TypesByQualifiedName
             ?? new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
 
-        if (_resolved is not null)
-        {
-            foreach (var ns in _resolved.Namespaces.Values)
-            {
-                foreach (var kv in ns.Types)
-                {
-                    _typesByShortName.TryAdd(kv.Key, kv.Value);
-                }
-            }
-        }
+        var index = sharedIndex ?? ProjectSymbolIndex.Build(frontend);
+        _typesByShortName = index.TypesByShortName;
+        _structDeclsByQualifiedName = index.StructDeclsByQualifiedName;
+        _singletonDeclsByQualifiedName = index.SingletonDeclsByQualifiedName;
+        _funcDeclsByQualifiedName = index.FuncDeclsByQualifiedName;
 
         _singletonTagIds["None"] = 0;
+        _singletonTagKeyById[0] = "None";
         _effectErrorCodes["Overflow.Throw"] = ErrCodes.Overflow;
         _effectErrorCodes["DivByZero.Throw"] = ErrCodes.DivByZero;
         _effectErrorCodes["ContractViolation.Throw"] = ErrCodes.ContractViolation;
         _effectErrorCodes["Revoked.Throw"] = ErrCodes.Revoked;
     }
 
-    public static LinearNetGraph Linearize(CompilationResult frontend)
+    public static LinearNetGraph Linearize(
+        CompilationResult frontend,
+        CompilationUnit? targetUnit = null,
+        ExternalModuleRegistry? externalModules = null,
+        ProjectSymbolIndex? sharedIndex = null)
     {
         ArgumentNullException.ThrowIfNull(frontend);
-        var linearizer = new VerdandiLinearizer(frontend);
+        var linearizer = new VerdandiLinearizer(frontend, targetUnit, externalModules, sharedIndex);
         return linearizer.Run();
     }
 
     private LinearNetGraph Run()
     {
-        var unit = _frontend.Ast;
+        var unitsToLower = _externalModules is null && _frontend.AllUnits is { Count: > 1 }
+            ? _frontend.AllUnits
+            : [_targetUnit];
 
-        // Pass 1: Assign deterministic type tags, singleton tags, effect codes, and reserve template indices.
-        foreach (var decl in unit.Declarations)
+        // Index only the current target unit's local functions in O(|unit|) (cross-unit symbols come from shared ProjectSymbolIndex).
+        foreach (var decl in _targetUnit.Declarations)
         {
-            switch (decl)
+            if (decl is FuncDecl fn)
             {
-                case StructDecl s:
-                    GetOrCreateTypeTag(s.Name);
-                    ReserveMethods(s.Name, s.Methods, LinearTemplateRole.Method);
-                    foreach (var impl in s.ImplementsBlocks)
-                    {
-                        ReserveMethods(s.Name, impl.Methods, LinearTemplateRole.Method);
-                    }
-
-                    break;
-
-                case SingletonDecl sg:
-                    GetOrCreateSingletonTag(sg.Name);
-                    GetOrCreateTypeTag(sg.Name);
-                    ReserveMethods(sg.Name, sg.Methods, LinearTemplateRole.Method);
-                    foreach (var impl in sg.ImplementsBlocks)
-                    {
-                        ReserveMethods(sg.Name, impl.Methods, LinearTemplateRole.Method);
-                    }
-
-                    break;
-
-                case EffectDecl eff:
-                    foreach (var op in eff.Operations)
-                    {
-                        GetOrCreateEffectErrorCode(eff.Name, op.Name);
-                    }
-
-                    break;
-
-                case ActorDecl act:
-                    GetOrCreateTypeTag(act.Name);
-                    ReserveTemplate(MakeActorMailboxName(act.Name));
-                    ReserveMethods(act.Name, act.Methods, LinearTemplateRole.ActorMethod);
-                    for (var mi = 0; mi < act.Methods.Count; mi++)
-                    {
-                        _actorMethodIndices[(act.Name, act.Methods[mi].Name)] = (uint)mi;
-                    }
-
-                    break;
-
-                case FuncDecl fn:
-                    _funcDeclsByName[fn.Name] = fn;
-                    ReserveTemplate(SanitizeName(fn.Name));
-                    break;
+                _funcDeclsByName[fn.Name] = fn;
+                if (fn.ExternLasmTarget is not null)
+                {
+                    _externLasmByName[fn.Name] = fn;
+                }
             }
         }
 
-        // Pass 2: Lower every top-level function, method, and actor.
-        foreach (var decl in unit.Declarations)
+        // Pass 1: Assign deterministic type tags, singleton tags, effect codes, and reserve template indices.
+        foreach (var unit in unitsToLower)
         {
-            switch (decl)
+            var isEntryUnit = string.Equals(unit.NamespaceName, _targetUnit.NamespaceName, StringComparison.Ordinal);
+            foreach (var decl in unit.Declarations)
             {
-                case StructDecl s:
-                    LowerTypeMethods(s.Name, s.Annotations, s.Methods, LinearTemplateRole.Method);
-                    foreach (var impl in s.ImplementsBlocks)
-                    {
-                        LowerTypeMethods(s.Name, s.Annotations, impl.Methods, LinearTemplateRole.Method);
-                    }
+                switch (decl)
+                {
+                    case StructDecl s:
+                        GetOrCreateTypeTag($"{unit.NamespaceName}.{s.Name}");
+                        if (!HasTypeWhereParams(s.WhereParams))
+                        {
+                            ReserveMethods(s.Name, s.Methods, LinearTemplateRole.Method);
+                            foreach (var impl in s.ImplementsBlocks)
+                            {
+                                ReserveMethods(s.Name, impl.Methods, LinearTemplateRole.Method);
+                            }
+                        }
 
-                    break;
+                        break;
 
-                case SingletonDecl sg:
-                    LowerTypeMethods(sg.Name, sg.Annotations, sg.Methods, LinearTemplateRole.Method);
-                    foreach (var impl in sg.ImplementsBlocks)
-                    {
-                        LowerTypeMethods(sg.Name, sg.Annotations, impl.Methods, LinearTemplateRole.Method);
-                    }
+                    case SingletonDecl sg:
+                        GetOrCreateSingletonTag($"{unit.NamespaceName}.{sg.Name}");
+                        GetOrCreateTypeTag($"{unit.NamespaceName}.{sg.Name}");
+                        ReserveMethods(sg.Name, sg.Methods, LinearTemplateRole.Method);
+                        foreach (var impl in sg.ImplementsBlocks)
+                        {
+                            ReserveMethods(sg.Name, impl.Methods, LinearTemplateRole.Method);
+                        }
 
-                    break;
+                        break;
 
-                case ActorDecl act:
-                    LowerActor(act);
-                    break;
+                    case EffectDecl eff:
+                        foreach (var op in eff.Operations)
+                        {
+                            GetOrCreateEffectErrorCode(eff.Name, op.Name);
+                        }
 
-                case FuncDecl fn:
-                    LowerFunction(
-                        templateIndex: _templateIndexByName[SanitizeName(fn.Name)],
-                        templateName: SanitizeName(fn.Name),
-                        role: LinearTemplateRole.Function,
-                        ownerTypeName: null,
-                        ownerAnnotations: [],
-                        fn: fn);
-                    break;
+                        break;
+
+                    case ActorDecl act:
+                        GetOrCreateTypeTag($"{unit.NamespaceName}.{act.Name}");
+                        ReserveTemplate(MakeActorMailboxName(act.Name));
+                        ReserveMethods(act.Name, act.Methods, LinearTemplateRole.ActorMethod);
+                        for (var mi = 0; mi < act.Methods.Count; mi++)
+                        {
+                            _actorMethodIndices[(act.Name, act.Methods[mi].Name)] = (uint)mi;
+                        }
+
+                        break;
+
+                    case FuncDecl fn:
+                        if (fn.ExternLasmTarget is not null)
+                        {
+                            RegisterExternLasmImport(fn.ExternLasmTarget);
+                            break;
+                        }
+
+                        if (isEntryUnit)
+                        {
+                            _funcDeclsByName[fn.Name] = fn;
+                        }
+
+                        if (!HasTypeWhereParams(fn.WhereParams))
+                        {
+                            ReserveTemplate(MakeFunctionTemplateName(unit.NamespaceName, fn.Name, isEntryUnit));
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        // Pass 2: Lower every top-level non-generic function, method, and actor.
+        foreach (var unit in unitsToLower)
+        {
+            var isEntryUnit = string.Equals(unit.NamespaceName, _targetUnit.NamespaceName, StringComparison.Ordinal);
+            foreach (var decl in unit.Declarations)
+            {
+                switch (decl)
+                {
+                    case StructDecl s:
+                        if (!HasTypeWhereParams(s.WhereParams))
+                        {
+                            LowerTypeMethods(unit.NamespaceName, s.Name, s.Annotations, s.Methods, LinearTemplateRole.Method);
+                            foreach (var impl in s.ImplementsBlocks)
+                            {
+                                LowerTypeMethods(unit.NamespaceName, s.Name, s.Annotations, impl.Methods, LinearTemplateRole.Method);
+                            }
+                        }
+
+                        break;
+
+                    case SingletonDecl sg:
+                        LowerTypeMethods(unit.NamespaceName, sg.Name, sg.Annotations, sg.Methods, LinearTemplateRole.Method);
+                        foreach (var impl in sg.ImplementsBlocks)
+                        {
+                            LowerTypeMethods(unit.NamespaceName, sg.Name, sg.Annotations, impl.Methods, LinearTemplateRole.Method);
+                        }
+
+                        break;
+
+                    case ActorDecl act:
+                        LowerActor(unit.NamespaceName, act);
+                        break;
+
+                    case FuncDecl fn:
+                        if (fn.ExternLasmTarget is not null || HasTypeWhereParams(fn.WhereParams))
+                        {
+                            break;
+                        }
+
+                        var fnTplName = MakeFunctionTemplateName(unit.NamespaceName, fn.Name, isEntryUnit);
+                        LowerFunction(
+                            templateIndex: _templateIndexByName[fnTplName],
+                            templateName: fnTplName,
+                            role: LinearTemplateRole.Function,
+                            ownerTypeName: null,
+                            ownerAnnotations: [],
+                            fn: fn,
+                            currentNamespaceName: unit.NamespaceName);
+                        break;
+                }
             }
         }
 
@@ -189,7 +356,8 @@ public sealed class VerdandiLinearizer
             finalized.MoveToImmutable(),
             [.. _chunks],
             entryIndex,
-            _templateIndexByName);
+            _templateIndexByName,
+            [.. _imports]);
     }
 
     private void ReserveMethods(string ownerName, IReadOnlyList<FuncDecl> methods, LinearTemplateRole _)
@@ -217,6 +385,7 @@ public sealed class VerdandiLinearizer
     }
 
     private void LowerTypeMethods(
+        string namespaceName,
         string ownerName,
         IReadOnlyList<Annotation> ownerAnnotations,
         IReadOnlyList<FuncDecl> methods,
@@ -236,18 +405,19 @@ public sealed class VerdandiLinearizer
                 role: role,
                 ownerTypeName: ownerName,
                 ownerAnnotations: ownerAnnotations,
-                fn: m);
+                fn: m,
+                currentNamespaceName: namespaceName);
         }
     }
 
-    private void LowerActor(ActorDecl act)
+    private void LowerActor(string namespaceName, ActorDecl act)
     {
         var hint = ExtractPlacementHint(act.Annotations);
         var mailboxName = MakeActorMailboxName(act.Name);
         var mailboxIdx = _templateIndexByName[mailboxName];
 
         // Lower actor methods first so their template indices are populated.
-        LowerTypeMethods(act.Name, act.Annotations, act.Methods, LinearTemplateRole.ActorMethod);
+        LowerTypeMethods(namespaceName, act.Name, act.Annotations, act.Methods, LinearTemplateRole.ActorMethod);
 
         // Emit the actor mailbox template using a hardware MERGE node (hard seam).
         // root.0 = CON(incomingMsgA, incomingMsgB), root.1 = merged dispatch output.
@@ -389,7 +559,9 @@ public sealed class VerdandiLinearizer
         string? ownerTypeName,
         IReadOnlyList<Annotation> ownerAnnotations,
         FuncDecl fn,
-        bool isInsideHandle = false)
+        bool isInsideHandle = false,
+        string? currentNamespaceName = null,
+        IReadOnlyDictionary<string, VerdandiType>? typeParamBindings = null)
     {
         var hint = ExtractPlacementHint(fn.Annotations);
         if (hint == PlacementHint.None)
@@ -422,6 +594,11 @@ public sealed class VerdandiLinearizer
         foreach (var p in fn.Parameters)
         {
             var pType = ResolveTypeExprFallback(p.Type);
+            if (typeParamBindings is not null && typeParamBindings.Count > 0)
+            {
+                pType = SubstituteTypeParams(pType, typeParamBindings);
+            }
+
             var isBorrowMut = p.Type is BorrowTypeExpr { IsMutable: true };
             paramEntries.Add((p.Name, pType, isBorrowMut));
             if (isBorrowMut)
@@ -431,6 +608,11 @@ public sealed class VerdandiLinearizer
         }
 
         var expectedReturnType = ResolveFunctionReturnType(ownerTypeName, fn);
+        if (typeParamBindings is not null && typeParamBindings.Count > 0)
+        {
+            expectedReturnType = SubstituteTypeParams(expectedReturnType, typeParamBindings);
+        }
+
         var ctx = new FunctionLoweringContext(
             this,
             builder,
@@ -440,7 +622,10 @@ public sealed class VerdandiLinearizer
             fn,
             returnThreadedParams,
             expectedReturnType,
-            isInsideHandle: isInsideHandle);
+            isInsideHandle: isInsideHandle,
+            statusEnvelopeBindings: null,
+            currentNamespaceName: currentNamespaceName ?? _targetUnit.NamespaceName,
+            typeParamBindings: typeParamBindings);
 
         // Unpack root.0 into parameter bindings.
         var paramPorts = builder.UnpackTuple(PortRef.Root(0), paramEntries.Count);
@@ -526,7 +711,7 @@ public sealed class VerdandiLinearizer
         {
             PrimitiveType p => GetOrCreateTypeTag(p.Name),
             NoneType => GetOrCreateTypeTag("None"),
-            NominalType n => GetOrCreateTypeTag(ExtractShortName(n.QualifiedName)),
+            NominalType n => GetOrCreateTypeTag(n.QualifiedName),
             _ => GetOrCreateTypeTag(unwrapped.CanonicalKey),
         };
     }
@@ -594,27 +779,66 @@ public sealed class VerdandiLinearizer
         return idx;
     }
 
+    private string CanonicalizeTagKey(string typeName)
+    {
+        if (_typesByQualifiedName.TryGetValue(typeName, out var exactSym))
+        {
+            return exactSym.QualifiedName;
+        }
+
+        if (_typesByShortName.TryGetValue(typeName, out var shortSym))
+        {
+            return shortSym.QualifiedName;
+        }
+
+        return typeName;
+    }
+
+    private static uint ComputeDeterministicTagId(string domainPrefix, string canonicalKey, Dictionary<uint, string> keyById)
+    {
+        var input = Encoding.UTF8.GetBytes($"{domainPrefix}:{canonicalKey}");
+        Span<byte> digest = stackalloc byte[32];
+        SHA256.HashData(input, digest);
+        var raw = BinaryPrimitives.ReadUInt32LittleEndian(digest) & 0x7FFF_FFFFu;
+        var id = raw == 0u ? 1u : raw;
+
+        while (keyById.TryGetValue(id, out var existingKey) && !string.Equals(existingKey, canonicalKey, StringComparison.Ordinal))
+        {
+            id = id == 0x7FFF_FFFFu ? 1u : id + 1u;
+        }
+
+        keyById[id] = canonicalKey;
+        return id;
+    }
+
     private uint GetOrCreateTypeTag(string typeName)
     {
-        if (_typeTagIds.TryGetValue(typeName, out var existing))
+        var canonical = CanonicalizeTagKey(typeName);
+        if (_typeTagIds.TryGetValue(canonical, out var existing))
         {
             return existing;
         }
 
-        var id = _nextTypeTagId++;
-        _typeTagIds[typeName] = id;
+        var id = ComputeDeterministicTagId("verdandi:type", canonical, _typeTagKeyById);
+        _typeTagIds[canonical] = id;
         return id;
     }
 
     private uint GetOrCreateSingletonTag(string singletonName)
     {
-        if (_singletonTagIds.TryGetValue(singletonName, out var existing))
+        if (string.Equals(singletonName, "None", StringComparison.Ordinal))
+        {
+            return 0u;
+        }
+
+        var canonical = CanonicalizeTagKey(singletonName);
+        if (_singletonTagIds.TryGetValue(canonical, out var existing))
         {
             return existing;
         }
 
-        var id = _nextSingletonTagId++;
-        _singletonTagIds[singletonName] = id;
+        var id = ComputeDeterministicTagId("verdandi:singleton", canonical, _singletonTagKeyById);
+        _singletonTagIds[canonical] = id;
         return id;
     }
 
@@ -813,7 +1037,7 @@ public sealed class VerdandiLinearizer
         bool IsStatusEnvelope = false,
         bool IsHandleEnvelope = false);
 
-    private sealed class FunctionLoweringContext
+    private sealed partial class FunctionLoweringContext
     {
         private readonly VerdandiLinearizer _owner;
         private readonly LinearTemplateBuilder _builder;
@@ -825,6 +1049,8 @@ public sealed class VerdandiLinearizer
         private readonly VerdandiType _expectedReturnType;
         private readonly bool _isInsideHandle;
         private readonly List<VarBinding>? _statusEnvelopeBindings;
+        private readonly string _currentNamespaceName;
+        private readonly IReadOnlyDictionary<string, VerdandiType>? _typeParamBindings;
         private readonly List<LexicalScope> _scopes = [];
 
         public FunctionLoweringContext(
@@ -837,7 +1063,9 @@ public sealed class VerdandiLinearizer
             IReadOnlyList<string> returnThreadedParams,
             VerdandiType expectedReturnType,
             bool isInsideHandle,
-            List<VarBinding>? statusEnvelopeBindings = null)
+            List<VarBinding>? statusEnvelopeBindings = null,
+            string? currentNamespaceName = null,
+            IReadOnlyDictionary<string, VerdandiType>? typeParamBindings = null)
         {
             _owner = owner;
             _builder = builder;
@@ -849,6 +1077,8 @@ public sealed class VerdandiLinearizer
             _expectedReturnType = expectedReturnType;
             _isInsideHandle = isInsideHandle;
             _statusEnvelopeBindings = statusEnvelopeBindings;
+            _currentNamespaceName = currentNamespaceName ?? owner._targetUnit.NamespaceName;
+            _typeParamBindings = typeParamBindings;
             PushScope();
         }
 
@@ -878,19 +1108,32 @@ public sealed class VerdandiLinearizer
         private PortRef WrapUnionValueIfNeeded(PortRef valuePort, VerdandiType sourceType, VerdandiType targetType)
         {
             var unwrappedTarget = UnwrapMutBorrow(targetType);
-            if (unwrappedTarget is not UnionType)
-            {
-                return valuePort;
-            }
-
             var unwrappedSource = UnwrapMutBorrow(sourceType);
-            if (unwrappedSource is UnionType or AnyType or NeverType)
+
+            if (unwrappedTarget is UnionType)
             {
-                return valuePort;
+                if (unwrappedSource is UnionType or AnyType or NeverType)
+                {
+                    return valuePort;
+                }
+
+                var tagId = _owner.GetVariantTagId(unwrappedSource);
+                return _builder.PackTuple([_builder.EmitLeaf(NodeDescriptor.ImmU32(tagId)), valuePort]);
             }
 
-            var tagId = _owner.GetVariantTagId(unwrappedSource);
-            return _builder.PackTuple([_builder.EmitLeaf(NodeDescriptor.ImmU32(tagId)), valuePort]);
+            // Existential interface coercion: wrap concrete struct/singleton as `(typeTagId, receiverPayload)`.
+            if (unwrappedTarget is NominalType { Kind: NominalKind.Interface })
+            {
+                if (unwrappedSource is NominalType { Kind: NominalKind.Interface } or AnyType or NeverType or TypeVarType)
+                {
+                    return valuePort;
+                }
+
+                var tagId = _owner.GetVariantTagId(unwrappedSource);
+                return _builder.PackTuple([_builder.EmitLeaf(NodeDescriptor.ImmU32(tagId)), valuePort]);
+            }
+
+            return valuePort;
         }
 
         private LexicalScope CurrentScope => _scopes[^1];
@@ -1347,24 +1590,10 @@ public sealed class VerdandiLinearizer
                 }
             }
 
-            if (target is MemberAccessExpr ma && ma.Target is IdentExpr objId)
+            if (target is MemberAccessExpr or IndexExpr)
             {
-                var binding = LookupBinding(objId.Name);
-                if (binding is not null && !binding.IsConsumed)
+                if (TryLowerNestedAssignment(target, valuePort))
                 {
-                    var targetType = UnwrapMutBorrow(binding.Type);
-                    if (targetType is NominalType nom)
-                    {
-                        var sym = _owner.LookupTypeSymbol(nom.QualifiedName);
-                        if (sym is not null && TryUpdateStructField(binding, sym, ma.Member, valuePort))
-                        {
-                            return;
-                        }
-                    }
-
-                    // Fallback for untyped/polymorphic target: erase old field wire cleanly.
-                    var updated = _builder.PackTuple([binding.Port, valuePort]);
-                    binding.Port = updated;
                     return;
                 }
             }
@@ -1393,14 +1622,14 @@ public sealed class VerdandiLinearizer
 
             var fieldNames = sym.Fields.Keys.ToList();
             var fieldIdx = fieldNames.IndexOf(fieldName);
-            var tagNode = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(sym.Name)));
+            var tagNode = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(sym.QualifiedName)));
             _builder.AddWire(binding.Port, PortRef.Node(tagNode, PortSlot.Principal));
             var fieldPorts = _builder.UnpackTuple(PortRef.Node(tagNode, PortSlot.Aux0), fieldNames.Count);
             _builder.Erase(fieldPorts[fieldIdx]);
             fieldPorts[fieldIdx] = newValue;
 
             var repacked = _builder.PackTuple(fieldPorts);
-            var outTag = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(sym.Name)));
+            var outTag = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(sym.QualifiedName)));
             _builder.AddWire(PortRef.Node(outTag, PortSlot.Aux0), repacked);
             binding.Port = PortRef.Node(outTag, PortSlot.Principal);
             return true;
@@ -1443,17 +1672,7 @@ public sealed class VerdandiLinearizer
             var contName = _owner.AllocateChildTemplateName(_templateName, "cont");
             var contIdx = _owner.ReserveTemplate(contName);
             var contB = new LinearTemplateBuilder(contName, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
-            var contCtx = new FunctionLoweringContext(
-                _owner,
-                contB,
-                contIdx,
-                contName,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                _isInsideHandle,
-                _statusEnvelopeBindings);
+            var contCtx = CreateChildContext(contB, contIdx, contName, _isInsideHandle, _statusEnvelopeBindings);
 
             var contInput = contB.UnpackTuple(PortRef.Root(0), 3);
             contB.Erase(contInput[0]); // status == 0
@@ -1544,17 +1763,7 @@ public sealed class VerdandiLinearizer
             var name = _owner.AllocateChildTemplateName(_templateName, suffix);
             var idx = _owner.ReserveTemplate(name);
             var b = new LinearTemplateBuilder(name, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
-            var ctx = new FunctionLoweringContext(
-                _owner,
-                b,
-                idx,
-                name,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                _isInsideHandle,
-                _statusEnvelopeBindings);
+            var ctx = CreateChildContext(b, idx, name, _isInsideHandle, _statusEnvelopeBindings);
 
             var input = b.UnpackTuple(PortRef.Root(0), 3);
             var statusPort = input[0];
@@ -1760,17 +1969,7 @@ public sealed class VerdandiLinearizer
             var name = _owner.AllocateChildTemplateName(_templateName, string.Create(CultureInfo.InvariantCulture, $"match_arm_{armIndex}"));
             var idx = _owner.ReserveTemplate(name);
             var childBuilder = new LinearTemplateBuilder(name, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
-            var childCtx = new FunctionLoweringContext(
-                _owner,
-                childBuilder,
-                idx,
-                name,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                _isInsideHandle,
-                emitStatusEnvelope ? liveBindings : null);
+            var childCtx = CreateChildContext(childBuilder, idx, name, _isInsideHandle, emitStatusEnvelope ? liveBindings : null);
 
             var topParts = childBuilder.UnpackTuple(PortRef.Root(0), 2);
             var scrutPort = topParts[0];
@@ -1872,12 +2071,20 @@ public sealed class VerdandiLinearizer
             return idx;
         }
 
-        private uint ComputePatternTagId(Pattern pattern) => pattern switch
+        private uint ComputePatternTagId(Pattern pattern)
         {
-            TypedPattern tp => ComputeTypeExprTagId(tp.Type),
-            TypeOnlyPattern to => ComputeTypeExprTagId(to.Type),
-            _ => 0u,
-        };
+            if (_owner._typed is not null && _owner._typed.PatternTypes.TryGetValue(pattern, out var resolvedPatType))
+            {
+                return _owner.GetVariantTagId(resolvedPatType);
+            }
+
+            return pattern switch
+            {
+                TypedPattern tp => ComputeTypeExprTagId(tp.Type),
+                TypeOnlyPattern to => ComputeTypeExprTagId(to.Type),
+                _ => 0u,
+            };
+        }
 
         private uint ComputeTypeExprTagId(TypeExpr typeExpr)
         {
@@ -1994,17 +2201,7 @@ public sealed class VerdandiLinearizer
             var stepName = _owner.AllocateChildTemplateName(loopName, "step");
             var stepIdx = _owner.ReserveTemplate(stepName);
             var stepB = new LinearTemplateBuilder(stepName, LinearTemplateRole.Branch, 2, PlacementHint.None, loopIdx);
-            var stepCtx = new FunctionLoweringContext(
-                _owner,
-                stepB,
-                stepIdx,
-                stepName,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                _isInsideHandle,
-                hasEarlyExit ? liveBindings : null);
+            var stepCtx = CreateChildContext(stepB, stepIdx, stepName, _isInsideHandle, hasEarlyExit ? liveBindings : null);
             var stepParts = stepB.UnpackTuple(PortRef.Root(0), stateTupleArity);
 
             var dupIter = stepB.AddNode(NodeDescriptor.Dup(_owner.AllocateDupLabel()));
@@ -2162,16 +2359,7 @@ public sealed class VerdandiLinearizer
             var loopIdx = _owner.ReserveTemplate(loopName);
 
             var loopBuilder = new LinearTemplateBuilder(loopName, LinearTemplateRole.Loop, 2, PlacementHint.None, _templateIndex);
-            var loopCtx = new FunctionLoweringContext(
-                _owner,
-                loopBuilder,
-                loopIdx,
-                loopName,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                _isInsideHandle);
+            var loopCtx = CreateChildContext(loopBuilder, loopIdx, loopName, _isInsideHandle, statusEnvelopeBindings: null);
 
             var envPorts = loopBuilder.UnpackTuple(PortRef.Root(0), liveBindings.Count);
             for (var i = 0; i < liveBindings.Count; i++)
@@ -2206,17 +2394,7 @@ public sealed class VerdandiLinearizer
             var stepName = _owner.AllocateChildTemplateName(loopName, "step");
             var stepIdx = _owner.ReserveTemplate(stepName);
             var stepB = new LinearTemplateBuilder(stepName, LinearTemplateRole.Branch, 2, PlacementHint.None, loopIdx);
-            var stepCtx = new FunctionLoweringContext(
-                _owner,
-                stepB,
-                stepIdx,
-                stepName,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                _isInsideHandle,
-                hasEarlyExit ? liveBindings : null);
+            var stepCtx = CreateChildContext(stepB, stepIdx, stepName, _isInsideHandle, hasEarlyExit ? liveBindings : null);
             var stepEnvPorts = stepB.UnpackTuple(PortRef.Root(0), liveBindings.Count);
             for (var i = 0; i < liveBindings.Count; i++)
             {
@@ -2318,17 +2496,7 @@ public sealed class VerdandiLinearizer
             var name = _owner.AllocateChildTemplateName(_templateName, suffix);
             var idx = _owner.ReserveTemplate(name);
             var childBuilder = new LinearTemplateBuilder(name, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
-            var childCtx = new FunctionLoweringContext(
-                _owner,
-                childBuilder,
-                idx,
-                name,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                _isInsideHandle,
-                emitStatusEnvelope ? liveBindings : null);
+            var childCtx = CreateChildContext(childBuilder, idx, name, _isInsideHandle, emitStatusEnvelope ? liveBindings : null);
 
             var envPorts = childBuilder.UnpackTuple(PortRef.Root(0), liveBindings.Count);
             for (var i = 0; i < liveBindings.Count; i++)
@@ -2498,6 +2666,15 @@ public sealed class VerdandiLinearizer
                 case TupleIndexExpr tupIdx:
                     return LowerTupleIndex(tupIdx);
 
+                case ArrayLiteralExpr arrLit:
+                    return LowerArrayLiteral(arrLit);
+
+                case ArrayRepeatExpr arrRep:
+                    return LowerArrayRepeat(arrRep);
+
+                case IndexExpr idxExpr:
+                    return LowerIndexExpr(idxExpr);
+
                 case StructConstructExpr ctor:
                     return LowerStructConstruct(ctor);
 
@@ -2523,15 +2700,15 @@ public sealed class VerdandiLinearizer
 
         private PortRef LowerIntLiteral(IntLiteralExpr lit)
         {
-            var node = _owner.GetExprType(lit) switch
+            var node = GetEffectiveExprType(lit) switch
             {
                 PrimitiveType p when p == PrimitiveType.I8 => NodeDescriptor.ImmI8(unchecked((sbyte)lit.Value)),
                 PrimitiveType p when p == PrimitiveType.I16 => NodeDescriptor.ImmI16(unchecked((short)lit.Value)),
-                PrimitiveType p when p == PrimitiveType.U8 => NodeDescriptor.ImmU8(unchecked((byte)lit.Value)),
-                PrimitiveType p when p == PrimitiveType.U16 => NodeDescriptor.ImmU16(unchecked((ushort)lit.Value)),
-                PrimitiveType p when p == PrimitiveType.U32 => NodeDescriptor.ImmU32(unchecked((uint)lit.Value)),
+                PrimitiveType p when p == PrimitiveType.U8 => NodeDescriptor.ImmU8(unchecked((byte)(lit.UnsignedValue ?? unchecked((ulong)lit.Value)))),
+                PrimitiveType p when p == PrimitiveType.U16 => NodeDescriptor.ImmU16(unchecked((ushort)(lit.UnsignedValue ?? unchecked((ulong)lit.Value)))),
+                PrimitiveType p when p == PrimitiveType.U32 => NodeDescriptor.ImmU32(unchecked((uint)(lit.UnsignedValue ?? unchecked((ulong)lit.Value)))),
                 PrimitiveType p when p == PrimitiveType.I64 => NodeDescriptor.Num64I64(lit.Value),
-                PrimitiveType p when p == PrimitiveType.U64 => NodeDescriptor.Num64U64(unchecked((ulong)lit.Value)),
+                PrimitiveType p when p == PrimitiveType.U64 => NodeDescriptor.Num64U64(lit.UnsignedValue ?? unchecked((ulong)lit.Value)),
                 _ => lit.Value is >= int.MinValue and <= int.MaxValue
                     ? NodeDescriptor.ImmI32((int)lit.Value)
                     : NodeDescriptor.Num64I64(lit.Value),
@@ -2541,7 +2718,7 @@ public sealed class VerdandiLinearizer
 
         private PortRef LowerFloatLiteral(FloatLiteralExpr lit)
         {
-            var t = _owner.GetExprType(lit);
+            var t = GetEffectiveExprType(lit);
             if (t is PrimitiveType prim && prim == PrimitiveType.F32)
             {
                 return _builder.EmitLeaf(NodeDescriptor.ImmF32((float)lit.Value));
@@ -2572,7 +2749,7 @@ public sealed class VerdandiLinearizer
                 return _builder.EmitLeaf(NodeDescriptor.ImmSingleton(0));
             }
 
-            if (_owner._singletonTagIds.TryGetValue(ident.Name, out var sgTag))
+            if (_owner._singletonTagIds.TryGetValue(_owner.CanonicalizeTagKey(ident.Name), out var sgTag))
             {
                 return _builder.EmitLeaf(NodeDescriptor.ImmSingleton(sgTag));
             }
@@ -2627,7 +2804,7 @@ public sealed class VerdandiLinearizer
             // For a read-only `func` or `mut func` on a linear struct, preserve `self` by untagging, duplicating the read field, and retagging `self`!
             if (selfBinding.IsLinear && _funcDecl?.Receiver is ReceiverMode.ReadOnly or ReceiverMode.Mutable)
             {
-                var inTag = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(ownerSym.Name)));
+                var inTag = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(ownerSym.QualifiedName)));
                 _builder.AddWire(selfBinding.Port, PortRef.Node(inTag, PortSlot.Principal));
                 var fields = _builder.UnpackTuple(PortRef.Node(inTag, PortSlot.Aux0), fieldNames.Count);
 
@@ -2635,7 +2812,7 @@ public sealed class VerdandiLinearizer
                 _builder.AddWire(fields[fieldIdx], PortRef.Node(dup, PortSlot.Principal));
                 fields[fieldIdx] = PortRef.Node(dup, PortSlot.Aux1);
 
-                var outTag = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(ownerSym.Name)));
+                var outTag = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(ownerSym.QualifiedName)));
                 _builder.AddWire(PortRef.Node(outTag, PortSlot.Aux0), _builder.PackTuple(fields));
                 selfBinding.Port = PortRef.Node(outTag, PortSlot.Principal);
                 result = PortRef.Node(dup, PortSlot.Aux0);
@@ -2656,7 +2833,7 @@ public sealed class VerdandiLinearizer
                 selfPort = PortRef.Node(dup, PortSlot.Aux0);
             }
 
-            result = ProjectStructField(selfPort, ownerSym.Name, fieldIdx, fieldNames.Count);
+            result = ProjectStructField(selfPort, ownerSym.QualifiedName, fieldIdx, fieldNames.Count);
             return true;
         }
 
@@ -2678,8 +2855,21 @@ public sealed class VerdandiLinearizer
 
         private PortRef LowerUnary(UnaryExpr unary)
         {
+            var type = GetEffectiveExprType(unary.Operand);
+            if (unary.Op == UnaryOp.Negate && unary.Operand is IntLiteralExpr il && type is PrimitiveType { IsSignedInt: true } signedPrim)
+            {
+                var negated = il.UnsignedValue == 9_223_372_036_854_775_808UL ? long.MinValue : unchecked(-il.Value);
+                var leaf = signedPrim.Name switch
+                {
+                    "i8" => NodeDescriptor.ImmI8(unchecked((sbyte)negated)),
+                    "i16" => NodeDescriptor.ImmI16(unchecked((short)negated)),
+                    "i32" => NodeDescriptor.ImmI32(unchecked((int)negated)),
+                    _ => NodeDescriptor.Num64I64(negated),
+                };
+                return _builder.EmitLeaf(leaf);
+            }
+
             var operand = LowerExpr(unary.Operand);
-            var type = _owner.GetExprType(unary.Operand);
             if (unary.Op == UnaryOp.Not)
             {
                 var one = _builder.EmitLeaf(NodeDescriptor.ImmBool(true));
@@ -2694,7 +2884,13 @@ public sealed class VerdandiLinearizer
                 return _builder.EmitBinaryOp(NodeDescriptor.OpFlt(FltOp.Sub), zero, operand);
             }
 
-            var intZero = _builder.EmitLeaf(NodeDescriptor.ImmI32(0));
+            var intZero = type switch
+            {
+                PrimitiveType p when p == PrimitiveType.I8 => _builder.EmitLeaf(NodeDescriptor.ImmI8(0)),
+                PrimitiveType p when p == PrimitiveType.I16 => _builder.EmitLeaf(NodeDescriptor.ImmI16(0)),
+                PrimitiveType p when p == PrimitiveType.I64 => _builder.EmitLeaf(NodeDescriptor.Num64I64(0)),
+                _ => _builder.EmitLeaf(NodeDescriptor.ImmI32(0)),
+            };
             return _builder.EmitBinaryOp(NodeDescriptor.OpInt(IntOp.SubChecked), intZero, operand);
         }
 
@@ -2702,7 +2898,7 @@ public sealed class VerdandiLinearizer
         {
             var left = LowerExpr(binary.Left);
             var right = LowerExpr(binary.Right);
-            var leftType = _owner.GetExprType(binary.Left);
+            var leftType = GetEffectiveExprType(binary.Left);
             var prim = leftType as PrimitiveType;
 
             switch (binary.Op)
@@ -2848,11 +3044,15 @@ public sealed class VerdandiLinearizer
                 {
                     if (initByName.TryGetValue(kv.Key, out var expr))
                     {
-                        fieldPorts.Add(LowerExpr(expr));
+                        var fieldVal = LowerExpr(expr);
+                        fieldVal = WrapUnionValueIfNeeded(fieldVal, GetEffectiveExprType(expr), kv.Value.ResolvedType);
+                        fieldPorts.Add(fieldVal);
                     }
                     else if (kv.Value.Declaration.DefaultValue is not null)
                     {
-                        fieldPorts.Add(LowerExpr(kv.Value.Declaration.DefaultValue));
+                        var defVal = LowerExpr(kv.Value.Declaration.DefaultValue);
+                        defVal = WrapUnionValueIfNeeded(defVal, GetEffectiveExprType(kv.Value.Declaration.DefaultValue), kv.Value.ResolvedType);
+                        fieldPorts.Add(defVal);
                     }
                     else
                     {
@@ -2869,7 +3069,7 @@ public sealed class VerdandiLinearizer
             }
 
             var packed = _builder.PackTuple(fieldPorts);
-            var tag = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(typeName)));
+            var tag = _builder.AddNode(NodeDescriptor.Tag(_owner.GetOrCreateTypeTag(sym?.QualifiedName ?? typeName)));
             _builder.AddWire(PortRef.Node(tag, PortSlot.Aux0), packed);
             return PortRef.Node(tag, PortSlot.Principal);
         }
@@ -2891,7 +3091,7 @@ public sealed class VerdandiLinearizer
 
                     var fieldNames = sym.Fields.Keys.ToList();
                     var idx = fieldNames.IndexOf(member.Member);
-                    return ProjectStructField(targetPort, sym.Name, idx, fieldNames.Count);
+                    return ProjectStructField(targetPort, sym.QualifiedName, idx, fieldNames.Count);
                 }
             }
 
@@ -2920,16 +3120,20 @@ public sealed class VerdandiLinearizer
             // Direct named function call: `FnName(arg1 = ..., arg2 = ...)`
             if (call.Callee is IdentExpr fnIdent)
             {
-                var sanitized = SanitizeName(fnIdent.Name);
-                if (_owner._templateIndexByName.TryGetValue(sanitized, out var fnIdx))
+                if (TryLowerDirectOrGenericOrExternCall(_currentNamespaceName, fnIdent.Name, call.Arguments, out var directPort))
                 {
-                    return LowerDirectFunctionCall(fnIdent.Name, (uint)fnIdx, call.Arguments);
+                    return directPort;
                 }
             }
 
-            // Method call: `target.Method(args...)`
+            // Method call or qualified imported namespace call: `target.Method(args...)` / `dep.Func(args...)`
             if (call.Callee is MemberAccessExpr ma)
             {
+                if (ma.Target is IdentExpr qualIdent && TryLowerImportedNamespaceCall(qualIdent.Name, ma.Member, call.Arguments, out var importedPort))
+                {
+                    return importedPort;
+                }
+
                 return LowerMethodCall(ma, call.Arguments);
             }
 
@@ -2994,7 +3198,14 @@ public sealed class VerdandiLinearizer
 
         private PortRef LowerMethodCall(MemberAccessExpr ma, IReadOnlyList<CallArg> args)
         {
-            var targetType = UnwrapMutBorrow(_owner.GetExprType(ma.Target));
+            var targetType = UnwrapMutBorrow(GetEffectiveExprType(ma.Target));
+
+            // Zero-overhead typed systems intrinsics on integer, float, string, and Array primitives.
+            if (VerdandiIntrinsics.TryResolve(targetType, ma.Member, out var intrinsic) && intrinsic is not null)
+            {
+                return LowerIntrinsicCall(intrinsic, ma.Target, targetType, args);
+            }
+
             TypeSymbol? typeSym = targetType is NominalType nom ? _owner.LookupTypeSymbol(nom.QualifiedName) : null;
 
             // Handle `Later` promise methods (`Fill`, `Read`, `IsReady`) only when target is a `Later[T]` or untyped `Any`
@@ -3004,6 +3215,15 @@ public sealed class VerdandiLinearizer
                 && typeSym is null)
             {
                 return LowerLaterMethodCall(ma, args);
+            }
+
+            // Monomorphized method call on a generic struct instantiation (e.g., `Box[u64].Get()`).
+            if (targetType is NominalType genNom
+                && typeSym is { Declaration: StructDecl genStructDecl }
+                && HasTypeWhereParams(genStructDecl.WhereParams)
+                && TryLowerMonomorphizedStructMethodCall(genNom, typeSym, genStructDecl, ma, args, out var monoMethodPort))
+            {
+                return monoMethodPort;
             }
 
             FuncSymbol? methodSym = null;
@@ -3051,7 +3271,7 @@ public sealed class VerdandiLinearizer
                 var argPort = LowerExpr(arg.Value);
                 if (paramTypes is not null && i < paramTypes.Count)
                 {
-                    argPort = WrapUnionValueIfNeeded(argPort, _owner.GetExprType(arg.Value), paramTypes[i].Type);
+                    argPort = WrapUnionValueIfNeeded(argPort, GetEffectiveExprType(arg.Value), paramTypes[i].Type);
                 }
 
                 argPorts.Add(argPort);
@@ -3081,42 +3301,26 @@ public sealed class VerdandiLinearizer
                 return sendOut;
             }
 
-            if (typeSym is not null
-                && _owner._templateIndexByName.TryGetValue(MakeMethodName(typeSym.Name, ma.Member), out var methodIdx))
+            if (typeSym is not null)
             {
-                var allArgs = new List<PortRef>(1 + argPorts.Count) { receiverPort };
-                allArgs.AddRange(argPorts);
-                var packed = _builder.PackTuple(allArgs);
-                var rawResult = _builder.EmitRefCall((uint)methodIdx, packed);
-
-                var threadedCount = (returnThreadsSelf ? 1 : 0) + borrowMutTargets.Count;
-                if (threadedCount == 0)
+                var methodTplName = MakeMethodName(typeSym.Name, ma.Member);
+                if (_owner._templateIndexByName.TryGetValue(methodTplName, out var methodIdx))
                 {
-                    return rawResult;
+                    return EmitResolvedMethodCall((uint)methodIdx, isExternal: false, ma.Target, receiverPort, argPorts, returnThreadsSelf, borrowMutTargets);
                 }
 
-                var unpacked = _builder.UnpackTuple(rawResult, 1 + threadedCount);
-                var nextIdx = 1;
-                if (returnThreadsSelf)
+                if (_owner._externalModules is not null
+                    && _owner._externalModules.TryGet(typeSym.OwnerNamespace, methodTplName, out var extMethod))
                 {
-                    LowerAssignment(ma.Target, unpacked[nextIdx++]);
+                    var importIdx = _owner.RegisterExternalImport(extMethod);
+                    return EmitResolvedMethodCall(importIdx, isExternal: true, ma.Target, receiverPort, argPorts, returnThreadsSelf, borrowMutTargets);
                 }
-
-                for (var i = 0; i < borrowMutTargets.Count; i++)
-                {
-                    LowerAssignment(borrowMutTargets[i], unpacked[nextIdx++]);
-                }
-
-                return unpacked[0];
             }
 
-            // Polymorphic / interface method dispatch (e.g., `a.Compare(other = b)` on `t <: IComparable[t]`):
-            // Look up a concrete implementing method if unique, otherwise emit tagged CON dispatch.
-            if (TryFindUniqueMethodTemplate(ma.Member, out var uniqueIdx))
+            // Multi-implementation interface / existential dispatch (zero runtime vtables: specialized TAG switch!).
+            if (TryLowerMultiImplInterfaceDispatch(targetType, ma.Member, ma.Target, receiverPort, argPorts, returnThreadsSelf, borrowMutTargets, out var ifacePort))
             {
-                var allArgs = new List<PortRef>(1 + argPorts.Count) { receiverPort };
-                allArgs.AddRange(argPorts);
-                return _builder.EmitRefCall((uint)uniqueIdx, _builder.PackTuple(allArgs));
+                return ifacePort;
             }
 
             var fallbackPayload = _builder.PackTuple([receiverPort, .. argPorts]);
@@ -3124,6 +3328,26 @@ public sealed class VerdandiLinearizer
             _builder.AddWire(fallbackPayload, PortRef.Node(tag, PortSlot.Principal));
             return PortRef.Node(tag, PortSlot.Aux0);
         }
+
+        private FunctionLoweringContext CreateChildContext(
+            LinearTemplateBuilder builder,
+            int templateIndex,
+            string templateName,
+            bool isInsideHandle,
+            List<VarBinding>? statusEnvelopeBindings) =>
+            new(
+                _owner,
+                builder,
+                templateIndex,
+                templateName,
+                _ownerTypeName,
+                _funcDecl,
+                _returnThreadedParams,
+                _expectedReturnType,
+                isInsideHandle,
+                statusEnvelopeBindings,
+                _currentNamespaceName,
+                _typeParamBindings);
 
         private PortRef LowerLaterMethodCall(MemberAccessExpr ma, IReadOnlyList<CallArg> args)
         {
@@ -3149,28 +3373,6 @@ public sealed class VerdandiLinearizer
             // IsReady
             _builder.Erase(parts[0]);
             return parts[1];
-        }
-
-        private bool TryFindUniqueMethodTemplate(string methodName, out int templateIndex)
-        {
-            var suffix = $"__{SanitizeName(methodName)}";
-            var found = -1;
-            foreach (var kv in _owner._templateIndexByName)
-            {
-                if (kv.Key.EndsWith(suffix, StringComparison.Ordinal))
-                {
-                    if (found >= 0)
-                    {
-                        templateIndex = -1;
-                        return false;
-                    }
-
-                    found = kv.Value;
-                }
-            }
-
-            templateIndex = found;
-            return found >= 0;
         }
 
         private List<PortRef> LowerCallArgs(IReadOnlyList<CallArg> args, IReadOnlyList<(string Name, VerdandiType Type)>? paramOrder)
@@ -3312,7 +3514,10 @@ public sealed class VerdandiLinearizer
                 funcDecl: null,
                 returnThreadedParams: [],
                 expectedReturnType: AnyType.Instance,
-                isInsideHandle: true);
+                isInsideHandle: true,
+                statusEnvelopeBindings: null,
+                currentNamespaceName: _currentNamespaceName,
+                typeParamBindings: _typeParamBindings);
 
             var bodyEnvPorts = bodyB.UnpackTuple(PortRef.Root(0), liveBindings.Count);
             for (var i = 0; i < liveBindings.Count; i++)
@@ -3462,17 +3667,7 @@ public sealed class VerdandiLinearizer
             var okName = _owner.AllocateChildTemplateName(_templateName, "hlet_ok");
             var okIdx = _owner.ReserveTemplate(okName);
             var okB = new LinearTemplateBuilder(okName, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
-            var okCtx = new FunctionLoweringContext(
-                _owner,
-                okB,
-                okIdx,
-                okName,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                isInsideHandle: true,
-                _statusEnvelopeBindings);
+            var okCtx = CreateChildContext(okB, okIdx, okName, isInsideHandle: true, _statusEnvelopeBindings);
 
             var okIn = okB.UnpackTuple(PortRef.Root(0), 2);
             var okEnvPorts = okB.UnpackTuple(okIn[1], liveBindings.Count);
@@ -3520,17 +3715,7 @@ public sealed class VerdandiLinearizer
             var abortName = _owner.AllocateChildTemplateName(_templateName, "hlet_abort");
             var abortIdx = _owner.ReserveTemplate(abortName);
             var abortB = new LinearTemplateBuilder(abortName, LinearTemplateRole.Branch, 2, PlacementHint.None, _templateIndex);
-            var abortCtx = new FunctionLoweringContext(
-                _owner,
-                abortB,
-                abortIdx,
-                abortName,
-                _ownerTypeName,
-                _funcDecl,
-                _returnThreadedParams,
-                _expectedReturnType,
-                isInsideHandle: true,
-                _statusEnvelopeBindings);
+            var abortCtx = CreateChildContext(abortB, abortIdx, abortName, isInsideHandle: true, _statusEnvelopeBindings);
 
             var abortIn = abortB.UnpackTuple(PortRef.Root(0), 2);
             var abortEnvPorts = abortB.UnpackTuple(abortIn[1], liveBindings.Count);
@@ -3605,7 +3790,10 @@ public sealed class VerdandiLinearizer
                 funcDecl: null,
                 returnThreadedParams: [],
                 expectedReturnType: AnyType.Instance,
-                isInsideHandle: _isInsideHandle);
+                isInsideHandle: _isInsideHandle,
+                statusEnvelopeBindings: null,
+                currentNamespaceName: _currentNamespaceName,
+                typeParamBindings: _typeParamBindings);
 
             // root.0 = (((errCode, errArgs), bodyLiveOut), catchEnv)
             var outer = catchB.UnpackTuple(PortRef.Root(0), 2);

@@ -1,0 +1,463 @@
+// Std.Math — Native Verdandi 3D linear algebra, polynomial trig, and canonical JulianDate / Gregorian UTC.
+
+struct Vec2
+has
+    x : f64
+    y : f64
+
+    func Add
+        other : Vec2
+    yields Vec2
+        ret Vec2 with x = x + other.x, y = y + other.y end
+    end
+
+    func Sub
+        other : Vec2
+    yields Vec2
+        ret Vec2 with x = x - other.x, y = y - other.y end
+    end
+
+    func Scale
+        s : f64
+    yields Vec2
+        ret Vec2 with x = x * s, y = y * s end
+    end
+
+    func Dot
+        other : Vec2
+    yields f64
+        ret (x * other.x) + (y * other.y)
+    end
+
+    func Length yields f64
+        ret ((x * x) + (y * y)).Sqrt()
+    end
+end
+
+struct Vec3
+has
+    x : f64
+    y : f64
+    z : f64
+
+    func Add
+        other : Vec3
+    yields Vec3
+        ret Vec3 with x = x + other.x, y = y + other.y, z = z + other.z end
+    end
+
+    func Sub
+        other : Vec3
+    yields Vec3
+        ret Vec3 with x = x - other.x, y = y - other.y, z = z - other.z end
+    end
+
+    func Scale
+        s : f64
+    yields Vec3
+        ret Vec3 with x = x * s, y = y * s, z = z * s end
+    end
+
+    func Dot
+        other : Vec3
+    yields f64
+        ret ((x * other.x) + (y * other.y)) + (z * other.z)
+    end
+
+    func Cross
+        other : Vec3
+    yields Vec3
+        ret Vec3 with
+            x = (y * other.z) - (z * other.y)
+            y = (z * other.x) - (x * other.z)
+            z = (x * other.y) - (y * other.x)
+        end
+    end
+
+    func Length yields f64
+        ret (((x * x) + (y * y)) + (z * z)).Sqrt()
+    end
+
+    func Normalize yields Vec3
+        let len = Length()
+        if len <= 1.0e-15 then
+            ret Vec3 with x = 0.0, y = 0.0, z = 0.0 end
+        end
+        let inv = 1.0 / len
+        ret Vec3 with x = x * inv, y = y * inv, z = z * inv end
+    end
+end
+
+struct Vec4
+has
+    x : f64
+    y : f64
+    z : f64
+    w : f64
+
+    func Dot
+        other : Vec4
+    yields f64
+        ret (((x * other.x) + (y * other.y)) + (z * other.z)) + (w * other.w)
+    end
+
+    func Length yields f64
+        ret ((((x * x) + (y * y)) + (z * z)) + (w * w)).Sqrt()
+    end
+end
+
+struct Quat
+has
+    x : f64
+    y : f64
+    z : f64
+    w : f64
+
+    func Mul
+        other : Quat
+    yields Quat
+        ret Quat with
+            x = (((w * other.x) + (x * other.w)) + (y * other.z)) - (z * other.y)
+            y = (((w * other.y) - (x * other.z)) + (y * other.w)) + (z * other.x)
+            z = (((w * other.z) + (x * other.y)) - (y * other.x)) + (z * other.w)
+            w = (((w * other.w) - (x * other.x)) - (y * other.y)) - (z * other.z)
+        end
+    end
+
+    func Normalize yields Quat
+        let len = ((((x * x) + (y * y)) + (z * z)) + (w * w)).Sqrt()
+        if len <= 1.0e-15 then
+            ret Quat with x = 0.0, y = 0.0, z = 0.0, w = 1.0 end
+        end
+        let inv = 1.0 / len
+        ret Quat with x = x * inv, y = y * inv, z = z * inv, w = w * inv end
+    end
+end
+
+struct Mat4
+has
+    m : Array[16, f64]
+
+    func MulVec4
+        v : Vec4
+    yields Vec4
+        let rx = (((m[0] * v.x) + (m[4] * v.y)) + (m[8] * v.z)) + (m[12] * v.w)
+        let ry = (((m[1] * v.x) + (m[5] * v.y)) + (m[9] * v.z)) + (m[13] * v.w)
+        let rz = (((m[2] * v.x) + (m[6] * v.y)) + (m[10] * v.z)) + (m[14] * v.w)
+        let rw = (((m[3] * v.x) + (m[7] * v.y)) + (m[11] * v.z)) + (m[15] * v.w)
+        ret Vec4 with x = rx, y = ry, z = rz, w = rw end
+    end
+end
+
+func Mat4Identity yields Mat4
+    var arr : Array[16, f64] = mut [0.0; 16]
+    arr[0] = 1.0
+    arr[5] = 1.0
+    arr[10] = 1.0
+    arr[15] = 1.0
+    ret Mat4 with m = arr end
+end
+
+func Pi yields f64
+    ret 3.14159265358979323846
+end
+
+func TwoPi yields f64
+    ret 6.28318530717958647692
+end
+
+func HalfPi yields f64
+    ret 1.57079632679489661923
+end
+
+func WrapAnglePi
+    angle : f64
+yields f64
+    let two_pi = TwoPi()
+    let pi = Pi()
+    let k = ((angle + pi) / two_pi).Floor()
+    ret angle - (k * two_pi)
+end
+
+// Polynomial Sin with quadrant reduction to [-pi/2, pi/2] (< 5e-8 error over [-pi, pi]).
+func Sin
+    angle : f64
+yields f64
+    let pi = Pi()
+    let half_pi = HalfPi()
+    var x : f64 = WrapAnglePi(angle = angle)
+    if x > half_pi then
+        x = pi - x
+    elsif x < (-half_pi) then
+        x = (-pi) - x
+    end
+
+    let x2 = x * x
+    // 11th-order Horner polynomial: x * (1 - x^2/6 + x^4/120 - x^6/5040 + x^8/362880 - x^10/39916800)
+    var poly : f64 = -0.00000002505210838544
+    poly = (poly * x2) + 0.00000275573192239859
+    poly = (poly * x2) - 0.00019841269841269841
+    poly = (poly * x2) + 0.00833333333333333333
+    poly = (poly * x2) - 0.16666666666666666667
+    poly = (poly * x2) + 1.0
+    ret x * poly
+end
+
+func Cos
+    angle : f64
+yields f64
+    ret Sin(angle = angle + HalfPi())
+end
+
+func Tan
+    angle : f64
+yields f64
+    ret Sin(angle = angle) / Cos(angle = angle)
+end
+
+func Atan
+    x : f64
+yields f64
+    var sign : f64 = 1.0
+    var ax : f64 = x
+    if ax < 0.0 then
+        sign = -1.0
+        ax = -ax
+    end
+
+    var invert : bool = false
+    if ax > 1.0 then
+        invert = true
+        ax = 1.0 / ax
+    end
+
+    // Reduce further around tan(pi/12) = 2 - sqrt(3) ~ 0.2679491924311227
+    var offset : f64 = 0.0
+    if ax > 0.2679491924311227 then
+        let sqrt3 = 1.73205080756887729353
+        ax = ((sqrt3 * ax) - 1.0) / (sqrt3 + ax)
+        offset = 0.52359877559829887308
+    end
+
+    let z2 = ax * ax
+    var poly : f64 = -0.09090909090909091
+    poly = (poly * z2) + 0.11111111111111111
+    poly = (poly * z2) - 0.14285714285714285
+    poly = (poly * z2) + 0.2
+    poly = (poly * z2) - 0.33333333333333333
+    poly = (poly * z2) + 1.0
+    var res : f64 = (ax * poly) + offset
+
+    if invert then
+        res = HalfPi() - res
+    end
+    ret sign * res
+end
+
+func Atan2
+    y : f64
+    x : f64
+yields f64
+    let pi = Pi()
+    let half_pi = HalfPi()
+    if x > 0.0 then
+        ret Atan(x = y / x)
+    elsif x < 0.0 then
+        if y >= 0.0 then
+            ret Atan(x = y / x) + pi
+        else
+            ret Atan(x = y / x) - pi
+        end
+    else
+        if y > 0.0 then
+            ret half_pi
+        elsif y < 0.0 then
+            ret -half_pi
+        else
+            ret 0.0
+        end
+    end
+end
+
+// Canonical split fixed-point JulianDate + Proleptic Gregorian UTC (matching JulianDate.cs).
+struct JulianDate
+has
+    jdn : i64
+    day_fraction_ns : u64
+end
+
+struct GregorianUtc
+has
+    year : i64
+    month : i32
+    day : i32
+    hour : i32
+    minute : i32
+    second : i32
+    nanosecond : i64
+end
+
+func JulianDateNormalize
+    jdn : i64
+    day_fraction_ns : u64
+yields JulianDate
+    let ns_per_day : u64 = 86_400_000_000_000u64
+    if day_fraction_ns >= ns_per_day then
+        let extra_days = (day_fraction_ns / ns_per_day).ToI64()
+        let rem_ns = day_fraction_ns % ns_per_day
+        ret JulianDate with jdn = jdn + extra_days, day_fraction_ns = rem_ns end
+    end
+    ret JulianDate with jdn = jdn, day_fraction_ns = day_fraction_ns end
+end
+
+func JulianDateFromUnixNs
+    unix_ns : i64
+yields JulianDate
+    let ns_per_day : i64 = 86_400_000_000_000i64
+    let half_day : u64 = 43_200_000_000_000u64
+    let unix_epoch_noon_jdn : i64 = 2_440_588i64
+
+    var days : i64 = unix_ns / ns_per_day
+    var rem : i64 = unix_ns % ns_per_day
+    if rem < 0i64 then
+        rem = rem + ns_per_day
+        days = days - 1i64
+    end
+
+    let jdn = (unix_epoch_noon_jdn - 1i64) + days
+    let frac_ns = rem.ToU64() + half_day
+    ret JulianDateNormalize(jdn = jdn, day_fraction_ns = frac_ns)
+end
+
+func JulianDateToUnixNs
+    jd : JulianDate
+yields i64
+    let half_day : u64 = 43_200_000_000_000u64
+    let ns_per_day : i64 = 86_400_000_000_000i64
+    let unix_epoch_noon_jdn : i64 = 2_440_588i64
+
+    var civil_days : i64 = 0i64
+    var tod_ns : u64 = 0u64
+    if jd.day_fraction_ns >= half_day then
+        tod_ns = jd.day_fraction_ns - half_day
+        civil_days = (jd.jdn + 1i64) - unix_epoch_noon_jdn
+    else
+        tod_ns = jd.day_fraction_ns + half_day
+        civil_days = jd.jdn - unix_epoch_noon_jdn
+    end
+
+    ret (civil_days * ns_per_day) + tod_ns.ToI64()
+end
+
+func JulianDateFromGregorianUtc
+    year : i64
+    month : i32
+    day : i32
+    hour : i32
+    minute : i32
+    second : i32
+    nanosecond : i64
+needs
+    month >= 1
+    month <= 12
+    day >= 1
+    day <= 31
+    hour >= 0
+    hour <= 23
+    minute >= 0
+    minute <= 59
+    second >= 0
+    second <= 59
+    nanosecond >= 0i64
+    nanosecond < 1_000_000_000i64
+yields JulianDate
+    let ns_per_sec : u64 = 1_000_000_000u64
+    let ns_per_min : u64 = 60_000_000_000u64
+    let ns_per_hour : u64 = 3_600_000_000_000u64
+    let half_day : u64 = 43_200_000_000_000u64
+    let unix_epoch_noon_jdn : i64 = 2_440_588i64
+
+    var y : i64 = year
+    if month <= 2 then
+        y = year - 1i64
+    end
+
+    var era_num : i64 = y
+    if y < 0i64 then
+        era_num = y - 399i64
+    end
+    let era = era_num / 400i64
+    let yoe = (y - (era * 400i64)).ToU64()
+
+    var mp_i : i32 = month + 9
+    if month > 2 then
+        mp_i = month - 3
+    end
+    let mp = mp_i.ToU64()
+    let doy = ((((153u64 * mp) + 2u64) / 5u64) + day.ToU64()) - 1u64
+    let doe = (((yoe * 365u64) + (yoe / 4u64)) - (yoe / 100u64)) + doy
+    let civil_days = ((era * 146_097i64) + doe.ToI64()) - 719_468i64
+
+    let utc_tod_ns = (((hour.ToU64() * ns_per_hour) + (minute.ToU64() * ns_per_min)) + (second.ToU64() * ns_per_sec)) + nanosecond.ToU64()
+    let jdn = (unix_epoch_noon_jdn - 1i64) + civil_days
+    ret JulianDateNormalize(jdn = jdn, day_fraction_ns = utc_tod_ns + half_day)
+end
+
+func JulianDateToGregorianUtc
+    jd : JulianDate
+yields GregorianUtc
+    let ns_per_sec : u64 = 1_000_000_000u64
+    let ns_per_min : u64 = 60_000_000_000u64
+    let ns_per_hour : u64 = 3_600_000_000_000u64
+    let half_day : u64 = 43_200_000_000_000u64
+    let unix_epoch_noon_jdn : i64 = 2_440_588i64
+
+    var civil_days : i64 = 0i64
+    var tod_ns : u64 = 0u64
+    if jd.day_fraction_ns >= half_day then
+        tod_ns = jd.day_fraction_ns - half_day
+        civil_days = (jd.jdn + 1i64) - unix_epoch_noon_jdn
+    else
+        tod_ns = jd.day_fraction_ns + half_day
+        civil_days = jd.jdn - unix_epoch_noon_jdn
+    end
+
+    let z = civil_days + 719_468i64
+    var era_num : i64 = z
+    if z < 0i64 then
+        era_num = z - 146_096i64
+    end
+    let era = era_num / 146_097i64
+    let doe = (z - (era * 146_097i64)).ToU64()
+    let yoe = (((doe - (doe / 1_460u64)) + (doe / 36_524u64)) - (doe / 146_096u64)) / 365u64
+    var y : i64 = yoe.ToI64() + (era * 400i64)
+    let doy = doe - (((365u64 * yoe) + (yoe / 4u64)) - (yoe / 100u64))
+    let mp = ((5u64 * doy) + 2u64) / 153u64
+    let d = ((doy - (((153u64 * mp) + 2u64) / 5u64)) + 1u64).ToI32()
+    var m : i32 = 0
+    if mp < 10u64 then
+        m = (mp + 3u64).ToI32()
+    else
+        m = (mp - 9u64).ToI32()
+    end
+    if m <= 2 then
+        y = y + 1i64
+    end
+
+    let hour = (tod_ns / ns_per_hour).ToI32()
+    let rem_h = tod_ns % ns_per_hour
+    let minute = (rem_h / ns_per_min).ToI32()
+    let rem_m = rem_h % ns_per_min
+    let second = (rem_m / ns_per_sec).ToI32()
+    let nanosecond = (rem_m % ns_per_sec).ToI64()
+
+    ret GregorianUtc with
+        year = y
+        month = m
+        day = d
+        hour = hour
+        minute = minute
+        second = second
+        nanosecond = nanosecond
+    end
+end

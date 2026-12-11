@@ -288,7 +288,8 @@ public sealed class IrLowerer
             sym.ReturnType,
             sym.Effects.ToList(),
             body,
-            dupEraOps);
+            dupEraOps,
+            sym.Declaration.ExternLasmTarget);
     }
 
     private List<IrStmt> LowerStmtList(NamespaceSymbol ns, IReadOnlyList<Stmt> stmts)
@@ -385,7 +386,11 @@ public sealed class IrLowerer
         switch (expr)
         {
             case IntLiteralExpr il:
-                return new IrIntLiteral(il.Value, exprType is PrimitiveType { IsSignedInt: true } pt ? pt : PrimitiveType.I32, il.Span);
+                return new IrIntLiteral(
+                    il.Value,
+                    exprType is PrimitiveType { IsInteger: true } pt ? pt : PrimitiveType.I32,
+                    il.Span,
+                    il.UnsignedValue);
 
             case FloatLiteralExpr fl:
                 return new IrFloatLiteral(fl.Value, exprType is PrimitiveType { IsFloat: true } fp ? fp : PrimitiveType.F64, fl.Span);
@@ -449,6 +454,23 @@ public sealed class IrLowerer
 
                     return new IrTuple(elems, exprType, tup.Span);
                 }
+
+            case ArrayLiteralExpr arr:
+                {
+                    var elems = new List<IrExpr>(arr.Elements.Count);
+                    foreach (var e in arr.Elements)
+                    {
+                        elems.Add(LowerExpr(ns, e));
+                    }
+
+                    return new IrArrayLiteral(elems, arr.IsMutable, exprType, arr.Span);
+                }
+
+            case ArrayRepeatExpr rep:
+                return new IrArrayRepeat(LowerExpr(ns, rep.Value), LowerExpr(ns, rep.Count), rep.IsMutable, exprType, rep.Span);
+
+            case IndexExpr idx:
+                return new IrIndex(LowerExpr(ns, idx.Target), LowerExpr(ns, idx.Index), exprType, idx.Span);
 
             case StructConstructExpr sc:
                 {

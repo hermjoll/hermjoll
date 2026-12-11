@@ -615,7 +615,17 @@ public sealed class NameResolver
                     TypeParamKind.Linear => TypeUniverse.Linear,
                     _ => TypeUniverse.Polymorphic,
                 };
-                map[tp.Name] = new TypeVarType(tp.Name, universe);
+                if (map.TryGetValue(tp.Name, out var existing))
+                {
+                    if (tp.Kind != TypeParamKind.Type)
+                    {
+                        map[tp.Name] = existing with { Universe = universe };
+                    }
+                }
+                else
+                {
+                    map[tp.Name] = new TypeVarType(tp.Name, universe);
+                }
             }
         }
 
@@ -994,6 +1004,21 @@ public sealed class NameResolver
                 break;
             case TupleIndexExpr ti:
                 ValidateExpr(ns, ti.Target, sourcePath);
+                break;
+            case ArrayLiteralExpr arr:
+                foreach (var e in arr.Elements)
+                {
+                    ValidateExpr(ns, e, sourcePath);
+                }
+
+                break;
+            case ArrayRepeatExpr rep:
+                ValidateExpr(ns, rep.Value, sourcePath);
+                ValidateExpr(ns, rep.Count, sourcePath);
+                break;
+            case IndexExpr idx:
+                ValidateExpr(ns, idx.Target, sourcePath);
+                ValidateExpr(ns, idx.Index, sourcePath);
                 break;
             case StructConstructExpr sc:
                 foreach (var f in sc.Fields)

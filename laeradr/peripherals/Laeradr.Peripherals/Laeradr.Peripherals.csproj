@@ -9,6 +9,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
     <ProjectReference Include="..\..\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
   </ItemGroup>

@@ -1,0 +1,151 @@
+// Std.Codec — Native Verdandi structured binary framing, varints, and checksums.
+import std/bytes as bytes
+
+struct FrameHeader
+has
+    magic : u32
+    version : u16
+    flags : u16
+    payload_len : u32
+end
+
+func EncodeFrameHeader
+    buf : borrow! Array[64, u8]
+    header : FrameHeader
+yields i32
+    bytes.WriteU32Le(buf = borrow! buf, offset = 0, value = header.magic)
+    bytes.WriteU16Le(buf = borrow! buf, offset = 4, value = header.version)
+    bytes.WriteU16Le(buf = borrow! buf, offset = 6, value = header.flags)
+    bytes.WriteU32Le(buf = borrow! buf, offset = 8, value = header.payload_len)
+    ret 12
+end
+
+func DecodeFrameHeader
+    buf : Array[64, u8]
+yields FrameHeader
+    let magic = bytes.ReadU32Le(buf = buf, offset = 0)
+    let version = bytes.ReadU16Le(buf = buf, offset = 4)
+    let flags = bytes.ReadU16Le(buf = buf, offset = 6)
+    let payload_len = bytes.ReadU32Le(buf = buf, offset = 8)
+    ret FrameHeader with
+        magic = magic
+        version = version
+        flags = flags
+        payload_len = payload_len
+    end
+end
+
+func CheckMagicAndVersion
+    buf : Array[64, u8]
+    expected_magic : u32
+    expected_version : u16
+yields bool
+    let hdr = DecodeFrameHeader(buf = buf)
+    ret (hdr.magic == expected_magic) and (hdr.version == expected_version)
+end
+
+func EncodeVarintU64
+    buf : borrow! Array[64, u8]
+    offset : i32
+    value : u64
+needs
+    (offset >= 0) and (offset <= 54)
+yields i32
+    var v : u64 = value
+    var pos : i32 = offset
+    var running : bool = true
+    while running do
+        let low7 = v.BitAnd(other = 0x7Fu64).ToU8()
+        v = v.Shr(bits = 7u32)
+        if v != 0u64 then
+            buf[pos] = low7.BitOr(other = 0x80u8)
+            pos = pos + 1
+        else
+            buf[pos] = low7
+            pos = pos + 1
+            running = false
+        end
+    end
+    ret pos - offset
+end
+
+func DecodeVarintU64
+    buf : Array[64, u8]
+    offset : i32
+needs
+    (offset >= 0) and (offset < 64)
+yields (u64, i32)
+    var result : u64 = 0u64
+    var shift : u32 = 0u32
+    var pos : i32 = offset
+    var running : bool = true
+    while running and (pos < 64) and (shift < 64u32) do
+        let b = buf[pos]
+        pos = pos + 1
+        let chunk = b.BitAnd(other = 0x7Fu8).ToU64().Shl(bits = shift)
+        result = result.BitOr(other = chunk)
+        if b.BitAnd(other = 0x80u8) == 0u8 then
+            running = false
+        else
+            shift = shift.AddWrap(other = 7u32)
+        end
+    end
+    ret (result, pos - offset)
+end
+
+func WriteLengthPrefixed
+    buf : borrow! Array[64, u8]
+    offset : i32
+    payload : Array[64, u8]
+    payload_len : i32
+needs
+    (offset >= 0) and (payload_len >= 0) and ((offset + payload_len) <= 60)
+yields i32
+    bytes.WriteU32Le(buf = borrow! buf, offset = offset, value = payload_len.ToU32())
+    var i : i32 = 0
+    while i < payload_len do
+        buf[(offset + 4) + i] = payload[i]
+        i = i + 1
+    end
+    ret 4 + payload_len
+end
+
+func Crc32Checksum
+    buf : Array[64, u8]
+    length : i32
+needs
+    (length >= 0) and (length <= 64)
+yields u32
+    var crc : u32 = 0xFFFF_FFFFu32
+    var i : i32 = 0
+    while i < length do
+        crc = crc.BitXor(other = buf[i].ToU32())
+        var bit : i32 = 0
+        while bit < 8 do
+            if crc.BitAnd(other = 1u32) != 0u32 then
+                crc = crc.Shr(bits = 1u32).BitXor(other = 0xEDB8_8320u32)
+            else
+                crc = crc.Shr(bits = 1u32)
+            end
+            bit = bit + 1
+        end
+        i = i + 1
+    end
+    ret crc.BitNot()
+end
+
+func Fnv1aHash64
+    buf : Array[64, u8]
+    length : i32
+needs
+    (length >= 0) and (length <= 64)
+yields u64
+    var hash : u64 = 0xCBF2_9CE4_8422_2325u64
+    var i : i32 = 0
+    while i < length do
+        hash = hash.BitXor(other = buf[i].ToU64())
+        hash = hash.MulWrap(other = 0x0000_0100_0000_01B3u64)
+        i = i + 1
+    end
+    ret hash
+end

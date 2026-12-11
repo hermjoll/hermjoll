@@ -69,6 +69,7 @@ public enum TokenKind
     LBracket,
     RBracket,
     Comma,
+    Semicolon,
     Dot,
     DotDot,
     DotDotEqual,
