@@ -448,10 +448,11 @@ public sealed class SystemAcceptanceInvariantsTests
 
         sw.Stop();
         var avgFullFrameMs = sw.Elapsed.TotalMilliseconds / 4.0;
-        // Generous Coverlet-safe hang-guard (Coverlet disables JIT inlining in H3dcSoftwareRasterizer on CI VMs).
+        // Generous Coverlet-safe hang-guard (Coverlet disables JIT inlining in H3dcSoftwareRasterizer on 2-vCPU CI VMs,
+        // and larger 3:4 portrait Gallery slots cover ~2x more screen pixels; uninstrumented perf is gated by Release benchmarks).
         Assert.True(
-            avgFullFrameMs < 2_500.0,
-            $"Full-frame 1280x720 RGBA8888 software Gallery composite averaged {avgFullFrameMs:F2} ms/frame (hang-guard < 2500 ms).");
+            avgFullFrameMs < 10_000.0,
+            $"Full-frame 1280x720 RGBA8888 software Gallery composite averaged {avgFullFrameMs:F2} ms/frame (hang-guard < 10000 ms).");
 
         // (b) Exercise steady-state partial dirty_rect composite & bounded managed allocations!
         var allocBefore = GC.GetAllocatedBytesForCurrentThread();
