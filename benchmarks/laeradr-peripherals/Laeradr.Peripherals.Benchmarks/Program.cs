@@ -52,9 +52,9 @@ internal static class Program
 
         public ScalingBenchmarkSpec Spec { get; } = new(
             Name: "laeradr-periph-display-present",
-            BaseSize: 64,
-            WarmupIterations: 5,
-            MeasuredIterations: 11);
+            BaseSize: 256,
+            WarmupIterations: 7,
+            MeasuredIterations: 15);
 
         public object Prepare(int size)
         {
