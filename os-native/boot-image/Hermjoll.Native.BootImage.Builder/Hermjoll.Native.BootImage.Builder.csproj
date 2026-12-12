@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Hermjoll.Native.BootImage.Builder</AssemblyName>
+    <RootNamespace>Hermjoll.Native.BootImage.Builder</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Hermjoll.Native.BootImage\Hermjoll.Native.BootImage.csproj" />
+  </ItemGroup>
+</Project>

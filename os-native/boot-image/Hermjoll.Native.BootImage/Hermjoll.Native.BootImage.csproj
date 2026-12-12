@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Hermjoll.Native.BootImage</AssemblyName>
+    <RootNamespace>Hermjoll.Native.BootImage</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Sources\*.vrd" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\compiler\Verdandi.Compiler\Verdandi.Compiler.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\stdlib\Verdandi.Stdlib\Verdandi.Stdlib.csproj" />
+    <ProjectReference Include="..\..\tcb\Hermjoll.Native.Tcb\Hermjoll.Native.Tcb.csproj" />
+    <ProjectReference Include="..\..\microkernel\Hermjoll.Native.Microkernel\Hermjoll.Native.Microkernel.csproj" />
+    <ProjectReference Include="..\..\persistence\Hermjoll.Native.Persistence\Hermjoll.Native.Persistence.csproj" />
+    <ProjectReference Include="..\..\network\Hermjoll.Native.Network\Hermjoll.Native.Network.csproj" />
+    <ProjectReference Include="..\..\identity\Hermjoll.Native.Identity\Hermjoll.Native.Identity.csproj" />
+    <ProjectReference Include="..\..\payments\Hermjoll.Native.Payments\Hermjoll.Native.Payments.csproj" />
+    <ProjectReference Include="..\..\ux-shell\Hermjoll.Native.UxShell\Hermjoll.Native.UxShell.csproj" />
+    <ProjectReference Include="..\..\apps\Hermjoll.Native.Apps\Hermjoll.Native.Apps.csproj" />
+  </ItemGroup>
+</Project>

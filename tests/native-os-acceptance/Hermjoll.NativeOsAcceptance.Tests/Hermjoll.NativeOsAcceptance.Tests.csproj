@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Hermjoll.NativeOsAcceptance.Tests</AssemblyName>
+    <RootNamespace>Hermjoll.NativeOsAcceptance.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\os-native\boot-image\Hermjoll.Native.BootImage\Hermjoll.Native.BootImage.csproj" />
+    <ProjectReference Include="..\..\..\os\desktop\Hermjoll.NativeDesktop\Hermjoll.NativeDesktop.csproj" />
+    <ProjectReference Include="..\..\..\benchmarks\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>

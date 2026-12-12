@@ -1,0 +1,47 @@
+// HermjollOS Native Boot Hardware NIC DMA Bridge (boot/hw_bridge)
+// Compiled with AllowExternLasm = true (thin hardware DMA marshaler over tcb_core.lasm & id_dma_bridge.lasm).
+// ZERO OS policy and ZERO CAP literals — passes IsaValidator(AllowPrivilegedCapConstruction = false).
+
+import std/bytes as bytes
+import std/io as io
+
+extern lasm func _BootIoSendRaw(cap_handle : u64, command : u64, argument : u64, payload_buf : u64) yields u64 = "@tcb_io_send"
+extern lasm func _BootIoSendChunk(cap_handle : u64, command : u64, argument : u64, payload : Array[64, u8]) yields (u32, u64) = "@id_io_send_chunk"
+
+// Queries NicEdgeActor.GetNicInfo (0x0300) and returns the hardware 64-bit hw_addr scalar.
+func NicGetHwAddr
+    nic_cap : u64
+yields u64
+    ret _BootIoSendRaw(cap_handle = nic_cap, command = io.CmdNicGetInfo(), argument = 0u64, payload_buf = 0u64)
+end
+
+// Transmits an L2 frame directly from a compute-owned BufferCap via NicEdgeActor.TransmitBuffer (0x0305).
+// Wire payload: BufferCap(32B) || TxMeta(16B) inside a single 64-byte chunk.
+func NicTransmitBuffer
+    nic_cap : u64
+    buf_id : u32
+    buf_gen : u32
+    buf_len : u32
+    dst_addr : u64
+    protocol_tag : u16
+    payload_offset : u16
+    payload_length : u16
+    flags : u16
+yields (u32, u64)
+    var req = mut [0u8; 64]
+    bytes.WriteU32Le(buf = borrow! req, offset = 0, value = buf_id)
+    bytes.WriteU32Le(buf = borrow! req, offset = 4, value = buf_gen)
+    bytes.WriteU64Le(buf = borrow! req, offset = 8, value = buf_len.ToU64())
+    bytes.WriteU32Le(buf = borrow! req, offset = 16, value = 64u32)
+    bytes.WriteU16Le(buf = borrow! req, offset = 20, value = 24u16)
+    bytes.WriteU16Le(buf = borrow! req, offset = 22, value = 0u16)
+    bytes.WriteU32Le(buf = borrow! req, offset = 24, value = 0u32)
+    bytes.WriteU32Le(buf = borrow! req, offset = 28, value = 0u32)
+    // TxMeta (16 bytes at offset 32..48)
+    bytes.WriteU64Le(buf = borrow! req, offset = 32, value = dst_addr)
+    bytes.WriteU16Le(buf = borrow! req, offset = 40, value = protocol_tag)
+    bytes.WriteU16Le(buf = borrow! req, offset = 42, value = payload_offset)
+    bytes.WriteU16Le(buf = borrow! req, offset = 44, value = payload_length)
+    bytes.WriteU16Le(buf = borrow! req, offset = 46, value = flags)
+    ret _BootIoSendChunk(cap_handle = nic_cap, command = io.CmdNicTransmitBuffer(), argument = 0u64, payload = req)
+end
