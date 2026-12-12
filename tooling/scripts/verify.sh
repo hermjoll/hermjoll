@@ -61,5 +61,9 @@ dotnet run --project benchmarks/verdandi-stdlib/Verdandi.Stdlib.Benchmarks/Verda
   --configuration Release --no-build
 dotnet run --project benchmarks/os-native-kernel/Hermjoll.Native.Kernel.Benchmarks/Hermjoll.Native.Kernel.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/os-native-net-persist/Hermjoll.Native.NetPersist.Benchmarks/Hermjoll.Native.NetPersist.Benchmarks.csproj \
+  --configuration Release --no-build
+dotnet run --project benchmarks/os-native-idpay/Hermjoll.Native.IdPay.Benchmarks/Hermjoll.Native.IdPay.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

@@ -1,0 +1,761 @@
+// HermjollOS Native Orthogonal Persistence Checkpoints, SignedRoot, DeltaJournal, HGAL & ForkConflict Merge (persist/checkpoint)
+// Normative Specs: SPEC-HERMJOLLOS-ORTHOGONAL-PERSISTENCE (R4-01), SPEC-NETWORK-CACHING-SEMANTICS (R3-02), ADR-002 (R7-05)
+// 100% pure native Verdandi — zero C# persistence logic.
+
+import std/io as io
+import persist/hjob_store as hjob
+
+// Canonical magic constants (little-endian).
+func HchkMagic yields u32 ret 0x4B48_4348u32 end // ASCII "HCHK"
+func HgalMagic yields u32 ret 0x4C41_4748u32 end // ASCII "HGAL"
+func HdltMagic yields u32 ret 0x544C_4448u32 end // ASCII "HDLT"
+
+func HchkFlagCausalBarrier yields u16 ret 1u16 end
+func HchkFlagEncryptedReadCap yields u16 ret 2u16 end
+
+// Root coherence state & status constants.
+func RootStateClean yields u8 ret 0u8 end
+func RootStateConflicted yields u8 ret 1u8 end
+func ErrForkAlreadyActive yields u16 ret 0x82CCu16 end
+
+// Canonical 176-byte "HCHK" CheckpointSnapshot header (SPEC-HERMJOLLOS-ORTHOGONAL-PERSISTENCE Section 2.1).
+struct CheckpointSnapshot
+has
+    magic : u32
+    version : u16
+    flags : u16
+    compartment_id : u64
+    checkpoint_seq : u64
+    clock_ticks : u64
+    prev_checkpoint_hash : hjob.Hash256
+    code_bundle_hash : hjob.Hash256
+    region_table_root : hjob.Hash256
+    cap_table_root : hjob.Hash256
+    delta_log_anchor_seq : u64
+    region_count : u32
+    dirty_region_count : u32
+end
+
+func EmptyCheckpointSnapshot yields CheckpointSnapshot
+    ret CheckpointSnapshot with
+        magic = 0u32
+        version = 0u16
+        flags = 0u16
+        compartment_id = 0u64
+        checkpoint_seq = 0u64
+        clock_ticks = 0u64
+        prev_checkpoint_hash = hjob.ZeroHash256()
+        code_bundle_hash = hjob.ZeroHash256()
+        region_table_root = hjob.ZeroHash256()
+        cap_table_root = hjob.ZeroHash256()
+        delta_log_anchor_seq = 0u64
+        region_count = 0u32
+        dirty_region_count = 0u32
+    end
+end
+
+func EncodeHchkToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    chk : CheckpointSnapshot
+yields u16
+    if (chk.magic != 0x4B48_4348u32) or (chk.version != 1u16) then
+        ret 0x82C1u16
+    end
+    // Fail-closed on unknown flags bits (only bits 0..1 are defined in v1).
+    if chk.flags.BitAnd(other = 0xFFFCu16) != 0u16 then
+        ret 0x82C6u16
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = chk.magic))
+    let ver_flags = chk.version.ToU32().BitOr(other = chk.flags.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = ver_flags))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 8u32, value = chk.compartment_id))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 16u32, value = chk.checkpoint_seq))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 24u32, value = chk.clock_ticks))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 32u32, h = chk.prev_checkpoint_hash))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 64u32, h = chk.code_bundle_hash))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 96u32, h = chk.region_table_root))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 128u32, h = chk.cap_table_root))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 160u32, value = chk.delta_log_anchor_seq))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 168u32, value = chk.region_count))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 172u32, value = chk.dirty_region_count))
+    if w != 0u64 then
+        ret 0x82C2u16
+    end
+    let crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = 176u32)
+    let w_crc = buf.StoreU32(offset = offset + 176u32, value = crc)
+    if w_crc != 0u64 then
+        ret 0x82C2u16
+    end
+    ret 0u16
+end
+
+func DecodeHchkFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, CheckpointSnapshot)
+    let magic = buf.LoadU32(offset = offset)
+    if magic != 0x4B48_4348u32 then
+        ret (0x82C1u16, EmptyCheckpointSnapshot())
+    end
+    let ver_flags = buf.LoadU32(offset = offset + 4u32)
+    let ver = ver_flags.BitAnd(other = 0xFFFFu32).ToU16()
+    let flags = ver_flags.Shr(bits = 16u32).ToU16()
+    if ver != 1u16 then
+        ret (0x82C1u16, EmptyCheckpointSnapshot())
+    end
+    if flags.BitAnd(other = 0xFFFCu16) != 0u16 then
+        ret (0x82C6u16, EmptyCheckpointSnapshot())
+    end
+    let stored_crc = buf.LoadU32(offset = offset + 176u32)
+    let calc_crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = 176u32)
+    if stored_crc != calc_crc then
+        ret (0x82C1u16, EmptyCheckpointSnapshot())
+    end
+    let chk = CheckpointSnapshot with
+        magic = magic
+        version = ver
+        flags = flags
+        compartment_id = buf.LoadU64(offset = offset + 8u32)
+        checkpoint_seq = buf.LoadU64(offset = offset + 16u32)
+        clock_ticks = buf.LoadU64(offset = offset + 24u32)
+        prev_checkpoint_hash = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 32u32)
+        code_bundle_hash = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 64u32)
+        region_table_root = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 96u32)
+        cap_table_root = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 128u32)
+        delta_log_anchor_seq = buf.LoadU64(offset = offset + 160u32)
+        region_count = buf.LoadU32(offset = offset + 168u32)
+        dirty_region_count = buf.LoadU32(offset = offset + 172u32)
+    end
+    ret (0u16, chk)
+end
+
+// "HGAL" 3D Gallery layout snapshot framing/restore (persists curved slot ordering + camera pose).
+struct GallerySnapshot
+has
+    version : u16
+    flags : u16
+    slot_count : u32
+    yaw_milli : i32
+    y_pan_milli : i32
+    fov_milli : i32
+    slot_comp_ids : Array[8, u64]
+    slot_order : Array[8, u32]
+    slot_pinned : Array[8, u8]
+end
+
+func EmptyGallerySnapshot yields GallerySnapshot
+    ret GallerySnapshot with
+        version = 0u16
+        flags = 0u16
+        slot_count = 0u32
+        yaw_milli = 0
+        y_pan_milli = 0
+        fov_milli = 0
+        slot_comp_ids = [0u64; 8]
+        slot_order = [0u32; 8]
+        slot_pinned = [0u8; 8]
+    end
+end
+
+func EncodeHgalToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    gal : GallerySnapshot
+yields u16
+    if (gal.version != 1u16) or (gal.flags != 0u16) then
+        ret 0x82C6u16
+    end
+    if gal.slot_count > 8u32 then
+        ret 0x82CAu16
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = 0x4C41_4748u32)) // "HGAL"
+    let vf = gal.version.ToU32().BitOr(other = gal.flags.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = vf))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 8u32, value = gal.slot_count))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 12u32, value = gal.yaw_milli.ToU32()))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 16u32, value = gal.y_pan_milli.ToU32()))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 20u32, value = gal.fov_milli.ToU32()))
+    var i : i32 = 0
+    while i < 8 do
+        let base_off = (offset + 24u32) + (i.ToU32() * 16u32)
+        w = w.BitOr(other = buf.StoreU64(offset = base_off, value = gal.slot_comp_ids[i]))
+        w = w.BitOr(other = buf.StoreU32(offset = base_off + 8u32, value = gal.slot_order[i]))
+        w = w.BitOr(other = buf.StoreU8(offset = base_off + 12u32, value = gal.slot_pinned[i]))
+        w = w.BitOr(other = buf.StoreU8(offset = base_off + 13u32, value = 0u8))
+        w = w.BitOr(other = buf.StoreU8(offset = base_off + 14u32, value = 0u8))
+        w = w.BitOr(other = buf.StoreU8(offset = base_off + 15u32, value = 0u8))
+        i = i + 1
+    end
+    if w != 0u64 then
+        ret 0x82C2u16
+    end
+    let body_len = 24u32 + (8u32 * 16u32)
+    let crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = body_len)
+    let w_crc = buf.StoreU32(offset = offset + body_len, value = crc)
+    if w_crc != 0u64 then
+        ret 0x82C2u16
+    end
+    ret 0u16
+end
+
+func DecodeHgalFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, GallerySnapshot)
+    let magic = buf.LoadU32(offset = offset)
+    if magic != 0x4C41_4748u32 then
+        ret (0x82C1u16, EmptyGallerySnapshot())
+    end
+    let vf = buf.LoadU32(offset = offset + 4u32)
+    let ver = vf.BitAnd(other = 0xFFFFu32).ToU16()
+    let flags = vf.Shr(bits = 16u32).ToU16()
+    if ver != 1u16 then
+        ret (0x82C1u16, EmptyGallerySnapshot())
+    end
+    if flags != 0u16 then
+        ret (0x82C6u16, EmptyGallerySnapshot())
+    end
+    let slot_count = buf.LoadU32(offset = offset + 8u32)
+    if slot_count > 8u32 then
+        ret (0x82C1u16, EmptyGallerySnapshot())
+    end
+    let body_len = 24u32 + (8u32 * 16u32)
+    let stored_crc = buf.LoadU32(offset = offset + body_len)
+    let calc_crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = body_len)
+    if stored_crc != calc_crc then
+        ret (0x82C1u16, EmptyGallerySnapshot())
+    end
+
+    let yaw = buf.LoadU32(offset = offset + 12u32).ToI32()
+    let ypan = buf.LoadU32(offset = offset + 16u32).ToI32()
+    let fov = buf.LoadU32(offset = offset + 20u32).ToI32()
+    var ids = mut [0u64; 8]
+    var orders = mut [0u32; 8]
+    var pins = mut [0u8; 8]
+    var i : i32 = 0
+    while i < 8 do
+        let base_off = (offset + 24u32) + (i.ToU32() * 16u32)
+        ids[i] = buf.LoadU64(offset = base_off)
+        orders[i] = buf.LoadU32(offset = base_off + 8u32)
+        pins[i] = buf.LoadU8(offset = base_off + 12u32)
+        i = i + 1
+    end
+    ret (0u16, GallerySnapshot with
+        version = ver
+        flags = flags
+        slot_count = slot_count
+        yaw_milli = yaw
+        y_pan_milli = ypan
+        fov_milli = fov
+        slot_comp_ids = ids
+        slot_order = orders
+        slot_pinned = pins
+    end)
+end
+
+// Bounded "HDLT" DeltaJournal record framing inside a 4 KiB DiskEdgeActor sector BufferCap.
+// Fixed 32-byte record layout: magic("HDLT": 4) | flags(2) | payload_len(2) | comp_id(8) | log_seq(8) | event_val(4) | crc32(4).
+func DeltaRecordStride yields u32 ret 32u32 end
+
+func WriteDeltaRecordToBuffer
+    buf : borrow! io.BufferCap
+    slot_idx : u32
+    compartment_id : u64
+    log_seq : u64
+    event_val : u32
+yields u16
+    if slot_idx >= 128u32 then
+        ret 0x82C3u16
+    end
+    let off = slot_idx * 32u32
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = off, value = 0x544C_4448u32)) // "HDLT"
+    w = w.BitOr(other = buf.StoreU32(offset = off + 4u32, value = 4u32))    // flags=0, payload_len=4
+    w = w.BitOr(other = buf.StoreU64(offset = off + 8u32, value = compartment_id))
+    w = w.BitOr(other = buf.StoreU64(offset = off + 16u32, value = log_seq))
+    w = w.BitOr(other = buf.StoreU32(offset = off + 24u32, value = event_val))
+    if w != 0u64 then
+        ret 0x82C2u16
+    end
+    let crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = off, length = 28u32)
+    let w_crc = buf.StoreU32(offset = off + 28u32, value = crc)
+    if w_crc != 0u64 then
+        ret 0x82C2u16
+    end
+    ret 0u16
+end
+
+// Power-loss DeltaJournal crash recovery scanner:
+// Scans records 0..max_slots, replays every valid CRC32 record with monotonic log_seq > anchor_seq,
+// and cleanly discards any torn/corrupted trailing record (returning replayed_count, highest_seq, checksum, torn_count).
+func ReplayDeltaJournalFromBuffer
+    buf : borrow! io.BufferCap
+    max_slots : u32
+    anchor_seq : u64
+yields (u32, u64, u64, u32)
+    var replayed : u32 = 0u32
+    var highest_seq : u64 = anchor_seq
+    var state_acc : u64 = 0u64
+    var torn : u32 = 0u32
+    var i : u32 = 0u32
+    var cap_slots : u32 = max_slots
+    if cap_slots > 128u32 then
+        cap_slots = 128u32
+    end
+    while i < cap_slots do
+        let off = i * 32u32
+        if (off + 32u32) > buf.byte_length then
+            i = cap_slots
+        else
+            let magic = buf.LoadU32(offset = off)
+            if magic == 0u32 then
+                // Reached clean unused tail.
+                i = cap_slots
+            elsif magic != 0x544C_4448u32 then
+                // Torn/partial write at tail -> stop cleanly without corrupting prior state!
+                torn = torn + 1u32
+                i = cap_slots
+            else
+                let flags_and_len = buf.LoadU32(offset = off + 4u32)
+                if flags_and_len != 4u32 then
+                    torn = torn + 1u32
+                    i = cap_slots
+                else
+                    let stored_crc = buf.LoadU32(offset = off + 28u32)
+                    let calc_crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = off, length = 28u32)
+                    if stored_crc != calc_crc then
+                        torn = torn + 1u32
+                        i = cap_slots
+                    else
+                        let log_seq = buf.LoadU64(offset = off + 16u32)
+                        let ev = buf.LoadU32(offset = off + 24u32)
+                        if log_seq > highest_seq then
+                            highest_seq = log_seq
+                            replayed = replayed + 1u32
+                            state_acc = state_acc.AddWrap(other = ev.ToU64().MulWrap(other = log_seq))
+                        end
+                        i = i + 1u32
+                    end
+                end
+            end
+        end
+    end
+    ret (replayed, highest_seq, state_acc, torn)
+end
+
+// SignedRoot timeline, anti-rollback enforcement, non-destructive Undo history,
+// bounded DeltaJournal compaction, and explicit ForkConflict detection & merge resolution!
+struct SignedRootTimeline
+has
+    rev_occupied : Array[16, u8]
+    rev_seq : Array[16, u64]
+    rev_root_w0 : Array[16, u64]
+    rev_root_w1 : Array[16, u64]
+    rev_root_w2 : Array[16, u64]
+    rev_root_w3 : Array[16, u64]
+    rev_state_w0 : Array[16, u64]
+    rev_parent_a : Array[16, u64]
+    rev_parent_b : Array[16, u64]
+    rev_anchor_seq : Array[16, u64]
+    rev_count : i32
+
+    // Current primary head + optional concurrent fork head (full 256-bit Hash256 + anti-rollback floor!).
+    head_seq : u64
+    head_hash_w0 : u64
+    head_hash_w1 : u64
+    head_hash_w2 : u64
+    head_hash_w3 : u64
+    head_state_w0 : u64
+    min_retained_seq : u64
+    fork_active : bool
+    fork_seq : u64
+    fork_hash_w0 : u64
+    fork_hash_w1 : u64
+    fork_hash_w2 : u64
+    fork_hash_w3 : u64
+    fork_state_w0 : u64
+    last_merge_parent_a : u64
+    last_merge_parent_b : u64
+    last_delta_seq : u64
+    compacted_anchor_seq : u64
+    undo_count : u32
+    merge_count : u32
+
+    func IsConflicted yields bool
+        ret fork_active
+    end
+
+    func CurrentHeadSeq yields u64
+        ret head_seq
+    end
+
+    func CurrentStateHash yields u64
+        ret head_state_w0
+    end
+
+    func CurrentForkHashW0 yields u64
+        ret fork_hash_w0
+    end
+
+    func MinRetainedSeq yields u64
+        ret min_retained_seq
+    end
+
+    func LastMergeParents yields (u64, u64)
+        ret (last_merge_parent_a, last_merge_parent_b)
+    end
+
+    func RevisionCount yields i32
+        ret rev_count
+    end
+
+    func FindRevisionBySeq
+        seq : u64
+    yields i32
+        var i : i32 = 0
+        while i < 16 do
+            if (rev_occupied[i] == 1u8) and (rev_seq[i] == seq) then
+                ret i
+            end
+            i = i + 1
+        end
+        ret -1
+    end
+
+    // Commits a local monotonic SignedRoot revision (fast-forward from current head, anti-rollback protected).
+    // Also compacts DeltaJournal anchor through delta_anchor_seq and maintains min_retained_seq!
+    mut func CommitLocalRevision
+        new_root_hash : hjob.Hash256
+        state_hash_w0 : u64
+        delta_anchor_seq : u64
+    yields (u16, u64)
+        if fork_active then
+            ret (0x82C4u16, head_seq)
+        end
+        if new_root_hash.IsZero() then
+            ret (0x82C1u16, head_seq)
+        end
+        if delta_anchor_seq < compacted_anchor_seq then
+            ret (0x82C2u16, head_seq)
+        end
+        if head_seq == 0xFFFF_FFFF_FFFF_FFFFu64 then
+            ret (0x82C9u16, head_seq)
+        end
+        let next_seq = head_seq + 1u64
+        let slot = rev_count % 16
+        rev_occupied[slot] = 1u8
+        rev_seq[slot] = next_seq
+        rev_root_w0[slot] = new_root_hash.w0
+        rev_root_w1[slot] = new_root_hash.w1
+        rev_root_w2[slot] = new_root_hash.w2
+        rev_root_w3[slot] = new_root_hash.w3
+        rev_state_w0[slot] = state_hash_w0
+        rev_parent_a[slot] = head_hash_w0
+        rev_parent_b[slot] = 0u64
+        rev_anchor_seq[slot] = delta_anchor_seq
+        rev_count = rev_count + 1
+
+        var m_min : u64 = next_seq
+        var k : i32 = 0
+        while k < 16 do
+            if (rev_occupied[k] == 1u8) and (rev_seq[k] < m_min) then
+                m_min = rev_seq[k]
+            end
+            k = k + 1
+        end
+        min_retained_seq = m_min
+
+        head_seq = next_seq
+        head_hash_w0 = new_root_hash.w0
+        head_hash_w1 = new_root_hash.w1
+        head_hash_w2 = new_root_hash.w2
+        head_hash_w3 = new_root_hash.w3
+        head_state_w0 = state_hash_w0
+        compacted_anchor_seq = delta_anchor_seq
+        if delta_anchor_seq > last_delta_seq then
+            last_delta_seq = delta_anchor_seq
+        end
+        ret (0u16, next_seq)
+    end
+
+    // Appends a post-checkpoint delta sequence (strictly monotonic anti-rollback).
+    mut func AppendDelta
+        log_seq : u64
+    yields u16
+        if log_seq <= last_delta_seq then
+            ret 0x82C2u16
+        end
+        last_delta_seq = log_seq
+        ret 0u16
+    end
+
+    // Non-destructive time-travel Undo: commits a NEW monotonic SignedRoot revision pointing to
+    // target_seq's immutable state root without destroying intermediate history!
+    mut func UndoToRevision
+        target_seq : u64
+        new_root_hash : hjob.Hash256
+    yields (u16, u64, u64)
+        if fork_active then
+            ret (0x82C4u16, head_seq, head_state_w0)
+        end
+        if new_root_hash.IsZero() then
+            ret (0x82C1u16, head_seq, head_state_w0)
+        end
+        if head_seq == 0xFFFF_FFFF_FFFF_FFFFu64 then
+            ret (0x82C9u16, head_seq, head_state_w0)
+        end
+        let idx = self.FindRevisionBySeq(seq = target_seq)
+        if idx < 0 then
+            ret (0x82C5u16, head_seq, head_state_w0)
+        end
+        let restored_state = rev_state_w0[idx]
+        let next_seq = head_seq + 1u64
+        let slot = rev_count % 16
+        rev_occupied[slot] = 1u8
+        rev_seq[slot] = next_seq
+        rev_root_w0[slot] = new_root_hash.w0
+        rev_root_w1[slot] = new_root_hash.w1
+        rev_root_w2[slot] = new_root_hash.w2
+        rev_root_w3[slot] = new_root_hash.w3
+        rev_state_w0[slot] = restored_state
+        rev_parent_a[slot] = head_hash_w0
+        rev_parent_b[slot] = 0u64
+        rev_anchor_seq[slot] = last_delta_seq
+        rev_count = rev_count + 1
+
+        var m_min : u64 = next_seq
+        var k : i32 = 0
+        while k < 16 do
+            if (rev_occupied[k] == 1u8) and (rev_seq[k] < m_min) then
+                m_min = rev_seq[k]
+            end
+            k = k + 1
+        end
+        min_retained_seq = m_min
+
+        head_seq = next_seq
+        head_hash_w0 = new_root_hash.w0
+        head_hash_w1 = new_root_hash.w1
+        head_hash_w2 = new_root_hash.w2
+        head_hash_w3 = new_root_hash.w3
+        head_state_w0 = restored_state
+        compacted_anchor_seq = last_delta_seq
+        undo_count = undo_count + 1u32
+        ret (0u16, next_seq, restored_state)
+    end
+
+    // Ingests a remote SignedRoot revision using full 256-bit hash comparisons & anti-rollback floor:
+    // - Rejects unsigned, zero hash, remote_seq == 0, or stale rollback (remote_seq < min_retained_seq or known ancestor)!
+    // - Never silently overwrites an active fork head (fails closed with ErrForkAlreadyActive 0x82CC)!
+    // - Fast-forwards cleanly if remote_seq > head_seq AND full 256-bit remote_parent_hash == head_hash.
+    // - Detects offline concurrent divergence and preserves BOTH heads returning ErrForkConflict (0x82C4)!
+    mut func IngestRemoteSignedRoot
+        remote_seq : u64
+        remote_root_hash : hjob.Hash256
+        remote_parent_hash : hjob.Hash256
+        remote_state_w0 : u64
+        sig_verified : bool
+    yields u16
+        if ((not sig_verified) or remote_root_hash.IsZero()) or (remote_seq == 0u64) then
+            ret 0x82C1u16
+        end
+        let eq_head = ((remote_root_hash.w0 == head_hash_w0) and (remote_root_hash.w1 == head_hash_w1)) and ((remote_root_hash.w2 == head_hash_w2) and (remote_root_hash.w3 == head_hash_w3))
+        if (remote_seq == head_seq) and eq_head then
+            ret 0u16
+        end
+        if fork_active then
+            let eq_fork = ((remote_root_hash.w0 == fork_hash_w0) and (remote_root_hash.w1 == fork_hash_w1)) and ((remote_root_hash.w2 == fork_hash_w2) and (remote_root_hash.w3 == fork_hash_w3))
+            if (remote_seq == fork_seq) and eq_fork then
+                ret 0x82C4u16
+            end
+            // Never silently clobber an existing active fork head!
+            ret 0x82CCu16
+        end
+        // Fast-forward dominance check: strictly higher seq AND full 256-bit direct causal child of current head!
+        let parent_eq_head = ((remote_parent_hash.w0 == head_hash_w0) and (remote_parent_hash.w1 == head_hash_w1)) and ((remote_parent_hash.w2 == head_hash_w2) and (remote_parent_hash.w3 == head_hash_w3))
+        if (remote_seq > head_seq) and (parent_eq_head or (head_seq == 0u64)) then
+            let slot = rev_count % 16
+            rev_occupied[slot] = 1u8
+            rev_seq[slot] = remote_seq
+            rev_root_w0[slot] = remote_root_hash.w0
+            rev_root_w1[slot] = remote_root_hash.w1
+            rev_root_w2[slot] = remote_root_hash.w2
+            rev_root_w3[slot] = remote_root_hash.w3
+            rev_state_w0[slot] = remote_state_w0
+            rev_parent_a[slot] = remote_parent_hash.w0
+            rev_parent_b[slot] = 0u64
+            rev_anchor_seq[slot] = compacted_anchor_seq
+            rev_count = rev_count + 1
+
+            var m_min : u64 = remote_seq
+            var k : i32 = 0
+            while k < 16 do
+                if (rev_occupied[k] == 1u8) and (rev_seq[k] < m_min) then
+                    m_min = rev_seq[k]
+                end
+                k = k + 1
+            end
+            min_retained_seq = m_min
+
+            head_seq = remote_seq
+            head_hash_w0 = remote_root_hash.w0
+            head_hash_w1 = remote_root_hash.w1
+            head_hash_w2 = remote_root_hash.w2
+            head_hash_w3 = remote_root_hash.w3
+            head_state_w0 = remote_state_w0
+            ret 0u16
+        end
+        // Anti-rollback floor: reject any stale sequence evicted below min_retained_seq (prevents fork DoS after >16 commits!).
+        if (min_retained_seq > 0u64) and (remote_seq < min_retained_seq) then
+            ret 0x82C1u16
+        end
+        // Reject stale rollback strictly below current head if already in our retained causal history (full 256-bit match!).
+        if remote_seq < head_seq then
+            let known = self.FindRevisionBySeq(seq = remote_seq)
+            if known >= 0 then
+                let eq_known = ((rev_root_w0[known] == remote_root_hash.w0) and (rev_root_w1[known] == remote_root_hash.w1)) and ((rev_root_w2[known] == remote_root_hash.w2) and (rev_root_w3[known] == remote_root_hash.w3))
+                if eq_known then
+                    ret 0x82C1u16
+                end
+            end
+        end
+        // Concurrent offline fork: preserve both full 256-bit heads explicitly!
+        fork_active = true
+        fork_seq = remote_seq
+        fork_hash_w0 = remote_root_hash.w0
+        fork_hash_w1 = remote_root_hash.w1
+        fork_hash_w2 = remote_root_hash.w2
+        fork_hash_w3 = remote_root_hash.w3
+        fork_state_w0 = remote_state_w0
+        ret 0x82C4u16
+    end
+
+    // Deterministic multi-parent ForkConflict merge resolution:
+    // Produces merged SignedRoot M with seq = max(head_seq, fork_seq) + 1 carrying canonically sorted
+    // (parent_a, parent_b) and deterministic commutative merged state digest, collapsing ForkSet back to Clean!
+    mut func ResolveForkMerge
+        merged_root_hash : hjob.Hash256
+    yields (u16, u64, u64)
+        if not fork_active then
+            ret (0x82C5u16, head_seq, head_state_w0)
+        end
+        if merged_root_hash.IsZero() then
+            ret (0x82C1u16, head_seq, head_state_w0)
+        end
+        var base_seq : u64 = head_seq
+        if fork_seq > head_seq then
+            base_seq = fork_seq
+        end
+        if base_seq == 0xFFFF_FFFF_FFFF_FFFFu64 then
+            ret (0x82C9u16, head_seq, head_state_w0)
+        end
+        let merged_seq = base_seq + 1u64
+
+        // Canonical 256-bit parent sorting so Node A and Node B record identical (parent_a, parent_b)!
+        var fork_lt_head : bool = false
+        if fork_hash_w0 < head_hash_w0 then
+            fork_lt_head = true
+        elsif (fork_hash_w0 == head_hash_w0) and (fork_hash_w1 < head_hash_w1) then
+            fork_lt_head = true
+        elsif ((fork_hash_w0 == head_hash_w0) and (fork_hash_w1 == head_hash_w1)) and (fork_hash_w2 < head_hash_w2) then
+            fork_lt_head = true
+        elsif (((fork_hash_w0 == head_hash_w0) and (fork_hash_w1 == head_hash_w1)) and (fork_hash_w2 == head_hash_w2)) and (fork_hash_w3 < head_hash_w3) then
+            fork_lt_head = true
+        end
+        var canon_pa : u64 = head_hash_w0
+        var canon_pb : u64 = fork_hash_w0
+        if fork_lt_head then
+            canon_pa = fork_hash_w0
+            canon_pb = head_hash_w0
+        end
+
+        // Commutative deterministic merge combiner (order-independent across A/B nodes!).
+        var lo_state : u64 = head_state_w0
+        var hi_state : u64 = fork_state_w0
+        if fork_state_w0 < head_state_w0 then
+            lo_state = fork_state_w0
+            hi_state = head_state_w0
+        end
+        let merged_state = (lo_state.MulWrap(other = 0x9E37_79B9_7F4A_7C15u64)).BitXor(other = hi_state.Rotl(bits = 17u32))
+
+        let slot = rev_count % 16
+        rev_occupied[slot] = 1u8
+        rev_seq[slot] = merged_seq
+        rev_root_w0[slot] = merged_root_hash.w0
+        rev_root_w1[slot] = merged_root_hash.w1
+        rev_root_w2[slot] = merged_root_hash.w2
+        rev_root_w3[slot] = merged_root_hash.w3
+        rev_state_w0[slot] = merged_state
+        rev_parent_a[slot] = canon_pa
+        rev_parent_b[slot] = canon_pb
+        rev_anchor_seq[slot] = last_delta_seq
+        rev_count = rev_count + 1
+
+        var m_min : u64 = merged_seq
+        var k : i32 = 0
+        while k < 16 do
+            if (rev_occupied[k] == 1u8) and (rev_seq[k] < m_min) then
+                m_min = rev_seq[k]
+            end
+            k = k + 1
+        end
+        min_retained_seq = m_min
+
+        last_merge_parent_a = canon_pa
+        last_merge_parent_b = canon_pb
+        head_seq = merged_seq
+        head_hash_w0 = merged_root_hash.w0
+        head_hash_w1 = merged_root_hash.w1
+        head_hash_w2 = merged_root_hash.w2
+        head_hash_w3 = merged_root_hash.w3
+        head_state_w0 = merged_state
+        fork_active = false
+        fork_seq = 0u64
+        fork_hash_w0 = 0u64
+        fork_hash_w1 = 0u64
+        fork_hash_w2 = 0u64
+        fork_hash_w3 = 0u64
+        fork_state_w0 = 0u64
+        merge_count = merge_count + 1u32
+        ret (0u16, merged_seq, merged_state)
+    end
+end
+
+func NewSignedRootTimeline yields mut SignedRootTimeline
+    ret mut SignedRootTimeline with
+        rev_occupied = mut [0u8; 16]
+        rev_seq = mut [0u64; 16]
+        rev_root_w0 = mut [0u64; 16]
+        rev_root_w1 = mut [0u64; 16]
+        rev_root_w2 = mut [0u64; 16]
+        rev_root_w3 = mut [0u64; 16]
+        rev_state_w0 = mut [0u64; 16]
+        rev_parent_a = mut [0u64; 16]
+        rev_parent_b = mut [0u64; 16]
+        rev_anchor_seq = mut [0u64; 16]
+        rev_count = 0
+        head_seq = 0u64
+        head_hash_w0 = 0u64
+        head_hash_w1 = 0u64
+        head_hash_w2 = 0u64
+        head_hash_w3 = 0u64
+        head_state_w0 = 0u64
+        min_retained_seq = 0u64
+        fork_active = false
+        fork_seq = 0u64
+        fork_hash_w0 = 0u64
+        fork_hash_w1 = 0u64
+        fork_hash_w2 = 0u64
+        fork_hash_w3 = 0u64
+        fork_state_w0 = 0u64
+        last_merge_parent_a = 0u64
+        last_merge_parent_b = 0u64
+        last_delta_seq = 0u64
+        compacted_anchor_seq = 0u64
+        undo_count = 0u32
+        merge_count = 0u32
+    end
+end

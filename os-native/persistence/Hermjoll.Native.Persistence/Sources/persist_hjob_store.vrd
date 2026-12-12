@@ -1,0 +1,1049 @@
+// HermjollOS Native Content-Addressed HJOB Merkle Store & T2 Block-Mapped Disk Layout (persist/hjob_store)
+// Normative Specs: SPEC-NETWORK-CONTENT-ADDRESSING (R3-02), SPEC-HERMJOLLOS-ORTHOGONAL-PERSISTENCE (R4-01), ADR-002 (R7-05)
+// 100% pure native Verdandi — zero C# persistence logic, unprivileged (AllowExternLasm = false).
+
+import std/io as io
+
+// Magic & format constants (little-endian).
+func HjobMagic yields u32 ret 0x424F_4A48u32 end // ASCII "HJOB"
+func HjobVersion yields u8 ret 1u8 end
+func HashAlgSha256 yields u8 ret 1u8 end
+func HdskMagic yields u32 ret 0x4B53_4448u32 end // ASCII "HDSK"
+func HdskVersion yields u32 ret 1u32 end
+func HidxMagic yields u32 ret 0x5844_4948u32 end // ASCII "HIDX"
+func SectorBytes yields u32 ret 4096u32 end
+func MaxHjobBodyBytes yields u32 ret 65536u32 end
+
+// Normative HJOB ObjectKind codes (SPEC-NETWORK-CONTENT-ADDRESSING Section 3).
+func KindRawLeaf yields u8 ret 1u8 end
+func KindMerkleBranch yields u8 ret 2u8 end
+func KindStructNode yields u8 ret 3u8 end
+func KindCodeBundle yields u8 ret 4u8 end
+func KindRegionImage yields u8 ret 5u8 end
+func KindSignedRoot yields u8 ret 6u8 end
+
+// Standardized Persistence status & error codes.
+func PersistOk yields u16 ret 0u16 end
+func ErrHashMismatch yields u16 ret 0x82C0u16 end
+func ErrInvalidMagic yields u16 ret 0x82C1u16 end
+func ErrCorruptBlock yields u16 ret 0x82C2u16 end
+func ErrStorageQuotaExceeded yields u16 ret 0x82C3u16 end
+func ErrForkConflict yields u16 ret 0x82C4u16 end
+func ErrUnknownCheckpoint yields u16 ret 0x82C5u16 end
+func ErrInvalidFlags yields u16 ret 0x82C6u16 end
+func ErrNotFound yields u16 ret 0x82C7u16 end
+func ErrDanglingChild yields u16 ret 0x82C8u16 end
+func ErrDiskFull yields u16 ret 0x82C9u16 end
+func ErrInvalidEnvelope yields u16 ret 0x82CAu16 end
+
+// Disk sector layout constants (4 KiB sectors over DiskEdgeActor).
+func SectorSuperblockA yields u64 ret 0u64 end
+func SectorSuperblockB yields u64 ret 1u64 end
+func SectorIndexTable yields u64 ret 2u64 end
+func SectorDeltaJournal yields u64 ret 3u64 end
+func SectorDataStart yields u64 ret 4u64 end
+func MaxIndexedBlocks yields i32 ret 16 end
+
+// 256-bit ContentHash represented as 4 little-endian u64 words (matches Laeradr.Isa.Model.ContentHash).
+struct Hash256
+has
+    w0 : u64
+    w1 : u64
+    w2 : u64
+    w3 : u64
+
+    func IsZero yields bool
+        ret ((w0 == 0u64) and (w1 == 0u64)) and ((w2 == 0u64) and (w3 == 0u64))
+    end
+
+    func Equals
+        other : Hash256
+    yields bool
+        ret ((w0 == other.w0) and (w1 == other.w1)) and ((w2 == other.w2) and (w3 == other.w3))
+    end
+
+    func Key64 yields u64
+        ret w0.BitXor(other = w1.Rotl(bits = 13u32)).BitXor(other = w2.Rotl(bits = 29u32)).BitXor(other = w3.Rotl(bits = 47u32))
+    end
+end
+
+func ZeroHash256 yields Hash256
+    ret Hash256 with w0 = 0u64, w1 = 0u64, w2 = 0u64, w3 = 0u64 end
+end
+
+func MakeHash256
+    w0 : u64
+    w1 : u64
+    w2 : u64
+    w3 : u64
+yields Hash256
+    ret Hash256 with w0 = w0, w1 = w1, w2 = w2, w3 = w3 end
+end
+
+func ReadHash256FromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields Hash256
+    let w0 = buf.LoadU64(offset = offset)
+    let w1 = buf.LoadU64(offset = offset + 8u32)
+    let w2 = buf.LoadU64(offset = offset + 16u32)
+    let w3 = buf.LoadU64(offset = offset + 24u32)
+    ret Hash256 with w0 = w0, w1 = w1, w2 = w2, w3 = w3 end
+end
+
+func WriteHash256ToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    h : Hash256
+yields u64
+    let s0 = buf.StoreU64(offset = offset, value = h.w0)
+    let s1 = buf.StoreU64(offset = offset + 8u32, value = h.w1)
+    let s2 = buf.StoreU64(offset = offset + 16u32, value = h.w2)
+    let s3 = buf.StoreU64(offset = offset + 24u32, value = h.w3)
+    ret ((s0.AddWrap(other = s1)).AddWrap(other = s2)).AddWrap(other = s3)
+end
+
+// Writes the 16-byte canonical domain-separation prefix "HERMJOLL-OBJ-V1\0" into a BufferCap.
+func WriteHjobDomainPrefixToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields u64
+    let s0 = buf.StoreU32(offset = offset, value = 0x4D52_4548u32)        // "HERM"
+    let s1 = buf.StoreU32(offset = offset + 4u32, value = 0x4C4C_4F4Au32) // "JOLL"
+    let s2 = buf.StoreU32(offset = offset + 8u32, value = 0x4A42_4F2Du32) // "-OBJ"
+    let s3 = buf.StoreU32(offset = offset + 12u32, value = 0x0031_562Du32) // "-V1\0"
+    ret ((s0.AddWrap(other = s1)).AddWrap(other = s2)).AddWrap(other = s3)
+end
+
+// Computes standard IEEE CRC32 directly over a BufferCap byte range (zero C# checksum logic).
+func ComputeBufferCrc32
+    buf : borrow! io.BufferCap
+    offset : u32
+    length : u32
+yields u32
+    var crc : u32 = 0xFFFF_FFFFu32
+    var i : u32 = 0u32
+    while i < length do
+        let b = buf.LoadU8(offset = offset + i).ToU32()
+        crc = crc.BitXor(other = b)
+        var bit : i32 = 0
+        while bit < 8 do
+            if crc.BitAnd(other = 1u32) != 0u32 then
+                crc = crc.Shr(bits = 1u32).BitXor(other = 0xEDB8_8320u32)
+            else
+                crc = crc.Shr(bits = 1u32)
+            end
+            bit = bit + 1
+        end
+        i = i + 1u32
+    end
+    ret crc.BitNot()
+end
+
+// Canonical 32-byte HJOB v1 object header (SPEC-NETWORK-CONTENT-ADDRESSING Section 2).
+struct HjobHeader
+has
+    magic : u32
+    version : u8
+    hash_alg : u8
+    kind : u8
+    flags : u8
+    child_count : u32
+    payload_len : u32
+    logical_size : u64
+    schema_tag : u32
+    reserved : u32
+end
+
+func MakeHjobHeader
+    kind : u8
+    flags : u8
+    child_count : u32
+    payload_len : u32
+    logical_size : u64
+    schema_tag : u32
+yields HjobHeader
+    ret HjobHeader with
+        magic = 0x424F_4A48u32
+        version = 1u8
+        hash_alg = 1u8
+        kind = kind
+        flags = flags
+        child_count = child_count
+        payload_len = payload_len
+        logical_size = logical_size
+        schema_tag = schema_tag
+        reserved = 0u32
+    end
+end
+
+func EmptyHjobHeader yields HjobHeader
+    ret HjobHeader with
+        magic = 0u32
+        version = 0u8
+        hash_alg = 0u8
+        kind = 0u8
+        flags = 0u8
+        child_count = 0u32
+        payload_len = 0u32
+        logical_size = 0u64
+        schema_tag = 0u32
+        reserved = 0u32
+    end
+end
+
+// Fail-closed validation of canonical HJOB v1 header invariants (flags == 0 in v1, reserved == 0, 64 KiB cap).
+func ValidateHjobHeader
+    hdr : HjobHeader
+yields u16
+    if hdr.magic != 0x424F_4A48u32 then
+        ret 0x82C1u16
+    end
+    if (hdr.version != 1u8) or (hdr.hash_alg != 1u8) then
+        ret 0x82CAu16
+    end
+    if (hdr.kind < 1u8) or (hdr.kind > 6u8) then
+        ret 0x82CAu16
+    end
+    if hdr.flags != 0u8 then
+        ret 0x82C6u16
+    end
+    if hdr.reserved != 0u32 then
+        ret 0x82CAu16
+    end
+    if (hdr.kind == 1u8) and (hdr.child_count != 0u32) then
+        ret 0x82CAu16
+    end
+    if (hdr.kind == 2u8) and (hdr.payload_len != 0u32) then
+        ret 0x82CAu16
+    end
+    if (hdr.kind == 6u8) and (hdr.child_count == 0u32) then
+        ret 0x82CAu16
+    end
+    if hdr.child_count > 1638u32 then
+        ret 0x82CAu16
+    end
+    var entry_stride : u32 = 32u32
+    if hdr.kind == 2u8 then
+        entry_stride = 40u32
+    end
+    let link_bytes = hdr.child_count * entry_stride
+    if (hdr.payload_len > 65536u32) or (link_bytes > (65536u32 - hdr.payload_len)) then
+        ret 0x82CAu16
+    end
+    ret 0u16
+end
+
+// Encodes a validated 32-byte HJOB v1 header directly into a hardware DMA BufferCap via @tcb_buf_store_*.
+func EncodeHjobHeaderToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    hdr : HjobHeader
+yields u16
+    let st = ValidateHjobHeader(hdr = hdr)
+    if st != 0u16 then
+        ret st
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = hdr.magic))
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 4u32, value = hdr.version))
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 5u32, value = hdr.hash_alg))
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 6u32, value = hdr.kind))
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 7u32, value = hdr.flags))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 8u32, value = hdr.child_count))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 12u32, value = hdr.payload_len))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 16u32, value = hdr.logical_size))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 24u32, value = hdr.schema_tag))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 28u32, value = hdr.reserved))
+    if w != 0u64 then
+        ret 0x82C2u16
+    end
+    ret 0u16
+end
+
+// Decodes and fail-closed validates a 32-byte HJOB v1 header directly from a hardware DMA BufferCap.
+func DecodeHjobHeaderFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, HjobHeader)
+    let magic = buf.LoadU32(offset = offset)
+    let version = buf.LoadU8(offset = offset + 4u32)
+    let hash_alg = buf.LoadU8(offset = offset + 5u32)
+    let kind = buf.LoadU8(offset = offset + 6u32)
+    let flags = buf.LoadU8(offset = offset + 7u32)
+    let child_count = buf.LoadU32(offset = offset + 8u32)
+    let payload_len = buf.LoadU32(offset = offset + 12u32)
+    let logical_size = buf.LoadU64(offset = offset + 16u32)
+    let schema_tag = buf.LoadU32(offset = offset + 24u32)
+    let reserved = buf.LoadU32(offset = offset + 28u32)
+    let hdr = HjobHeader with
+        magic = magic
+        version = version
+        hash_alg = hash_alg
+        kind = kind
+        flags = flags
+        child_count = child_count
+        payload_len = payload_len
+        logical_size = logical_size
+        schema_tag = schema_tag
+        reserved = reserved
+    end
+    let st = ValidateHjobHeader(hdr = hdr)
+    if st != 0u16 then
+        ret (st, EmptyHjobHeader())
+    end
+    ret (0u16, hdr)
+end
+
+// Verifies a hardware CryptoEdgeActor SHA-256 digest in `digest_buf[digest_offset..+32]` against `expected_hash`.
+func VerifyHjobDigestInBuffer
+    digest_buf : borrow! io.BufferCap
+    digest_offset : u32
+    expected_hash : Hash256
+yields u16
+    if expected_hash.IsZero() then
+        ret 0x82C0u16
+    end
+    let actual = ReadHash256FromBuffer(buf = borrow! digest_buf, offset = digest_offset)
+    if not actual.Equals(other = expected_hash) then
+        ret 0x82C0u16
+    end
+    ret 0u16
+end
+
+// Stages an entire canonical HJOB object with its 16-byte domain-separation prefix into `hash_in_buf`
+// so CryptoEdgeActor.Sha256 can hash it directly via DMA, AND writes the canonical envelope (without prefix)
+// into `sector_buf[0..envelope_len]` for DiskEdgeActor.WriteBlocks!
+func StageHjobEnvelopeForHashAndDisk
+    sector_buf : borrow! io.BufferCap
+    hash_in_buf : borrow! io.BufferCap
+    hdr : HjobHeader
+    child0 : Hash256
+    has_child0 : bool
+    payload_seed : u64
+yields (u16, u32, u32)
+    let v_st = ValidateHjobHeader(hdr = hdr)
+    if v_st != 0u16 then
+        ret (v_st, 0u32, 0u32)
+    end
+    // Single-child helper supports 0 or 1 32-byte child link (not 40-byte MerkleBranch entries).
+    if (hdr.kind == 2u8) or (hdr.child_count > 1u32) then
+        ret (0x82CAu16, 0u32, 0u32)
+    end
+    if ((hdr.child_count == 1u32) and (not has_child0)) or ((hdr.child_count == 0u32) and has_child0) then
+        ret (0x82CAu16, 0u32, 0u32)
+    end
+    let child_bytes = hdr.child_count * 32u32
+    let req_env_len = (32u32 + child_bytes) + hdr.payload_len
+    let req_hash_len = 16u32 + req_env_len
+    if (req_env_len > sector_buf.byte_length) or (req_hash_len > hash_in_buf.byte_length) then
+        ret (0x82C2u16, 0u32, 0u32)
+    end
+
+    let st = EncodeHjobHeaderToBuffer(buf = borrow! sector_buf, offset = 0u32, hdr = hdr)
+    if st != 0u16 then
+        ret (st, 0u32, 0u32)
+    end
+    var w : u64 = WriteHjobDomainPrefixToBuffer(buf = borrow! hash_in_buf, offset = 0u32)
+    let st2 = EncodeHjobHeaderToBuffer(buf = borrow! hash_in_buf, offset = 16u32, hdr = hdr)
+    if st2 != 0u16 then
+        ret (st2, 0u32, 0u32)
+    end
+
+    var body_off : u32 = 32u32
+    if has_child0 and (hdr.child_count == 1u32) then
+        w = w.BitOr(other = WriteHash256ToBuffer(buf = borrow! sector_buf, offset = body_off, h = child0))
+        w = w.BitOr(other = WriteHash256ToBuffer(buf = borrow! hash_in_buf, offset = 16u32 + body_off, h = child0))
+        body_off = body_off + 32u32
+    end
+
+    // Deterministic payload fill when payload_len > 0 (caller may also overwrite bytes before hashing).
+    var i : u32 = 0u32
+    while i < hdr.payload_len do
+        let mixed = payload_seed.AddWrap(other = i.ToU64().MulWrap(other = 0x9E37_79B9_7F4A_7C15u64))
+        let byte_val = mixed.BitXor(other = mixed.Shr(bits = 24u32)).ToU8()
+        w = w.BitOr(other = sector_buf.StoreU8(offset = body_off + i, value = byte_val))
+        w = w.BitOr(other = hash_in_buf.StoreU8(offset = (16u32 + body_off) + i, value = byte_val))
+        i = i + 1u32
+    end
+
+    if w != 0u64 then
+        ret (0x82C2u16, 0u32, 0u32)
+    end
+    let envelope_len = body_off + hdr.payload_len
+    let hash_input_len = 16u32 + envelope_len
+    ret (0u16, envelope_len, hash_input_len)
+end
+
+// Copies a raw HJOB envelope from a read-back DiskEdgeActor sector buffer into a CryptoEdgeActor SHA-256
+// input buffer prepended with "HERMJOLL-OBJ-V1\0", validating header invariants and buffer bounds fail-closed first.
+func PrepareDiskSectorForSha256Verify
+    sector_buf : borrow! io.BufferCap
+    hash_in_buf : borrow! io.BufferCap
+yields (u16, HjobHeader, u32)
+    if sector_buf.byte_length < 32u32 then
+        ret (0x82C2u16, EmptyHjobHeader(), 0u32)
+    end
+    let (hdr_st, hdr) = DecodeHjobHeaderFromBuffer(buf = borrow! sector_buf, offset = 0u32)
+    if hdr_st != 0u16 then
+        ret (hdr_st, EmptyHjobHeader(), 0u32)
+    end
+    var entry_stride : u32 = 32u32
+    if hdr.kind == 2u8 then
+        entry_stride = 40u32
+    end
+    let envelope_len = (32u32 + (hdr.child_count * entry_stride)) + hdr.payload_len
+    if ((envelope_len > 4096u32) or (envelope_len > sector_buf.byte_length)) or ((16u32 + envelope_len) > hash_in_buf.byte_length) then
+        ret (0x82C2u16, EmptyHjobHeader(), 0u32)
+    end
+    var w : u64 = WriteHjobDomainPrefixToBuffer(buf = borrow! hash_in_buf, offset = 0u32)
+    var i : u32 = 0u32
+    while i < envelope_len do
+        let b = sector_buf.LoadU8(offset = i)
+        w = w.BitOr(other = hash_in_buf.StoreU8(offset = 16u32 + i, value = b))
+        i = i + 1u32
+    end
+    if w != 0u64 then
+        ret (0x82C2u16, EmptyHjobHeader(), 0u32)
+    end
+    ret (0u16, hdr, 16u32 + envelope_len)
+end
+
+// Dual-slot A/B atomic superblock ("HDSK", 100 bytes: 96-byte body + 4-byte CRC32 at offset 96 over [0..96]).
+struct DiskSuperblock
+has
+    magic : u32
+    version : u32
+    commit_seq : u64
+    active_blocks : u32
+    index_count : u32
+    bitmap_lo : u64
+    bitmap_hi : u64
+    signed_root_seq : u64
+    signed_root_hash : Hash256
+    delta_anchor_seq : u64
+    flush_gen : u64
+    crc32 : u32
+end
+
+func EmptySuperblock yields DiskSuperblock
+    ret DiskSuperblock with
+        magic = 0u32
+        version = 0u32
+        commit_seq = 0u64
+        active_blocks = 0u32
+        index_count = 0u32
+        bitmap_lo = 0u64
+        bitmap_hi = 0u64
+        signed_root_seq = 0u64
+        signed_root_hash = ZeroHash256()
+        delta_anchor_seq = 0u64
+        flush_gen = 0u64
+        crc32 = 0u32
+    end
+end
+
+// Encodes superblock into a 4 KiB sector BufferCap with trailing CRC32 at offset 96.
+// Returns (status, crc32) so 0x0000_0000 is never ambiguously overloaded as an error sentinel.
+func EncodeSuperblockToBuffer
+    buf : borrow! io.BufferCap
+    sb : DiskSuperblock
+yields (u16, u32)
+    if (buf.byte_length < 100u32) or (sb.commit_seq == 0u64) then
+        ret (0x82C2u16, 0u32)
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = 0u32, value = 0x4B53_4448u32)) // "HDSK"
+    w = w.BitOr(other = buf.StoreU32(offset = 4u32, value = 1u32))
+    w = w.BitOr(other = buf.StoreU64(offset = 8u32, value = sb.commit_seq))
+    w = w.BitOr(other = buf.StoreU32(offset = 16u32, value = sb.active_blocks))
+    w = w.BitOr(other = buf.StoreU32(offset = 20u32, value = sb.index_count))
+    w = w.BitOr(other = buf.StoreU64(offset = 24u32, value = sb.bitmap_lo))
+    w = w.BitOr(other = buf.StoreU64(offset = 32u32, value = sb.bitmap_hi))
+    w = w.BitOr(other = buf.StoreU64(offset = 40u32, value = sb.signed_root_seq))
+    w = w.BitOr(other = WriteHash256ToBuffer(buf = borrow! buf, offset = 48u32, h = sb.signed_root_hash))
+    w = w.BitOr(other = buf.StoreU64(offset = 80u32, value = sb.delta_anchor_seq))
+    w = w.BitOr(other = buf.StoreU64(offset = 88u32, value = sb.flush_gen))
+    if w != 0u64 then
+        ret (0x82C2u16, 0u32)
+    end
+    let crc = ComputeBufferCrc32(buf = borrow! buf, offset = 0u32, length = 96u32)
+    let w_crc = buf.StoreU32(offset = 96u32, value = crc)
+    if w_crc != 0u64 then
+        ret (0x82C2u16, 0u32)
+    end
+    ret (0u16, crc)
+end
+
+// Decodes and verifies superblock magic, version, non-zero commit_seq, and CRC32 directly from a DiskEdgeActor sector BufferCap.
+func DecodeSuperblockFromBuffer
+    buf : borrow! io.BufferCap
+yields (u16, DiskSuperblock)
+    if buf.byte_length < 100u32 then
+        ret (0x82C2u16, EmptySuperblock())
+    end
+    let magic = buf.LoadU32(offset = 0u32)
+    if magic != 0x4B53_4448u32 then
+        ret (0x82C1u16, EmptySuperblock())
+    end
+    let ver = buf.LoadU32(offset = 4u32)
+    if ver != 1u32 then
+        ret (0x82C2u16, EmptySuperblock())
+    end
+    let cseq = buf.LoadU64(offset = 8u32)
+    if cseq == 0u64 then
+        ret (0x82C2u16, EmptySuperblock())
+    end
+    let stored_crc = buf.LoadU32(offset = 96u32)
+    let computed_crc = ComputeBufferCrc32(buf = borrow! buf, offset = 0u32, length = 96u32)
+    if stored_crc != computed_crc then
+        ret (0x82C2u16, EmptySuperblock())
+    end
+    let sb = DiskSuperblock with
+        magic = magic
+        version = ver
+        commit_seq = cseq
+        active_blocks = buf.LoadU32(offset = 16u32)
+        index_count = buf.LoadU32(offset = 20u32)
+        bitmap_lo = buf.LoadU64(offset = 24u32)
+        bitmap_hi = buf.LoadU64(offset = 32u32)
+        signed_root_seq = buf.LoadU64(offset = 40u32)
+        signed_root_hash = ReadHash256FromBuffer(buf = borrow! buf, offset = 48u32)
+        delta_anchor_seq = buf.LoadU64(offset = 80u32)
+        flush_gen = buf.LoadU64(offset = 88u32)
+        crc32 = stored_crc
+    end
+    ret (0u16, sb)
+end
+
+// Selects the strictly newer valid superblock across A (sector 0) and B (sector 1).
+// Rejects commit_seq == 0; torn/corrupt slot is cleanly ignored!
+func SelectActiveSuperblock
+    sb_a_buf : borrow! io.BufferCap
+    sb_b_buf : borrow! io.BufferCap
+yields (u16, u8, DiskSuperblock)
+    let (st_a, sb_a) = DecodeSuperblockFromBuffer(buf = borrow! sb_a_buf)
+    let (st_b, sb_b) = DecodeSuperblockFromBuffer(buf = borrow! sb_b_buf)
+    let ok_a = (st_a == 0u16) and (sb_a.commit_seq > 0u64)
+    let ok_b = (st_b == 0u16) and (sb_b.commit_seq > 0u64)
+    if ok_a and ok_b then
+        if sb_b.commit_seq > sb_a.commit_seq then
+            ret (0u16, 1u8, sb_b)
+        else
+            ret (0u16, 0u8, sb_a)
+        end
+    elsif ok_a then
+        ret (0u16, 0u8, sb_a)
+    elsif ok_b then
+        ret (0u16, 1u8, sb_b)
+    else
+        ret (0x82C2u16, 0u8, EmptySuperblock())
+    end
+end
+
+// Block-mapped T2 HJOB Merkle store with allocation bitmap, content-hash index table,
+// Merkle DAG child-pin reachability enforcement, and A/B superblock slot alternation.
+struct HjobBlockStore
+has
+    occupied : Array[16, u8]
+    hash_w0 : Array[16, u64]
+    hash_w1 : Array[16, u64]
+    hash_w2 : Array[16, u64]
+    hash_w3 : Array[16, u64]
+    sector_ids : Array[16, u32]
+    payload_lens : Array[16, u32]
+    kinds : Array[16, u8]
+    pinned : Array[16, u8]
+    child_count : Array[16, u8]
+    child0_slot : Array[16, i32]
+    child1_slot : Array[16, i32]
+    bitmap_lo : u64
+    block_count : u32
+    commit_seq : u64
+    active_sb_slot : u8
+    last_flush_gen : u64
+
+    func BlockCount yields u32
+        ret block_count
+    end
+
+    func FindSlotByHash
+        h : Hash256
+    yields i32
+        var i : i32 = 0
+        while i < 16 do
+            if occupied[i] == 1u8 then
+                let eq = ((hash_w0[i] == h.w0) and (hash_w1[i] == h.w1)) and ((hash_w2[i] == h.w2) and (hash_w3[i] == h.w3))
+                if eq then
+                    ret i
+                end
+            end
+            i = i + 1
+        end
+        ret -1
+    end
+
+    func LookupSector
+        h : Hash256
+    yields (u16, u32, u32, u8)
+        let idx = self.FindSlotByHash(h = h)
+        if idx < 0 then
+            ret (0x82C7u16, 0u32, 0u32, 0u8)
+        end
+        ret (0u16, sector_ids[idx], payload_lens[idx], kinds[idx])
+    end
+
+    // Allocates a free sector (sectors 4..19 mapped to bits 0..15 of bitmap_lo) and records HJOB metadata.
+    // Deduplicates identical ContentHash in O(slots) without allocating a duplicate sector!
+    mut func PutBlock
+        h : Hash256
+        kind : u8
+        payload_len : u32
+        has_child0 : bool
+        child0_hash : Hash256
+        has_child1 : bool
+        child1_hash : Hash256
+    yields (u16, u32, i32)
+        if h.IsZero() then
+            ret (0x82C0u16, 0u32, -1)
+        end
+        if (kind < 1u8) or (kind > 6u8) then
+            ret (0x82CAu16, 0u32, -1)
+        end
+        if payload_len > 65536u32 then
+            ret (0x82CAu16, 0u32, -1)
+        end
+        if (kind == 1u8) and (has_child0 or has_child1) then
+            ret (0x82CAu16, 0u32, -1)
+        end
+        if (kind == 2u8) and (payload_len != 0u32) then
+            ret (0x82CAu16, 0u32, -1)
+        end
+        if (kind == 6u8) and ((not has_child0) and (not has_child1)) then
+            ret (0x82CAu16, 0u32, -1)
+        end
+        let existing = self.FindSlotByHash(h = h)
+        if existing >= 0 then
+            ret (0u16, sector_ids[existing], existing)
+        end
+
+        var c0 : i32 = -1
+        var c1 : i32 = -1
+        var c_cnt : u8 = 0u8
+        if has_child0 then
+            c0 = self.FindSlotByHash(h = child0_hash)
+            if c0 < 0 then
+                ret (0x82C8u16, 0u32, -1)
+            end
+            c_cnt = c_cnt + 1u8
+        end
+        if has_child1 then
+            c1 = self.FindSlotByHash(h = child1_hash)
+            if c1 < 0 then
+                ret (0x82C8u16, 0u32, -1)
+            end
+            c_cnt = c_cnt + 1u8
+        end
+
+        var slot : i32 = 0
+        while slot < 16 do
+            if occupied[slot] == 0u8 then
+                let bit = 1u64.Shl(bits = slot.ToU32())
+                bitmap_lo = bitmap_lo.BitOr(other = bit)
+                let sec = 4u32 + slot.ToU32()
+                occupied[slot] = 1u8
+                hash_w0[slot] = h.w0
+                hash_w1[slot] = h.w1
+                hash_w2[slot] = h.w2
+                hash_w3[slot] = h.w3
+                sector_ids[slot] = sec
+                payload_lens[slot] = payload_len
+                kinds[slot] = kind
+                pinned[slot] = 0u8
+                child_count[slot] = c_cnt
+                child0_slot[slot] = c0
+                child1_slot[slot] = c1
+                block_count = block_count + 1u32
+                ret (0u16, sec, slot)
+            end
+            slot = slot + 1
+        end
+        ret (0x82C9u16, 0u32, -1)
+    end
+
+    // Two-phase iterative Merkle DAG child-pin reachability:
+    // Phase 1 validates every reachable descendant exists (with bounds checks) without mutating pinned[].
+    // Phase 2 commits pinned[k] = 1u8 atomically ONLY if the entire reachable subgraph is intact!
+    mut func PinRecursiveDag
+        root_hash : Hash256
+    yields (u16, u32)
+        let root_idx = self.FindSlotByHash(h = root_hash)
+        if root_idx < 0 then
+            ret (0x82C7u16, 0u32)
+        end
+        var stack = mut [0; 16]
+        var visited = mut [0u8; 16]
+        var sp : i32 = 0
+        stack[sp] = root_idx
+        sp = sp + 1
+
+        var pinned_count : u32 = 0u32
+        while sp > 0 do
+            sp = sp - 1
+            let cur = stack[sp]
+            if (cur < 0) or (cur >= 16) then
+                ret (0x82C8u16, 0u32)
+            end
+            if visited[cur] == 0u8 then
+                if occupied[cur] == 0u8 then
+                    ret (0x82C8u16, 0u32)
+                end
+                visited[cur] = 1u8
+                pinned_count = pinned_count + 1u32
+                if child_count[cur] >= 1u8 then
+                    let c0 = child0_slot[cur]
+                    if ((c0 < 0) or (c0 >= 16)) or (occupied[c0] == 0u8) then
+                        ret (0x82C8u16, 0u32)
+                    end
+                    if (visited[c0] == 0u8) and (sp < 16) then
+                        stack[sp] = c0
+                        sp = sp + 1
+                    end
+                end
+                if child_count[cur] >= 2u8 then
+                    let c1 = child1_slot[cur]
+                    if ((c1 < 0) or (c1 >= 16)) or (occupied[c1] == 0u8) then
+                        ret (0x82C8u16, 0u32)
+                    end
+                    if (visited[c1] == 0u8) and (sp < 16) then
+                        stack[sp] = c1
+                        sp = sp + 1
+                    end
+                end
+            end
+        end
+
+        // Phase 2: commit all pins atomically after full reachability verification!
+        var k : i32 = 0
+        while k < 16 do
+            if visited[k] == 1u8 then
+                pinned[k] = 1u8
+            end
+            k = k + 1
+        end
+        ret (0u16, pinned_count)
+    end
+
+    func IsPinned
+        h : Hash256
+    yields bool
+        let idx = self.FindSlotByHash(h = h)
+        if idx < 0 then
+            ret false
+        end
+        ret pinned[idx] == 1u8
+    end
+
+    // Frees an unpinned, unreferenced block sector and clears its bitmap bit.
+    // Refuses to delete pinned blocks OR blocks still referenced as child0/child1 by any live parent!
+    mut func DeleteUnpinned
+        h : Hash256
+    yields u16
+        let idx = self.FindSlotByHash(h = h)
+        if idx < 0 then
+            ret 0x82C7u16
+        end
+        if pinned[idx] == 1u8 then
+            ret 0x82C3u16
+        end
+        var p : i32 = 0
+        while p < 16 do
+            if (occupied[p] == 1u8) and (p != idx) then
+                let ref0 = (child_count[p] >= 1u8) and (child0_slot[p] == idx)
+                let ref1 = (child_count[p] >= 2u8) and (child1_slot[p] == idx)
+                if ref0 or ref1 then
+                    ret 0x82C3u16
+                end
+            end
+            p = p + 1
+        end
+        let bit = 1u64.Shl(bits = idx.ToU32())
+        bitmap_lo = bitmap_lo.BitAnd(other = bit.BitNot())
+        occupied[idx] = 0u8
+        hash_w0[idx] = 0u64
+        hash_w1[idx] = 0u64
+        hash_w2[idx] = 0u64
+        hash_w3[idx] = 0u64
+        sector_ids[idx] = 0u32
+        payload_lens[idx] = 0u32
+        kinds[idx] = 0u8
+        child_count[idx] = 0u8
+        child0_slot[idx] = -1
+        child1_slot[idx] = -1
+        if block_count > 0u32 then
+            block_count = block_count - 1u32
+        end
+        ret 0u16
+    end
+
+    // Serializes the full content-hash index table (HIDX header + 16 fixed 56-byte entries + CRC32) into sector 2 BufferCap.
+    // Returns (status, crc32) so 0u32 is never overloaded as an error sentinel.
+    func SerializeIndexToBuffer
+        idx_buf : borrow! io.BufferCap
+    yields (u16, u32)
+        let total_len = 16u32 + (16u32 * 56u32)
+        if idx_buf.byte_length < (total_len + 4u32) then
+            ret (0x82C2u16, 0u32)
+        end
+        var w : u64 = 0u64
+        w = w.BitOr(other = idx_buf.StoreU32(offset = 0u32, value = 0x5844_4948u32)) // "HIDX"
+        w = w.BitOr(other = idx_buf.StoreU32(offset = 4u32, value = 1u32))
+        w = w.BitOr(other = idx_buf.StoreU32(offset = 8u32, value = block_count))
+        w = w.BitOr(other = idx_buf.StoreU32(offset = 12u32, value = 16u32))
+        var i : i32 = 0
+        while i < 16 do
+            let base_off = 16u32 + (i.ToU32() * 56u32)
+            w = w.BitOr(other = idx_buf.StoreU8(offset = base_off, value = occupied[i]))
+            w = w.BitOr(other = idx_buf.StoreU8(offset = base_off + 1u32, value = kinds[i]))
+            w = w.BitOr(other = idx_buf.StoreU8(offset = base_off + 2u32, value = pinned[i]))
+            w = w.BitOr(other = idx_buf.StoreU8(offset = base_off + 3u32, value = child_count[i]))
+            w = w.BitOr(other = idx_buf.StoreU32(offset = base_off + 4u32, value = sector_ids[i]))
+            w = w.BitOr(other = idx_buf.StoreU32(offset = base_off + 8u32, value = payload_lens[i]))
+            var c0_enc : u32 = 0xFFFF_FFFFu32
+            if child0_slot[i] >= 0 then
+                c0_enc = child0_slot[i].ToU32()
+            end
+            var c1_enc : u32 = 0xFFFF_FFFFu32
+            if child1_slot[i] >= 0 then
+                c1_enc = child1_slot[i].ToU32()
+            end
+            w = w.BitOr(other = idx_buf.StoreU32(offset = base_off + 12u32, value = c0_enc))
+            w = w.BitOr(other = idx_buf.StoreU32(offset = base_off + 16u32, value = c1_enc))
+            w = w.BitOr(other = idx_buf.StoreU32(offset = base_off + 20u32, value = 0u32))
+            w = w.BitOr(other = idx_buf.StoreU64(offset = base_off + 24u32, value = hash_w0[i]))
+            w = w.BitOr(other = idx_buf.StoreU64(offset = base_off + 32u32, value = hash_w1[i]))
+            w = w.BitOr(other = idx_buf.StoreU64(offset = base_off + 40u32, value = hash_w2[i]))
+            w = w.BitOr(other = idx_buf.StoreU64(offset = base_off + 48u32, value = hash_w3[i]))
+            i = i + 1
+        end
+        if w != 0u64 then
+            ret (0x82C2u16, 0u32)
+        end
+        let crc = ComputeBufferCrc32(buf = borrow! idx_buf, offset = 0u32, length = total_len)
+        let w_crc = idx_buf.StoreU32(offset = total_len, value = crc)
+        if w_crc != 0u64 then
+            ret (0x82C2u16, 0u32)
+        end
+        ret (0u16, crc)
+    end
+
+    // Restores the full content-hash index table from sector 2 BufferCap after a cold reboot.
+    // Validates CRC32 and ALL slot field invariants fail-closed BEFORE mutating any store fields!
+    mut func DeserializeIndexFromBuffer
+        idx_buf : borrow! io.BufferCap
+    yields u16
+        let total_len = 16u32 + (16u32 * 56u32)
+        if idx_buf.byte_length < (total_len + 4u32) then
+            ret 0x82C2u16
+        end
+        let magic = idx_buf.LoadU32(offset = 0u32)
+        let ver = idx_buf.LoadU32(offset = 4u32)
+        if (magic != 0x5844_4948u32) or (ver != 1u32) then
+            ret 0x82C1u16
+        end
+        let stored_crc = idx_buf.LoadU32(offset = total_len)
+        let calc_crc = ComputeBufferCrc32(buf = borrow! idx_buf, offset = 0u32, length = total_len)
+        if stored_crc != calc_crc then
+            ret 0x82C2u16
+        end
+
+        // Phase 1: pre-validate every slot entry strictly before mutating self.
+        var v : i32 = 0
+        while v < 16 do
+            let base_off = 16u32 + (v.ToU32() * 56u32)
+            let occ = idx_buf.LoadU8(offset = base_off)
+            let knd = idx_buf.LoadU8(offset = base_off + 1u32)
+            let pin = idx_buf.LoadU8(offset = base_off + 2u32)
+            let cc = idx_buf.LoadU8(offset = base_off + 3u32)
+            let sec = idx_buf.LoadU32(offset = base_off + 4u32)
+            let plen = idx_buf.LoadU32(offset = base_off + 8u32)
+            let c0_raw = idx_buf.LoadU32(offset = base_off + 12u32)
+            let c1_raw = idx_buf.LoadU32(offset = base_off + 16u32)
+            if occ > 1u8 then
+                ret 0x82C2u16
+            end
+            if occ == 1u8 then
+                if ((knd < 1u8) or (knd > 6u8)) or ((pin > 1u8) or (cc > 2u8)) then
+                    ret 0x82C2u16
+                end
+                if (sec != (4u32 + v.ToU32())) or (plen > 65536u32) then
+                    ret 0x82C2u16
+                end
+                let c0_bad = (c0_raw != 0xFFFF_FFFFu32) and (c0_raw >= 16u32)
+                let c1_bad = (c1_raw != 0xFFFF_FFFFu32) and (c1_raw >= 16u32)
+                if c0_bad or c1_bad then
+                    ret 0x82C2u16
+                end
+                if ((cc >= 1u8) and (c0_raw >= 16u32)) or ((cc >= 2u8) and (c1_raw >= 16u32)) then
+                    ret 0x82C2u16
+                end
+            else
+                if (pin != 0u8) or (cc != 0u8) then
+                    ret 0x82C2u16
+                end
+            end
+            v = v + 1
+        end
+
+        // Phase 2: apply validated entries.
+        var live : u32 = 0u32
+        var bm : u64 = 0u64
+        var i : i32 = 0
+        while i < 16 do
+            let base_off = 16u32 + (i.ToU32() * 56u32)
+            let occ = idx_buf.LoadU8(offset = base_off)
+            occupied[i] = occ
+            kinds[i] = idx_buf.LoadU8(offset = base_off + 1u32)
+            pinned[i] = idx_buf.LoadU8(offset = base_off + 2u32)
+            child_count[i] = idx_buf.LoadU8(offset = base_off + 3u32)
+            sector_ids[i] = idx_buf.LoadU32(offset = base_off + 4u32)
+            payload_lens[i] = idx_buf.LoadU32(offset = base_off + 8u32)
+            let c0_raw = idx_buf.LoadU32(offset = base_off + 12u32)
+            let c1_raw = idx_buf.LoadU32(offset = base_off + 16u32)
+            if c0_raw == 0xFFFF_FFFFu32 then
+                child0_slot[i] = -1
+            else
+                child0_slot[i] = c0_raw.ToI32()
+            end
+            if c1_raw == 0xFFFF_FFFFu32 then
+                child1_slot[i] = -1
+            else
+                child1_slot[i] = c1_raw.ToI32()
+            end
+            hash_w0[i] = idx_buf.LoadU64(offset = base_off + 24u32)
+            hash_w1[i] = idx_buf.LoadU64(offset = base_off + 32u32)
+            hash_w2[i] = idx_buf.LoadU64(offset = base_off + 40u32)
+            hash_w3[i] = idx_buf.LoadU64(offset = base_off + 48u32)
+            if occ == 1u8 then
+                live = live + 1u32
+                bm = bm.BitOr(other = 1u64.Shl(bits = i.ToU32()))
+            end
+            i = i + 1
+        end
+        block_count = live
+        bitmap_lo = bm
+        ret 0u16
+    end
+
+    // Restores dual-slot A/B superblock monotonicity state after DeserializeIndexFromBuffer on cold reboot!
+    // Verifies sb.commit_seq > 0, sb.active_blocks == block_count, and sb.bitmap_lo == bitmap_lo.
+    mut func RestoreSuperblockState
+        chosen_slot : u8
+        sb : DiskSuperblock
+    yields u16
+        if (chosen_slot > 1u8) or (sb.commit_seq == 0u64) then
+            ret 0x82C2u16
+        end
+        if (sb.active_blocks != block_count) or (sb.bitmap_lo != bitmap_lo) then
+            ret 0x82C2u16
+        end
+        active_sb_slot = chosen_slot
+        commit_seq = sb.commit_seq
+        last_flush_gen = sb.flush_gen
+        ret 0u16
+    end
+
+    // Prepares the next alternating A/B superblock slot (commit_seq + 1), encodes it into sb_buf,
+    // and returns (status, target_sector [0 or 1], commit_seq, crc32). Fails closed at commit_seq == u64::MAX!
+    mut func PrepareNextSuperblockCommit
+        sb_buf : borrow! io.BufferCap
+        signed_root_seq : u64
+        signed_root_hash : Hash256
+        delta_anchor_seq : u64
+        flush_gen : u64
+    yields (u16, u64, u64, u32)
+        if commit_seq == 0xFFFF_FFFF_FFFF_FFFFu64 then
+            ret (0x82C9u16, 0u64, commit_seq, 0u32)
+        end
+        let next_seq = commit_seq + 1u64
+        let next_slot = active_sb_slot.BitXor(other = 1u8)
+        let sb = DiskSuperblock with
+            magic = 0x4B53_4448u32
+            version = 1u32
+            commit_seq = next_seq
+            active_blocks = block_count
+            index_count = block_count
+            bitmap_lo = bitmap_lo
+            bitmap_hi = 0u64
+            signed_root_seq = signed_root_seq
+            signed_root_hash = signed_root_hash
+            delta_anchor_seq = delta_anchor_seq
+            flush_gen = flush_gen
+            crc32 = 0u32
+        end
+        let (enc_st, crc) = EncodeSuperblockToBuffer(buf = borrow! sb_buf, sb = sb)
+        if enc_st != 0u16 then
+            ret (enc_st, 0u64, commit_seq, 0u32)
+        end
+        commit_seq = next_seq
+        active_sb_slot = next_slot
+        last_flush_gen = flush_gen
+        var target_sector : u64 = 1u64
+        if active_sb_slot == 0u8 then
+            target_sector = 0u64
+        end
+        ret (0u16, target_sector, commit_seq, crc)
+    end
+end
+
+func NewHjobBlockStore yields mut HjobBlockStore
+    ret mut HjobBlockStore with
+        occupied = mut [0u8; 16]
+        hash_w0 = mut [0u64; 16]
+        hash_w1 = mut [0u64; 16]
+        hash_w2 = mut [0u64; 16]
+        hash_w3 = mut [0u64; 16]
+        sector_ids = mut [0u32; 16]
+        payload_lens = mut [0u32; 16]
+        kinds = mut [0u8; 16]
+        pinned = mut [0u8; 16]
+        child_count = mut [0u8; 16]
+        child0_slot = mut [-1; 16]
+        child1_slot = mut [-1; 16]
+        bitmap_lo = 0u64
+        block_count = 0u32
+        commit_seq = 0u64
+        active_sb_slot = 1u8
+        last_flush_gen = 0u64
+    end
+end
+
+// Live hardware DiskEdgeActor & ClockEdgeActor query + crash-safe FlushBarrier directly over Std.Io -> @tcb_io_send!
+func ExecuteHardwareDiskFlushBarrier
+    disk_cap : io.DeviceCap
+    clock_cap : io.DeviceCap
+yields (u64, u64, u64)
+    let disk_blocks = disk_cap.Send(command = io.CmdDiskGetInfo(), argument = 0u64, payload_buf = 0u64)
+    let flush_gen = disk_cap.Send(command = io.CmdDiskFlushBarrier(), argument = 0u64, payload_buf = 0u64)
+    let clock_ticks = clock_cap.Send(command = io.CmdClockNow(), argument = 0u64, payload_buf = 0u64)
+    let _ = disk_cap.Release()
+    let _ = clock_cap.Release()
+    ret (disk_blocks, flush_gen, clock_ticks)
+end
+
+// Encodes the 16-byte DiskTrimRequest (start_block: u64, block_count: u32, reserved: u32) into trim_req_buf
+// for DiskEdgeActor TrimBlocks (CmdDiskTrimBlocks = 0x0504).
+func EncodeDiskTrimRequest
+    trim_req_buf : borrow! io.BufferCap
+    start_block : u64
+    block_count : u32
+yields u16
+    var w : u64 = 0u64
+    w = w.BitOr(other = trim_req_buf.StoreU64(offset = 0u32, value = start_block))
+    w = w.BitOr(other = trim_req_buf.StoreU32(offset = 8u32, value = block_count))
+    w = w.BitOr(other = trim_req_buf.StoreU32(offset = 12u32, value = 0u32))
+    if w != 0u64 then
+        ret 0x82C7u16
+    end
+    ret 0u16
+end

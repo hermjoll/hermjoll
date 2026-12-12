@@ -1,0 +1,343 @@
+// HermjollOS Native Identity Hardware DMA Bridge (id/hw_bridge)
+// Compiled with AllowExternLasm = true (thin intrinsic bridge over tcb_core.lasm & id_dma_bridge.lasm).
+// ZERO identity policy here — strictly marshals BufferCap DMA descriptors and hardware edge-tile SENDs.
+
+import std/bytes as bytes
+import std/io as io
+
+extern lasm func _IdIoSendRaw(cap_handle : u64, command : u64, argument : u64, payload_buf : u64) yields u64 = "@tcb_io_send"
+extern lasm func _IdIoSendChunk(cap_handle : u64, command : u64, argument : u64, payload : Array[64, u8]) yields (u32, u64) = "@id_io_send_chunk"
+extern lasm func _IdIoSendChunk2(cap_handle : u64, command : u64, argument : u64, chunk0 : Array[64, u8], chunk1 : Array[64, u8]) yields (u32, u64) = "@id_io_send_chunk2"
+extern lasm func _IdBufLoadU8(buf_handle : u64, byte_offset : u32) yields u8 = "@tcb_buf_load_u8"
+extern lasm func _IdBufStoreU8(buf_handle : u64, byte_offset : u32, value : u8) yields u64 = "@tcb_buf_store_u8"
+extern lasm func _IdBufLoadU32(buf_handle : u64, byte_offset : u32) yields u32 = "@tcb_buf_load_u32"
+extern lasm func _IdBufStoreU32(buf_handle : u64, byte_offset : u32, value : u32) yields u64 = "@tcb_buf_store_u32"
+extern lasm func _IdBufLoadU64(buf_handle : u64, byte_offset : u32) yields u64 = "@tcb_buf_load_u64"
+extern lasm func _IdBufStoreU64(buf_handle : u64, byte_offset : u32, value : u64) yields u64 = "@tcb_buf_store_u64"
+extern lasm func _IdBufFillZero(buf_handle : u64, byte_offset : u32, length : u32) yields u64 = "@tcb_extmem_fill_zero"
+extern lasm func _IdBufCopyRange(buf_handle : u64, dst_offset : u32, src_offset : u32, length : u32) yields u64 = "@tcb_extmem_copy"
+
+// Hardware-backed DMA BufferCap descriptor carried alongside its BufferCap wire metadata
+// so native Verdandi can encode canonical 32-byte BufferCap structs for Entropy/Crypto/Disk DMA.
+struct DmaBuf
+has
+    cap_handle : u64
+    buffer_id : u32
+    generation : u32
+    byte_length : u32
+    permissions : u16
+    owner_actor_id : u32
+
+    func LoadU8
+        offset : u32
+    yields u8
+        ret _IdBufLoadU8(buf_handle = cap_handle, byte_offset = offset)
+    end
+
+    func StoreU8
+        offset : u32
+        value : u8
+    yields u64
+        ret _IdBufStoreU8(buf_handle = cap_handle, byte_offset = offset, value = value)
+    end
+
+    func LoadU32
+        offset : u32
+    yields u32
+        ret _IdBufLoadU32(buf_handle = cap_handle, byte_offset = offset)
+    end
+
+    func StoreU32
+        offset : u32
+        value : u32
+    yields u64
+        ret _IdBufStoreU32(buf_handle = cap_handle, byte_offset = offset, value = value)
+    end
+
+    func LoadU64
+        offset : u32
+    yields u64
+        ret _IdBufLoadU64(buf_handle = cap_handle, byte_offset = offset)
+    end
+
+    func StoreU64
+        offset : u32
+        value : u64
+    yields u64
+        ret _IdBufStoreU64(buf_handle = cap_handle, byte_offset = offset, value = value)
+    end
+
+    func FillZero
+        offset : u32
+        length : u32
+    yields u64
+        ret _IdBufFillZero(buf_handle = cap_handle, byte_offset = offset, length = length)
+    end
+
+    func CopyRange
+        dst_offset : u32
+        src_offset : u32
+        length : u32
+    yields u64
+        ret _IdBufCopyRange(buf_handle = cap_handle, dst_offset = dst_offset, src_offset = src_offset, length = length)
+    end
+end
+
+func MakeDmaBuf
+    cap_handle : u64
+    buffer_id : u32
+    generation : u32
+    byte_length : u32
+    permissions : u16
+    owner_actor_id : u32
+yields DmaBuf
+    ret DmaBuf with
+        cap_handle = cap_handle
+        buffer_id = buffer_id
+        generation = generation
+        byte_length = byte_length
+        permissions = permissions
+        owner_actor_id = owner_actor_id
+    end
+end
+
+// Encodes a 32-byte canonical BufferCap header at `offset` (0 or 32) inside a 64-byte chunk.
+func EncodeBufferCapIntoChunk
+    chunk : borrow! Array[64, u8]
+    offset : i32
+    buf : DmaBuf
+yields None
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 0, value = buf.buffer_id)
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 4, value = buf.generation)
+    bytes.WriteU64Le(buf = borrow! chunk, offset = offset + 8, value = buf.byte_length.ToU64())
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 16, value = 64u32)
+    bytes.WriteU16Le(buf = borrow! chunk, offset = offset + 20, value = buf.permissions)
+    bytes.WriteU16Le(buf = borrow! chunk, offset = offset + 22, value = 0u16)
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 24, value = buf.owner_actor_id)
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 28, value = 0u32)
+    ret
+end
+
+// Live ClockEdgeActor.Now (DeviceKind 0x0001, CmdClockNow = 0x0000).
+func ClockNow
+    clock_cap : u64
+yields u64
+    ret _IdIoSendRaw(cap_handle = clock_cap, command = io.CmdClockNow(), argument = 0u64, payload_buf = 0u64)
+end
+
+// Live EntropyEdgeActor.GetRandomBytes via BufferCap DMA (DeviceKind 0x0005, CmdEntropyGetRandom = 0x0581).
+func EntropyFillDma
+    entropy_cap : u64
+    dst_buf : DmaBuf
+    dst_offset : u32
+    byte_count : u32
+yields (u32, u64)
+    var req = mut [0u8; 64]
+    EncodeBufferCapIntoChunk(chunk = borrow! req, offset = 0, buf = dst_buf)
+    bytes.WriteU32Le(buf = borrow! req, offset = 32, value = dst_offset)
+    bytes.WriteU32Le(buf = borrow! req, offset = 36, value = byte_count)
+    ret _IdIoSendChunk(cap_handle = entropy_cap, command = io.CmdEntropyGetRandom(), argument = 0u64, payload = req)
+end
+
+// Live DiskEdgeActor.WriteBlocks via BufferCap DMA (DeviceKind 0x0006, CmdDiskWriteBlocks = 0x0502).
+func DiskWriteBlocksDma
+    disk_cap : u64
+    src_buf : DmaBuf
+    start_block : u64
+    block_count : u32
+    buf_offset : u32
+yields (u32, u64)
+    var req = mut [0u8; 64]
+    EncodeBufferCapIntoChunk(chunk = borrow! req, offset = 0, buf = src_buf)
+    bytes.WriteU64Le(buf = borrow! req, offset = 32, value = start_block)
+    bytes.WriteU32Le(buf = borrow! req, offset = 40, value = block_count)
+    bytes.WriteU32Le(buf = borrow! req, offset = 44, value = buf_offset)
+    ret _IdIoSendChunk(cap_handle = disk_cap, command = io.CmdDiskWriteBlocks(), argument = 0u64, payload = req)
+end
+
+// Live DiskEdgeActor.ReadBlocks via BufferCap DMA (DeviceKind 0x0006, CmdDiskReadBlocks = 0x0501).
+func DiskReadBlocksDma
+    disk_cap : u64
+    dst_buf : DmaBuf
+    start_block : u64
+    block_count : u32
+    buf_offset : u32
+yields (u32, u64)
+    var req = mut [0u8; 64]
+    EncodeBufferCapIntoChunk(chunk = borrow! req, offset = 0, buf = dst_buf)
+    bytes.WriteU64Le(buf = borrow! req, offset = 32, value = start_block)
+    bytes.WriteU32Le(buf = borrow! req, offset = 40, value = block_count)
+    bytes.WriteU32Le(buf = borrow! req, offset = 44, value = buf_offset)
+    ret _IdIoSendChunk(cap_handle = disk_cap, command = io.CmdDiskReadBlocks(), argument = 0u64, payload = req)
+end
+
+// Live DiskEdgeActor.FlushBarrier (DeviceKind 0x0006, CmdDiskFlushBarrier = 0x0503).
+// Status-preserving variant returning (status: u32, flush_generation: u64) so disk errors never trap before wiping DMA secrets!
+func DiskFlushBarrierStatus
+    disk_cap : u64
+yields (u32, u64)
+    let empty = [0u8; 64]
+    ret _IdIoSendChunk(cap_handle = disk_cap, command = io.CmdDiskFlushBarrier(), argument = 0u64, payload = empty)
+end
+
+func DiskFlushBarrier
+    disk_cap : u64
+yields u64
+    let (st, gen) = DiskFlushBarrierStatus(disk_cap = disk_cap)
+    if st != 0u32 then
+        ret 0u64
+    end
+    ret gen
+end
+
+// Live CryptoEdgeActor DMA invocation (CryptoDispatchMode.DmaBuffers = 1, 80-byte CryptoDmaEnvelope in 2x64B chunks).
+func CryptoExecDma
+    crypto_cap : u64
+    command : u64
+    in_buf : DmaBuf
+    in_offset : u32
+    in_length : u32
+    out_buf : DmaBuf
+    out_offset : u32
+    out_capacity : u32
+yields (u32, u64)
+    var c0 = mut [0u8; 64]
+    EncodeBufferCapIntoChunk(chunk = borrow! c0, offset = 0, buf = in_buf)
+    EncodeBufferCapIntoChunk(chunk = borrow! c0, offset = 32, buf = out_buf)
+    var c1 = mut [0u8; 64]
+    bytes.WriteU32Le(buf = borrow! c1, offset = 0, value = in_offset)
+    bytes.WriteU32Le(buf = borrow! c1, offset = 4, value = in_length)
+    bytes.WriteU32Le(buf = borrow! c1, offset = 8, value = out_offset)
+    bytes.WriteU32Le(buf = borrow! c1, offset = 12, value = out_capacity)
+    ret _IdIoSendChunk2(cap_handle = crypto_cap, command = command, argument = 1u64, chunk0 = c0, chunk1 = c1)
+end
+
+// Convenience wrappers for live CryptoEdgeActor primitives over BufferCap DMA.
+func CryptoSha256Dma
+    crypto_cap : u64
+    buf : DmaBuf
+    in_offset : u32
+    in_length : u32
+    out_offset : u32
+yields (u32, u64)
+    ret CryptoExecDma(
+        crypto_cap = crypto_cap,
+        command = io.CmdCryptoSha256(),
+        in_buf = buf,
+        in_offset = in_offset,
+        in_length = in_length,
+        out_buf = buf,
+        out_offset = out_offset,
+        out_capacity = 32u32)
+end
+
+func CryptoArgon2idDma
+    crypto_cap : u64
+    buf : DmaBuf
+    in_offset : u32
+    in_length : u32
+    out_offset : u32
+    out_len : u32
+yields (u32, u64)
+    ret CryptoExecDma(
+        crypto_cap = crypto_cap,
+        command = io.CmdCryptoArgon2id(),
+        in_buf = buf,
+        in_offset = in_offset,
+        in_length = in_length,
+        out_buf = buf,
+        out_offset = out_offset,
+        out_capacity = out_len)
+end
+
+func CryptoChaChaSealDma
+    crypto_cap : u64
+    buf : DmaBuf
+    in_offset : u32
+    in_length : u32
+    out_offset : u32
+    out_capacity : u32
+yields (u32, u64)
+    ret CryptoExecDma(
+        crypto_cap = crypto_cap,
+        command = io.CmdCryptoAeadSeal(),
+        in_buf = buf,
+        in_offset = in_offset,
+        in_length = in_length,
+        out_buf = buf,
+        out_offset = out_offset,
+        out_capacity = out_capacity)
+end
+
+func CryptoChaChaOpenDma
+    crypto_cap : u64
+    buf : DmaBuf
+    in_offset : u32
+    in_length : u32
+    out_offset : u32
+    out_capacity : u32
+yields (u32, u64)
+    ret CryptoExecDma(
+        crypto_cap = crypto_cap,
+        command = io.CmdCryptoAeadOpen(),
+        in_buf = buf,
+        in_offset = in_offset,
+        in_length = in_length,
+        out_buf = buf,
+        out_offset = out_offset,
+        out_capacity = out_capacity)
+end
+
+func CryptoEd25519KeygenDma
+    crypto_cap : u64
+    buf : DmaBuf
+    seed_offset : u32
+    seed_length : u32
+    out_offset : u32
+yields (u32, u64)
+    ret CryptoExecDma(
+        crypto_cap = crypto_cap,
+        command = io.CmdCryptoEd25519Keygen(),
+        in_buf = buf,
+        in_offset = seed_offset,
+        in_length = seed_length,
+        out_buf = buf,
+        out_offset = out_offset,
+        out_capacity = 64u32)
+end
+
+func CryptoEd25519SignDma
+    crypto_cap : u64
+    buf : DmaBuf
+    in_offset : u32
+    in_length : u32
+    out_offset : u32
+yields (u32, u64)
+    ret CryptoExecDma(
+        crypto_cap = crypto_cap,
+        command = io.CmdCryptoEd25519Sign(),
+        in_buf = buf,
+        in_offset = in_offset,
+        in_length = in_length,
+        out_buf = buf,
+        out_offset = out_offset,
+        out_capacity = 64u32)
+end
+
+func CryptoEd25519VerifyDma
+    crypto_cap : u64
+    buf : DmaBuf
+    in_offset : u32
+    in_length : u32
+    out_offset : u32
+yields (u32, u64)
+    ret CryptoExecDma(
+        crypto_cap = crypto_cap,
+        command = io.CmdCryptoEd25519Verify(),
+        in_buf = buf,
+        in_offset = in_offset,
+        in_length = in_length,
+        out_buf = buf,
+        out_offset = out_offset,
+        out_capacity = 4u32)
+end

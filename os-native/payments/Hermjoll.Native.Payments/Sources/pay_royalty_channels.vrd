@@ -1,0 +1,614 @@
+// HermjollOS Native Notional Viewing Metering & "HVCH" Bidirectional PaymentVoucher Channels (pay/royalty_channels)
+// Normative Spec: SPEC-HERMJOLLOS-MICROPAYMENTS Section 2 & SPEC-UX-CAPABILITY-IDENTITY Section 4 (R7-06)
+// 100% pure native Verdandi (AllowExternLasm = false) — zero C# payments policy.
+//
+// Enforces:
+//   1. Notional Content-Viewing Royalty Metering (capability-and-identity-ux.md Section 4):
+//      - 5 s (5_000_000_000 ns) free grace period -> 0 uJ charged if closed early!
+//      - Continuous automatic notional debit/credit while focused at system baseline (100 uJ/s, zero prompts!).
+//      - 3 min (180_000_000_000 ns) unfocused auto-stop & gray-out flag (StateGrayedOut) until refocused!
+//      - Explicit has_unfocused_since flag (handles t = 0 cleanly) + SetFocus(true) idle-cutoff clamp!
+//      - OpenViewingMeter fails closed on invalid quote (rate = 0, requires_approval = true, AwaitingApproval).
+//      - Monotonic clock-regression guard (now_ns < last_tick_ns safely rejected without underflow!).
+//   2. Bidirectional "HVCH" PaymentVoucher Channels:
+//      - O(1) monotonic cumulative vouchers (seq > last_seq, last_cum < new_cum <= deposit).
+//      - Hardened BeginSettlement & DisputeSettlement: rejects zero dispute_window, seq==0 with cum>0,
+//        clock regression, unknown flags, expired issued_ticks, cumulative rollback, and strict `<` vs `>=` deadline!
+
+import pay/energy_ledger as led
+
+// Canonical little-endian wire magics (SPEC-HERMJOLLOS-MICROPAYMENTS Section 2).
+func MagicHquo yields u32 ret 0x4F55_5148u32 end // "HQUO"
+func MagicHvch yields u32 ret 0x4843_5648u32 end // "HVCH"
+func ProtocolVersion1 yields u16 ret 1u16 end
+
+// PriceQuote resource kinds.
+func ResourceStoragePinEpoch yields u16 ret 1u16 end
+func ResourceBandwidthBlock yields u16 ret 2u16 end
+func ResourceComputeSteps yields u16 ret 3u16 end
+func ResourceContentViewing yields u16 ret 4u16 end
+
+// ViewingMeter timing constants (nanoseconds).
+func GracePeriodNs yields u64 ret 5_000_000_000u64 end          // 5 seconds
+func UnfocusedIdleTimeoutNs yields u64 ret 180_000_000_000u64 end // 3 minutes
+func NsPerSecond yields u64 ret 1_000_000_000u64 end
+
+// ViewingMeter states.
+func MeterStateGrace yields u8 ret 0u8 end
+func MeterStateFocused yields u8 ret 1u8 end
+func MeterStateUnfocused yields u8 ret 2u8 end
+func MeterStateGrayedOut yields u8 ret 3u8 end
+func MeterStateAwaitingApproval yields u8 ret 4u8 end
+
+// PaymentVoucher flags & Channel states.
+func VoucherFlagNone yields u16 ret 0u16 end
+func VoucherFlagFinalClose yields u16 ret 1u16 end
+
+func ChannelStateEmpty yields u8 ret 0u8 end
+func ChannelStateOpen yields u8 ret 1u8 end
+func ChannelStateActive yields u8 ret 2u8 end
+func ChannelStateSettling yields u8 ret 3u8 end
+func ChannelStateClosed yields u8 ret 4u8 end
+
+// Signed "HQUO" PriceQuote record (SPEC-HERMJOLLOS-MICROPAYMENTS Section 2.1).
+struct PriceQuote
+has
+    magic : u32
+    version : u16
+    resource_kind : u16
+    provider_persona : u32
+    currency_id : u32
+    unit_size : u32
+    price_per_unit_uj : u64
+    valid_until_ns : u64
+    sig_verified : bool
+end
+
+func MakeViewingQuote
+    provider_persona : u32
+    rate_uj_per_sec : u64
+    valid_until_ns : u64
+    sig_verified : bool
+yields PriceQuote
+    ret PriceQuote with
+        magic = MagicHquo()
+        version = ProtocolVersion1()
+        resource_kind = ResourceContentViewing()
+        provider_persona = provider_persona
+        currency_id = led.CurrencyEnergyCredit()
+        unit_size = 1u32
+        price_per_unit_uj = rate_uj_per_sec
+        valid_until_ns = valid_until_ns
+        sig_verified = sig_verified
+    end
+end
+
+// Validates a "HQUO" PriceQuote (including unit_size == 1, provider match, distinct viewer/creator)
+// and reports whether it exceeds the automatic system baseline rate.
+func ValidateViewingQuote
+    quote : PriceQuote
+    viewer_persona : u32
+    creator_persona : u32
+    now_ns : u64
+yields (u16, bool)
+    if (quote.magic != MagicHquo()) or (quote.version != ProtocolVersion1()) then
+        ret (led.ErrQuoteExpiredOrInvalid(), true)
+    end
+    if (not quote.sig_verified) or (quote.resource_kind != ResourceContentViewing()) then
+        ret (led.ErrQuoteExpiredOrInvalid(), true)
+    end
+    if (quote.currency_id != led.CurrencyEnergyCredit()) or (quote.unit_size != 1u32) then
+        ret (led.ErrQuoteExpiredOrInvalid(), true)
+    end
+    if ((viewer_persona == 0u32) or (creator_persona == 0u32)) or (viewer_persona == creator_persona) then
+        ret (led.ErrQuoteExpiredOrInvalid(), true)
+    end
+    if quote.provider_persona != creator_persona then
+        ret (led.ErrQuoteExpiredOrInvalid(), true)
+    end
+    if now_ns > quote.valid_until_ns then
+        ret (led.ErrQuoteExpiredOrInvalid(), true)
+    end
+    let requires_approval = quote.price_per_unit_uj > led.BaselineViewingRateUjPerSec()
+    ret (led.PayOk(), requires_approval)
+end
+
+// Notional Content-Viewing Royalty Meter (capability-and-identity-ux.md Section 4).
+struct ViewingMeter
+has
+    viewer_persona : u32
+    creator_persona : u32
+    rate_uj_per_sec : u64
+    requires_approval : bool
+    creator_approved : bool
+    is_focused : bool
+    state : u8
+    opened_ns : u64
+    last_tick_ns : u64
+    has_unfocused_since : bool
+    unfocused_since_ns : u64
+    accumulated_billable_ns : u64
+    total_charged_uj : u64
+    remainder_ns : u64
+
+    func IsGrayedOut yields bool
+        ret state == MeterStateGrayedOut()
+    end
+
+    func RequiresApproval yields bool
+        ret requires_approval and (not creator_approved)
+    end
+
+    func State yields u8
+        ret state
+    end
+
+    func TotalChargedUj yields u64
+        ret total_charged_uj
+    end
+
+    // Explicit user approval for a creator "HQUO" rate above system baseline!
+    mut func ApproveCreatorQuote
+        approved : bool
+        now_ns : u64
+    yields u16
+        if now_ns < last_tick_ns then
+            ret led.ErrQuoteExpiredOrInvalid()
+        end
+        if rate_uj_per_sec == 0u64 then
+            ret led.ErrQuoteExpiredOrInvalid()
+        end
+        creator_approved = approved
+        if approved and (state == MeterStateAwaitingApproval()) then
+            last_tick_ns = now_ns
+            if is_focused then
+                state = MeterStateFocused()
+            else
+                state = MeterStateUnfocused()
+                has_unfocused_since = true
+                unfocused_since_ns = now_ns
+            end
+        end
+        ret led.PayOk()
+    end
+
+    // Focus transition:
+    //   - Losing focus records explicit `has_unfocused_since = true` (safe even at t = 0!).
+    //   - Regaining focus after >= 3 min unfocused without an intervening Tick clamps `last_tick_ns = now_ns`
+    //     (transitioning through gray-out cutoff so post-3-min unfocused time is NEVER billed!).
+    mut func SetFocus
+        focused : bool
+        now_ns : u64
+    yields u16
+        if now_ns < last_tick_ns then
+            ret led.ErrQuoteExpiredOrInvalid()
+        end
+        if focused then
+            let was_unfocused = not is_focused
+            if was_unfocused and has_unfocused_since then
+                let idle_deadline = unfocused_since_ns.AddSat(other = UnfocusedIdleTimeoutNs())
+                if now_ns >= idle_deadline then
+                    // Exceeded 3-min idle cutoff while unfocused without an intervening Tick ->
+                    // clamp last_tick_ns to now_ns so idle time beyond the cutoff is NEVER billed!
+                    last_tick_ns = now_ns
+                    if state != MeterStateAwaitingApproval() then
+                        state = MeterStateFocused()
+                    end
+                elsif state == MeterStateUnfocused() then
+                    state = MeterStateFocused()
+                end
+            elsif state == MeterStateGrayedOut() then
+                last_tick_ns = now_ns
+                state = MeterStateFocused()
+            elsif state == MeterStateUnfocused() then
+                state = MeterStateFocused()
+            end
+            is_focused = true
+            has_unfocused_since = false
+            unfocused_since_ns = 0u64
+        else
+            is_focused = false
+            if (state != MeterStateGrayedOut()) and (not has_unfocused_since) then
+                has_unfocused_since = true
+                unfocused_since_ns = now_ns
+                if state == MeterStateFocused() then
+                    state = MeterStateUnfocused()
+                end
+            end
+        end
+        ret led.PayOk()
+    end
+
+    // Advances notional viewing metering to `now_ns` and returns `(status, newly_charged_uj)`.
+    mut func Tick
+        now_ns : u64
+    yields (u16, u64)
+        if now_ns < last_tick_ns then
+            ret (led.ErrQuoteExpiredOrInvalid(), 0u64)
+        end
+        if now_ns == last_tick_ns then
+            ret (led.PayOk(), 0u64)
+        end
+
+        if requires_approval and (not creator_approved) then
+            state = MeterStateAwaitingApproval()
+            last_tick_ns = now_ns
+            ret (led.ErrConfirmationRequired(), 0u64)
+        end
+
+        if state == MeterStateGrayedOut() then
+            last_tick_ns = now_ns
+            ret (led.PayOk(), 0u64)
+        end
+
+        let grace_end_ns = opened_ns.AddSat(other = GracePeriodNs())
+        if now_ns <= grace_end_ns then
+            last_tick_ns = now_ns
+            state = MeterStateGrace()
+            ret (led.PayOk(), 0u64)
+        end
+
+        var window_start : u64 = last_tick_ns
+        if window_start < grace_end_ns then
+            window_start = grace_end_ns
+        end
+        var window_end : u64 = now_ns
+        var hit_gray_out : bool = false
+
+        if not is_focused then
+            var unf_start : u64 = unfocused_since_ns
+            if not has_unfocused_since then
+                unf_start = last_tick_ns
+                unfocused_since_ns = unf_start
+                has_unfocused_since = true
+            end
+            let idle_deadline = unf_start.AddSat(other = UnfocusedIdleTimeoutNs())
+            if now_ns >= idle_deadline then
+                hit_gray_out = true
+                if window_end > idle_deadline then
+                    window_end = idle_deadline
+                end
+            end
+        end
+
+        var delta_ns : u64 = 0u64
+        if window_end > window_start then
+            delta_ns = window_end - window_start
+        end
+
+        let total_ns = remainder_ns.AddSat(other = delta_ns)
+        let whole_secs = total_ns / NsPerSecond()
+        remainder_ns = total_ns - (whole_secs * NsPerSecond())
+        accumulated_billable_ns = accumulated_billable_ns.AddSat(other = delta_ns)
+
+        let charge_uj = whole_secs.MulSat(other = rate_uj_per_sec)
+        total_charged_uj = total_charged_uj.AddSat(other = charge_uj)
+        last_tick_ns = now_ns
+
+        if hit_gray_out then
+            state = MeterStateGrayedOut()
+        elsif is_focused then
+            state = MeterStateFocused()
+        else
+            state = MeterStateUnfocused()
+        end
+
+        ret (led.PayOk(), charge_uj)
+    end
+end
+
+// Fails strictly CLOSED if ValidateViewingQuote fails (rate=0, requires_approval=true, AwaitingApproval)!
+func OpenViewingMeter
+    viewer_persona : u32
+    creator_persona : u32
+    quote : PriceQuote
+    opened_ns : u64
+yields (u16, mut ViewingMeter)
+    let (q_st, req_approval) = ValidateViewingQuote(
+        quote = quote,
+        viewer_persona = viewer_persona,
+        creator_persona = creator_persona,
+        now_ns = opened_ns)
+    if q_st != led.PayOk() then
+        let closed_m = mut ViewingMeter with
+            viewer_persona = viewer_persona
+            creator_persona = creator_persona
+            rate_uj_per_sec = 0u64
+            requires_approval = true
+            creator_approved = false
+            is_focused = false
+            state = MeterStateAwaitingApproval()
+            opened_ns = opened_ns
+            last_tick_ns = opened_ns
+            has_unfocused_since = false
+            unfocused_since_ns = 0u64
+            accumulated_billable_ns = 0u64
+            total_charged_uj = 0u64
+            remainder_ns = 0u64
+        end
+        ret (q_st, closed_m)
+    end
+
+    var init_state : u8 = MeterStateGrace()
+    if req_approval then
+        init_state = MeterStateAwaitingApproval()
+    end
+    let m = mut ViewingMeter with
+        viewer_persona = viewer_persona
+        creator_persona = creator_persona
+        rate_uj_per_sec = quote.price_per_unit_uj
+        requires_approval = req_approval
+        creator_approved = not req_approval
+        is_focused = true
+        state = init_state
+        opened_ns = opened_ns
+        last_tick_ns = opened_ns
+        has_unfocused_since = false
+        unfocused_since_ns = 0u64
+        accumulated_billable_ns = 0u64
+        total_charged_uj = 0u64
+        remainder_ns = 0u64
+    end
+    ret (q_st, m)
+end
+
+// Canonical "HVCH" PaymentVoucher (SPEC-HERMJOLLOS-MICROPAYMENTS Section 2.2).
+struct PaymentVoucher
+has
+    magic : u32
+    version : u16
+    flags : u16
+    channel_id : u32
+    seq : u64
+    cumulative_uj : u64
+    quote_hash : u64
+    receipt_hash : u64
+    issued_ticks : u64
+    sig_verified : bool
+end
+
+// Bidirectional "HVCH" PaymentVoucher Channel Table (1-indexed slots 1..15).
+struct PaymentChannelTable
+has
+    ch_state : Array[16, u8]
+    ch_payer : Array[16, u32]
+    ch_payee : Array[16, u32]
+    ch_currency : Array[16, u32]
+    ch_deposit_uj : Array[16, u64]
+    ch_last_seq : Array[16, u64]
+    ch_last_cum_uj : Array[16, u64]
+    ch_expiry_ticks : Array[16, u64]
+    ch_settling_seq : Array[16, u64]
+    ch_settling_cum_uj : Array[16, u64]
+    ch_settle_started_ticks : Array[16, u64]
+    ch_dispute_deadline : Array[16, u64]
+    ch_count : u32
+
+    func ChannelState
+        channel_id : u32
+    yields u8
+        if (channel_id == 0u32) or (channel_id >= 16u32) then
+            ret ChannelStateEmpty()
+        end
+        ret ch_state[channel_id.ToI32()]
+    end
+
+    func LastCumulativeUj
+        channel_id : u32
+    yields u64
+        if (channel_id == 0u32) or (channel_id >= 16u32) then
+            ret 0u64
+        end
+        ret ch_last_cum_uj[channel_id.ToI32()]
+    end
+
+    func LastSeq
+        channel_id : u32
+    yields u64
+        if (channel_id == 0u32) or (channel_id >= 16u32) then
+            ret 0u64
+        end
+        ret ch_last_seq[channel_id.ToI32()]
+    end
+
+    mut func OpenChannel
+        payer : u32
+        payee : u32
+        currency_id : u32
+        deposit_uj : u64
+        expiry_ticks : u64
+        now_ticks : u64
+    yields (u16, u32)
+        if ((payer == 0u32) or (payee == 0u32)) or (payer == payee) then
+            ret (led.ErrPaySelfTransfer(), 0u32)
+        end
+        if deposit_uj == 0u64 then
+            ret (led.ErrPayInvalidAmount(), 0u32)
+        end
+        if now_ticks >= expiry_ticks then
+            ret (led.ErrChannelExpired(), 0u32)
+        end
+        var i : i32 = 1
+        while i < 16 do
+            if ch_state[i] == ChannelStateEmpty() then
+                ch_state[i] = ChannelStateOpen()
+                ch_payer[i] = payer
+                ch_payee[i] = payee
+                ch_currency[i] = currency_id
+                ch_deposit_uj[i] = deposit_uj
+                ch_last_seq[i] = 0u64
+                ch_last_cum_uj[i] = 0u64
+                ch_expiry_ticks[i] = expiry_ticks
+                ch_settling_seq[i] = 0u64
+                ch_settling_cum_uj[i] = 0u64
+                ch_settle_started_ticks[i] = 0u64
+                ch_dispute_deadline[i] = 0u64
+                ch_count = ch_count + 1u32
+                ret (led.PayOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (led.ErrPayTableFull(), 0u32)
+    end
+
+    mut func AcceptVoucher
+        voucher : PaymentVoucher
+        now_ticks : u64
+    yields (u16, u64)
+        if (voucher.magic != MagicHvch()) or (voucher.version != ProtocolVersion1()) then
+            ret (led.ErrInvalidVoucherSig(), 0u64)
+        end
+        if voucher.flags.BitAnd(other = 0xFFFEu16) != 0u16 then
+            ret (led.ErrInvalidVoucherSig(), 0u64)
+        end
+        if not voucher.sig_verified then
+            ret (led.ErrInvalidVoucherSig(), 0u64)
+        end
+        if (voucher.channel_id == 0u32) or (voucher.channel_id >= 16u32) then
+            ret (led.ErrInvalidVoucherSig(), 0u64)
+        end
+        let idx = voucher.channel_id.ToI32()
+        let st = ch_state[idx]
+        if (st != ChannelStateOpen()) and (st != ChannelStateActive()) then
+            ret (led.ErrChannelExpired(), 0u64)
+        end
+        if (now_ticks > ch_expiry_ticks[idx]) or (voucher.issued_ticks > ch_expiry_ticks[idx]) then
+            ret (led.ErrChannelExpired(), 0u64)
+        end
+        if (voucher.seq <= ch_last_seq[idx]) or (voucher.cumulative_uj <= ch_last_cum_uj[idx]) then
+            ret (led.ErrVoucherReplay(), 0u64)
+        end
+        if voucher.cumulative_uj > ch_deposit_uj[idx] then
+            ret (led.ErrInsufficientChannelFunds(), 0u64)
+        end
+
+        let delta = voucher.cumulative_uj - ch_last_cum_uj[idx]
+        ch_last_seq[idx] = voucher.seq
+        ch_last_cum_uj[idx] = voucher.cumulative_uj
+        ch_state[idx] = ChannelStateActive()
+        ret (led.PayOk(), delta)
+    end
+
+    // Begins channel settlement (Active/Open -> Settling) with mandatory non-zero dispute window!
+    mut func BeginSettlement
+        channel_id : u32
+        claimed_seq : u64
+        claimed_cum_uj : u64
+        sig_verified : bool
+        now_ticks : u64
+        dispute_window_ticks : u64
+    yields u16
+        if not sig_verified then
+            ret led.ErrInvalidVoucherSig()
+        end
+        if (channel_id == 0u32) or (channel_id >= 16u32) then
+            ret led.ErrInvalidVoucherSig()
+        end
+        if dispute_window_ticks == 0u64 then
+            ret led.ErrSettlementFailed()
+        end
+        if (claimed_seq == 0u64) and (claimed_cum_uj > 0u64) then
+            ret led.ErrInvalidVoucherSig()
+        end
+        let idx = channel_id.ToI32()
+        let st = ch_state[idx]
+        if (st != ChannelStateOpen()) and (st != ChannelStateActive()) then
+            ret led.ErrSettlementFailed()
+        end
+        if claimed_cum_uj > ch_deposit_uj[idx] then
+            ret led.ErrInsufficientChannelFunds()
+        end
+        ch_state[idx] = ChannelStateSettling()
+        ch_settling_seq[idx] = claimed_seq
+        ch_settling_cum_uj[idx] = claimed_cum_uj
+        ch_settle_started_ticks[idx] = now_ticks
+        ch_dispute_deadline[idx] = now_ticks.AddSat(other = dispute_window_ticks)
+        ret led.PayOk()
+    end
+
+    // Hardened stale-close dispute protection:
+    //   - Validates magic, version, unknown flags, sig_verified, issued_ticks <= ch_expiry_ticks.
+    //   - Rejects clock regression (now_ticks < settle_started) and enforces strict `now_ticks < deadline`.
+    //   - Rejects seq <= settling_seq AND cumulative rollback (cum <= settling_cum OR cum < last_cum)!
+    mut func DisputeSettlement
+        newer_voucher : PaymentVoucher
+        now_ticks : u64
+    yields u16
+        if ((newer_voucher.magic != MagicHvch()) or (newer_voucher.version != ProtocolVersion1())) or (not newer_voucher.sig_verified) then
+            ret led.ErrInvalidVoucherSig()
+        end
+        if newer_voucher.flags.BitAnd(other = 0xFFFEu16) != 0u16 then
+            ret led.ErrInvalidVoucherSig()
+        end
+        if (newer_voucher.channel_id == 0u32) or (newer_voucher.channel_id >= 16u32) then
+            ret led.ErrInvalidVoucherSig()
+        end
+        let idx = newer_voucher.channel_id.ToI32()
+        if ch_state[idx] != ChannelStateSettling() then
+            ret led.ErrSettlementFailed()
+        end
+        if now_ticks < ch_settle_started_ticks[idx] then
+            ret led.ErrSettlementFailed()
+        end
+        if now_ticks >= ch_dispute_deadline[idx] then
+            ret led.ErrChannelExpired()
+        end
+        if newer_voucher.issued_ticks > ch_expiry_ticks[idx] then
+            ret led.ErrChannelExpired()
+        end
+        if newer_voucher.seq <= ch_settling_seq[idx] then
+            ret led.ErrVoucherReplay()
+        end
+        if (newer_voucher.cumulative_uj <= ch_settling_cum_uj[idx]) or (newer_voucher.cumulative_uj < ch_last_cum_uj[idx]) then
+            ret led.ErrVoucherReplay()
+        end
+        if newer_voucher.cumulative_uj > ch_deposit_uj[idx] then
+            ret led.ErrInsufficientChannelFunds()
+        end
+        ch_settling_seq[idx] = newer_voucher.seq
+        ch_settling_cum_uj[idx] = newer_voucher.cumulative_uj
+        if newer_voucher.seq > ch_last_seq[idx] then
+            ch_last_seq[idx] = newer_voucher.seq
+            ch_last_cum_uj[idx] = newer_voucher.cumulative_uj
+        end
+        ret led.PayOk()
+    end
+
+    // Finalizes settlement (Settling -> Closed) once dispute window strictly elapses (`now_ticks >= deadline`),
+    // guarding against clock regression (`now_ticks < settle_started`).
+    mut func FinalizeSettlement
+        channel_id : u32
+        now_ticks : u64
+    yields (u16, u32, u32, u64, u64)
+        if (channel_id == 0u32) or (channel_id >= 16u32) then
+            ret (led.ErrSettlementFailed(), 0u32, 0u32, 0u64, 0u64)
+        end
+        let idx = channel_id.ToI32()
+        if ch_state[idx] != ChannelStateSettling() then
+            ret (led.ErrSettlementFailed(), 0u32, 0u32, 0u64, 0u64)
+        end
+        if (now_ticks < ch_settle_started_ticks[idx]) or (now_ticks < ch_dispute_deadline[idx]) then
+            ret (led.ErrSettlementFailed(), 0u32, 0u32, 0u64, 0u64)
+        end
+        ch_state[idx] = ChannelStateClosed()
+        ret (led.PayOk(), ch_payer[idx], ch_payee[idx], ch_deposit_uj[idx], ch_settling_cum_uj[idx])
+    end
+end
+
+func NewPaymentChannelTable yields mut PaymentChannelTable
+    ret mut PaymentChannelTable with
+        ch_state = mut [0u8; 16]
+        ch_payer = mut [0u32; 16]
+        ch_payee = mut [0u32; 16]
+        ch_currency = mut [0u32; 16]
+        ch_deposit_uj = mut [0u64; 16]
+        ch_last_seq = mut [0u64; 16]
+        ch_last_cum_uj = mut [0u64; 16]
+        ch_expiry_ticks = mut [0u64; 16]
+        ch_settling_seq = mut [0u64; 16]
+        ch_settling_cum_uj = mut [0u64; 16]
+        ch_settle_started_ticks = mut [0u64; 16]
+        ch_dispute_deadline = mut [0u64; 16]
+        ch_count = 0u32
+    end
+end

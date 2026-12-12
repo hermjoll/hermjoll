@@ -1,0 +1,786 @@
+// HermjollOS Native FLIP Wire Codec (net/flip_codec)
+// Normative Specs: SPEC-NETWORK-IP-PROTOCOL (R3-02), SPEC-HARDWARE-NIC (R3-01), ADR-002 (R7-05)
+// 100% pure native Verdandi — zero C# networking logic, unprivileged (AllowExternLasm = false).
+// Encodes/decodes directly over live hardware BufferCap DMA buffers (@tcb_buf_load/store_*):
+//   - "HDP2" peer discovery beacons (NicProtocolTag = 0x88F1)
+//   - Fixed 32-byte FlipWireHeader (NicProtocolTag = 0x88F0)
+//   - 1-RTT PQ handshake frames (ClientHello / ServerHello carrying X25519 + ML-KEM-768 & Ed25519 + ML-DSA-65 binding)
+//   - Inner SessionData frames: ActorSend, PushBlock, FetchBlock, RelayBind, RelayForward, HolePunchProbe
+//   - CryptoEdgeActor ChaCha20-Poly1305 DMA seal/open input buffers (AAD = 32-byte FlipWireHeader)
+
+import std/io as io
+import persist/hjob_store as hjob
+
+// NIC L2 ProtocolTag constants (SPEC-HARDWARE-NIC & SPEC-NETWORK-IP-PROTOCOL).
+func NicProtoFlip yields u16 ret 0x88F0u16 end
+func NicProtoLinkDiscovery yields u16 ret 0x88F1u16 end
+
+// Wire magic & version constants.
+func FlipMagic yields u16 ret 0x4648u16 end        // ASCII "HF" LE
+func FlipVersion yields u8 ret 1u8 end
+func Hdp2Magic yields u32 ret 0x3250_4448u32 end   // ASCII "HDP2" LE
+func Hdp2Version yields u16 ret 2u16 end
+
+// FlipWireHeader PacketKind values (SPEC-NETWORK-IP-PROTOCOL Section 2).
+func PktHandshakeInit yields u8 ret 1u8 end
+func PktHandshakeResp yields u8 ret 2u8 end
+func PktHandshakeCookie yields u8 ret 3u8 end
+func PktSessionData yields u8 ret 4u8 end
+func PktLocate yields u8 ret 5u8 end
+func PktHereIs yields u8 ret 6u8 end
+func PktSessionClose yields u8 ret 7u8 end
+
+// FlipWireHeader flags bitmask (unknown bits > 15 fail closed!).
+func FlagEncrypted yields u16 ret 1u16 end
+func FlagFragmented yields u16 ret 2u16 end
+func FlagHasSack yields u16 ret 4u16 end
+func FlagUnderlayL2 yields u16 ret 8u16 end
+
+// PQ cipher suite & signature algorithm constants.
+func SuitePqHybridChaCha yields u16 ret 0x0001u16 end // X25519 + ML-KEM-768 + ChaCha20-Poly1305
+func SigAlgEd25519 yields u16 ret 0x0001u16 end
+func SigAlgMlDsa65 yields u16 ret 0x0002u16 end
+func SigAlgHybrid yields u16 ret 0x0003u16 end        // Ed25519 + ML-DSA-65
+
+// Inner SessionData frame type constants (SPEC-NETWORK-IP-PROTOCOL Section 5).
+func InnerPing yields u16 ret 0x0001u16 end
+func InnerDhtRpc yields u16 ret 0x0002u16 end
+func InnerEndpointObserve yields u16 ret 0x0003u16 end
+func InnerHolePunchProbe yields u16 ret 0x0004u16 end
+func InnerRelayForward yields u16 ret 0x0005u16 end
+func InnerRelayBind yields u16 ret 0x0006u16 end
+func InnerFetchBlock yields u16 ret 0x0012u16 end
+func InnerBlockFrag yields u16 ret 0x0013u16 end
+func InnerBlockSack yields u16 ret 0x0014u16 end
+func InnerPushBlock yields u16 ret 0x0015u16 end
+func InnerActorSend yields u16 ret 0x0020u16 end
+func InnerActorAck yields u16 ret 0x0021u16 end
+func InnerActorNotHere yields u16 ret 0x0022u16 end
+
+// Codec error codes.
+func CodecOk yields u16 ret 0u16 end
+func ErrCodecInvalidMagic yields u16 ret 0x8304u16 end
+func ErrCodecHopLimitZero yields u16 ret 0x8305u16 end
+func ErrCodecInvalidFlags yields u16 ret 0x830Cu16 end
+func ErrCodecCrcMismatch yields u16 ret 0x830Du16 end
+
+// "HDP2" Peer Discovery Beacon (64 bytes including trailing CRC32 at offset 60).
+struct Hdp2Beacon
+has
+    node_id : hjob.Hash256
+    boot_count : u64
+    udp_port : u16
+    capabilities : u32
+    hw_addr : u64
+end
+
+func EmptyHdp2Beacon yields Hdp2Beacon
+    ret Hdp2Beacon with
+        node_id = hjob.ZeroHash256()
+        boot_count = 0u64
+        udp_port = 0u16
+        capabilities = 0u32
+        hw_addr = 0u64
+    end
+end
+
+func EncodeHdp2BeaconToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    beacon : Hdp2Beacon
+yields u32
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = 0x3250_4448u32)) // "HDP2"
+    let ver_port = 2u32.BitOr(other = beacon.udp_port.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = ver_port))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 8u32, h = beacon.node_id))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 40u32, value = beacon.boot_count))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 48u32, value = beacon.capabilities))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 52u32, value = beacon.hw_addr))
+    if w != 0u64 then
+        ret 0u32
+    end
+    let crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = 60u32)
+    let w_crc = buf.StoreU32(offset = offset + 60u32, value = crc)
+    if w_crc != 0u64 then
+        ret 0u32
+    end
+    ret 64u32
+end
+
+func DecodeHdp2BeaconFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, Hdp2Beacon)
+    let magic = buf.LoadU32(offset = offset)
+    if magic != 0x3250_4448u32 then
+        ret (0x8304u16, EmptyHdp2Beacon())
+    end
+    let ver_port = buf.LoadU32(offset = offset + 4u32)
+    let ver = ver_port.BitAnd(other = 0xFFFFu32).ToU16()
+    let port = ver_port.Shr(bits = 16u32).ToU16()
+    if ver != 2u16 then
+        ret (0x8304u16, EmptyHdp2Beacon())
+    end
+    let stored_crc = buf.LoadU32(offset = offset + 60u32)
+    let calc_crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = 60u32)
+    if stored_crc != calc_crc then
+        ret (0x830Du16, EmptyHdp2Beacon())
+    end
+    let b = Hdp2Beacon with
+        node_id = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 8u32)
+        boot_count = buf.LoadU64(offset = offset + 40u32)
+        udp_port = port
+        capabilities = buf.LoadU32(offset = offset + 48u32)
+        hw_addr = buf.LoadU64(offset = offset + 52u32)
+    end
+    ret (0u16, b)
+end
+
+// Fixed 32-byte outer FlipWireHeader (AAD for encrypted SessionData packets).
+struct FlipWireHeader
+has
+    packet_kind : u8
+    flags : u16
+    hop_limit : u8
+    session_id : u64
+    packet_seq : u64
+    payload_len : u16
+    src_hint_lo : u32
+    src_hint_hi : u16
+end
+
+func EmptyFlipWireHeader yields FlipWireHeader
+    ret FlipWireHeader with
+        packet_kind = 0u8
+        flags = 0u16
+        hop_limit = 0u8
+        session_id = 0u64
+        packet_seq = 0u64
+        payload_len = 0u16
+        src_hint_lo = 0u32
+        src_hint_hi = 0u16
+    end
+end
+
+func ValidateFlipWireHeader
+    hdr : FlipWireHeader
+yields u16
+    if (hdr.packet_kind < 1u8) or (hdr.packet_kind > 7u8) then
+        ret 0x8304u16
+    end
+    if hdr.flags.BitAnd(other = 0xFFF0u16) != 0u16 then
+        ret 0x830Cu16
+    end
+    if hdr.hop_limit == 0u8 then
+        ret 0x8305u16
+    end
+    ret 0u16
+end
+
+func EncodeFlipHeaderToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    hdr : FlipWireHeader
+yields u16
+    let st = ValidateFlipWireHeader(hdr = hdr)
+    if st != 0u16 then
+        ret st
+    end
+    // Bytes 0..3: magic("HF" = 0x4648) | version(1) | packet_kind
+    var w : u64 = 0u64
+    let w0 = 0x0001_4648u32.BitOr(other = hdr.packet_kind.ToU32().Shl(bits = 24u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = w0))
+    // Bytes 4..7: flags(u16) | hop_limit(u8) | reserved(0)
+    let w1 = hdr.flags.ToU32().BitOr(other = hdr.hop_limit.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = w1))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 8u32, value = hdr.session_id))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 16u32, value = hdr.packet_seq))
+    // Bytes 24..31: payload_len(u16) | src_hint[6]
+    let w6 = hdr.payload_len.ToU32().BitOr(other = hdr.src_hint_lo.BitAnd(other = 0xFFFFu32).Shl(bits = 16u32))
+    let w7 = hdr.src_hint_lo.Shr(bits = 16u32).BitOr(other = hdr.src_hint_hi.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 24u32, value = w6))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 28u32, value = w7))
+    if w != 0u64 then
+        ret 0x8304u16
+    end
+    ret 0u16
+end
+
+func DecodeFlipHeaderFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, FlipWireHeader)
+    let w0 = buf.LoadU32(offset = offset)
+    let magic = w0.BitAnd(other = 0xFFFFu32).ToU16()
+    let ver = w0.Shr(bits = 16u32).BitAnd(other = 0xFFu32).ToU8()
+    let kind = w0.Shr(bits = 24u32).ToU8()
+    if (magic != 0x4648u16) or (ver != 1u8) then
+        ret (0x8304u16, EmptyFlipWireHeader())
+    end
+    let w1 = buf.LoadU32(offset = offset + 4u32)
+    let flags = w1.BitAnd(other = 0xFFFFu32).ToU16()
+    let hop = w1.Shr(bits = 16u32).BitAnd(other = 0xFFu32).ToU8()
+    let resv = w1.Shr(bits = 24u32).ToU8()
+    if resv != 0u8 then
+        ret (0x8304u16, EmptyFlipWireHeader())
+    end
+    let sid = buf.LoadU64(offset = offset + 8u32)
+    let seq = buf.LoadU64(offset = offset + 16u32)
+    let w6 = buf.LoadU32(offset = offset + 24u32)
+    let w7 = buf.LoadU32(offset = offset + 28u32)
+    let plen = w6.BitAnd(other = 0xFFFFu32).ToU16()
+    let hint_lo = w6.Shr(bits = 16u32).BitOr(other = w7.BitAnd(other = 0xFFFFu32).Shl(bits = 16u32))
+    let hint_hi = w7.Shr(bits = 16u32).ToU16()
+
+    let hdr = FlipWireHeader with
+        packet_kind = kind
+        flags = flags
+        hop_limit = hop
+        session_id = sid
+        packet_seq = seq
+        payload_len = plen
+        src_hint_lo = hint_lo
+        src_hint_hi = hint_hi
+    end
+    let st = ValidateFlipWireHeader(hdr = hdr)
+    if st != 0u16 then
+        ret (st, EmptyFlipWireHeader())
+    end
+    ret (0u16, hdr)
+end
+
+// 1-RTT PQ Handshake frame header (ClientHello = PktHandshakeInit / ServerHello = PktHandshakeResp).
+// Fixed 96-byte handshake body immediately following the 32-byte FlipWireHeader:
+//   suite_id(2) | sig_alg(2) | x25519_len(2) | mlkem_len(2) |
+//   init_or_resp_session_id(8) | boot_count(8) | timestamp_ticks(8) |
+//   node_id(32) | transcript_hash(32)
+struct PqHandshakeFrame
+has
+    suite_id : u16
+    sig_alg : u16
+    x25519_len : u16
+    mlkem_len : u16
+    proposed_session_id : u64
+    boot_count : u64
+    timestamp_ticks : u64
+    node_id : hjob.Hash256
+    transcript_hash : hjob.Hash256
+end
+
+func EmptyPqHandshakeFrame yields PqHandshakeFrame
+    ret PqHandshakeFrame with
+        suite_id = 0u16
+        sig_alg = 0u16
+        x25519_len = 0u16
+        mlkem_len = 0u16
+        proposed_session_id = 0u64
+        boot_count = 0u64
+        timestamp_ticks = 0u64
+        node_id = hjob.ZeroHash256()
+        transcript_hash = hjob.ZeroHash256()
+    end
+end
+
+func EncodePqHandshakeToBuffer
+    buf : borrow! io.BufferCap
+    is_server_hello : bool
+    frame : PqHandshakeFrame
+    extra_key_bytes : u16
+yields (u16, u32)
+    if frame.suite_id != 0x0001u16 then
+        ret (0x8304u16, 0u32)
+    end
+    if (frame.sig_alg < 1u16) or (frame.sig_alg > 3u16) then
+        ret (0x8304u16, 0u32)
+    end
+    if (extra_key_bytes > 65439u16) or (buf.byte_length < 128u32) then
+        ret (0x8304u16, 0u32)
+    end
+    var pkt_kind : u8 = 1u8
+    if is_server_hello then
+        pkt_kind = 2u8
+    end
+    let total_payload : u16 = 96u16 + extra_key_bytes
+    let hdr = FlipWireHeader with
+        packet_kind = pkt_kind
+        flags = 8u16 // UNDERLAY_L2
+        hop_limit = 8u8
+        session_id = 0u64
+        packet_seq = 0u64
+        payload_len = total_payload
+        src_hint_lo = frame.node_id.w0.ToU32()
+        src_hint_hi = frame.node_id.w0.Shr(bits = 32u32).ToU16()
+    end
+    let st = EncodeFlipHeaderToBuffer(buf = borrow! buf, offset = 0u32, hdr = hdr)
+    if st != 0u16 then
+        ret (st, 0u32)
+    end
+    var w : u64 = 0u64
+    let p0 = frame.suite_id.ToU32().BitOr(other = frame.sig_alg.ToU32().Shl(bits = 16u32))
+    let p1 = frame.x25519_len.ToU32().BitOr(other = frame.mlkem_len.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = 32u32, value = p0))
+    w = w.BitOr(other = buf.StoreU32(offset = 36u32, value = p1))
+    w = w.BitOr(other = buf.StoreU64(offset = 40u32, value = frame.proposed_session_id))
+    w = w.BitOr(other = buf.StoreU64(offset = 48u32, value = frame.boot_count))
+    w = w.BitOr(other = buf.StoreU64(offset = 56u32, value = frame.timestamp_ticks))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = 64u32, h = frame.node_id))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = 96u32, h = frame.transcript_hash))
+    if w != 0u64 then
+        ret (0x8304u16, 0u32)
+    end
+    ret (0u16, 32u32 + total_payload.ToU32())
+end
+
+func DecodePqHandshakeFromBuffer
+    buf : borrow! io.BufferCap
+yields (u16, u8, PqHandshakeFrame)
+    let (hdr_st, hdr) = DecodeFlipHeaderFromBuffer(buf = borrow! buf, offset = 0u32)
+    if hdr_st != 0u16 then
+        ret (hdr_st, 0u8, EmptyPqHandshakeFrame())
+    end
+    if (hdr.packet_kind != 1u8) and (hdr.packet_kind != 2u8) then
+        ret (0x8304u16, 0u8, EmptyPqHandshakeFrame())
+    end
+    if hdr.payload_len < 96u16 then
+        ret (0x8304u16, 0u8, EmptyPqHandshakeFrame())
+    end
+    let p0 = buf.LoadU32(offset = 32u32)
+    let p1 = buf.LoadU32(offset = 36u32)
+    let suite_id = p0.BitAnd(other = 0xFFFFu32).ToU16()
+    let sig_alg = p0.Shr(bits = 16u32).ToU16()
+    if (suite_id != 0x0001u16) or ((sig_alg < 1u16) or (sig_alg > 3u16)) then
+        ret (0x8304u16, 0u8, EmptyPqHandshakeFrame())
+    end
+    let frame = PqHandshakeFrame with
+        suite_id = suite_id
+        sig_alg = sig_alg
+        x25519_len = p1.BitAnd(other = 0xFFFFu32).ToU16()
+        mlkem_len = p1.Shr(bits = 16u32).ToU16()
+        proposed_session_id = buf.LoadU64(offset = 40u32)
+        boot_count = buf.LoadU64(offset = 48u32)
+        timestamp_ticks = buf.LoadU64(offset = 56u32)
+        node_id = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = 64u32)
+        transcript_hash = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = 96u32)
+    end
+    ret (0u16, hdr.packet_kind, frame)
+end
+
+// Inner SessionData ActorSend frame (8B InnerFrameHeader + 32B ActorSend header + payload bytes).
+struct ActorSendFrame
+has
+    dst_flip_addr : u64
+    src_flip_addr : u64
+    causal_seq : u64
+    reply_token : u64
+    body_len : u32
+    body_word0 : u64
+end
+
+func EmptyActorSendFrame yields ActorSendFrame
+    ret ActorSendFrame with
+        dst_flip_addr = 0u64
+        src_flip_addr = 0u64
+        causal_seq = 0u64
+        reply_token = 0u64
+        body_len = 0u32
+        body_word0 = 0u64
+    end
+end
+
+func EncodeActorSendPlaintextToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    msg : ActorSendFrame
+yields u32
+    // 8-byte InnerFrameHeader: type=0x0020 (ActorSend) | flags=0 | len=32 + body_len
+    let inner_len = 32u32 + msg.body_len
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = 0x0020u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = inner_len))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 8u32, value = msg.dst_flip_addr))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 16u32, value = msg.src_flip_addr))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 24u32, value = msg.causal_seq))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 32u32, value = msg.reply_token))
+    if msg.body_len >= 8u32 then
+        w = w.BitOr(other = buf.StoreU64(offset = offset + 40u32, value = msg.body_word0))
+    end
+    if w != 0u64 then
+        ret 0u32
+    end
+    ret 8u32 + inner_len
+end
+
+func DecodeActorSendPlaintextFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, ActorSendFrame)
+    if (offset > buf.byte_length) or ((buf.byte_length - offset) < 40u32) then
+        ret (0x8304u16, EmptyActorSendFrame())
+    end
+    let tf = buf.LoadU32(offset = offset)
+    let ftype = tf.BitAnd(other = 0xFFFFu32).ToU16()
+    let fflags = tf.Shr(bits = 16u32).ToU16()
+    if ftype != 0x0020u16 then
+        ret (0x8304u16, EmptyActorSendFrame())
+    end
+    if fflags != 0u16 then
+        ret (0x830Cu16, EmptyActorSendFrame())
+    end
+    let inner_len = buf.LoadU32(offset = offset + 4u32)
+    if (inner_len < 32u32) or (inner_len > ((buf.byte_length - offset) - 8u32)) then
+        ret (0x8304u16, EmptyActorSendFrame())
+    end
+    let blen = inner_len - 32u32
+    var bw0 : u64 = 0u64
+    if blen >= 8u32 then
+        bw0 = buf.LoadU64(offset = offset + 40u32)
+    end
+    ret (0u16, ActorSendFrame with
+        dst_flip_addr = buf.LoadU64(offset = offset + 8u32)
+        src_flip_addr = buf.LoadU64(offset = offset + 16u32)
+        causal_seq = buf.LoadU64(offset = offset + 24u32)
+        reply_token = buf.LoadU64(offset = offset + 32u32)
+        body_len = blen
+        body_word0 = bw0
+    end)
+end
+
+// Inner SessionData PushBlock / FetchBlock frame (8B InnerFrameHeader + 48B meta [+ HJOB envelope bytes]).
+struct BlockTransferFrame
+has
+    frame_type : u16
+    transfer_id : u64
+    content_hash : hjob.Hash256
+    object_kind : u8
+    total_bytes : u32
+end
+
+func EmptyBlockTransferFrame yields BlockTransferFrame
+    ret BlockTransferFrame with
+        frame_type = 0u16
+        transfer_id = 0u64
+        content_hash = hjob.ZeroHash256()
+        object_kind = 0u8
+        total_bytes = 0u32
+    end
+end
+
+func EncodeBlockTransferToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    blk : BlockTransferFrame
+    hjob_src_buf : borrow! io.BufferCap
+    copy_hjob_bytes : bool
+yields u32
+    var data_bytes : u32 = 0u32
+    if copy_hjob_bytes then
+        data_bytes = blk.total_bytes
+    end
+    let inner_len = 48u32 + data_bytes
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = blk.frame_type.ToU32()))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = inner_len))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 8u32, value = blk.transfer_id))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 16u32, h = blk.content_hash))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 48u32, value = blk.object_kind.ToU32()))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 52u32, value = blk.total_bytes))
+    if copy_hjob_bytes then
+        var i : u32 = 0u32
+        while i < blk.total_bytes do
+            let b = hjob_src_buf.LoadU8(offset = i)
+            w = w.BitOr(other = buf.StoreU8(offset = (offset + 56u32) + i, value = b))
+            i = i + 1u32
+        end
+    end
+    if w != 0u64 then
+        ret 0u32
+    end
+    ret 8u32 + inner_len
+end
+
+func DecodeBlockTransferFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, BlockTransferFrame)
+    if (offset > buf.byte_length) or ((buf.byte_length - offset) < 56u32) then
+        ret (0x8304u16, EmptyBlockTransferFrame())
+    end
+    let tf = buf.LoadU32(offset = offset)
+    let ftype = tf.BitAnd(other = 0xFFFFu32).ToU16()
+    let fflags = tf.Shr(bits = 16u32).ToU16()
+    if (ftype != 0x0015u16) and (ftype != 0x0012u16) then
+        ret (0x8304u16, EmptyBlockTransferFrame())
+    end
+    if fflags != 0u16 then
+        ret (0x830Cu16, EmptyBlockTransferFrame())
+    end
+    let inner_len = buf.LoadU32(offset = offset + 4u32)
+    if (inner_len < 48u32) or (inner_len > ((buf.byte_length - offset) - 8u32)) then
+        ret (0x8304u16, EmptyBlockTransferFrame())
+    end
+    let blk = BlockTransferFrame with
+        frame_type = ftype
+        transfer_id = buf.LoadU64(offset = offset + 8u32)
+        content_hash = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 16u32)
+        object_kind = buf.LoadU32(offset = offset + 48u32).BitAnd(other = 0xFFu32).ToU8()
+        total_bytes = buf.LoadU32(offset = offset + 52u32)
+    end
+    ret (0u16, blk)
+end
+
+// NAT traversal & encrypted relay envelope codecs: RelayBind (0x0006), RelayForward (0x0005), HolePunchProbe (0x0004).
+struct RelayEnvelope
+has
+    frame_type : u16
+    target_node_id : hjob.Hash256
+    nonce_or_lease : u64
+    candidate_ipv4 : u32
+    candidate_port : u16
+    hop_limit : u8
+    opaque_len : u32
+end
+
+func EmptyRelayEnvelope yields RelayEnvelope
+    ret RelayEnvelope with
+        frame_type = 0u16
+        target_node_id = hjob.ZeroHash256()
+        nonce_or_lease = 0u64
+        candidate_ipv4 = 0u32
+        candidate_port = 0u16
+        hop_limit = 0u8
+        opaque_len = 0u32
+    end
+end
+
+func EncodeRelayEnvelopeToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    env : RelayEnvelope
+    opaque_src_buf : borrow! io.BufferCap
+    copy_opaque : bool
+yields (u16, u32)
+    if (env.frame_type != 0x0004u16) and ((env.frame_type != 0x0005u16) and (env.frame_type != 0x0006u16)) then
+        ret (0x8304u16, 0u32)
+    end
+    if (env.frame_type == 0x0005u16) and (env.hop_limit == 0u8) then
+        ret (0x8305u16, 0u32)
+    end
+    var copy_len : u32 = 0u32
+    if copy_opaque then
+        copy_len = env.opaque_len
+    end
+    let inner_len = 48u32 + copy_len
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = env.frame_type.ToU32()))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = inner_len))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 8u32, h = env.target_node_id))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 40u32, value = env.nonce_or_lease))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 48u32, value = env.candidate_ipv4))
+    let port_hop = env.candidate_port.ToU32().BitOr(other = env.hop_limit.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 52u32, value = port_hop))
+    if copy_opaque then
+        var i : u32 = 0u32
+        while i < env.opaque_len do
+            let b = opaque_src_buf.LoadU8(offset = i)
+            w = w.BitOr(other = buf.StoreU8(offset = (offset + 56u32) + i, value = b))
+            i = i + 1u32
+        end
+    end
+    if w != 0u64 then
+        ret (0x8304u16, 0u32)
+    end
+    ret (0u16, 8u32 + inner_len)
+end
+
+func DecodeRelayEnvelopeFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, RelayEnvelope)
+    if (offset > buf.byte_length) or ((buf.byte_length - offset) < 56u32) then
+        ret (0x8304u16, EmptyRelayEnvelope())
+    end
+    let tf = buf.LoadU32(offset = offset)
+    let ftype = tf.BitAnd(other = 0xFFFFu32).ToU16()
+    let fflags = tf.Shr(bits = 16u32).ToU16()
+    if (ftype != 0x0004u16) and ((ftype != 0x0005u16) and (ftype != 0x0006u16)) then
+        ret (0x8304u16, EmptyRelayEnvelope())
+    end
+    if fflags != 0u16 then
+        ret (0x830Cu16, EmptyRelayEnvelope())
+    end
+    let inner_len = buf.LoadU32(offset = offset + 4u32)
+    if (inner_len < 48u32) or (inner_len > ((buf.byte_length - offset) - 8u32)) then
+        ret (0x8304u16, EmptyRelayEnvelope())
+    end
+    let port_hop = buf.LoadU32(offset = offset + 52u32)
+    let hop = port_hop.Shr(bits = 16u32).BitAnd(other = 0xFFu32).ToU8()
+    if (ftype == 0x0005u16) and (hop == 0u8) then
+        ret (0x8305u16, EmptyRelayEnvelope())
+    end
+    let env = RelayEnvelope with
+        frame_type = ftype
+        target_node_id = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 8u32)
+        nonce_or_lease = buf.LoadU64(offset = offset + 40u32)
+        candidate_ipv4 = buf.LoadU32(offset = offset + 48u32)
+        candidate_port = port_hop.BitAnd(other = 0xFFFFu32).ToU16()
+        hop_limit = hop
+        opaque_len = inner_len - 48u32
+    end
+    ret (0u16, env)
+end
+
+// Stages domain-separated 48-byte input for CryptoEdgeActor.Sha256 directional session key derivation:
+//   "FLIP-KDF-V1\0I->R" || master_secret[32]  (when is_initiator_to_responder == true)
+//   "FLIP-KDF-V1\0R->I" || master_secret[32]  (when is_initiator_to_responder == false)
+func StageDirectionalKeyKdfInput
+    kdf_in_buf : borrow! io.BufferCap
+    master_secret : hjob.Hash256
+    is_initiator_to_responder : bool
+yields (u16, u32)
+    if (kdf_in_buf.byte_length < 48u32) or master_secret.IsZero() then
+        ret (0x8304u16, 0u32)
+    end
+    var w : u64 = 0u64
+    // "FLIP-KDF" (8 bytes LE)
+    w = w.BitOr(other = kdf_in_buf.StoreU64(offset = 0u32, value = 0x4644_4B2D_5049_4C46u64))
+    // "-V1\0" (4 bytes LE)
+    w = w.BitOr(other = kdf_in_buf.StoreU32(offset = 8u32, value = 0x0031_562Du32))
+    if is_initiator_to_responder then
+        // "I->R" (0x49, 0x2D, 0x3E, 0x52)
+        w = w.BitOr(other = kdf_in_buf.StoreU32(offset = 12u32, value = 0x523E_2D49u32))
+    else
+        // "R->I" (0x52, 0x2D, 0x3E, 0x49)
+        w = w.BitOr(other = kdf_in_buf.StoreU32(offset = 12u32, value = 0x493E_2D52u32))
+    end
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! kdf_in_buf, offset = 16u32, h = master_secret))
+    if w != 0u64 then
+        ret (0x8304u16, 0u32)
+    end
+    ret (0u16, 48u32)
+end
+
+// Builds exact CryptoEdgeActor ChaCha20-Poly1305 Seal DMA input buffer:
+//   key[32] || nonce[12] (0x00000000 || packet_seq_le) || aad_len(32) || pt_len || FlipWireHeader[32] || plaintext[pt_len]
+// Validates header, encrypted flag, non-zero packet_seq, key, hdr.payload_len == pt_len, and strict BufferCap bounds!
+func BuildChaChaSealInputBuffer
+    crypto_in_buf : borrow! io.BufferCap
+    key : hjob.Hash256
+    hdr : FlipWireHeader
+    plaintext_buf : borrow! io.BufferCap
+    pt_offset : u32
+    pt_len : u32
+yields (u16, u32)
+    let st = ValidateFlipWireHeader(hdr = hdr)
+    if st != 0u16 then
+        ret (st, 0u32)
+    end
+    if (key.IsZero() or (hdr.packet_seq == 0u64)) or (hdr.flags.BitAnd(other = 1u16) == 0u16) then
+        ret (0x8304u16, 0u32)
+    end
+    if hdr.payload_len.ToU32() != pt_len then
+        ret (0x8304u16, 0u32)
+    end
+    if (pt_offset > plaintext_buf.byte_length) or (pt_len > (plaintext_buf.byte_length - pt_offset)) then
+        ret (0x8304u16, 0u32)
+    end
+    if (crypto_in_buf.byte_length < 84u32) or (pt_len > (crypto_in_buf.byte_length - 84u32)) then
+        ret (0x8304u16, 0u32)
+    end
+    var w : u64 = hjob.WriteHash256ToBuffer(buf = borrow! crypto_in_buf, offset = 0u32, h = key)
+    // 96-bit AEAD nonce = 0x00000000 || packet_seq_le (SPEC-NETWORK-IP-PROTOCOL Section 3.4)
+    w = w.BitOr(other = crypto_in_buf.StoreU32(offset = 32u32, value = 0u32))
+    w = w.BitOr(other = crypto_in_buf.StoreU64(offset = 36u32, value = hdr.packet_seq))
+    w = w.BitOr(other = crypto_in_buf.StoreU32(offset = 44u32, value = 32u32)) // aad_len = 32
+    w = w.BitOr(other = crypto_in_buf.StoreU32(offset = 48u32, value = pt_len))
+    let h_st = EncodeFlipHeaderToBuffer(buf = borrow! crypto_in_buf, offset = 52u32, hdr = hdr)
+    if h_st != 0u16 then
+        ret (h_st, 0u32)
+    end
+    var i : u32 = 0u32
+    while i < pt_len do
+        let b = plaintext_buf.LoadU8(offset = pt_offset + i)
+        w = w.BitOr(other = crypto_in_buf.StoreU8(offset = 84u32 + i, value = b))
+        i = i + 1u32
+    end
+    if w != 0u64 then
+        ret (0x8304u16, 0u32)
+    end
+    ret (0u16, 84u32 + pt_len)
+end
+
+// Copies sealed (ciphertext || 16B tag) from CryptoEdgeActor output BufferCap into NIC TX BufferCap
+// right after the 32-byte FlipWireHeader, validating strict BufferCap bounds!
+func AssembleEncryptedFlipPacketToNicBuffer
+    nic_tx_buf : borrow! io.BufferCap
+    hdr : FlipWireHeader
+    crypto_out_buf : borrow! io.BufferCap
+    ct_and_tag_len : u32
+yields (u16, u32)
+    if ct_and_tag_len != (hdr.payload_len.ToU32() + 16u32) then
+        ret (0x8304u16, 0u32)
+    end
+    if (ct_and_tag_len > crypto_out_buf.byte_length) or ((nic_tx_buf.byte_length < 32u32) or (ct_and_tag_len > (nic_tx_buf.byte_length - 32u32))) then
+        ret (0x8304u16, 0u32)
+    end
+    let st = EncodeFlipHeaderToBuffer(buf = borrow! nic_tx_buf, offset = 0u32, hdr = hdr)
+    if st != 0u16 then
+        ret (st, 0u32)
+    end
+    var w : u64 = 0u64
+    var i : u32 = 0u32
+    while i < ct_and_tag_len do
+        let b = crypto_out_buf.LoadU8(offset = i)
+        w = w.BitOr(other = nic_tx_buf.StoreU8(offset = 32u32 + i, value = b))
+        i = i + 1u32
+    end
+    if w != 0u64 then
+        ret (0x8304u16, 0u32)
+    end
+    ret (0u16, 32u32 + ct_and_tag_len)
+end
+
+// Builds exact CryptoEdgeActor ChaCha20-Poly1305 Open DMA input buffer directly from a received NIC RX BufferCap!
+//   key[32] || nonce[12] || aad_len(32) || ct_len || FlipWireHeader[32] || ciphertext[ct_len] || tag[16]
+// Strictly validates NIC RX & Crypto input BufferCap bounds, FlagEncrypted, and non-zero packet_seq BEFORE any DMA read!
+func BuildChaChaOpenInputFromNicBuffer
+    crypto_in_buf : borrow! io.BufferCap
+    key : hjob.Hash256
+    nic_rx_buf : borrow! io.BufferCap
+    rx_offset : u32
+yields (u16, FlipWireHeader, u32)
+    if (rx_offset > nic_rx_buf.byte_length) or ((nic_rx_buf.byte_length - rx_offset) < 48u32) then
+        ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
+    end
+    let (hdr_st, hdr) = DecodeFlipHeaderFromBuffer(buf = borrow! nic_rx_buf, offset = rx_offset)
+    if hdr_st != 0u16 then
+        ret (hdr_st, EmptyFlipWireHeader(), 0u32)
+    end
+    if (key.IsZero() or (hdr.packet_seq == 0u64)) or (hdr.flags.BitAnd(other = 1u16) == 0u16) then
+        ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
+    end
+    let ct_len = hdr.payload_len.ToU32()
+    let wire_len = (32u32 + ct_len) + 16u32
+    if wire_len > (nic_rx_buf.byte_length - rx_offset) then
+        ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
+    end
+    if (crypto_in_buf.byte_length < 52u32) or (wire_len > (crypto_in_buf.byte_length - 52u32)) then
+        ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
+    end
+    var w : u64 = hjob.WriteHash256ToBuffer(buf = borrow! crypto_in_buf, offset = 0u32, h = key)
+    w = w.BitOr(other = crypto_in_buf.StoreU32(offset = 32u32, value = 0u32))
+    w = w.BitOr(other = crypto_in_buf.StoreU64(offset = 36u32, value = hdr.packet_seq))
+    w = w.BitOr(other = crypto_in_buf.StoreU32(offset = 44u32, value = 32u32))
+    w = w.BitOr(other = crypto_in_buf.StoreU32(offset = 48u32, value = ct_len))
+    // Copy exact wire header bytes [rx_offset..+32] as AAD + ciphertext + 16-byte Poly1305 tag verbatim!
+    var i : u32 = 0u32
+    while i < wire_len do
+        let b = nic_rx_buf.LoadU8(offset = rx_offset + i)
+        w = w.BitOr(other = crypto_in_buf.StoreU8(offset = 52u32 + i, value = b))
+        i = i + 1u32
+    end
+    if w != 0u64 then
+        ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
+    end
+    ret (0u16, hdr, 52u32 + wire_len)
+end

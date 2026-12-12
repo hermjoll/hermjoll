@@ -1,0 +1,616 @@
+// HermjollOS Native Kind-Aware S3-FIFO Cache & T0-T3 Residency Tracker (persist/s3fifo_cache)
+// Normative Specs: SPEC-NETWORK-CACHING-SEMANTICS (R3-02), SPEC-HERMJOLLOS-ORTHOGONAL-PERSISTENCE (R4-01), ADR-002 (R7-05)
+// 100% pure native Verdandi — O(1) amortized Small/Main/Ghost queues, PinSet immutability,
+// freq clamping [0..3], ghost hit promotion with exact ghost_len accounting, byte-budget enforcement,
+// and T0 (Chip SRAM) <-> T1 (RAM) <-> T2 (Disk) <-> T3 (Network) residency tracking.
+
+// Storage tier constants (T0..T3).
+func TierT0Sram yields u8 ret 0u8 end
+func TierT1Ram yields u8 ret 1u8 end
+func TierT2Disk yields u8 ret 2u8 end
+func TierT3Network yields u8 ret 3u8 end
+
+// Queue membership constants.
+func QueueNone yields u8 ret 0u8 end
+func QueueSmall yields u8 ret 1u8 end
+func QueueMain yields u8 ret 2u8 end
+
+// Status codes.
+func CacheOk yields u16 ret 0u16 end
+func ErrCacheNotFound yields u16 ret 0x82C7u16 end
+func ErrCacheBudgetExceeded yields u16 ret 0x82C3u16 end
+func ErrCachePinnedDirty yields u16 ret 0x82C6u16 end
+func ErrCacheInvalidTier yields u16 ret 0x82CAu16 end
+
+// Native S3-FIFO cache + T0-T3 residency engine (16 resident slots + 16 ghost slots).
+struct S3FifoCache
+has
+    occupied : Array[16, u8]
+    keys : Array[16, u64]
+    sizes : Array[16, u32]
+    kinds : Array[16, u8]
+    queues : Array[16, u8]
+    freqs : Array[16, u8]
+    pinned : Array[16, u8]
+    dirty : Array[16, u8]
+    tiers : Array[16, u8]
+
+    // Small FIFO ring (indices into slots 0..15).
+    small_ring : Array[16, i32]
+    small_head : i32
+    small_tail : i32
+    small_len : i32
+    small_bytes : u32
+    max_small_bytes : u32
+
+    // Main FIFO ring (indices into slots 0..15).
+    main_ring : Array[16, i32]
+    main_head : i32
+    main_tail : i32
+    main_len : i32
+    main_bytes : u32
+    max_main_bytes : u32
+
+    // Metadata-only Ghost ring (keys recently evicted from Small, zero payload bytes).
+    ghost_keys : Array[16, u64]
+    ghost_occupied : Array[16, u8]
+    ghost_head : i32
+    ghost_tail : i32
+    ghost_len : i32
+    ghost_cap : i32
+
+    // Telemetry & per-tier residency byte counters.
+    max_total_bytes : u32
+    total_bytes : u32
+    pinned_bytes : u32
+    t0_bytes : u32
+    t1_bytes : u32
+    t2_bytes : u32
+    t3_bytes : u32
+    hits : u64
+    misses : u64
+    ghost_hits : u64
+    evictions : u64
+    promotions_to_main : u64
+
+    func FindSlot
+        key : u64
+    yields i32
+        var i : i32 = 0
+        while i < 16 do
+            if (occupied[i] == 1u8) and (keys[i] == key) then
+                ret i
+            end
+            i = i + 1
+        end
+        ret -1
+    end
+
+    func Contains
+        key : u64
+    yields bool
+        ret self.FindSlot(key = key) >= 0
+    end
+
+    func GetFreq
+        key : u64
+    yields u8
+        let idx = self.FindSlot(key = key)
+        if idx < 0 then
+            ret 0u8
+        end
+        ret freqs[idx]
+    end
+
+    func GetQueue
+        key : u64
+    yields u8
+        let idx = self.FindSlot(key = key)
+        if idx < 0 then
+            ret 0u8
+        end
+        ret queues[idx]
+    end
+
+    func GetTier
+        key : u64
+    yields u8
+        let idx = self.FindSlot(key = key)
+        if idx < 0 then
+            ret 3u8
+        end
+        ret tiers[idx]
+    end
+
+    func GhostLen yields i32
+        ret ghost_len
+    end
+
+    func TotalBytes yields u32
+        ret total_bytes
+    end
+
+    func Evictions yields u64
+        ret evictions
+    end
+
+    // O(1) hit lookup: increments freq clamped strictly to [0..3].
+    mut func Access
+        key : u64
+    yields (bool, u8, u8)
+        let idx = self.FindSlot(key = key)
+        if idx < 0 then
+            misses = misses.AddWrap(other = 1u64)
+            ret (false, 0u8, 3u8)
+        end
+        hits = hits.AddWrap(other = 1u64)
+        if freqs[idx] < 3u8 then
+            freqs[idx] = freqs[idx] + 1u8
+        end
+        ret (true, freqs[idx], tiers[idx])
+    end
+
+    // Marks or clears PinSet protection on a resident key.
+    mut func SetPinned
+        key : u64
+        pin_flag : bool
+    yields u16
+        let idx = self.FindSlot(key = key)
+        if idx < 0 then
+            ret 0x82C7u16
+        end
+        var want : u8 = 0u8
+        if pin_flag then
+            want = 1u8
+        end
+        if pinned[idx] != want then
+            pinned[idx] = want
+            if want == 1u8 then
+                pinned_bytes = pinned_bytes.AddWrap(other = sizes[idx])
+            elsif pinned_bytes >= sizes[idx] then
+                pinned_bytes = pinned_bytes - sizes[idx]
+            else
+                pinned_bytes = 0u32
+            end
+        end
+        ret 0u16
+    end
+
+    // Promotes or demotes a cached block across storage tiers T0..T3.
+    // Prevents demoting a dirty pinned T1 block without flushing to T2 first!
+    mut func TransitionTier
+        key : u64
+        target_tier : u8
+        is_flushed : bool
+    yields u16
+        if target_tier > 3u8 then
+            ret 0x82CAu16
+        end
+        let idx = self.FindSlot(key = key)
+        if idx < 0 then
+            ret 0x82C7u16
+        end
+        if (dirty[idx] == 1u8) and ((target_tier > 1u8) and (not is_flushed)) then
+            ret 0x82C6u16
+        end
+        let old_tier = tiers[idx]
+        let sz = sizes[idx]
+        if old_tier != target_tier then
+            if (old_tier == 0u8) and (t0_bytes >= sz) then
+                t0_bytes = t0_bytes - sz
+            elsif (old_tier == 1u8) and (t1_bytes >= sz) then
+                t1_bytes = t1_bytes - sz
+            elsif (old_tier == 2u8) and (t2_bytes >= sz) then
+                t2_bytes = t2_bytes - sz
+            elsif (old_tier == 3u8) and (t3_bytes >= sz) then
+                t3_bytes = t3_bytes - sz
+            end
+            tiers[idx] = target_tier
+            if target_tier == 0u8 then
+                t0_bytes = t0_bytes.AddWrap(other = sz)
+            elsif target_tier == 1u8 then
+                t1_bytes = t1_bytes.AddWrap(other = sz)
+            elsif target_tier == 2u8 then
+                t2_bytes = t2_bytes.AddWrap(other = sz)
+            else
+                t3_bytes = t3_bytes.AddWrap(other = sz)
+            end
+        end
+        if is_flushed then
+            dirty[idx] = 0u8
+        end
+        ret 0u16
+    end
+
+    // Inserts or updates a block under kind-aware S3-FIFO + strict byte-budget enforcement.
+    // All mutations to self are performed directly inline (zero discarded self-method mutations on ChipSimulator!).
+    // Returns (status, admitted_queue [1=Small, 2=Main], was_ghost_hit).
+    mut func Insert
+        key : u64
+        byte_len : u32
+        kind : u8
+        tier : u8
+        is_pinned : bool
+        is_dirty : bool
+    yields (u16, u8, bool)
+        if (byte_len == 0u32) or (byte_len > max_total_bytes) then
+            ret (0x82C3u16, 0u8, false)
+        end
+        if tier > 3u8 then
+            ret (0x82CAu16, 0u8, false)
+        end
+        let existing = self.FindSlot(key = key)
+        if existing >= 0 then
+            hits = hits.AddWrap(other = 1u64)
+            if freqs[existing] < 3u8 then
+                freqs[existing] = freqs[existing] + 1u8
+            end
+            if is_pinned and (pinned[existing] == 0u8) then
+                pinned[existing] = 1u8
+                pinned_bytes = pinned_bytes.AddWrap(other = sizes[existing])
+            end
+            ret (0u16, queues[existing], false)
+        end
+
+        misses = misses.AddWrap(other = 1u64)
+
+        // 1. Read-only Ghost ring probe (atomically consumed ONLY after budget & eviction succeed!).
+        var in_ghost : bool = false
+        var gi : i32 = 0
+        while (gi < 16) and (not in_ghost) do
+            if (ghost_occupied[gi] == 1u8) and (ghost_keys[gi] == key) then
+                in_ghost = true
+            else
+                gi = gi + 1
+            end
+        end
+
+        let high_prio_kind = (kind == 4u8) or ((kind == 5u8) or (kind == 6u8))
+        let admit_to_main = in_ghost or high_prio_kind
+
+        // 2. Enforce byte budget + Small queue quota + slot availability via inline S3-FIFO eviction!
+        var budget_failed : bool = false
+        var guard : i32 = 0
+        while (guard < 32) and (not budget_failed) do
+            // Check if we need space (subtraction-safe overflow-proof budget comparisons!).
+            var has_free_slot : bool = false
+            var sc : i32 = 0
+            while (sc < 16) and (not has_free_slot) do
+                if occupied[sc] == 0u8 then
+                    has_free_slot = true
+                else
+                    sc = sc + 1
+                end
+            end
+            let need_total = (total_bytes > max_total_bytes) or (byte_len > (max_total_bytes - total_bytes))
+            let small_over = (small_bytes > max_small_bytes) or (byte_len > (max_small_bytes - small_bytes))
+            let need_small = (not admit_to_main) and small_over
+            if ((not need_total) and has_free_slot) and ((not need_small) or (small_len == 0)) then
+                guard = 32
+            else
+                var evicted_one : bool = false
+                // Prefer evicting from Small whenever Small is over quota or has unpinned entries for Small admission.
+                if (small_len > 0) and (small_over or (main_len == 0)) then
+                    var s_steps : i32 = 0
+                    let s_max = small_len
+                    while (s_steps < s_max) and (not evicted_one) do
+                        let sh = small_head
+                        let slot = small_ring[sh]
+                        small_head = (sh + 1) % 16
+                        small_len = small_len - 1
+                        s_steps = s_steps + 1
+                        if (occupied[slot] == 1u8) and (queues[slot] == 1u8) then
+                            let sz = sizes[slot]
+                            if small_bytes >= sz then
+                                small_bytes = small_bytes - sz
+                            else
+                                small_bytes = 0u32
+                            end
+                            if pinned[slot] == 1u8 then
+                                // PinSet guard: never evict pinned blocks!
+                                let st = small_tail
+                                small_ring[st] = slot
+                                small_tail = (st + 1) % 16
+                                small_len = small_len + 1
+                                small_bytes = small_bytes.AddWrap(other = sz)
+                            elsif freqs[slot] > 0u8 then
+                                // S3-FIFO promotion: freq > 0 moves from Small to Main with freq reset to 0!
+                                freqs[slot] = 0u8
+                                let mt = main_tail
+                                main_ring[mt] = slot
+                                main_tail = (mt + 1) % 16
+                                main_len = main_len + 1
+                                queues[slot] = 2u8
+                                main_bytes = main_bytes.AddWrap(other = sz)
+                                promotions_to_main = promotions_to_main.AddWrap(other = 1u64)
+                                evicted_one = true
+                            else
+                                // Evict cold Small block and record key in Ghost ring!
+                                let evicted_key = keys[slot]
+                                let old_t = tiers[slot]
+                                if (old_t == 0u8) and (t0_bytes >= sz) then
+                                    t0_bytes = t0_bytes - sz
+                                elsif (old_t == 1u8) and (t1_bytes >= sz) then
+                                    t1_bytes = t1_bytes - sz
+                                elsif (old_t == 2u8) and (t2_bytes >= sz) then
+                                    t2_bytes = t2_bytes - sz
+                                elsif (old_t == 3u8) and (t3_bytes >= sz) then
+                                    t3_bytes = t3_bytes - sz
+                                end
+                                if total_bytes >= sz then
+                                    total_bytes = total_bytes - sz
+                                else
+                                    total_bytes = 0u32
+                                end
+                                occupied[slot] = 0u8
+                                keys[slot] = 0u64
+                                sizes[slot] = 0u32
+                                queues[slot] = 0u8
+                                freqs[slot] = 0u8
+                                dirty[slot] = 0u8
+                                evictions = evictions.AddWrap(other = 1u64)
+
+                                // Push evicted_key into Ghost ring (deduplicated & capacity-bounded).
+                                var g_dup : bool = false
+                                var g_chk : i32 = 0
+                                while (g_chk < 16) and (not g_dup) do
+                                    if (ghost_occupied[g_chk] == 1u8) and (ghost_keys[g_chk] == evicted_key) then
+                                        g_dup = true
+                                    else
+                                        g_chk = g_chk + 1
+                                    end
+                                end
+                                if not g_dup then
+                                    if ghost_len >= ghost_cap then
+                                        var g_sc : i32 = 0
+                                        while (g_sc < 16) and (ghost_len >= ghost_cap) do
+                                            let gh = ghost_head
+                                            ghost_head = (gh + 1) % 16
+                                            if ghost_occupied[gh] == 1u8 then
+                                                ghost_occupied[gh] = 0u8
+                                                ghost_keys[gh] = 0u64
+                                                ghost_len = ghost_len - 1
+                                            end
+                                            g_sc = g_sc + 1
+                                        end
+                                    end
+                                    var g_ins : bool = false
+                                    var g_tr : i32 = 0
+                                    while (g_tr < 16) and (not g_ins) do
+                                        let gt = ghost_tail
+                                        ghost_tail = (gt + 1) % 16
+                                        if ghost_occupied[gt] == 0u8 then
+                                            ghost_occupied[gt] = 1u8
+                                            ghost_keys[gt] = evicted_key
+                                            ghost_len = ghost_len + 1
+                                            g_ins = true
+                                        end
+                                        g_tr = g_tr + 1
+                                    end
+                                end
+                                evicted_one = true
+                            end
+                        end
+                    end
+                end
+
+                // Main-queue protection: ONLY evict from Main when total budget or free slots require it!
+                // If only Small quota failed (all Small entries pinned), NEVER wipe Main — fail closed with 0x82C3!
+                if ((not evicted_one) and (main_len > 0)) and (need_total or (not has_free_slot)) then
+                    var m_steps : i32 = 0
+                    let m_max = main_len * 4
+                    while (m_steps < m_max) and (not evicted_one) do
+                        let mh = main_head
+                        let slot = main_ring[mh]
+                        main_head = (mh + 1) % 16
+                        main_len = main_len - 1
+                        m_steps = m_steps + 1
+                        if (occupied[slot] == 1u8) and (queues[slot] == 2u8) then
+                            let sz = sizes[slot]
+                            if main_bytes >= sz then
+                                main_bytes = main_bytes - sz
+                            else
+                                main_bytes = 0u32
+                            end
+                            if pinned[slot] == 1u8 then
+                                let mt = main_tail
+                                main_ring[mt] = slot
+                                main_tail = (mt + 1) % 16
+                                main_len = main_len + 1
+                                main_bytes = main_bytes.AddWrap(other = sz)
+                            elsif freqs[slot] > 0u8 then
+                                freqs[slot] = freqs[slot] - 1u8
+                                let mt = main_tail
+                                main_ring[mt] = slot
+                                main_tail = (mt + 1) % 16
+                                main_len = main_len + 1
+                                main_bytes = main_bytes.AddWrap(other = sz)
+                            else
+                                let old_t = tiers[slot]
+                                if (old_t == 0u8) and (t0_bytes >= sz) then
+                                    t0_bytes = t0_bytes - sz
+                                elsif (old_t == 1u8) and (t1_bytes >= sz) then
+                                    t1_bytes = t1_bytes - sz
+                                elsif (old_t == 2u8) and (t2_bytes >= sz) then
+                                    t2_bytes = t2_bytes - sz
+                                elsif (old_t == 3u8) and (t3_bytes >= sz) then
+                                    t3_bytes = t3_bytes - sz
+                                end
+                                if total_bytes >= sz then
+                                    total_bytes = total_bytes - sz
+                                else
+                                    total_bytes = 0u32
+                                end
+                                occupied[slot] = 0u8
+                                keys[slot] = 0u64
+                                sizes[slot] = 0u32
+                                queues[slot] = 0u8
+                                freqs[slot] = 0u8
+                                dirty[slot] = 0u8
+                                evictions = evictions.AddWrap(other = 1u64)
+                                evicted_one = true
+                            end
+                        end
+                    end
+                end
+
+                if not evicted_one then
+                    budget_failed = true
+                end
+                guard = guard + 1
+            end
+        end
+
+        // Post-loop strict budget re-verification BEFORE touching Ghost ring or inserting!
+        let post_need_total = (total_bytes > max_total_bytes) or (byte_len > (max_total_bytes - total_bytes))
+        let post_small_over = (small_bytes > max_small_bytes) or (byte_len > (max_small_bytes - small_bytes))
+        let post_need_small = ((not admit_to_main) and post_small_over) and (small_len > 0)
+        if (budget_failed or post_need_total) or post_need_small then
+            ret (0x82C3u16, 0u8, false)
+        end
+
+        // 3. Allocate free slot first; only consume Ghost entry once admission is guaranteed!
+        var free_slot : i32 = -1
+        var s : i32 = 0
+        while (s < 16) and (free_slot < 0) do
+            if occupied[s] == 0u8 then
+                free_slot = s
+            else
+                s = s + 1
+            end
+        end
+        if free_slot < 0 then
+            ret (0x82C3u16, 0u8, false)
+        end
+
+        if in_ghost then
+            var gc : i32 = 0
+            var consumed_ghost : bool = false
+            while (gc < 16) and (not consumed_ghost) do
+                if (ghost_occupied[gc] == 1u8) and (ghost_keys[gc] == key) then
+                    ghost_occupied[gc] = 0u8
+                    ghost_keys[gc] = 0u64
+                    if ghost_len > 0 then
+                        ghost_len = ghost_len - 1
+                    end
+                    consumed_ghost = true
+                else
+                    gc = gc + 1
+                end
+            end
+            ghost_hits = ghost_hits.AddWrap(other = 1u64)
+        end
+
+        occupied[free_slot] = 1u8
+        keys[free_slot] = key
+        sizes[free_slot] = byte_len
+        kinds[free_slot] = kind
+        tiers[free_slot] = tier
+        if is_pinned then
+            pinned[free_slot] = 1u8
+            pinned_bytes = pinned_bytes.AddWrap(other = byte_len)
+        else
+            pinned[free_slot] = 0u8
+        end
+        if is_dirty then
+            dirty[free_slot] = 1u8
+        else
+            dirty[free_slot] = 0u8
+        end
+        total_bytes = total_bytes.AddWrap(other = byte_len)
+        if tier == 0u8 then
+            t0_bytes = t0_bytes.AddWrap(other = byte_len)
+        elsif tier == 1u8 then
+            t1_bytes = t1_bytes.AddWrap(other = byte_len)
+        elsif tier == 2u8 then
+            t2_bytes = t2_bytes.AddWrap(other = byte_len)
+        else
+            t3_bytes = t3_bytes.AddWrap(other = byte_len)
+        end
+
+        if admit_to_main then
+            freqs[free_slot] = 0u8
+            let mt = main_tail
+            main_ring[mt] = free_slot
+            main_tail = (mt + 1) % 16
+            main_len = main_len + 1
+            queues[free_slot] = 2u8
+            main_bytes = main_bytes.AddWrap(other = byte_len)
+            ret (0u16, 2u8, in_ghost)
+        else
+            var init_freq : u8 = 0u8
+            if (kind == 2u8) or (kind == 3u8) then
+                init_freq = 1u8
+            end
+            freqs[free_slot] = init_freq
+            let st = small_tail
+            small_ring[st] = free_slot
+            small_tail = (st + 1) % 16
+            small_len = small_len + 1
+            queues[free_slot] = 1u8
+            small_bytes = small_bytes.AddWrap(other = byte_len)
+            ret (0u16, 1u8, false)
+        end
+    end
+end
+
+func NewS3FifoCache
+    max_total_bytes : u32
+    max_small_bytes : u32
+    ghost_cap : i32
+yields mut S3FifoCache
+    var eff_small : u32 = max_small_bytes
+    if eff_small == 0u32 then
+        eff_small = 4096u32
+    end
+    var eff_total : u32 = max_total_bytes
+    if eff_total < eff_small then
+        eff_total = eff_small
+    end
+    let eff_main = eff_total - eff_small
+    var eff_ghost : i32 = ghost_cap
+    if (eff_ghost <= 0) or (eff_ghost > 16) then
+        eff_ghost = 12
+    end
+    ret mut S3FifoCache with
+        occupied = mut [0u8; 16]
+        keys = mut [0u64; 16]
+        sizes = mut [0u32; 16]
+        kinds = mut [0u8; 16]
+        queues = mut [0u8; 16]
+        freqs = mut [0u8; 16]
+        pinned = mut [0u8; 16]
+        dirty = mut [0u8; 16]
+        tiers = mut [0u8; 16]
+        small_ring = mut [0; 16]
+        small_head = 0
+        small_tail = 0
+        small_len = 0
+        small_bytes = 0u32
+        max_small_bytes = eff_small
+        main_ring = mut [0; 16]
+        main_head = 0
+        main_tail = 0
+        main_len = 0
+        main_bytes = 0u32
+        max_main_bytes = eff_main
+        ghost_keys = mut [0u64; 16]
+        ghost_occupied = mut [0u8; 16]
+        ghost_head = 0
+        ghost_tail = 0
+        ghost_len = 0
+        ghost_cap = eff_ghost
+        max_total_bytes = eff_total
+        total_bytes = 0u32
+        pinned_bytes = 0u32
+        t0_bytes = 0u32
+        t1_bytes = 0u32
+        t2_bytes = 0u32
+        t3_bytes = 0u32
+        hits = 0u64
+        misses = 0u64
+        ghost_hits = 0u64
+        evictions = 0u64
+        promotions_to_main = 0u64
+    end
+end

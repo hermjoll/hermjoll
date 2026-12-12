@@ -1,0 +1,1416 @@
+// HermjollOS Native Three-Tier Cryptographic Identity Hierarchy (id/hierarchy)
+// Normative Spec: SPEC-HERMJOLLOS-IDENTITY (R4-01) & ADR-002 (R7-06)
+// 100% pure native Verdandi (AllowExternLasm = false) — zero C# identity policy.
+//
+// Models:
+//   - Three-tier identity: Machine Domain -> Personal/Org Domain (acyclic, max_depth = 16) -> User Persona(s)
+//   - Single-owner transferable Persona (owner_domain_id) + multi-Domain MembershipCert associations
+//   - Dual-signed OwnershipTransferCert binding (from_domain, to_domain, from_key_epoch) preventing replay
+//   - Owner-signed PersonaKeyResetCert binding (min_delay_ticks, expected_key_epoch) with pending-reset & live-key cancel
+//   - Per-device DeviceSubkey enrollment & isolated revocation (ErrDeviceRevoked)
+//   - M-of-N guardian RecoveryPolicy with policy-enforced timelock anchored at quorum + bound guardian vote proofs
+//   - Zooko-safe PetnameBook & Domain-scoped Directory (Local Petname > Domain Directory > Introducer > Unverified)
+
+// Standardized IdentityError codes (SPEC-HERMJOLLOS-IDENTITY Section 5, 0x8280..0x82BF).
+func IdOk yields u16 ret 0u16 end
+func ErrUnknownPrincipal yields u16 ret 0x8280u16 end
+func ErrInvalidCertChain yields u16 ret 0x8281u16 end
+func ErrDeviceRevoked yields u16 ret 0x8282u16 end
+func ErrInvalidTransfer yields u16 ret 0x8283u16 end
+func ErrDomainCycle yields u16 ret 0x8284u16 end
+func ErrIntroductionRequired yields u16 ret 0x8285u16 end
+func ErrRecoveryThresholdNotMet yields u16 ret 0x8286u16 end
+func ErrKeyIsolationViolation yields u16 ret 0x8287u16 end
+func ErrVaultLocked yields u16 ret 0x8288u16 end
+func ErrIdTableFull yields u16 ret 0x8289u16 end
+func ErrDuplicateGuardian yields u16 ret 0x828Au16 end
+func ErrNameConflict yields u16 ret 0x828Bu16 end
+
+// Principal & Domain Tier constants.
+func PrincipalKindDomain yields u8 ret 1u8 end
+func PrincipalKindPersona yields u8 ret 2u8 end
+func DomainTierMachine yields u8 ret 0u8 end
+func DomainTierPersonal yields u8 ret 1u8 end
+func DomainTierOrg yields u8 ret 2u8 end
+
+// AutoIntroPolicy & PeeringPolicy constants.
+func AutoIntroDisabled yields u8 ret 0u8 end
+func AutoIntroAllowMembers yields u8 ret 1u8 end
+func PeeringStandard yields u8 ret 0u8 end
+func PeeringFreeWithinDomain yields u8 ret 1u8 end
+func PeeringDomainCredit yields u8 ret 2u8 end
+
+// DisplayIdentity trust resolution layers (SPEC-HERMJOLLOS-IDENTITY Section 4).
+func NameSourceUnverified yields u8 ret 0u8 end
+func NameSourceIntroducer yields u8 ret 1u8 end
+func NameSourceDomainDir yields u8 ret 2u8 end
+func NameSourceLocalPetname yields u8 ret 3u8 end
+
+// Signature algorithms matching R3-02 SigAlg.
+func SigAlgEd25519 yields u8 ret 1u8 end
+func SigAlgMlDsa65 yields u8 ret 2u8 end
+func SigAlgHybridDefault yields u8 ret 3u8 end
+
+// Deterministic domain-separated commitment tag used to bind dual-signed certs & root keys.
+func ComputeCertTag
+    domain_sep : u64
+    a : u64
+    b : u64
+    c : u64
+yields u64
+    var h : u64 = domain_sep.BitXor(other = 0xCBF2_9CE4_8422_2325u64)
+    h = h.BitXor(other = a).MulWrap(other = 0x0000_0100_0000_01B3u64)
+    h = h.Rotl(bits = 13u32).BitXor(other = b).MulWrap(other = 0x9E37_79B9_7F4A_7C15u64)
+    h = h.Rotr(bits = 17u32).BitXor(other = c).MulWrap(other = 0xBF58_476D_1CE4_E5B9u64)
+    ret h.BitXor(other = h.Shr(bits = 31u32))
+end
+
+// Pure top-level domain/cert helpers (avoiding sibling self-method calls in Verdandi structs).
+func ComputeDepthFromTables
+    dom_active : Array[16, u8]
+    dom_parent : Array[16, u32]
+    domain_id : u32
+yields u32
+    var cur : u32 = domain_id
+    var steps : u32 = 0u32
+    while (cur != 0u32) and (steps <= 16u32) do
+        if cur >= 16u32 then
+            ret 17u32
+        end
+        if dom_active[cur.ToI32()] == 0u8 then
+            ret 17u32
+        end
+        cur = dom_parent[cur.ToI32()]
+        steps = steps + 1u32
+    end
+    ret steps
+end
+
+// Computes max descendant subtree height beneath `root_id` so ReparentDomain can enforce total depth <= 16.
+func ComputeSubtreeHeightFromTables
+    dom_active : Array[16, u8]
+    dom_parent : Array[16, u32]
+    root_id : u32
+yields u32
+    var max_h : u32 = 0u32
+    var i : i32 = 1
+    while i < 16 do
+        if dom_active[i] == 1u8 then
+            var cur : u32 = i.ToU32()
+            var dist : u32 = 0u32
+            var found : bool = false
+            while ((cur != 0u32) and (dist <= 16u32)) and (not found) do
+                if cur == root_id then
+                    found = true
+                else
+                    if cur >= 16u32 then
+                        cur = 0u32
+                    else
+                        cur = dom_parent[cur.ToI32()]
+                        dist = dist + 1u32
+                    end
+                end
+            end
+            if found and (dist > max_h) then
+                max_h = dist
+            end
+        end
+        i = i + 1
+    end
+    ret max_h
+end
+
+// Binds (from_domain_id, to_domain_id, persona_id, from_key_epoch, not_after_ticks) to OldDomain root key.
+func ComputeTransferOfferTag
+    dom_root_key : u64
+    persona_id : u32
+    from_domain_id : u32
+    to_domain_id : u32
+    from_key_epoch : u32
+    not_after_ticks : u64
+yields u64
+    let pair_a = dom_root_key.BitXor(other = from_domain_id.ToU64().Shl(bits = 32u32).BitOr(other = from_key_epoch.ToU64()))
+    let pair_b = persona_id.ToU64().Shl(bits = 32u32).BitOr(other = to_domain_id.ToU64())
+    ret ComputeCertTag(
+        domain_sep = 0x5452_4F46_4645_5202u64,
+        a = pair_a,
+        b = pair_b,
+        c = not_after_ticks)
+end
+
+// Binds (from_domain_id, to_domain_id, persona_id, from_key_epoch, new_root_key_hash, not_after_ticks) to NewDomain root key.
+func ComputeTransferAcceptTag
+    dom_root_key : u64
+    persona_id : u32
+    from_domain_id : u32
+    to_domain_id : u32
+    from_key_epoch : u32
+    new_root_key_hash : u64
+    not_after_ticks : u64
+yields u64
+    let pair_a = dom_root_key.BitXor(other = new_root_key_hash).BitXor(other = to_domain_id.ToU64().Shl(bits = 32u32).BitOr(other = from_key_epoch.ToU64()))
+    let pair_b = persona_id.ToU64().Shl(bits = 32u32).BitOr(other = from_domain_id.ToU64())
+    ret ComputeCertTag(
+        domain_sep = 0x5452_4143_4345_5055u64,
+        a = pair_a,
+        b = pair_b,
+        c = not_after_ticks)
+end
+
+// Binds (signer_domain, persona_id, expected_key_epoch, new_root_key_hash, min_delay_ticks, issued_ticks) to owner root key.
+func ComputePersonaKeyResetTag
+    dom_root_key : u64
+    persona_id : u32
+    expected_key_epoch : u32
+    new_root_key_hash : u64
+    min_delay_ticks : u64
+    issued_ticks : u64
+yields u64
+    let p_ep = persona_id.ToU64().Shl(bits = 32u32).BitOr(other = expected_key_epoch.ToU64())
+    let d_mix = issued_ticks.BitXor(other = min_delay_ticks.Rotl(bits = 19u32))
+    ret ComputeCertTag(
+        domain_sep = 0x504B_4559_5253_5402u64,
+        a = dom_root_key.BitXor(other = p_ep),
+        b = new_root_key_hash.BitXor(other = min_delay_ticks),
+        c = d_mix)
+end
+
+// Binds guardian vote proof to (domain_id, guardian_id, proposed_new_key, domain_key_epoch).
+func ComputeGuardianVoteProof
+    domain_id : u32
+    guardian_id : u32
+    proposed_new_key : u64
+    domain_key_epoch : u32
+yields u64
+    let dg = domain_id.ToU64().Shl(bits = 32u32).BitOr(other = guardian_id.ToU64())
+    ret ComputeCertTag(
+        domain_sep = 0x4755_4152_4456_4F54u64,
+        a = dg,
+        b = proposed_new_key,
+        c = domain_key_epoch.ToU64())
+end
+
+func CheckDomainMemberTables
+    per_active : Array[16, u8]
+    per_owner_domain : Array[16, u32]
+    mem_active : Array[16, u8]
+    mem_domain_id : Array[16, u32]
+    mem_persona_id : Array[16, u32]
+    mem_not_after : Array[16, u64]
+    domain_id : u32
+    persona_id : u32
+    now_ticks : u64
+yields bool
+    if ((domain_id == 0u32) or (domain_id >= 16u32)) or ((persona_id == 0u32) or (persona_id >= 16u32)) then
+        ret false
+    end
+    if per_active[persona_id.ToI32()] == 0u8 then
+        ret false
+    end
+    if per_owner_domain[persona_id.ToI32()] == domain_id then
+        ret true
+    end
+    var i : i32 = 0
+    while i < 16 do
+        if (((mem_active[i] == 1u8) and (mem_domain_id[i] == domain_id)) and (mem_persona_id[i] == persona_id)) and (now_ticks <= mem_not_after[i]) then
+            ret true
+        end
+        i = i + 1
+    end
+    ret false
+end
+
+// Dual-signed cryptographic OwnershipTransferCert (OldDomain release + NewDomain accept, epoch-bound!).
+struct OwnershipTransferCert
+has
+    persona_id : u32
+    from_domain_id : u32
+    to_domain_id : u32
+    from_key_epoch : u32
+    new_root_key_hash : u64
+    not_after_ticks : u64
+    old_domain_sig : u64
+    new_domain_sig : u64
+end
+
+// Owner-signed PersonaKeyResetCert (SPEC-HERMJOLLOS-IDENTITY Section 2.1, epoch + delay bound!).
+struct PersonaKeyResetCert
+has
+    persona_id : u32
+    signer_domain_id : u32
+    expected_key_epoch : u32
+    new_root_key_hash : u64
+    min_delay_ticks : u64
+    issued_ticks : u64
+    owner_sig : u64
+end
+
+// Zooko-safe DisplayIdentity resolution output (anti-spoofing).
+struct DisplayIdentity
+has
+    principal_id : u32
+    resolved_name_hash : u64
+    trust_layer : u8
+    scope_domain_id : u32
+    introducer_id : u32
+    fingerprint_lo : u32
+    is_spoof_flagged : bool
+end
+
+// Three-tier hierarchical Domain & Persona Identity Registry (16 Domains, 16 Personas,
+// 16 Memberships, 16 DeviceSubkeys, 16 Petnames, 16 Domain Directory entries, M-of-N Recovery).
+struct IdentityRegistry
+has
+    // Domains (1-indexed slots 1..15; slot 0 is reserved null/root sentinel).
+    dom_active : Array[16, u8]
+    dom_parent : Array[16, u32]
+    dom_tier : Array[16, u8]
+    dom_root_key : Array[16, u64]
+    dom_key_epoch : Array[16, u32]
+    dom_rev_epoch : Array[16, u64]
+    dom_auto_intro : Array[16, u8]
+    dom_peering : Array[16, u8]
+    dom_count : u32
+
+    // M-of-N Guardian Recovery state (policy-enforced timelock anchored strictly at quorum!).
+    rec_target_domain : u32
+    rec_threshold_m : u8
+    rec_guardian_count : u8
+    rec_timelock_delay_ticks : u64
+    rec_guardians : Array[8, u32]
+    rec_voted : Array[8, u8]
+    rec_vote_count : u8
+    rec_proposed_key : u64
+    rec_started_ticks : u64
+    rec_unlock_ticks : u64
+    rec_quorum_reached : u8
+    rec_active : u8
+
+    // Personas (1-indexed slots 1..15; single owner_domain_id invariant!).
+    per_active : Array[16, u8]
+    per_owner_domain : Array[16, u32]
+    per_root_key : Array[16, u64]
+    per_key_epoch : Array[16, u32]
+    per_rev_epoch : Array[16, u64]
+    per_sig_alg : Array[16, u8]
+    per_fingerprint : Array[16, u32]
+    per_count : u32
+
+    // Pending PersonaKeyReset state (enables CancelKeyReset during min_delay_ticks window!).
+    prst_active : Array[16, u8]
+    prst_new_key : Array[16, u64]
+    prst_expected_epoch : Array[16, u32]
+    prst_started_ticks : Array[16, u64]
+    prst_unlock_ticks : Array[16, u64]
+
+    // Multi-Domain MembershipCert associations (up to 16 active memberships).
+    mem_active : Array[16, u8]
+    mem_domain_id : Array[16, u32]
+    mem_persona_id : Array[16, u32]
+    mem_role_tag : Array[16, u32]
+    mem_not_after : Array[16, u64]
+
+    // Per-device DeviceSubkey registry (Tier 2 keys, individually revocable!).
+    dev_active : Array[16, u8]
+    dev_revoked : Array[16, u8]
+    dev_persona_id : Array[16, u32]
+    dev_node_id : Array[16, u64]
+    dev_subkey_hash : Array[16, u64]
+    dev_not_after : Array[16, u64]
+
+    // Zooko-safe Local PetnameBook (target_principal -> petname_hash).
+    pet_active : Array[16, u8]
+    pet_target : Array[16, u32]
+    pet_name_hash : Array[16, u64]
+
+    // Domain-scoped Directory (domain_id + name_hash -> target_principal; unique within Domain).
+    dir_active : Array[16, u8]
+    dir_domain_id : Array[16, u32]
+    dir_target : Array[16, u32]
+    dir_name_hash : Array[16, u64]
+
+    func DomainCount yields u32
+        ret dom_count
+    end
+
+    func PersonaCount yields u32
+        ret per_count
+    end
+
+    // Creates Tier-0 Machine Domain (root of local machine trust hierarchy).
+    mut func CreateMachineDomain
+        root_key_hash : u64
+    yields (u16, u32)
+        if root_key_hash == 0u64 then
+            ret (ErrInvalidCertChain(), 0u32)
+        end
+        var i : i32 = 1
+        while i < 16 do
+            if dom_active[i] == 0u8 then
+                dom_active[i] = 1u8
+                dom_parent[i] = 0u32
+                dom_tier[i] = DomainTierMachine()
+                dom_root_key[i] = root_key_hash
+                dom_key_epoch[i] = 1u32
+                dom_rev_epoch[i] = 1u64
+                dom_auto_intro[i] = AutoIntroDisabled()
+                dom_peering[i] = PeeringFreeWithinDomain()
+                dom_count = dom_count + 1u32
+                ret (IdOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (ErrIdTableFull(), 0u32)
+    end
+
+    // Creates a Personal or Organizational Domain (parent may be 0 or Machine/Parent Domain).
+    mut func CreateDomain
+        parent_domain_id : u32
+        tier : u8
+        root_key_hash : u64
+        auto_intro : u8
+        peering : u8
+    yields (u16, u32)
+        if root_key_hash == 0u64 then
+            ret (ErrInvalidCertChain(), 0u32)
+        end
+        if parent_domain_id != 0u32 then
+            if parent_domain_id >= 16u32 then
+                ret (ErrUnknownPrincipal(), 0u32)
+            end
+            if dom_active[parent_domain_id.ToI32()] == 0u8 then
+                ret (ErrUnknownPrincipal(), 0u32)
+            end
+            let depth = ComputeDepthFromTables(dom_active = dom_active, dom_parent = dom_parent, domain_id = parent_domain_id)
+            if depth >= 16u32 then
+                ret (ErrDomainCycle(), 0u32)
+            end
+        end
+
+        var i : i32 = 1
+        while i < 16 do
+            if dom_active[i] == 0u8 then
+                dom_active[i] = 1u8
+                dom_parent[i] = parent_domain_id
+                dom_tier[i] = tier
+                dom_root_key[i] = root_key_hash
+                dom_key_epoch[i] = 1u32
+                dom_rev_epoch[i] = 1u64
+                dom_auto_intro[i] = auto_intro
+                dom_peering[i] = peering
+                dom_count = dom_count + 1u32
+                ret (IdOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (ErrIdTableFull(), 0u32)
+    end
+
+    // Computes Domain ancestry depth (returns 17 on cycle or exceeding max_depth = 16).
+    func ComputeDomainDepth
+        domain_id : u32
+    yields u32
+        ret ComputeDepthFromTables(dom_active = dom_active, dom_parent = dom_parent, domain_id = domain_id)
+    end
+
+    // Reparents a Domain while strictly rejecting any cycle (A -> B -> A) OR subtree depth > 16 -> ErrDomainCycle!
+    mut func ReparentDomain
+        domain_id : u32
+        new_parent_id : u32
+    yields u16
+        if (domain_id == 0u32) or (domain_id >= 16u32) then
+            ret ErrUnknownPrincipal()
+        end
+        if dom_active[domain_id.ToI32()] == 0u8 then
+            ret ErrUnknownPrincipal()
+        end
+        if new_parent_id == domain_id then
+            ret ErrDomainCycle()
+        end
+        if new_parent_id != 0u32 then
+            if (new_parent_id >= 16u32) or (dom_active[new_parent_id.ToI32()] == 0u8) then
+                ret ErrUnknownPrincipal()
+            end
+            var cur : u32 = new_parent_id
+            var hops : u32 = 0u32
+            while (cur != 0u32) and (hops < 16u32) do
+                if cur == domain_id then
+                    ret ErrDomainCycle()
+                end
+                cur = dom_parent[cur.ToI32()]
+                hops = hops + 1u32
+            end
+            let subtree_h = ComputeSubtreeHeightFromTables(dom_active = dom_active, dom_parent = dom_parent, root_id = domain_id)
+            if ((hops + 1u32) + subtree_h) > 16u32 then
+                ret ErrDomainCycle()
+            end
+        end
+        dom_parent[domain_id.ToI32()] = new_parent_id
+        ret IdOk()
+    end
+
+    // Creates a single-owner Persona anchored in `owner_domain_id`.
+    mut func CreatePersona
+        owner_domain_id : u32
+        root_key_hash : u64
+        sig_alg : u8
+    yields (u16, u32)
+        if (owner_domain_id == 0u32) or (owner_domain_id >= 16u32) then
+            ret (ErrUnknownPrincipal(), 0u32)
+        end
+        if dom_active[owner_domain_id.ToI32()] == 0u8 then
+            ret (ErrUnknownPrincipal(), 0u32)
+        end
+        if root_key_hash == 0u64 then
+            ret (ErrInvalidCertChain(), 0u32)
+        end
+
+        var i : i32 = 1
+        while i < 16 do
+            if per_active[i] == 0u8 then
+                per_active[i] = 1u8
+                per_owner_domain[i] = owner_domain_id
+                per_root_key[i] = root_key_hash
+                per_key_epoch[i] = 1u32
+                per_rev_epoch[i] = 1u64
+                per_sig_alg[i] = sig_alg
+                per_fingerprint[i] = root_key_hash.ToU32().BitXor(other = i.ToU32().MulWrap(other = 0x9E37_79B1u32))
+                prst_active[i] = 0u8
+                per_count = per_count + 1u32
+                ret (IdOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (ErrIdTableFull(), 0u32)
+    end
+
+    func GetPersonaOwnerDomain
+        persona_id : u32
+    yields u32
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret 0u32
+        end
+        if per_active[persona_id.ToI32()] == 0u8 then
+            ret 0u32
+        end
+        ret per_owner_domain[persona_id.ToI32()]
+    end
+
+    func GetPersonaKeyEpoch
+        persona_id : u32
+    yields u32
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret 0u32
+        end
+        if per_active[persona_id.ToI32()] == 0u8 then
+            ret 0u32
+        end
+        ret per_key_epoch[persona_id.ToI32()]
+    end
+
+    func GetPersonaRootKey
+        persona_id : u32
+    yields u64
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret 0u64
+        end
+        if per_active[persona_id.ToI32()] == 0u8 then
+            ret 0u64
+        end
+        ret per_root_key[persona_id.ToI32()]
+    end
+
+    func GetDomainRootKey
+        domain_id : u32
+    yields u64
+        if (domain_id == 0u32) or (domain_id >= 16u32) then
+            ret 0u64
+        end
+        if dom_active[domain_id.ToI32()] == 0u8 then
+            ret 0u64
+        end
+        ret dom_root_key[domain_id.ToI32()]
+    end
+
+    func GetDomainKeyEpoch
+        domain_id : u32
+    yields u32
+        if (domain_id == 0u32) or (domain_id >= 16u32) then
+            ret 0u32
+        end
+        if dom_active[domain_id.ToI32()] == 0u8 then
+            ret 0u32
+        end
+        ret dom_key_epoch[domain_id.ToI32()]
+    end
+
+    // Signs an OwnershipTransferCert from OldDomain's root key (checks dom_active & binds from_key_epoch!).
+    func SignTransferOffer
+        persona_id : u32
+        from_domain_id : u32
+        to_domain_id : u32
+        from_key_epoch : u32
+        not_after_ticks : u64
+    yields u64
+        if (from_domain_id == 0u32) or (from_domain_id >= 16u32) then
+            ret 0u64
+        end
+        if dom_active[from_domain_id.ToI32()] == 0u8 then
+            ret 0u64
+        end
+        ret ComputeTransferOfferTag(
+            dom_root_key = dom_root_key[from_domain_id.ToI32()],
+            persona_id = persona_id,
+            from_domain_id = from_domain_id,
+            to_domain_id = to_domain_id,
+            from_key_epoch = from_key_epoch,
+            not_after_ticks = not_after_ticks)
+    end
+
+    // Countersigns an OwnershipTransferCert from NewDomain's root key (checks dom_active & binds from_key_epoch!).
+    func SignTransferAccept
+        persona_id : u32
+        from_domain_id : u32
+        to_domain_id : u32
+        from_key_epoch : u32
+        new_root_key_hash : u64
+        not_after_ticks : u64
+    yields u64
+        if (to_domain_id == 0u32) or (to_domain_id >= 16u32) then
+            ret 0u64
+        end
+        if dom_active[to_domain_id.ToI32()] == 0u8 then
+            ret 0u64
+        end
+        ret ComputeTransferAcceptTag(
+            dom_root_key = dom_root_key[to_domain_id.ToI32()],
+            persona_id = persona_id,
+            from_domain_id = from_domain_id,
+            to_domain_id = to_domain_id,
+            from_key_epoch = from_key_epoch,
+            new_root_key_hash = new_root_key_hash,
+            not_after_ticks = not_after_ticks)
+    end
+
+    // Executes dual-signed cryptographic OwnershipTransferCert (SPEC-HERMJOLLOS-IDENTITY Section 1.3):
+    // Requires BOTH OldDomain release signature AND NewDomain acceptance signature bound to current from_key_epoch!
+    // Preserves persona_id, updates owner_domain_id, monotonically bumps key_epoch & revocation_epoch!
+    mut func TransferPersonaOwnership
+        cert : OwnershipTransferCert
+        now_ticks : u64
+    yields u16
+        if (cert.persona_id == 0u32) or (cert.persona_id >= 16u32) then
+            ret ErrUnknownPrincipal()
+        end
+        let p_idx = cert.persona_id.ToI32()
+        if per_active[p_idx] == 0u8 then
+            ret ErrUnknownPrincipal()
+        end
+        if (cert.from_domain_id == 0u32) or (cert.from_domain_id >= 16u32) then
+            ret ErrInvalidTransfer()
+        end
+        if (cert.to_domain_id == 0u32) or (cert.to_domain_id >= 16u32) then
+            ret ErrInvalidTransfer()
+        end
+        if (dom_active[cert.from_domain_id.ToI32()] == 0u8) or (dom_active[cert.to_domain_id.ToI32()] == 0u8) then
+            ret ErrUnknownPrincipal()
+        end
+        if cert.from_domain_id == cert.to_domain_id then
+            ret ErrInvalidTransfer()
+        end
+        if per_owner_domain[p_idx] != cert.from_domain_id then
+            ret ErrInvalidTransfer()
+        end
+        if cert.from_key_epoch != per_key_epoch[p_idx] then
+            ret ErrInvalidTransfer()
+        end
+        if now_ticks > cert.not_after_ticks then
+            ret ErrInvalidTransfer()
+        end
+
+        let expected_old = ComputeTransferOfferTag(
+            dom_root_key = dom_root_key[cert.from_domain_id.ToI32()],
+            persona_id = cert.persona_id,
+            from_domain_id = cert.from_domain_id,
+            to_domain_id = cert.to_domain_id,
+            from_key_epoch = cert.from_key_epoch,
+            not_after_ticks = cert.not_after_ticks)
+        let expected_new = ComputeTransferAcceptTag(
+            dom_root_key = dom_root_key[cert.to_domain_id.ToI32()],
+            persona_id = cert.persona_id,
+            from_domain_id = cert.from_domain_id,
+            to_domain_id = cert.to_domain_id,
+            from_key_epoch = cert.from_key_epoch,
+            new_root_key_hash = cert.new_root_key_hash,
+            not_after_ticks = cert.not_after_ticks)
+
+        // Strictly reject unilateral transfer (missing OldDomain OR NewDomain signature)!
+        if (cert.old_domain_sig != expected_old) or (cert.new_domain_sig != expected_new) then
+            ret ErrInvalidTransfer()
+        end
+
+        per_owner_domain[p_idx] = cert.to_domain_id
+        if cert.new_root_key_hash != 0u64 then
+            per_root_key[p_idx] = cert.new_root_key_hash
+        end
+        per_key_epoch[p_idx] = per_key_epoch[p_idx].AddSat(other = 1u32)
+        per_rev_epoch[p_idx] = per_rev_epoch[p_idx].AddSat(other = 1u64)
+        prst_active[p_idx] = 0u8
+        ret IdOk()
+    end
+
+    // Signs a PersonaKeyResetCert with a Domain's root key (checks dom_active & binds min_delay_ticks + expected_key_epoch!).
+    func SignPersonaKeyReset
+        signer_domain_id : u32
+        persona_id : u32
+        expected_key_epoch : u32
+        new_root_key_hash : u64
+        min_delay_ticks : u64
+        issued_ticks : u64
+    yields u64
+        if (signer_domain_id == 0u32) or (signer_domain_id >= 16u32) then
+            ret 0u64
+        end
+        if dom_active[signer_domain_id.ToI32()] == 0u8 then
+            ret 0u64
+        end
+        ret ComputePersonaKeyResetTag(
+            dom_root_key = dom_root_key[signer_domain_id.ToI32()],
+            persona_id = persona_id,
+            expected_key_epoch = expected_key_epoch,
+            new_root_key_hash = new_root_key_hash,
+            min_delay_ticks = min_delay_ticks,
+            issued_ticks = issued_ticks)
+    end
+
+    // Schedules a delayed PersonaKeyResetCert (for min_delay_ticks > 0 so an active uncompromised device can CancelKeyReset!).
+    mut func SchedulePersonaKeyReset
+        cert : PersonaKeyResetCert
+        now_ticks : u64
+    yields u16
+        if (cert.persona_id == 0u32) or (cert.persona_id >= 16u32) then
+            ret ErrUnknownPrincipal()
+        end
+        let p_idx = cert.persona_id.ToI32()
+        if per_active[p_idx] == 0u8 then
+            ret ErrUnknownPrincipal()
+        end
+        if cert.new_root_key_hash == 0u64 then
+            ret ErrInvalidCertChain()
+        end
+        if cert.signer_domain_id != per_owner_domain[p_idx] then
+            ret ErrInvalidCertChain()
+        end
+        if cert.expected_key_epoch != per_key_epoch[p_idx] then
+            ret ErrInvalidCertChain()
+        end
+        if now_ticks < cert.issued_ticks then
+            ret ErrInvalidCertChain()
+        end
+        let expected_sig = ComputePersonaKeyResetTag(
+            dom_root_key = dom_root_key[cert.signer_domain_id.ToI32()],
+            persona_id = cert.persona_id,
+            expected_key_epoch = cert.expected_key_epoch,
+            new_root_key_hash = cert.new_root_key_hash,
+            min_delay_ticks = cert.min_delay_ticks,
+            issued_ticks = cert.issued_ticks)
+        if cert.owner_sig != expected_sig then
+            ret ErrInvalidCertChain()
+        end
+        prst_active[p_idx] = 1u8
+        prst_new_key[p_idx] = cert.new_root_key_hash
+        prst_expected_epoch[p_idx] = cert.expected_key_epoch
+        prst_started_ticks[p_idx] = now_ticks
+        prst_unlock_ticks[p_idx] = now_ticks.AddSat(other = cert.min_delay_ticks)
+        ret IdOk()
+    end
+
+    // Active uncompromised Persona root key cancels a pending PersonaKeyResetCert during the delay window!
+    mut func CancelPersonaKeyReset
+        persona_id : u32
+        active_root_key_proof : u64
+    yields u16
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret ErrUnknownPrincipal()
+        end
+        let p_idx = persona_id.ToI32()
+        if (per_active[p_idx] == 0u8) or (prst_active[p_idx] == 0u8) then
+            ret ErrUnknownPrincipal()
+        end
+        if per_root_key[p_idx] != active_root_key_proof then
+            ret ErrInvalidCertChain()
+        end
+        prst_active[p_idx] = 0u8
+        prst_new_key[p_idx] = 0u64
+        prst_expected_epoch[p_idx] = 0u32
+        prst_started_ticks[p_idx] = 0u64
+        prst_unlock_ticks[p_idx] = 0u64
+        ret IdOk()
+    end
+
+    // Finalizes a scheduled PersonaKeyResetCert once now_ticks >= prst_unlock_ticks!
+    mut func FinalizePersonaKeyReset
+        persona_id : u32
+        now_ticks : u64
+    yields u16
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret ErrUnknownPrincipal()
+        end
+        let p_idx = persona_id.ToI32()
+        if (per_active[p_idx] == 0u8) or (prst_active[p_idx] == 0u8) then
+            ret ErrRecoveryThresholdNotMet()
+        end
+        if (now_ticks < prst_started_ticks[p_idx]) or (now_ticks < prst_unlock_ticks[p_idx]) then
+            ret ErrRecoveryThresholdNotMet()
+        end
+        if prst_expected_epoch[p_idx] != per_key_epoch[p_idx] then
+            prst_active[p_idx] = 0u8
+            ret ErrInvalidCertChain()
+        end
+        per_root_key[p_idx] = prst_new_key[p_idx]
+        per_key_epoch[p_idx] = per_key_epoch[p_idx].AddSat(other = 1u32)
+        per_rev_epoch[p_idx] = per_rev_epoch[p_idx].AddSat(other = 1u64)
+        prst_active[p_idx] = 0u8
+        prst_new_key[p_idx] = 0u64
+        prst_expected_epoch[p_idx] = 0u32
+        prst_started_ticks[p_idx] = 0u64
+        prst_unlock_ticks[p_idx] = 0u64
+        ret IdOk()
+    end
+
+    // Applies PersonaKeyResetCert directly: MUST be signed by Persona's CURRENT owner_domain_id,
+    // match expected_key_epoch, bind min_delay_ticks, and satisfy now_ticks >= issued_ticks + min_delay_ticks!
+    mut func ResetOwnedPersonaKey
+        cert : PersonaKeyResetCert
+        now_ticks : u64
+    yields u16
+        if (cert.persona_id == 0u32) or (cert.persona_id >= 16u32) then
+            ret ErrUnknownPrincipal()
+        end
+        let p_idx = cert.persona_id.ToI32()
+        if per_active[p_idx] == 0u8 then
+            ret ErrUnknownPrincipal()
+        end
+        if cert.new_root_key_hash == 0u64 then
+            ret ErrInvalidCertChain()
+        end
+        if cert.signer_domain_id != per_owner_domain[p_idx] then
+            ret ErrInvalidCertChain()
+        end
+        if cert.expected_key_epoch != per_key_epoch[p_idx] then
+            ret ErrInvalidCertChain()
+        end
+        let expected_sig = ComputePersonaKeyResetTag(
+            dom_root_key = dom_root_key[cert.signer_domain_id.ToI32()],
+            persona_id = cert.persona_id,
+            expected_key_epoch = cert.expected_key_epoch,
+            new_root_key_hash = cert.new_root_key_hash,
+            min_delay_ticks = cert.min_delay_ticks,
+            issued_ticks = cert.issued_ticks)
+        if cert.owner_sig != expected_sig then
+            ret ErrInvalidCertChain()
+        end
+        if now_ticks < cert.issued_ticks.AddSat(other = cert.min_delay_ticks) then
+            ret ErrRecoveryThresholdNotMet()
+        end
+
+        per_root_key[p_idx] = cert.new_root_key_hash
+        per_key_epoch[p_idx] = per_key_epoch[p_idx].AddSat(other = 1u32)
+        per_rev_epoch[p_idx] = per_rev_epoch[p_idx].AddSat(other = 1u64)
+        prst_active[p_idx] = 0u8
+        ret IdOk()
+    end
+
+    // Multi-Domain MembershipCert association (external or sub-domain membership without changing owner_domain_id).
+    mut func IssueMembership
+        domain_id : u32
+        persona_id : u32
+        role_tag : u32
+        not_after_ticks : u64
+    yields u16
+        if ((domain_id == 0u32) or (domain_id >= 16u32)) or ((persona_id == 0u32) or (persona_id >= 16u32)) then
+            ret ErrUnknownPrincipal()
+        end
+        if (dom_active[domain_id.ToI32()] == 0u8) or (per_active[persona_id.ToI32()] == 0u8) then
+            ret ErrUnknownPrincipal()
+        end
+        var i : i32 = 0
+        while i < 16 do
+            if ((mem_active[i] == 1u8) and (mem_domain_id[i] == domain_id)) and (mem_persona_id[i] == persona_id) then
+                mem_role_tag[i] = role_tag
+                mem_not_after[i] = not_after_ticks
+                ret IdOk()
+            end
+            i = i + 1
+        end
+        var s : i32 = 0
+        while s < 16 do
+            if mem_active[s] == 0u8 then
+                mem_active[s] = 1u8
+                mem_domain_id[s] = domain_id
+                mem_persona_id[s] = persona_id
+                mem_role_tag[s] = role_tag
+                mem_not_after[s] = not_after_ticks
+                ret IdOk()
+            end
+            s = s + 1
+        end
+        ret ErrIdTableFull()
+    end
+
+    mut func RevokeMembership
+        domain_id : u32
+        persona_id : u32
+    yields u16
+        var i : i32 = 0
+        while i < 16 do
+            if ((mem_active[i] == 1u8) and (mem_domain_id[i] == domain_id)) and (mem_persona_id[i] == persona_id) then
+                mem_active[i] = 0u8
+                if (domain_id > 0u32) and (domain_id < 16u32) then
+                    dom_rev_epoch[domain_id.ToI32()] = dom_rev_epoch[domain_id.ToI32()].AddSat(other = 1u64)
+                end
+                ret IdOk()
+            end
+            i = i + 1
+        end
+        ret ErrUnknownPrincipal()
+    end
+
+    func IsDomainMember
+        domain_id : u32
+        persona_id : u32
+        now_ticks : u64
+    yields bool
+        ret CheckDomainMemberTables(
+            per_active = per_active, per_owner_domain = per_owner_domain,
+            mem_active = mem_active, mem_domain_id = mem_domain_id,
+            mem_persona_id = mem_persona_id, mem_not_after = mem_not_after,
+            domain_id = domain_id, persona_id = persona_id, now_ticks = now_ticks)
+    end
+
+    func SharesAutoIntroDomain
+        persona_a : u32
+        persona_b : u32
+        now_ticks : u64
+    yields bool
+        var d : i32 = 1
+        while d < 16 do
+            if (dom_active[d] == 1u8) and (dom_auto_intro[d] == AutoIntroAllowMembers()) then
+                let did = d.ToU32()
+                let ma = CheckDomainMemberTables(
+                    per_active = per_active, per_owner_domain = per_owner_domain,
+                    mem_active = mem_active, mem_domain_id = mem_domain_id,
+                    mem_persona_id = mem_persona_id, mem_not_after = mem_not_after,
+                    domain_id = did, persona_id = persona_a, now_ticks = now_ticks)
+                let mb = CheckDomainMemberTables(
+                    per_active = per_active, per_owner_domain = per_owner_domain,
+                    mem_active = mem_active, mem_domain_id = mem_domain_id,
+                    mem_persona_id = mem_persona_id, mem_not_after = mem_not_after,
+                    domain_id = did, persona_id = persona_b, now_ticks = now_ticks)
+                if ma and mb then
+                    ret true
+                end
+            end
+            d = d + 1
+        end
+        ret false
+    end
+
+    func SharesZeroFeePeeringDomain
+        persona_a : u32
+        persona_b : u32
+        now_ticks : u64
+    yields bool
+        var d : i32 = 1
+        while d < 16 do
+            if (dom_active[d] == 1u8) and (dom_peering[d] == PeeringFreeWithinDomain()) then
+                let did = d.ToU32()
+                let ma = CheckDomainMemberTables(
+                    per_active = per_active, per_owner_domain = per_owner_domain,
+                    mem_active = mem_active, mem_domain_id = mem_domain_id,
+                    mem_persona_id = mem_persona_id, mem_not_after = mem_not_after,
+                    domain_id = did, persona_id = persona_a, now_ticks = now_ticks)
+                let mb = CheckDomainMemberTables(
+                    per_active = per_active, per_owner_domain = per_owner_domain,
+                    mem_active = mem_active, mem_domain_id = mem_domain_id,
+                    mem_persona_id = mem_persona_id, mem_not_after = mem_not_after,
+                    domain_id = did, persona_id = persona_b, now_ticks = now_ticks)
+                if ma and mb then
+                    ret true
+                end
+            end
+            d = d + 1
+        end
+        ret false
+    end
+
+    // Tier-2 Per-Device DeviceSubkey enrollment & isolated revocation (SPEC-HERMJOLLOS-IDENTITY Section 2.1).
+    mut func EnrollDeviceSubkey
+        persona_id : u32
+        node_id : u64
+        subkey_hash : u64
+        not_after_ticks : u64
+    yields (u16, u32)
+        if ((persona_id == 0u32) or (persona_id >= 16u32)) or (per_active[persona_id.ToI32()] == 0u8) then
+            ret (ErrUnknownPrincipal(), 0u32)
+        end
+        if subkey_hash == 0u64 then
+            ret (ErrInvalidCertChain(), 0u32)
+        end
+        var i : i32 = 1
+        while i < 16 do
+            if dev_active[i] == 0u8 then
+                dev_active[i] = 1u8
+                dev_revoked[i] = 0u8
+                dev_persona_id[i] = persona_id
+                dev_node_id[i] = node_id
+                dev_subkey_hash[i] = subkey_hash
+                dev_not_after[i] = not_after_ticks
+                ret (IdOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (ErrIdTableFull(), 0u32)
+    end
+
+    mut func RevokeDeviceSubkey
+        device_slot : u32
+    yields u16
+        if (device_slot == 0u32) or (device_slot >= 16u32) then
+            ret ErrUnknownPrincipal()
+        end
+        let idx = device_slot.ToI32()
+        if dev_active[idx] == 0u8 then
+            ret ErrUnknownPrincipal()
+        end
+        dev_revoked[idx] = 1u8
+        let pid = dev_persona_id[idx]
+        if (pid > 0u32) and (pid < 16u32) then
+            per_rev_epoch[pid.ToI32()] = per_rev_epoch[pid.ToI32()].AddSat(other = 1u64)
+        end
+        ret IdOk()
+    end
+
+    func ValidateDeviceSubkey
+        device_slot : u32
+        persona_id : u32
+        now_ticks : u64
+    yields u16
+        if (device_slot == 0u32) or (device_slot >= 16u32) then
+            ret ErrInvalidCertChain()
+        end
+        let idx = device_slot.ToI32()
+        if (dev_active[idx] == 0u8) or (dev_persona_id[idx] != persona_id) then
+            ret ErrInvalidCertChain()
+        end
+        if dev_revoked[idx] == 1u8 then
+            ret ErrDeviceRevoked()
+        end
+        if now_ticks > dev_not_after[idx] then
+            ret ErrInvalidCertChain()
+        end
+        ret IdOk()
+    end
+
+    // M-of-N Guardian Recovery Policy for a root Domain (SPEC-HERMJOLLOS-IDENTITY Section 2.1).
+    // Stores policy-enforced timelock_delay_ticks and strictly rejects 0u32 or duplicate guardian IDs!
+    mut func ConfigureRecoveryPolicy
+        domain_id : u32
+        threshold_m : u8
+        timelock_delay_ticks : u64
+        g0 : u32
+        g1 : u32
+        g2 : u32
+        g3 : u32
+        guardian_count : u8
+    yields u16
+        if ((domain_id == 0u32) or (domain_id >= 16u32)) or (dom_active[domain_id.ToI32()] == 0u8) then
+            ret ErrUnknownPrincipal()
+        end
+        if ((threshold_m < 2u8) or (guardian_count < threshold_m)) or (guardian_count > 4u8) then
+            ret ErrRecoveryThresholdNotMet()
+        end
+
+        // Validate non-zero and strictly distinct guardian IDs among active 0..guardian_count!
+        var cand = mut [0u32; 4]
+        cand[0] = g0
+        cand[1] = g1
+        cand[2] = g2
+        cand[3] = g3
+        let n = guardian_count.ToI32()
+        var a : i32 = 0
+        while a < n do
+            if cand[a] == 0u32 then
+                ret ErrInvalidCertChain()
+            end
+            var b : i32 = a + 1
+            while b < n do
+                if cand[a] == cand[b] then
+                    ret ErrDuplicateGuardian()
+                end
+                b = b + 1
+            end
+            a = a + 1
+        end
+
+        rec_target_domain = domain_id
+        rec_threshold_m = threshold_m
+        rec_guardian_count = guardian_count
+        rec_timelock_delay_ticks = timelock_delay_ticks
+        var k : i32 = 0
+        while k < 8 do
+            rec_guardians[k] = 0u32
+            rec_voted[k] = 0u8
+            k = k + 1
+        end
+        var copy_i : i32 = 0
+        while copy_i < n do
+            rec_guardians[copy_i] = cand[copy_i]
+            copy_i = copy_i + 1
+        end
+        rec_vote_count = 0u8
+        rec_proposed_key = 0u64
+        rec_started_ticks = 0u64
+        rec_unlock_ticks = 0u64
+        rec_quorum_reached = 0u8
+        rec_active = 0u8
+        ret IdOk()
+    end
+
+    // Submits a guardian recovery share/vote with bound vote_proof.
+    // Policy-enforced timelock is anchored strictly when quorum (rec_vote_count == M) is reached!
+    mut func SubmitGuardianRecoveryVote
+        guardian_id : u32
+        proposed_new_key : u64
+        vote_proof : u64
+        now_ticks : u64
+    yields u16
+        if (rec_target_domain == 0u32) or (proposed_new_key == 0u64) then
+            ret ErrRecoveryThresholdNotMet()
+        end
+        if (rec_active == 1u8) and (rec_proposed_key != proposed_new_key) then
+            ret ErrInvalidCertChain()
+        end
+        if (rec_active == 1u8) and (now_ticks < rec_started_ticks) then
+            ret ErrInvalidCertChain()
+        end
+        let expected_proof = ComputeGuardianVoteProof(
+            domain_id = rec_target_domain,
+            guardian_id = guardian_id,
+            proposed_new_key = proposed_new_key,
+            domain_key_epoch = dom_key_epoch[rec_target_domain.ToI32()])
+        if vote_proof != expected_proof then
+            ret ErrInvalidCertChain()
+        end
+
+        var found : i32 = -1
+        var i : i32 = 0
+        let n = rec_guardian_count.ToI32()
+        while i < n do
+            if rec_guardians[i] == guardian_id then
+                found = i
+            end
+            i = i + 1
+        end
+        if found < 0 then
+            ret ErrInvalidCertChain()
+        end
+        if rec_voted[found] == 1u8 then
+            ret ErrDuplicateGuardian()
+        end
+        rec_voted[found] = 1u8
+        rec_vote_count = rec_vote_count + 1u8
+        if rec_active == 0u8 then
+            rec_active = 1u8
+            rec_proposed_key = proposed_new_key
+            rec_started_ticks = now_ticks
+        end
+        // Anchor policy-enforced timelock strictly at the instant quorum M is reached!
+        if (rec_quorum_reached == 0u8) and (rec_vote_count >= rec_threshold_m) then
+            rec_quorum_reached = 1u8
+            rec_unlock_ticks = now_ticks.AddSat(other = rec_timelock_delay_ticks)
+        end
+        ret IdOk()
+    end
+
+    // Live root key may cancel a coerced recovery attempt during the time-lock window!
+    mut func CancelGuardianRecovery
+        domain_id : u32
+        root_key_proof : u64
+    yields u16
+        if (domain_id == 0u32) or (domain_id != rec_target_domain) then
+            ret ErrUnknownPrincipal()
+        end
+        if dom_root_key[domain_id.ToI32()] != root_key_proof then
+            ret ErrInvalidCertChain()
+        end
+        rec_active = 0u8
+        rec_quorum_reached = 0u8
+        rec_vote_count = 0u8
+        rec_proposed_key = 0u64
+        rec_started_ticks = 0u64
+        rec_unlock_ticks = 0u64
+        var i : i32 = 0
+        while i < 8 do
+            rec_voted[i] = 0u8
+            i = i + 1
+        end
+        ret IdOk()
+    end
+
+    // Finalizes M-of-N guardian recovery once quorum is reached AND now_ticks >= rec_unlock_ticks!
+    mut func FinalizeGuardianRecovery
+        now_ticks : u64
+    yields u16
+        if (rec_active == 0u8) or (rec_quorum_reached == 0u8) then
+            ret ErrRecoveryThresholdNotMet()
+        end
+        if rec_vote_count < rec_threshold_m then
+            ret ErrRecoveryThresholdNotMet()
+        end
+        if (now_ticks < rec_started_ticks) or (now_ticks < rec_unlock_ticks) then
+            ret ErrRecoveryThresholdNotMet()
+        end
+        let d_idx = rec_target_domain.ToI32()
+        dom_root_key[d_idx] = rec_proposed_key
+        dom_key_epoch[d_idx] = dom_key_epoch[d_idx].AddSat(other = 1u32)
+        dom_rev_epoch[d_idx] = dom_rev_epoch[d_idx].AddSat(other = 1u64)
+        rec_active = 0u8
+        rec_quorum_reached = 0u8
+        rec_vote_count = 0u8
+        rec_proposed_key = 0u64
+        rec_started_ticks = 0u64
+        rec_unlock_ticks = 0u64
+        var i : i32 = 0
+        while i < 8 do
+            rec_voted[i] = 0u8
+            i = i + 1
+        end
+        ret IdOk()
+    end
+
+    // Zooko-safe PetnameBook: assigns a locally unique petname to a PrincipalId.
+    mut func SetPetname
+        target_principal : u32
+        petname_hash : u64
+    yields u16
+        if (target_principal == 0u32) or (petname_hash == 0u64) then
+            ret ErrUnknownPrincipal()
+        end
+        var c : i32 = 0
+        while c < 16 do
+            if ((pet_active[c] == 1u8) and (pet_name_hash[c] == petname_hash)) and (pet_target[c] != target_principal) then
+                ret ErrNameConflict()
+            end
+            c = c + 1
+        end
+        var i : i32 = 0
+        while i < 16 do
+            if (pet_active[i] == 1u8) and (pet_target[i] == target_principal) then
+                pet_name_hash[i] = petname_hash
+                ret IdOk()
+            end
+            i = i + 1
+        end
+        var s : i32 = 0
+        while s < 16 do
+            if pet_active[s] == 0u8 then
+                pet_active[s] = 1u8
+                pet_target[s] = target_principal
+                pet_name_hash[s] = petname_hash
+                ret IdOk()
+            end
+            s = s + 1
+        end
+        ret ErrIdTableFull()
+    end
+
+    // Domain-scoped Directory entry (unique name_hash within domain_id).
+    mut func RegisterDirectoryEntry
+        domain_id : u32
+        target_principal : u32
+        name_hash : u64
+    yields u16
+        if ((domain_id == 0u32) or (domain_id >= 16u32)) or (dom_active[domain_id.ToI32()] == 0u8) then
+            ret ErrUnknownPrincipal()
+        end
+        if (target_principal == 0u32) or (name_hash == 0u64) then
+            ret ErrUnknownPrincipal()
+        end
+        var c : i32 = 0
+        while c < 16 do
+            if (((dir_active[c] == 1u8) and (dir_domain_id[c] == domain_id)) and (dir_name_hash[c] == name_hash)) and (dir_target[c] != target_principal) then
+                ret ErrNameConflict()
+            end
+            c = c + 1
+        end
+        var i : i32 = 0
+        while i < 16 do
+            if ((dir_active[i] == 1u8) and (dir_domain_id[i] == domain_id)) and (dir_target[i] == target_principal) then
+                dir_name_hash[i] = name_hash
+                ret IdOk()
+            end
+            i = i + 1
+        end
+        var s : i32 = 0
+        while s < 16 do
+            if dir_active[s] == 0u8 then
+                dir_active[s] = 1u8
+                dir_domain_id[s] = domain_id
+                dir_target[s] = target_principal
+                dir_name_hash[s] = name_hash
+                ret IdOk()
+            end
+            s = s + 1
+        end
+        ret ErrIdTableFull()
+    end
+
+    // Zooko-safe DisplayIdentity resolution (SPEC-HERMJOLLOS-IDENTITY Section 4):
+    //   1. Local Petname (highest trust)
+    //   2. Trusted Domain Directory (scoped to trusted_domain_id)
+    //   3. Mutual Introducer Provenance (when introducer_id != 0)
+    //   4. Unverified Self-Claim + Fingerprint (explicitly flags spoof if self_claim collides with a local Petname!)
+    func ResolveDisplayIdentity
+        target_principal : u32
+        trusted_domain_id : u32
+        introducer_id : u32
+        self_claim_hash : u64
+    yields DisplayIdentity
+        var fp : u32 = target_principal
+        if (target_principal > 0u32) and (target_principal < 16u32) then
+            if per_active[target_principal.ToI32()] == 1u8 then
+                fp = per_fingerprint[target_principal.ToI32()]
+            end
+        end
+
+        // Layer 1: Local Petname
+        var p : i32 = 0
+        while p < 16 do
+            if (pet_active[p] == 1u8) and (pet_target[p] == target_principal) then
+                ret DisplayIdentity with
+                    principal_id = target_principal
+                    resolved_name_hash = pet_name_hash[p]
+                    trust_layer = NameSourceLocalPetname()
+                    scope_domain_id = 0u32
+                    introducer_id = 0u32
+                    fingerprint_lo = fp
+                    is_spoof_flagged = false
+                end
+            end
+            p = p + 1
+        end
+
+        // Check if remote self_claim collides with ANY existing local Petname (anti-spoofing alert!).
+        var spoof : bool = false
+        if self_claim_hash != 0u64 then
+            var sp : i32 = 0
+            while sp < 16 do
+                if (pet_active[sp] == 1u8) and (pet_name_hash[sp] == self_claim_hash) then
+                    spoof = true
+                end
+                sp = sp + 1
+            end
+        end
+
+        // Layer 2: Domain-scoped Directory (in trusted_domain_id)
+        if trusted_domain_id != 0u32 then
+            var d : i32 = 0
+            while d < 16 do
+                if ((dir_active[d] == 1u8) and (dir_domain_id[d] == trusted_domain_id)) and (dir_target[d] == target_principal) then
+                    ret DisplayIdentity with
+                        principal_id = target_principal
+                        resolved_name_hash = dir_name_hash[d]
+                        trust_layer = NameSourceDomainDir()
+                        scope_domain_id = trusted_domain_id
+                        introducer_id = 0u32
+                        fingerprint_lo = fp
+                        is_spoof_flagged = spoof
+                    end
+                end
+                d = d + 1
+            end
+        end
+
+        // Layer 3: Mutual Introducer Provenance
+        if introducer_id != 0u32 then
+            ret DisplayIdentity with
+                principal_id = target_principal
+                resolved_name_hash = self_claim_hash
+                trust_layer = NameSourceIntroducer()
+                scope_domain_id = 0u32
+                introducer_id = introducer_id
+                fingerprint_lo = fp
+                is_spoof_flagged = spoof
+            end
+        end
+
+        // Layer 4: Unverified Self-Claim + Fingerprint (never promoted to Petname!)
+        ret DisplayIdentity with
+            principal_id = target_principal
+            resolved_name_hash = self_claim_hash
+            trust_layer = NameSourceUnverified()
+            scope_domain_id = 0u32
+            introducer_id = 0u32
+            fingerprint_lo = fp
+            is_spoof_flagged = spoof
+        end
+    end
+end
+
+func NewIdentityRegistry yields mut IdentityRegistry
+    ret mut IdentityRegistry with
+        dom_active = mut [0u8; 16]
+        dom_parent = mut [0u32; 16]
+        dom_tier = mut [0u8; 16]
+        dom_root_key = mut [0u64; 16]
+        dom_key_epoch = mut [0u32; 16]
+        dom_rev_epoch = mut [0u64; 16]
+        dom_auto_intro = mut [0u8; 16]
+        dom_peering = mut [0u8; 16]
+        dom_count = 0u32
+        rec_target_domain = 0u32
+        rec_threshold_m = 0u8
+        rec_guardian_count = 0u8
+        rec_timelock_delay_ticks = 0u64
+        rec_guardians = mut [0u32; 8]
+        rec_voted = mut [0u8; 8]
+        rec_vote_count = 0u8
+        rec_proposed_key = 0u64
+        rec_started_ticks = 0u64
+        rec_unlock_ticks = 0u64
+        rec_quorum_reached = 0u8
+        rec_active = 0u8
+        per_active = mut [0u8; 16]
+        per_owner_domain = mut [0u32; 16]
+        per_root_key = mut [0u64; 16]
+        per_key_epoch = mut [0u32; 16]
+        per_rev_epoch = mut [0u64; 16]
+        per_sig_alg = mut [0u8; 16]
+        per_fingerprint = mut [0u32; 16]
+        per_count = 0u32
+        prst_active = mut [0u8; 16]
+        prst_new_key = mut [0u64; 16]
+        prst_expected_epoch = mut [0u32; 16]
+        prst_started_ticks = mut [0u64; 16]
+        prst_unlock_ticks = mut [0u64; 16]
+        mem_active = mut [0u8; 16]
+        mem_domain_id = mut [0u32; 16]
+        mem_persona_id = mut [0u32; 16]
+        mem_role_tag = mut [0u32; 16]
+        mem_not_after = mut [0u64; 16]
+        dev_active = mut [0u8; 16]
+        dev_revoked = mut [0u8; 16]
+        dev_persona_id = mut [0u32; 16]
+        dev_node_id = mut [0u64; 16]
+        dev_subkey_hash = mut [0u64; 16]
+        dev_not_after = mut [0u64; 16]
+        pet_active = mut [0u8; 16]
+        pet_target = mut [0u32; 16]
+        pet_name_hash = mut [0u64; 16]
+        dir_active = mut [0u8; 16]
+        dir_domain_id = mut [0u32; 16]
+        dir_target = mut [0u32; 16]
+        dir_name_hash = mut [0u64; 16]
+    end
+end

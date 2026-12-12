@@ -1,0 +1,579 @@
+// HermjollOS Native Micro-Joule EnergyCredit Ledger & BudgetCap Enforcement (pay/energy_ledger)
+// Normative Spec: SPEC-HERMJOLLOS-MICROPAYMENTS (R4-01), SPEC-UX-CAPABILITY-IDENTITY Section 4, ADR-002 (R7-06)
+// 100% pure native Verdandi (AllowExternLasm = false) — zero C# payment logic, zero floating-point math.
+//
+// Enforces:
+//   - Exact integer micro-Joule accounting (i64 signed balances, u64 transfer quanta; 1 J = 1_000_000 uJ).
+//   - Strict double-entry conservation invariant across peer transfers & channel escrow locking/settlement.
+//   - Attenuated PaymentCap BudgetCap ceilings, currency isolation, expiry, revocation, and confirmation thresholds.
+//   - Zero-fee Domain peering exemption (FreeWithinDomain => 0 uJ relay fee).
+//   - System-set reciprocal compute & storage credits gated by verified, replay-proof StorageReceipt/ExecutionReceipt epochs.
+
+// Standardized CurrencyId constants (SPEC-HERMJOLLOS-MICROPAYMENTS Section 1).
+func CurrencyEnergyCredit yields u32 ret 1u32 end
+func CurrencyMicroUsd yields u32 ret 2u32 end
+func CurrencyMillisat yields u32 ret 3u32 end
+func CurrencyDomainCredit yields u32 ret 0x8000_0001u32 end
+
+// Micro-Joule SI scale constants (1 microunit = 1 uJ).
+func MicroJoule yields u64 ret 1u64 end
+func MilliJoule yields u64 ret 1_000u64 end
+func Joule yields u64 ret 1_000_000u64 end
+func KiloJoule yields u64 ret 1_000_000_000u64 end
+func MegaJoule yields u64 ret 1_000_000_000_000u64 end
+func GigaJoule yields u64 ret 1_000_000_000_000_000u64 end
+
+// Normative reciprocal baseline rates (SPEC-HERMJOLLOS-MICROPAYMENTS Section 1).
+func BaselineViewingRateUjPerSec yields u64 ret 100u64 end
+func BaselineStorageRateUjPerKibHour yields u64 ret 4u64 end
+func BaselineComputeRateUjPerMillionSteps yields u64 ret 5_000u64 end
+func BaselineWanBandwidthUjPer64Kib yields u64 ret 250_000u64 end
+func BaselineLanBandwidthUjPer64Kib yields u64 ret 10_000u64 end
+
+// Standardized PaymentError codes (SPEC-HERMJOLLOS-MICROPAYMENTS Section 4, 0x8300..0x833F).
+func PayOk yields u16 ret 0u16 end
+func ErrBudgetExhausted yields u16 ret 0x8300u16 end
+func ErrInsufficientChannelFunds yields u16 ret 0x8301u16 end
+func ErrVoucherReplay yields u16 ret 0x8302u16 end
+func ErrInvalidVoucherSig yields u16 ret 0x8303u16 end
+func ErrChannelExpired yields u16 ret 0x8304u16 end
+func ErrQuoteExpiredOrInvalid yields u16 ret 0x8305u16 end
+func ErrConfirmationRequired yields u16 ret 0x8306u16 end
+func ErrSettlementFailed yields u16 ret 0x8307u16 end
+func ErrPayRevoked yields u16 ret 0x0004u16 end
+func ErrPayInvalidAmount yields u16 ret 0x8310u16 end
+func ErrPaySelfTransfer yields u16 ret 0x8311u16 end
+func ErrPayReceiptReplay yields u16 ret 0x8312u16 end
+func ErrPayUnknownAccount yields u16 ret 0x8313u16 end
+func ErrPayTableFull yields u16 ret 0x8314u16 end
+func ErrPayOverflow yields u16 ret 0x8315u16 end
+
+// Classifies an unsigned micro-Joule magnitude into SI display unit index:
+//   0 = uJ, 1 = mJ, 2 = J, 3 = kJ, 4 = MJ, 5 = GJ.
+func ClassifySiUnit
+    abs_uj : u64
+yields u8
+    if abs_uj >= GigaJoule() then
+        ret 5u8
+    elsif abs_uj >= MegaJoule() then
+        ret 4u8
+    elsif abs_uj >= KiloJoule() then
+        ret 3u8
+    elsif abs_uj >= Joule() then
+        ret 2u8
+    elsif abs_uj >= MilliJoule() then
+        ret 1u8
+    else
+        ret 0u8
+    end
+end
+
+// Checked signed i64 + i64 addition (fails closed before overflow; nested ifs for eager silicon eval).
+func CheckedAddI64I64
+    a : i64
+    b : i64
+yields (bool, i64)
+    if b > 0i64 then
+        if a > (9_223_372_036_854_775_807i64 - b) then
+            ret (false, 0i64)
+        end
+    end
+    if b < 0i64 then
+        if a < (-9_223_372_036_854_775_807i64 - b) then
+            ret (false, 0i64)
+        end
+    end
+    ret (true, a + b)
+end
+
+// Checked i64 addition with positive u64 delta (fails closed before overflow).
+func CheckedAddI64U64
+    base : i64
+    delta : u64
+yields (bool, i64)
+    if delta > 9_223_372_036_854_775_807u64 then
+        ret (false, base)
+    end
+    let d = delta.ToI64()
+    if base > 0i64 then
+        if base > (9_223_372_036_854_775_807i64 - d) then
+            ret (false, base)
+        end
+    end
+    ret (true, base + d)
+end
+
+// Checked i64 subtraction of positive u64 delta (fails closed before underflow).
+func CheckedSubI64U64
+    base : i64
+    delta : u64
+yields (bool, i64)
+    if delta > 9_223_372_036_854_775_807u64 then
+        ret (false, base)
+    end
+    let d = delta.ToI64()
+    if base < 0i64 then
+        if base < (-9_223_372_036_854_775_807i64 + d) then
+            ret (false, base)
+        end
+    end
+    ret (true, base - d)
+end
+
+// Signed micro-Joule EnergyCredit Ledger per Persona + PaymentCap BudgetCap table.
+// Supports 16 Persona accounts (1-indexed 1..15) and 16 attenuated PaymentCaps (1-indexed 1..15).
+struct EnergyLedger
+has
+    // Persona accounts
+    acc_active : Array[16, u8]
+    acc_balance_uj : Array[16, i64]
+    acc_escrowed_uj : Array[16, u64]
+    acc_last_storage_seq : Array[16, u64]
+    acc_last_compute_seq : Array[16, u64]
+    acc_count : u32
+
+    // Global conservation tracking:
+    //   sum(acc_balance_uj) + sum(acc_escrowed_uj) == total_initial_uj + total_reciprocal_minted_uj
+    total_initial_uj : i64
+    total_reciprocal_minted_uj : i64
+    total_transfers : u64
+
+    // Attenuated PaymentCap BudgetCap table (zero ambient wallet access!)
+    pcap_active : Array[16, u8]
+    pcap_revoked : Array[16, u8]
+    pcap_payer : Array[16, u32]
+    pcap_currency : Array[16, u32]
+    pcap_remaining_uj : Array[16, u64]
+    pcap_confirm_above_uj : Array[16, u64]
+    pcap_not_after_ticks : Array[16, u64]
+
+    // Opens a Persona ledger account with an initial signed EnergyCredit balance.
+    mut func OpenAccount
+        persona_id : u32
+        initial_balance_uj : i64
+    yields u16
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret ErrPayUnknownAccount()
+        end
+        let idx = persona_id.ToI32()
+        if acc_active[idx] == 1u8 then
+            ret PayOk()
+        end
+        // Guard against global initial-supply overflow (nested ifs so eager silicon eval never overflows!).
+        if initial_balance_uj > 0i64 then
+            if total_initial_uj > (9_223_372_036_854_775_807i64 - initial_balance_uj) then
+                ret ErrPayOverflow()
+            end
+        end
+        if initial_balance_uj < 0i64 then
+            if total_initial_uj < (-9_223_372_036_854_775_807i64 - initial_balance_uj) then
+                ret ErrPayOverflow()
+            end
+        end
+        acc_active[idx] = 1u8
+        acc_balance_uj[idx] = initial_balance_uj
+        acc_escrowed_uj[idx] = 0u64
+        acc_last_storage_seq[idx] = 0u64
+        acc_last_compute_seq[idx] = 0u64
+        acc_count = acc_count + 1u32
+        total_initial_uj = total_initial_uj + initial_balance_uj
+        ret PayOk()
+    end
+
+    func GetBalanceUj
+        persona_id : u32
+    yields i64
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret 0i64
+        end
+        ret acc_balance_uj[persona_id.ToI32()]
+    end
+
+    func GetEscrowedUj
+        persona_id : u32
+    yields u64
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret 0u64
+        end
+        ret acc_escrowed_uj[persona_id.ToI32()]
+    end
+
+    // Mints an attenuated PaymentCap carrying a hard BudgetCap ceiling, optional ConfirmAbove threshold, and expiry.
+    mut func MintPaymentCap
+        payer_persona : u32
+        currency_id : u32
+        max_uj : u64
+        confirm_above_uj : u64
+        not_after_ticks : u64
+    yields (u16, u32)
+        if ((payer_persona == 0u32) or (payer_persona >= 16u32)) or (acc_active[payer_persona.ToI32()] == 0u8) then
+            ret (ErrPayUnknownAccount(), 0u32)
+        end
+        if max_uj == 0u64 then
+            ret (ErrPayInvalidAmount(), 0u32)
+        end
+        var i : i32 = 1
+        while i < 16 do
+            if pcap_active[i] == 0u8 then
+                pcap_active[i] = 1u8
+                pcap_revoked[i] = 0u8
+                pcap_payer[i] = payer_persona
+                pcap_currency[i] = currency_id
+                pcap_remaining_uj[i] = max_uj
+                pcap_confirm_above_uj[i] = confirm_above_uj
+                pcap_not_after_ticks[i] = not_after_ticks
+                ret (PayOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (ErrPayTableFull(), 0u32)
+    end
+
+    // O(1) PaymentCap membrane revocation: immediately blocks all subsequent spending!
+    mut func RevokePaymentCap
+        pcap_id : u32
+    yields u16
+        if (pcap_id == 0u32) or (pcap_id >= 16u32) then
+            ret ErrPayRevoked()
+        end
+        if pcap_active[pcap_id.ToI32()] == 0u8 then
+            ret ErrPayRevoked()
+        end
+        pcap_revoked[pcap_id.ToI32()] = 1u8
+        ret PayOk()
+    end
+
+    func GetPaymentCapRemainingUj
+        pcap_id : u32
+    yields u64
+        if (pcap_id == 0u32) or (pcap_id >= 16u32) then
+            ret 0u64
+        end
+        if (pcap_active[pcap_id.ToI32()] == 0u8) or (pcap_revoked[pcap_id.ToI32()] == 1u8) then
+            ret 0u64
+        end
+        ret pcap_remaining_uj[pcap_id.ToI32()]
+    end
+
+    // Atomically validates and deducts `amount_uj` from an attenuated PaymentCap!
+    mut func ConsumePaymentCapBudget
+        pcap_id : u32
+        currency_id : u32
+        amount_uj : u64
+        now_ticks : u64
+        user_confirmed : bool
+    yields (u16, u32)
+        if (pcap_id == 0u32) or (pcap_id >= 16u32) then
+            ret (ErrPayRevoked(), 0u32)
+        end
+        let idx = pcap_id.ToI32()
+        if (pcap_active[idx] == 0u8) or (pcap_revoked[idx] == 1u8) then
+            ret (ErrPayRevoked(), 0u32)
+        end
+        if pcap_currency[idx] != currency_id then
+            ret (ErrQuoteExpiredOrInvalid(), 0u32)
+        end
+        if (pcap_not_after_ticks[idx] > 0u64) and (now_ticks > pcap_not_after_ticks[idx]) then
+            ret (ErrQuoteExpiredOrInvalid(), 0u32)
+        end
+        if amount_uj == 0u64 then
+            ret (ErrPayInvalidAmount(), 0u32)
+        end
+        if ((pcap_confirm_above_uj[idx] > 0u64) and (amount_uj > pcap_confirm_above_uj[idx])) and (not user_confirmed) then
+            ret (ErrConfirmationRequired(), 0u32)
+        end
+        if amount_uj > pcap_remaining_uj[idx] then
+            ret (ErrBudgetExhausted(), 0u32)
+        end
+        pcap_remaining_uj[idx] = pcap_remaining_uj[idx] - amount_uj
+        ret (PayOk(), pcap_payer[idx])
+    end
+
+    // Exact double-entry peer transfer: debits payer and credits payee by identical `amount_uj`!
+    // Rejects zero amount, self-transfer, unknown accounts, overflow, or PaymentCap exhaustion.
+    // Zero-fee Domain peering exemption: `shared_peering_domain == true` incurs 0 uJ relay fee!
+    mut func PeerTransfer
+        payer : u32
+        payee : u32
+        relay_persona : u32
+        amount_uj : u64
+        relay_fee_uj : u64
+        shared_peering_domain : bool
+        pcap_id : u32
+        currency_id : u32
+        now_ticks : u64
+        user_confirmed : bool
+    yields u16
+        if amount_uj == 0u64 then
+            ret ErrPayInvalidAmount()
+        end
+        if payer == payee then
+            ret ErrPaySelfTransfer()
+        end
+        if ((payer == 0u32) or (payer >= 16u32)) or ((payee == 0u32) or (payee >= 16u32)) then
+            ret ErrPayUnknownAccount()
+        end
+        let p_idx = payer.ToI32()
+        let q_idx = payee.ToI32()
+        if (acc_active[p_idx] == 0u8) or (acc_active[q_idx] == 0u8) then
+            ret ErrPayUnknownAccount()
+        end
+
+        // Zero-fee Domain peering exemption: intra-Domain / FreeWithinDomain peers pay 0 relay surcharge!
+        var eff_fee : u64 = relay_fee_uj
+        if shared_peering_domain then
+            eff_fee = 0u64
+        end
+        if eff_fee > 0u64 then
+            if ((relay_persona == 0u32) or (relay_persona >= 16u32)) or (acc_active[relay_persona.ToI32()] == 0u8) then
+                ret ErrPayUnknownAccount()
+            end
+            if (relay_persona == payer) or (relay_persona == payee) then
+                eff_fee = 0u64
+            end
+        end
+
+        // Overflow guard BEFORE unsigned subtraction (Critical #1: protects against amount_uj = u64.MaxValue!).
+        if amount_uj > 9_223_372_036_854_775_807u64 then
+            ret ErrPayOverflow()
+        end
+        if eff_fee > (9_223_372_036_854_775_807u64 - amount_uj) then
+            ret ErrPayOverflow()
+        end
+        let total_debit = amount_uj + eff_fee
+
+        // Check arithmetic bounds BEFORE deducting PaymentCap so failures are 100% atomic!
+        let (ok_sub, new_payer_bal) = CheckedSubI64U64(base = acc_balance_uj[p_idx], delta = total_debit)
+        let (ok_add, new_payee_bal) = CheckedAddI64U64(base = acc_balance_uj[q_idx], delta = amount_uj)
+        if (not ok_sub) or (not ok_add) then
+            ret ErrPayOverflow()
+        end
+        var new_relay_bal : i64 = 0i64
+        if eff_fee > 0u64 then
+            let (ok_rel, r_bal) = CheckedAddI64U64(base = acc_balance_uj[relay_persona.ToI32()], delta = eff_fee)
+            if not ok_rel then
+                ret ErrPayOverflow()
+            end
+            new_relay_bal = r_bal
+        end
+
+        // Enforce attenuated PaymentCap BudgetCap when pcap_id != 0.
+        if pcap_id != 0u32 then
+            if pcap_id >= 16u32 then
+                ret ErrPayRevoked()
+            end
+            let c_idx = pcap_id.ToI32()
+            if (pcap_active[c_idx] == 0u8) or (pcap_revoked[c_idx] == 1u8) then
+                ret ErrPayRevoked()
+            end
+            if pcap_payer[c_idx] != payer then
+                ret ErrPayRevoked()
+            end
+            if pcap_currency[c_idx] != currency_id then
+                ret ErrQuoteExpiredOrInvalid()
+            end
+            if (pcap_not_after_ticks[c_idx] > 0u64) and (now_ticks > pcap_not_after_ticks[c_idx]) then
+                ret ErrQuoteExpiredOrInvalid()
+            end
+            if ((pcap_confirm_above_uj[c_idx] > 0u64) and (total_debit > pcap_confirm_above_uj[c_idx])) and (not user_confirmed) then
+                ret ErrConfirmationRequired()
+            end
+            if total_debit > pcap_remaining_uj[c_idx] then
+                ret ErrBudgetExhausted()
+            end
+            pcap_remaining_uj[c_idx] = pcap_remaining_uj[c_idx] - total_debit
+        end
+
+        acc_balance_uj[p_idx] = new_payer_bal
+        acc_balance_uj[q_idx] = new_payee_bal
+        if eff_fee > 0u64 then
+            acc_balance_uj[relay_persona.ToI32()] = new_relay_bal
+        end
+        total_transfers = total_transfers + 1u64
+        ret PayOk()
+    end
+
+    // Locks `deposit_uj` from payer's available balance into channel escrow (exact conservation!).
+    mut func EscrowLock
+        payer : u32
+        deposit_uj : u64
+    yields u16
+        if (payer == 0u32) or (payer >= 16u32) then
+            ret ErrPayUnknownAccount()
+        end
+        let idx = payer.ToI32()
+        if acc_active[idx] == 0u8 then
+            ret ErrPayUnknownAccount()
+        end
+        if deposit_uj == 0u64 then
+            ret ErrPayInvalidAmount()
+        end
+        if deposit_uj > (9_223_372_036_854_775_807u64 - acc_escrowed_uj[idx]) then
+            ret ErrPayOverflow()
+        end
+        let (ok_sub, new_bal) = CheckedSubI64U64(base = acc_balance_uj[idx], delta = deposit_uj)
+        if not ok_sub then
+            ret ErrPayOverflow()
+        end
+        acc_balance_uj[idx] = new_bal
+        acc_escrowed_uj[idx] = acc_escrowed_uj[idx] + deposit_uj
+        ret PayOk()
+    end
+
+    // Settles a channel escrow: releases `deposit_uj` from payer's escrow, paying `settled_uj` to payee
+    // and refunding `deposit_uj - settled_uj` back to payer's available balance (exact conservation!).
+    mut func EscrowSettle
+        payer : u32
+        payee : u32
+        deposit_uj : u64
+        settled_uj : u64
+    yields u16
+        if payer == payee then
+            ret ErrPaySelfTransfer()
+        end
+        if ((payer == 0u32) or (payer >= 16u32)) or ((payee == 0u32) or (payee >= 16u32)) then
+            ret ErrPayUnknownAccount()
+        end
+        let p_idx = payer.ToI32()
+        let q_idx = payee.ToI32()
+        if (acc_active[p_idx] == 0u8) or (acc_active[q_idx] == 0u8) then
+            ret ErrPayUnknownAccount()
+        end
+        if (settled_uj > deposit_uj) or (deposit_uj > acc_escrowed_uj[p_idx]) then
+            ret ErrSettlementFailed()
+        end
+        let refund_uj = deposit_uj - settled_uj
+        let (ok_p, new_p) = CheckedAddI64U64(base = acc_balance_uj[p_idx], delta = refund_uj)
+        let (ok_q, new_q) = CheckedAddI64U64(base = acc_balance_uj[q_idx], delta = settled_uj)
+        if (not ok_p) or (not ok_q) then
+            ret ErrPayOverflow()
+        end
+        acc_escrowed_uj[p_idx] = acc_escrowed_uj[p_idx] - deposit_uj
+        acc_balance_uj[p_idx] = new_p
+        acc_balance_uj[q_idx] = new_q
+        ret PayOk()
+    end
+
+    // Reciprocal system-set storage hosting credit (SPEC-HERMJOLLOS-MICROPAYMENTS Section 1: 4 uJ / KiB-hour).
+    // Strictly requires verified StorageReceipt signature & monotonically increasing replay-proof receipt_seq!
+    mut func CreditStorageHosting
+        persona_id : u32
+        kib_hours : u64
+        receipt_seq : u64
+        receipt_hash : u64
+        receipt_verified : bool
+    yields (u16, u64)
+        if ((persona_id == 0u32) or (persona_id >= 16u32)) or (acc_active[persona_id.ToI32()] == 0u8) then
+            ret (ErrPayUnknownAccount(), 0u64)
+        end
+        if (not receipt_verified) or (receipt_hash == 0u64) then
+            ret (ErrInvalidVoucherSig(), 0u64)
+        end
+        let idx = persona_id.ToI32()
+        if receipt_seq <= acc_last_storage_seq[idx] then
+            ret (ErrPayReceiptReplay(), 0u64)
+        end
+        if kib_hours == 0u64 then
+            ret (ErrPayInvalidAmount(), 0u64)
+        end
+        let max_kib = 9_223_372_036_854_775_807u64 / BaselineStorageRateUjPerKibHour()
+        if kib_hours > max_kib then
+            ret (ErrPayOverflow(), 0u64)
+        end
+        let credit_uj = kib_hours * BaselineStorageRateUjPerKibHour()
+        let (ok_bal, new_bal) = CheckedAddI64U64(base = acc_balance_uj[idx], delta = credit_uj)
+        let (ok_tot, new_tot) = CheckedAddI64U64(base = total_reciprocal_minted_uj, delta = credit_uj)
+        if (not ok_bal) or (not ok_tot) then
+            ret (ErrPayOverflow(), 0u64)
+        end
+        acc_last_storage_seq[idx] = receipt_seq
+        acc_balance_uj[idx] = new_bal
+        total_reciprocal_minted_uj = new_tot
+        ret (PayOk(), credit_uj)
+    end
+
+    // Reciprocal system-set compute work credit (SPEC-HERMJOLLOS-MICROPAYMENTS Section 1: 5 mJ = 5_000 uJ per 1M steps).
+    // Strictly requires verified ExecutionReceipt & replay-proof monotonic receipt_seq!
+    mut func CreditComputeWork
+        persona_id : u32
+        rewrite_steps : u64
+        receipt_seq : u64
+        receipt_hash : u64
+        receipt_verified : bool
+    yields (u16, u64)
+        if ((persona_id == 0u32) or (persona_id >= 16u32)) or (acc_active[persona_id.ToI32()] == 0u8) then
+            ret (ErrPayUnknownAccount(), 0u64)
+        end
+        if (not receipt_verified) or (receipt_hash == 0u64) then
+            ret (ErrInvalidVoucherSig(), 0u64)
+        end
+        let idx = persona_id.ToI32()
+        if receipt_seq <= acc_last_compute_seq[idx] then
+            ret (ErrPayReceiptReplay(), 0u64)
+        end
+        // Integer micro-Joule rate: 5_000 uJ / 1_000_000 steps = 1 uJ per 200 rewrite steps.
+        let credit_uj = rewrite_steps / 200u64
+        if credit_uj == 0u64 then
+            ret (ErrPayInvalidAmount(), 0u64)
+        end
+        let (ok_bal, new_bal) = CheckedAddI64U64(base = acc_balance_uj[idx], delta = credit_uj)
+        let (ok_tot, new_tot) = CheckedAddI64U64(base = total_reciprocal_minted_uj, delta = credit_uj)
+        if (not ok_bal) or (not ok_tot) then
+            ret (ErrPayOverflow(), 0u64)
+        end
+        acc_last_compute_seq[idx] = receipt_seq
+        acc_balance_uj[idx] = new_bal
+        total_reciprocal_minted_uj = new_tot
+        ret (PayOk(), credit_uj)
+    end
+
+    // Exact double-entry conservation invariant verifier with overflow-safe partial sums:
+    //   sum(available balances) + sum(channel escrows) == total_initial_uj + total_reciprocal_minted_uj
+    func CheckConservation yields bool
+        var sum_bal : i64 = 0i64
+        var sum_esc : i64 = 0i64
+        var i : i32 = 1
+        while i < 16 do
+            if acc_active[i] == 1u8 then
+                let (ok_b, nb) = CheckedAddI64I64(a = sum_bal, b = acc_balance_uj[i])
+                if not ok_b then
+                    ret false
+                end
+                sum_bal = nb
+                let (ok_e, ne) = CheckedAddI64U64(base = sum_esc, delta = acc_escrowed_uj[i])
+                if not ok_e then
+                    ret false
+                end
+                sum_esc = ne
+            end
+            i = i + 1
+        end
+        let (ok_lhs, lhs) = CheckedAddI64I64(a = sum_bal, b = sum_esc)
+        let (ok_rhs, rhs) = CheckedAddI64I64(a = total_initial_uj, b = total_reciprocal_minted_uj)
+        if (not ok_lhs) or (not ok_rhs) then
+            ret false
+        end
+        ret lhs == rhs
+    end
+end
+
+func NewEnergyLedger yields mut EnergyLedger
+    ret mut EnergyLedger with
+        acc_active = mut [0u8; 16]
+        acc_balance_uj = mut [0i64; 16]
+        acc_escrowed_uj = mut [0u64; 16]
+        acc_last_storage_seq = mut [0u64; 16]
+        acc_last_compute_seq = mut [0u64; 16]
+        acc_count = 0u32
+        total_initial_uj = 0i64
+        total_reciprocal_minted_uj = 0i64
+        total_transfers = 0u64
+        pcap_active = mut [0u8; 16]
+        pcap_revoked = mut [0u8; 16]
+        pcap_payer = mut [0u32; 16]
+        pcap_currency = mut [0u32; 16]
+        pcap_remaining_uj = mut [0u64; 16]
+        pcap_confirm_above_uj = mut [0u64; 16]
+        pcap_not_after_ticks = mut [0u64; 16]
+    end
+end

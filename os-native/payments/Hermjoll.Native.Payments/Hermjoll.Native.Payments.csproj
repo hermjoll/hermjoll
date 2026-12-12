@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Hermjoll.Native.Payments</AssemblyName>
+    <RootNamespace>Hermjoll.Native.Payments</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Sources\*.vrd" LogicalName="Hermjoll.Native.Payments.Sources.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\frontend\Verdandi.Frontend\Verdandi.Frontend.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\compiler\Verdandi.Compiler\Verdandi.Compiler.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\stdlib\Verdandi.Stdlib\Verdandi.Stdlib.csproj" />
+    <ProjectReference Include="..\..\tcb\Hermjoll.Native.Tcb\Hermjoll.Native.Tcb.csproj" />
+    <ProjectReference Include="..\..\identity\Hermjoll.Native.Identity\Hermjoll.Native.Identity.csproj" />
+  </ItemGroup>
+</Project>

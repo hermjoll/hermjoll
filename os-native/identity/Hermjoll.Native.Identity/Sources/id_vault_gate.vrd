@@ -1,0 +1,621 @@
+// HermjollOS Native Local Machine Vault Gate (id/vault_gate)
+// Normative Spec: SPEC-HERMJOLLOS-IDENTITY Section 2.2, SPEC-UX-CAPABILITY-IDENTITY Section 1, ADR-002 (R7-06)
+// 100% pure native Verdandi (AllowExternLasm = false) driving live EntropyEdgeActor, CryptoEdgeActor
+// (RFC 9106 Argon2id + ChaCha20-Poly1305 AEAD + Ed25519), DiskEdgeActor, and ClockEdgeActor via DMA!
+//
+// Security invariants:
+//   - Always initializes strictly in VaultStateLocked with zero decrypted keys exposed.
+//   - Every failure path in SealVaultToDisk / UnlockVaultFromDisk (even if previously unlocked!)
+//     resets state to VaultStateLocked AND wipes all 4096 secret DMA bytes via @tcb_extmem_fill_zero.
+//   - Uses status-preserving DiskFlushBarrierStatus so flush failures wipe DMA secrets without trapping.
+//   - Idle timeout expiry inside SignWithUnlockedVault / EnforceIdleTimeout / SwitchActivePersona
+//     locks immediately and wipes volatile key slots; clock regression (now < last_activity_ticks) fails closed.
+
+import id/hierarchy as idh
+import id/hw_bridge as hw
+
+// Vault state machine constants.
+func VaultStateLocked yields u8 ret 0u8 end
+func VaultStateUnlocked yields u8 ret 1u8 end
+
+// Pluggable AuthFactorKind (SPEC-HERMJOLLOS-IDENTITY Section 2.2).
+func AuthFactorPassphrase yields u8 ret 1u8 end
+func AuthFactorHardwareToken yields u8 ret 2u8 end
+func AuthFactorBiometricGate yields u8 ret 3u8 end
+
+// Canonical "HVLT" (vault.hvl) magic (little-endian 'H','V','L','T' = 0x544C_5648).
+func HvltMagic yields u32 ret 0x544C_5648u32 end
+func HvltVersion yields u16 ret 1u16 end
+
+// Canonical 8 KiB Vault DMA workspace offsets (64-byte aligned).
+func OffsetHvltBlock yields u32 ret 0u32 end
+func OffsetHvltHeaderSalt yields u32 ret 24u32 end
+func OffsetHvltHeaderNonce yields u32 ret 40u32 end
+func OffsetHvltCiphertext yields u32 ret 64u32 end
+func OffsetPassphrase yields u32 ret 4096u32 end
+func OffsetArgon2Req yields u32 ret 4352u32 end
+func OffsetWrappingKey yields u32 ret 4800u32 end
+func OffsetActiveKeySlot yields u32 ret 5120u32 end
+func OffsetAeadReq yields u32 ret 6144u32 end
+func OffsetSignScratch yields u32 ret 7680u32 end
+func OffsetSignOut yields u32 ret 7936u32 end
+
+// Pure helper computing exponential lockout deadline after a failed unlock attempt.
+// Returns (has_lockout, lockout_until_ticks).
+func ComputeLockoutDeadline
+    new_failed_attempts : u32
+    max_attempts_before_lockout : u32
+    base_backoff_ticks : u64
+    now_ticks : u64
+yields (bool, u64)
+    if new_failed_attempts < max_attempts_before_lockout then
+        ret (false, 0u64)
+    end
+    var exp : u32 = new_failed_attempts - max_attempts_before_lockout
+    if exp > 5u32 then
+        exp = 5u32
+    end
+    let mult = 1u64.Shl(bits = exp)
+    let backoff = base_backoff_ticks.MulSat(other = mult)
+    ret (true, now_ticks.AddSat(other = backoff))
+end
+
+// Local machine Pre-3D Vault Gate state machine.
+struct VaultGate
+has
+    state : u8
+    vault_disk_block : u64
+    active_persona_id : u32
+    key_slot_loaded : bool
+    unlocked_payload_len : u32
+    failed_attempts : u32
+    max_attempts_before_lockout : u32
+    base_backoff_ticks : u64
+    has_lockout : bool
+    lockout_until_ticks : u64
+    last_activity_ticks : u64
+    idle_lock_timeout_ticks : u64
+    sealed_flush_gen : u64
+
+    func IsLocked yields bool
+        ret state != VaultStateUnlocked()
+    end
+
+    func IsUnlocked yields bool
+        ret (state == VaultStateUnlocked()) and key_slot_loaded
+    end
+
+    func FailedAttempts yields u32
+        ret failed_attempts
+    end
+
+    func LockoutUntilTicks yields u64
+        ret lockout_until_ticks
+    end
+
+    func ActivePersonaId yields u32
+        if state != VaultStateUnlocked() then
+            ret 0u32
+        end
+        ret active_persona_id
+    end
+
+    // Fail-closed guard for any privileged key-use/sign/persona-switch operation.
+    func RequireUnlocked
+        now_ticks : u64
+    yields u16
+        if (state != VaultStateUnlocked()) or (not key_slot_loaded) then
+            ret idh.ErrVaultLocked()
+        end
+        if now_ticks < last_activity_ticks then
+            ret idh.ErrVaultLocked()
+        end
+        if (idle_lock_timeout_ticks > 0u64) and (now_ticks >= last_activity_ticks.AddSat(other = idle_lock_timeout_ticks)) then
+            ret idh.ErrVaultLocked()
+        end
+        ret idh.IdOk()
+    end
+
+    // Switches active Persona only when Vault is Unlocked; locks on idle expiry & rejects clock regression!
+    mut func SwitchActivePersona
+        persona_id : u32
+        now_ticks : u64
+    yields u16
+        if (state != VaultStateUnlocked()) or (not key_slot_loaded) then
+            ret idh.ErrVaultLocked()
+        end
+        if now_ticks < last_activity_ticks then
+            ret idh.ErrVaultLocked()
+        end
+        if (idle_lock_timeout_ticks > 0u64) and (now_ticks >= last_activity_ticks.AddSat(other = idle_lock_timeout_ticks)) then
+            state = VaultStateLocked()
+            active_persona_id = 0u32
+            key_slot_loaded = false
+            unlocked_payload_len = 0u32
+            ret idh.ErrVaultLocked()
+        end
+        if persona_id == 0u32 then
+            ret idh.ErrUnknownPrincipal()
+        end
+        active_persona_id = persona_id
+        last_activity_ticks = now_ticks
+        ret idh.IdOk()
+    end
+
+    // Checks idle timeout (and clock regression) against live ClockEdgeActor; locks & wipes key slots if expired!
+    mut func EnforceIdleTimeout
+        clock_cap : u64
+        dma_buf : hw.DmaBuf
+    yields bool
+        if state != VaultStateUnlocked() then
+            ret true
+        end
+        let now = hw.ClockNow(clock_cap = clock_cap)
+        let regressed = now < last_activity_ticks
+        let expired = (idle_lock_timeout_ticks > 0u64) and (now >= last_activity_ticks.AddSat(other = idle_lock_timeout_ticks))
+        if regressed or expired then
+            state = VaultStateLocked()
+            active_persona_id = 0u32
+            key_slot_loaded = false
+            unlocked_payload_len = 0u32
+            let z = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z == 0u64 then
+                ret true
+            end
+            ret true
+        end
+        ret false
+    end
+
+    // Immediately transitions to VaultStateLocked and zeroes ALL volatile key material in DMA memory.
+    mut func LockVault
+        dma_buf : hw.DmaBuf
+    yields u16
+        let prev_state = state
+        if prev_state == 255u8 then
+            ret idh.ErrVaultLocked()
+        end
+        state = VaultStateLocked()
+        active_persona_id = 0u32
+        key_slot_loaded = false
+        unlocked_payload_len = 0u32
+        let z = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+        if z == 0u64 then
+            ret idh.IdOk()
+        end
+        ret idh.IdOk()
+    end
+
+    // Seals plaintext key payload at dma_buf[5120..5120+payload_len] under passphrase at dma_buf[4096..4096+pass_len]:
+    // EVERY failure path resets VaultStateLocked and wipes 4096 secret DMA bytes (including DiskFlushBarrierStatus errors)!
+    mut func SealVaultToDisk
+        entropy_cap : u64
+        crypto_cap : u64
+        disk_cap : u64
+        dma_buf : hw.DmaBuf
+        pass_len : u32
+        payload_len : u32
+        argon2_mem_kib : u32
+        argon2_iters : u32
+        argon2_parallelism : u32
+    yields u16
+        // Force strict interaction-net ordering on incoming self.state BEFORE touching dma_buf!
+        let prev_state = state
+        if prev_state == 255u8 then
+            ret idh.ErrVaultLocked()
+        end
+        // Unconditionally transition to Locked on entry so no failure path can ever leave stale Unlocked state!
+        state = VaultStateLocked()
+        active_persona_id = 0u32
+        key_slot_loaded = false
+        unlocked_payload_len = 0u32
+
+        if dma_buf.byte_length < 8192u32 then
+            ret idh.ErrVaultLocked()
+        end
+        if ((pass_len == 0u32) or (pass_len > 200u32)) or ((payload_len < 16u32) or (payload_len > 1024u32)) then
+            let z0 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z0 == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // Stage 0: Zero 4 KiB HVLT block staging first.
+        let z_blk = dma_buf.FillZero(offset = OffsetHvltBlock(), length = 4096u32)
+        if z_blk != 0u64 then
+            let z0b = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z0b == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // Stage 1: Write 52-byte canonical "HVLT" v1 header (also bound as AEAD AAD).
+        let h0 = dma_buf.StoreU32(offset = 0u32, value = HvltMagic())
+        let h1 = dma_buf.StoreU32(offset = 4u32, value = HvltVersion().ToU32())
+        let h2 = dma_buf.StoreU32(offset = 8u32, value = argon2_mem_kib)
+        let h3 = dma_buf.StoreU32(offset = 12u32, value = argon2_iters)
+        let h4 = dma_buf.StoreU32(offset = 16u32, value = argon2_parallelism)
+        let h5 = dma_buf.StoreU32(offset = 20u32, value = payload_len)
+        if (((h0 + h1) + (h2 + h3)) + (h4 + h5)) != 0u64 then
+            let zh = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zh == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // Stage 2: Draw 28 random bytes (16B salt at offset 24 + 12B nonce at offset 40) from live EntropyEdgeActor!
+        let (ent_st, _) = hw.EntropyFillDma(
+            entropy_cap = entropy_cap,
+            dst_buf = dma_buf,
+            dst_offset = OffsetHvltHeaderSalt(),
+            byte_count = 28u32)
+        if ent_st != 0u32 then
+            let ze = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if ze == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // Stage 3: Encode RFC 9106 Argon2id request at offset 4352 and wait for ALL stores/copies BEFORE CryptoArgon2idDma!
+        let a0 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 0u32, value = argon2_mem_kib)
+        let a1 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 4u32, value = argon2_iters)
+        let a2 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 8u32, value = argon2_parallelism)
+        let a3 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 12u32, value = 32u32)
+        let a4 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 16u32, value = 16u32)
+        let a5 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 20u32, value = pass_len)
+        let a6 = dma_buf.CopyRange(dst_offset = OffsetArgon2Req() + 24u32, src_offset = OffsetHvltHeaderSalt(), length = 16u32)
+        let a7 = dma_buf.CopyRange(dst_offset = OffsetArgon2Req() + 40u32, src_offset = OffsetPassphrase(), length = pass_len)
+        if ((((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))) != 0u64) then
+            let za = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if za == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        let argon_in_len = 40u32 + pass_len
+        let (kdf_st, _) = hw.CryptoArgon2idDma(
+            crypto_cap = crypto_cap,
+            buf = dma_buf,
+            in_offset = OffsetArgon2Req(),
+            in_length = argon_in_len,
+            out_offset = OffsetWrappingKey(),
+            out_len = 32u32)
+        if kdf_st != 0u32 then
+            let zk = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zk == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // Stage 4: Encode ChaCha20-Poly1305 Seal request at offset 6144 and barrier before CryptoChaChaSealDma!
+        let c0 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 0u32, src_offset = OffsetWrappingKey(), length = 32u32)
+        let c1 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 32u32, src_offset = OffsetHvltHeaderNonce(), length = 12u32)
+        let c2 = dma_buf.StoreU32(offset = OffsetAeadReq() + 44u32, value = 52u32)
+        let c3 = dma_buf.StoreU32(offset = OffsetAeadReq() + 48u32, value = payload_len)
+        let c4 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 52u32, src_offset = OffsetHvltBlock(), length = 52u32)
+        let c5 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 104u32, src_offset = OffsetActiveKeySlot(), length = payload_len)
+        if (((c0 + c1) + (c2 + c3)) + (c4 + c5)) != 0u64 then
+            let zc = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zc == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        let seal_in_len = 104u32 + payload_len
+        let seal_out_cap = payload_len + 16u32
+        let (seal_st, _) = hw.CryptoChaChaSealDma(
+            crypto_cap = crypto_cap,
+            buf = dma_buf,
+            in_offset = OffsetAeadReq(),
+            in_length = seal_in_len,
+            out_offset = OffsetHvltCiphertext(),
+            out_capacity = seal_out_cap)
+        if seal_st != 0u32 then
+            let zs = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zs == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // Stage 5: Persist 4 KiB sealed "HVLT" block + status-preserving DiskFlushBarrierStatus (never traps before wipe!).
+        let (wr_st, _) = hw.DiskWriteBlocksDma(
+            disk_cap = disk_cap,
+            src_buf = dma_buf,
+            start_block = vault_disk_block,
+            block_count = 1u32,
+            buf_offset = OffsetHvltBlock())
+        if wr_st != 0u32 then
+            let zw = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zw == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+        let (fl_st, flush_gen) = hw.DiskFlushBarrierStatus(disk_cap = disk_cap)
+        if fl_st != 0u32 then
+            let zfl = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zfl == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+        sealed_flush_gen = flush_gen
+
+        // Stage 6: Wipe ALL 4096 secret DMA bytes AFTER flush succeeds!
+        let zf = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+        if zf == 0u64 then
+            ret idh.IdOk()
+        end
+        ret idh.IdOk()
+    end
+
+    // Attempts to unlock the Vault from DiskEdgeActor using passphrase at dma_buf[4096..4096+pass_len]:
+    // ALWAYS resets to VaultStateLocked and wipes 4096 secret DMA bytes on ANY early or late failure!
+    mut func UnlockVaultFromDisk
+        crypto_cap : u64
+        disk_cap : u64
+        clock_cap : u64
+        dma_buf : hw.DmaBuf
+        auth_factor : u8
+        pass_len : u32
+        default_persona_id : u32
+    yields u16
+        // Force strict interaction-net ordering on incoming self.state BEFORE touching dma_buf!
+        let prev_state = state
+        if prev_state == 255u8 then
+            ret idh.ErrVaultLocked()
+        end
+        // Clear any prior unlocked session immediately so early failure NEVER leaves stale unlocked state!
+        state = VaultStateLocked()
+        active_persona_id = 0u32
+        key_slot_loaded = false
+        unlocked_payload_len = 0u32
+
+        let now = hw.ClockNow(clock_cap = clock_cap)
+        if dma_buf.byte_length < 8192u32 then
+            ret idh.ErrVaultLocked()
+        end
+        if (auth_factor != AuthFactorPassphrase()) or (default_persona_id == 0u32) then
+            let z0 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z0 == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+        if now < last_activity_ticks then
+            let zreg = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zreg == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+        // Handle saturated lockout_until_ticks == u64.MaxValue cleanly (`now <= lockout_until_ticks` when has_lockout!).
+        if has_lockout and (now <= lockout_until_ticks) then
+            let z1 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z1 == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+        if (pass_len == 0u32) or (pass_len > 200u32) then
+            let z2 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z2 == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // 1. Read persisted 4 KiB "HVLT" block from DiskEdgeActor into offset 0..4096.
+        let (rd_st, _) = hw.DiskReadBlocksDma(
+            disk_cap = disk_cap,
+            dst_buf = dma_buf,
+            start_block = vault_disk_block,
+            block_count = 1u32,
+            buf_offset = OffsetHvltBlock())
+        if rd_st != 0u32 then
+            let zr = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zr == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // 2. Validate "HVLT" magic, version, flags, and payload bounds.
+        let magic = dma_buf.LoadU32(offset = 0u32)
+        let ver_flags = dma_buf.LoadU32(offset = 4u32)
+        let mem_kib = dma_buf.LoadU32(offset = 8u32)
+        let iters = dma_buf.LoadU32(offset = 12u32)
+        let par = dma_buf.LoadU32(offset = 16u32)
+        let payload_len = dma_buf.LoadU32(offset = 20u32)
+
+        if ((magic != HvltMagic()) or (ver_flags != HvltVersion().ToU32())) or ((payload_len < 16u32) or (payload_len > 1024u32)) then
+            failed_attempts = failed_attempts.AddSat(other = 1u32)
+            let (hl, dl) = ComputeLockoutDeadline(new_failed_attempts = failed_attempts, max_attempts_before_lockout = max_attempts_before_lockout, base_backoff_ticks = base_backoff_ticks, now_ticks = now)
+            has_lockout = hl
+            lockout_until_ticks = dl
+            let zm = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zm == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // 3. Stage RFC 9106 Argon2id request and barrier BEFORE CryptoArgon2idDma!
+        let a0 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 0u32, value = mem_kib)
+        let a1 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 4u32, value = iters)
+        let a2 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 8u32, value = par)
+        let a3 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 12u32, value = 32u32)
+        let a4 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 16u32, value = 16u32)
+        let a5 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 20u32, value = pass_len)
+        let a6 = dma_buf.CopyRange(dst_offset = OffsetArgon2Req() + 24u32, src_offset = OffsetHvltHeaderSalt(), length = 16u32)
+        let a7 = dma_buf.CopyRange(dst_offset = OffsetArgon2Req() + 40u32, src_offset = OffsetPassphrase(), length = pass_len)
+        if ((((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))) != 0u64) then
+            let za = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if za == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        let (kdf_st, _) = hw.CryptoArgon2idDma(
+            crypto_cap = crypto_cap,
+            buf = dma_buf,
+            in_offset = OffsetArgon2Req(),
+            in_length = 40u32 + pass_len,
+            out_offset = OffsetWrappingKey(),
+            out_len = 32u32)
+        if kdf_st != 0u32 then
+            failed_attempts = failed_attempts.AddSat(other = 1u32)
+            let (hl, dl) = ComputeLockoutDeadline(new_failed_attempts = failed_attempts, max_attempts_before_lockout = max_attempts_before_lockout, base_backoff_ticks = base_backoff_ticks, now_ticks = now)
+            has_lockout = hl
+            lockout_until_ticks = dl
+            let zk = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zk == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // 4. Stage ChaCha20-Poly1305 Open request + zero active key slot and barrier BEFORE CryptoChaChaOpenDma!
+        let c0 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 0u32, src_offset = OffsetWrappingKey(), length = 32u32)
+        let c1 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 32u32, src_offset = OffsetHvltHeaderNonce(), length = 12u32)
+        let c2 = dma_buf.StoreU32(offset = OffsetAeadReq() + 44u32, value = 52u32)
+        let c3 = dma_buf.StoreU32(offset = OffsetAeadReq() + 48u32, value = payload_len)
+        let c4 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 52u32, src_offset = OffsetHvltBlock(), length = 52u32)
+        let c5 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 104u32, src_offset = OffsetHvltCiphertext(), length = payload_len + 16u32)
+        let c6 = dma_buf.FillZero(offset = OffsetActiveKeySlot(), length = 1024u32)
+        if ((((c0 + c1) + (c2 + c3)) + ((c4 + c5) + c6)) != 0u64) then
+            let zc = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zc == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        let open_in_len = 120u32 + payload_len
+        let (open_st, _) = hw.CryptoChaChaOpenDma(
+            crypto_cap = crypto_cap,
+            buf = dma_buf,
+            in_offset = OffsetAeadReq(),
+            in_length = open_in_len,
+            out_offset = OffsetActiveKeySlot(),
+            out_capacity = payload_len)
+
+        if open_st != 0u32 then
+            failed_attempts = failed_attempts.AddSat(other = 1u32)
+            let (hl, dl) = ComputeLockoutDeadline(new_failed_attempts = failed_attempts, max_attempts_before_lockout = max_attempts_before_lockout, base_backoff_ticks = base_backoff_ticks, now_ticks = now)
+            has_lockout = hl
+            lockout_until_ticks = dl
+            let zo = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zo == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        // Authenticated unlock succeeded! Wipe passphrase, Argon2id request, wrapping key, and AEAD staging!
+        let w1 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 1024u32)
+        let w2 = dma_buf.FillZero(offset = OffsetAeadReq(), length = 1536u32)
+        if (w1 + w2) != 0u64 then
+            let zw = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zw == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+
+        state = VaultStateUnlocked()
+        active_persona_id = default_persona_id
+        key_slot_loaded = true
+        unlocked_payload_len = payload_len
+        failed_attempts = 0u32
+        has_lockout = false
+        lockout_until_ticks = 0u64
+        last_activity_ticks = now
+        ret idh.IdOk()
+    end
+
+    // Signs a message placed at dma_buf[7712..7712+msg_len] using the unlocked Ed25519 private key.
+    // On idle timeout expiry or clock regression, IMMEDIATELY locks AND wipes all 4096 secret DMA bytes!
+    mut func SignWithUnlockedVault
+        crypto_cap : u64
+        clock_cap : u64
+        dma_buf : hw.DmaBuf
+        msg_len : u32
+    yields u16
+        let now = hw.ClockNow(clock_cap = clock_cap)
+        if (state != VaultStateUnlocked()) or (not key_slot_loaded) then
+            ret idh.ErrVaultLocked()
+        end
+        let regressed = now < last_activity_ticks
+        let expired = (idle_lock_timeout_ticks > 0u64) and (now >= last_activity_ticks.AddSat(other = idle_lock_timeout_ticks))
+        if regressed or expired then
+            state = VaultStateLocked()
+            active_persona_id = 0u32
+            key_slot_loaded = false
+            unlocked_payload_len = 0u32
+            let z_idle = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z_idle == 0u64 then
+                ret idh.ErrVaultLocked()
+            end
+            ret idh.ErrVaultLocked()
+        end
+        if (unlocked_payload_len < 64u32) or (msg_len > 200u32) then
+            ret idh.ErrInvalidCertChain()
+        end
+        let cp = dma_buf.CopyRange(dst_offset = OffsetSignScratch(), src_offset = OffsetActiveKeySlot() + 32u32, length = 32u32)
+        if cp != 0u64 then
+            ret idh.ErrInvalidCertChain()
+        end
+        let (sig_st, _) = hw.CryptoEd25519SignDma(
+            crypto_cap = crypto_cap,
+            buf = dma_buf,
+            in_offset = OffsetSignScratch(),
+            in_length = 32u32 + msg_len,
+            out_offset = OffsetSignOut())
+        if sig_st != 0u32 then
+            let zw = dma_buf.FillZero(offset = OffsetSignScratch(), length = 32u32)
+            if zw == 0u64 then
+                ret idh.ErrInvalidCertChain()
+            end
+            ret idh.ErrInvalidCertChain()
+        end
+        let z_ok = dma_buf.FillZero(offset = OffsetSignScratch(), length = 32u32)
+        if z_ok != 0u64 then
+            ret idh.ErrInvalidCertChain()
+        end
+        last_activity_ticks = now
+        ret idh.IdOk()
+    end
+end
+
+func NewVaultGate
+    vault_disk_block : u64
+    max_attempts_before_lockout : u32
+    base_backoff_ticks : u64
+    idle_lock_timeout_ticks : u64
+yields mut VaultGate
+    ret mut VaultGate with
+        state = VaultStateLocked()
+        vault_disk_block = vault_disk_block
+        active_persona_id = 0u32
+        key_slot_loaded = false
+        unlocked_payload_len = 0u32
+        failed_attempts = 0u32
+        max_attempts_before_lockout = max_attempts_before_lockout
+        base_backoff_ticks = base_backoff_ticks
+        has_lockout = false
+        lockout_until_ticks = 0u64
+        last_activity_ticks = 0u64
+        idle_lock_timeout_ticks = idle_lock_timeout_ticks
+        sealed_flush_gen = 0u64
+    end
+end

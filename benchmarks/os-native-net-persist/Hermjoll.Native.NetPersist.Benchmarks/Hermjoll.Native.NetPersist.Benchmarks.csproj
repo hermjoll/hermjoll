@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Hermjoll.Native.NetPersist.Benchmarks</AssemblyName>
+    <RootNamespace>Hermjoll.Native.NetPersist.Benchmarks</RootNamespace>
+    <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
+    <ProjectReference Include="..\..\..\os-native\tcb\Hermjoll.Native.Tcb\Hermjoll.Native.Tcb.csproj" />
+    <ProjectReference Include="..\..\..\os-native\persistence\Hermjoll.Native.Persistence\Hermjoll.Native.Persistence.csproj" />
+    <ProjectReference Include="..\..\..\os-native\network\Hermjoll.Native.Network\Hermjoll.Native.Network.csproj" />
+    <ProjectReference Include="..\..\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>

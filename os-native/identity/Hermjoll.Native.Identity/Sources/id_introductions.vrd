@@ -1,0 +1,736 @@
+// HermjollOS Native Capability-Enforced Online & Offline Introduction Protocol (id/introductions)
+// Normative Spec: SPEC-HERMJOLLOS-IDENTITY Section 3 & SPEC-UX-CAPABILITY-IDENTITY Section 5.1 (R7-06)
+// 100% pure native Verdandi (AllowExternLasm = false).
+//
+// Security invariants:
+//   - Anti-spam by capability construction: unintroduced strangers fail closed with ErrIntroductionRequired (0x8285).
+//   - Online Mutual-Acquaintance Introduction validates distinct non-zero principals, valid cap mask (1..3), expiry, and anti-replay nonces.
+//   - Atomic reciprocal grant pre-check (checking capacity + merging existing grants BEFORE mutating or burning tokens).
+//   - Offline Single-Use Nonce-Passphrase Introduction wipes DMA scratch after SHA-256/entropy, enforces bounded
+//     brute-force attempts (burns token after MaxOfflineFailedAttempts = 5), and burns single-use nonce on redeem.
+
+import id/hierarchy as idh
+import id/hw_bridge as hw
+
+// Granted capability bitmask flags for Introductions.
+func IntroCapNone yields u8 ret 0u8 end
+func IntroCapContact yields u8 ret 1u8 end
+func IntroCapComment yields u8 ret 2u8 end
+func IntroCapBoth yields u8 ret 3u8 end
+
+// Bounded brute-force retry ceiling for offline nonce-passphrase tokens.
+func MaxOfflineFailedAttempts yields u8 ret 5u8 end
+
+// Online introduction request states.
+func IntroStateEmpty yields u8 ret 0u8 end
+func IntroStateRequested yields u8 ret 1u8 end
+func IntroStateVouched yields u8 ret 2u8 end
+func IntroStateAccepted yields u8 ret 3u8 end
+func IntroStateDeclined yields u8 ret 4u8 end
+
+// Introduction-specific error codes (extending IdentityError range).
+func ErrIntroReplay yields u16 ret 0x8290u16 end
+func ErrIntroExpired yields u16 ret 0x8291u16 end
+func ErrIntroBadPassphrase yields u16 ret 0x8292u16 end
+func ErrIntroInvalidState yields u16 ret 0x8293u16 end
+
+// Pure deterministic offline commitment fallback (for pure-interpreter differential tests).
+func ComputeOfflineCommitmentPure
+    issuer_id : u32
+    nonce_lo : u64
+    nonce_hi : u64
+    passphrase_hash : u64
+yields (u64, u64)
+    let lo = idh.ComputeCertTag(
+        domain_sep = 0x4F46_4649_4E54_5231u64,
+        a = issuer_id.ToU64().BitXor(other = nonce_lo),
+        b = nonce_hi,
+        c = passphrase_hash)
+    let hi = idh.ComputeCertTag(
+        domain_sep = 0x4F46_4649_4E54_5232u64,
+        a = passphrase_hash,
+        b = nonce_lo,
+        c = issuer_id.ToU64().BitXor(other = nonce_hi))
+    ret (lo, hi)
+end
+
+// Live hardware SHA-256 commitment over CryptoEdgeActor DMA!
+// Strictly wipes scratch bytes (passphrase_hash + nonce + digest) via FillZero before returning!
+func ComputeOfflineCommitmentSha256Dma
+    crypto_cap : u64
+    dma_buf : hw.DmaBuf
+    scratch_offset : u32
+    issuer_id : u32
+    nonce_lo : u64
+    nonce_hi : u64
+    passphrase_hash : u64
+yields (u16, u64, u64)
+    let s0 = dma_buf.StoreU64(offset = scratch_offset + 0u32, value = 0x4845_524D_494E_5452u64)
+    let s1 = dma_buf.StoreU32(offset = scratch_offset + 8u32, value = issuer_id)
+    let s2 = dma_buf.StoreU64(offset = scratch_offset + 12u32, value = nonce_lo)
+    let s3 = dma_buf.StoreU64(offset = scratch_offset + 20u32, value = nonce_hi)
+    let s4 = dma_buf.StoreU64(offset = scratch_offset + 28u32, value = passphrase_hash)
+    if (((s0 + s1) + (s2 + s3)) + s4) != 0u64 then
+        let zf = dma_buf.FillZero(offset = scratch_offset, length = 128u32)
+        if zf == 0u64 then
+            ret (idh.ErrInvalidCertChain(), 0u64, 0u64)
+        end
+        ret (idh.ErrInvalidCertChain(), 0u64, 0u64)
+    end
+    let out_off = scratch_offset + 64u32
+    let (st, _) = hw.CryptoSha256Dma(
+        crypto_cap = crypto_cap,
+        buf = dma_buf,
+        in_offset = scratch_offset,
+        in_length = 36u32,
+        out_offset = out_off)
+    if st != 0u32 then
+        let ze = dma_buf.FillZero(offset = scratch_offset, length = 128u32)
+        if ze == 0u64 then
+            ret (idh.ErrInvalidCertChain(), 0u64, 0u64)
+        end
+        ret (idh.ErrInvalidCertChain(), 0u64, 0u64)
+    end
+    let lo = dma_buf.LoadU64(offset = out_off)
+    let hi = dma_buf.LoadU64(offset = out_off + 8u32)
+    // Wait until lo & hi are read before wiping DMA scratch!
+    if (lo == 0u64) and (hi == 0u64) then
+        let z0 = dma_buf.FillZero(offset = scratch_offset, length = 128u32)
+        if z0 == 0u64 then
+            ret (idh.IdOk(), lo, hi)
+        end
+        ret (idh.IdOk(), lo, hi)
+    end
+    let zw = dma_buf.FillZero(offset = scratch_offset, length = 128u32)
+    if zw == 0u64 then
+        ret (idh.IdOk(), lo, hi)
+    end
+    ret (idh.IdOk(), lo, hi)
+end
+
+// Pure top-level capability, nonce, and atomic reciprocal-slot planning helpers.
+func CheckGrantTables
+    grant_active : Array[16, u8]
+    grant_from : Array[16, u32]
+    grant_to : Array[16, u32]
+    grant_caps : Array[16, u8]
+    grant_not_after : Array[16, u64]
+    sender : u32
+    recipient : u32
+    required_cap : u8
+    now_ticks : u64
+    shared_auto_intro : bool
+yields u16
+    if ((sender == 0u32) or (recipient == 0u32)) or (required_cap == 0u8) then
+        ret idh.ErrIntroductionRequired()
+    end
+    if required_cap > IntroCapBoth() then
+        ret idh.ErrIntroductionRequired()
+    end
+    if shared_auto_intro and (required_cap == IntroCapContact()) then
+        ret idh.IdOk()
+    end
+    var i : i32 = 0
+    while i < 16 do
+        if (((grant_active[i] == 1u8) and (grant_from[i] == sender)) and (grant_to[i] == recipient)) and (now_ticks <= grant_not_after[i]) then
+            if grant_caps[i].BitAnd(other = required_cap) == required_cap then
+                ret idh.IdOk()
+            end
+        end
+        i = i + 1
+    end
+    ret idh.ErrIntroductionRequired()
+end
+
+func ArrayContainsNonce
+    used_nonces : Array[16, u64]
+    nonce : u64
+yields bool
+    var i : i32 = 0
+    while i < 16 do
+        if used_nonces[i] == nonce then
+            ret true
+        end
+        i = i + 1
+    end
+    ret false
+end
+
+// Pre-computes slots `(ok, slot_a_to_b, slot_b_to_a)` for an atomic reciprocal grant (merging existing slots if present!).
+func PlanReciprocalGrantSlots
+    grant_active : Array[16, u8]
+    grant_from : Array[16, u32]
+    grant_to : Array[16, u32]
+    persona_a : u32
+    persona_b : u32
+yields (bool, i32, i32)
+    var slot1 : i32 = -1
+    var slot2 : i32 = -1
+    var i : i32 = 0
+    while i < 16 do
+        if grant_active[i] == 1u8 then
+            if (grant_from[i] == persona_a) and (grant_to[i] == persona_b) then
+                slot1 = i
+            elsif (grant_from[i] == persona_b) and (grant_to[i] == persona_a) then
+                slot2 = i
+            end
+        end
+        i = i + 1
+    end
+    var f : i32 = 0
+    while (f < 16) and ((slot1 < 0) or (slot2 < 0)) do
+        if grant_active[f] == 0u8 then
+            if slot1 < 0 then
+                slot1 = f
+            elsif slot2 < 0 then
+                slot2 = f
+            end
+        end
+        f = f + 1
+    end
+    if (slot1 < 0) or (slot2 < 0) then
+        ret (false, -1, -1)
+    end
+    ret (true, slot1, slot2)
+end
+
+// Capability-enforced Introduction & ContactCap/CommentCap Ledger.
+struct IntroductionLedger
+has
+    grant_active : Array[16, u8]
+    grant_from : Array[16, u32]
+    grant_to : Array[16, u32]
+    grant_caps : Array[16, u8]
+    grant_not_after : Array[16, u64]
+    grant_count : u32
+
+    req_state : Array[8, u8]
+    req_requester : Array[8, u32]
+    req_introducer : Array[8, u32]
+    req_target : Array[8, u32]
+    req_caps : Array[8, u8]
+    req_nonce : Array[8, u64]
+    req_not_after : Array[8, u64]
+
+    used_nonces : Array[16, u64]
+    used_nonce_count : u32
+
+    off_active : Array[8, u8]
+    off_burned : Array[8, u8]
+    off_failed_attempts : Array[8, u8]
+    off_issuer : Array[8, u32]
+    off_caps : Array[8, u8]
+    off_nonce_lo : Array[8, u64]
+    off_nonce_hi : Array[8, u64]
+    off_commit_lo : Array[8, u64]
+    off_commit_hi : Array[8, u64]
+    off_not_after : Array[8, u64]
+
+    func GrantCount yields u32
+        ret grant_count
+    end
+
+    mut func GrantDirectCap
+        from_persona : u32
+        to_persona : u32
+        cap_mask : u8
+        not_after_ticks : u64
+    yields u16
+        if ((from_persona == 0u32) or (to_persona == 0u32)) or (from_persona == to_persona) then
+            ret idh.ErrUnknownPrincipal()
+        end
+        if (cap_mask == 0u8) or (cap_mask > IntroCapBoth()) then
+            ret idh.ErrIntroductionRequired()
+        end
+        var i : i32 = 0
+        while i < 16 do
+            if ((grant_active[i] == 1u8) and (grant_from[i] == from_persona)) and (grant_to[i] == to_persona) then
+                grant_caps[i] = grant_caps[i].BitOr(other = cap_mask)
+                if not_after_ticks > grant_not_after[i] then
+                    grant_not_after[i] = not_after_ticks
+                end
+                ret idh.IdOk()
+            end
+            i = i + 1
+        end
+        var s : i32 = 0
+        while s < 16 do
+            if grant_active[s] == 0u8 then
+                grant_active[s] = 1u8
+                grant_from[s] = from_persona
+                grant_to[s] = to_persona
+                grant_caps[s] = cap_mask
+                grant_not_after[s] = not_after_ticks
+                grant_count = grant_count + 1u32
+                ret idh.IdOk()
+            end
+            s = s + 1
+        end
+        ret idh.ErrIdTableFull()
+    end
+
+    func CheckCapability
+        sender : u32
+        recipient : u32
+        required_cap : u8
+        now_ticks : u64
+        shared_auto_intro : bool
+    yields u16
+        ret CheckGrantTables(
+            grant_active = grant_active, grant_from = grant_from,
+            grant_to = grant_to, grant_caps = grant_caps, grant_not_after = grant_not_after,
+            sender = sender, recipient = recipient, required_cap = required_cap,
+            now_ticks = now_ticks, shared_auto_intro = shared_auto_intro)
+    end
+
+    func HasUsedNonce
+        nonce : u64
+    yields bool
+        ret ArrayContainsNonce(used_nonces = used_nonces, nonce = nonce)
+    end
+
+    // Step 1 (Online): Validates distinct non-zero principals, valid requested_caps in 1..3, fresh nonce, and expiry!
+    mut func RequestOnlineIntroduction
+        requester : u32
+        introducer : u32
+        target : u32
+        requested_caps : u8
+        nonce : u64
+        not_after_ticks : u64
+        now_ticks : u64
+    yields (u16, u32)
+        if ((requester == 0u32) or (introducer == 0u32)) or (target == 0u32) then
+            ret (idh.ErrUnknownPrincipal(), 0u32)
+        end
+        if ((requester == introducer) or (requester == target)) or (introducer == target) then
+            ret (ErrIntroInvalidState(), 0u32)
+        end
+        if (requested_caps == 0u8) or (requested_caps > IntroCapBoth()) then
+            ret (idh.ErrIntroductionRequired(), 0u32)
+        end
+        if (nonce == 0u64) or ArrayContainsNonce(used_nonces = used_nonces, nonce = nonce) then
+            ret (ErrIntroReplay(), 0u32)
+        end
+        if now_ticks > not_after_ticks then
+            ret (ErrIntroExpired(), 0u32)
+        end
+        let can_ask = CheckGrantTables(
+            grant_active = grant_active, grant_from = grant_from,
+            grant_to = grant_to, grant_caps = grant_caps, grant_not_after = grant_not_after,
+            sender = requester, recipient = introducer, required_cap = IntroCapContact(),
+            now_ticks = now_ticks, shared_auto_intro = false)
+        if can_ask != idh.IdOk() then
+            ret (idh.ErrIntroductionRequired(), 0u32)
+        end
+        var i : i32 = 1
+        while i < 8 do
+            if req_state[i] == IntroStateEmpty() then
+                req_state[i] = IntroStateRequested()
+                req_requester[i] = requester
+                req_introducer[i] = introducer
+                req_target[i] = target
+                req_caps[i] = requested_caps
+                req_nonce[i] = nonce
+                req_not_after[i] = not_after_ticks
+                let nslot = (used_nonce_count.BitAnd(other = 15u32)).ToI32()
+                used_nonces[nslot] = nonce
+                used_nonce_count = used_nonce_count + 1u32
+                ret (idh.IdOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (idh.ErrIdTableFull(), 0u32)
+    end
+
+    // Step 2 (Online): Introducer vouches for Requester to Target (requires Introducer -> Target ContactCap!).
+    mut func VouchOnlineIntroduction
+        intro_id : u32
+        introducer : u32
+        now_ticks : u64
+    yields u16
+        if (intro_id == 0u32) or (intro_id >= 8u32) then
+            ret ErrIntroInvalidState()
+        end
+        let idx = intro_id.ToI32()
+        if (req_state[idx] != IntroStateRequested()) or (req_introducer[idx] != introducer) then
+            ret ErrIntroInvalidState()
+        end
+        if now_ticks > req_not_after[idx] then
+            ret ErrIntroExpired()
+        end
+        let can_vouch = CheckGrantTables(
+            grant_active = grant_active, grant_from = grant_from,
+            grant_to = grant_to, grant_caps = grant_caps, grant_not_after = grant_not_after,
+            sender = introducer, recipient = req_target[idx], required_cap = IntroCapContact(),
+            now_ticks = now_ticks, shared_auto_intro = false)
+        if can_vouch != idh.IdOk() then
+            ret idh.ErrIntroductionRequired()
+        end
+        req_state[idx] = IntroStateVouched()
+        ret idh.IdOk()
+    end
+
+    // Step 3 (Online): Atomic pre-check of BOTH reciprocal grant slots BEFORE mutating state!
+    mut func ResolveOnlineIntroduction
+        intro_id : u32
+        target : u32
+        accept : bool
+        grant_duration_ticks : u64
+        now_ticks : u64
+    yields u16
+        if (intro_id == 0u32) or (intro_id >= 8u32) then
+            ret ErrIntroInvalidState()
+        end
+        let idx = intro_id.ToI32()
+        if (req_state[idx] != IntroStateVouched()) or (req_target[idx] != target) then
+            ret ErrIntroInvalidState()
+        end
+        if now_ticks > req_not_after[idx] then
+            ret ErrIntroExpired()
+        end
+        if not accept then
+            req_state[idx] = IntroStateDeclined()
+            ret idh.IdOk()
+        end
+
+        let req_p = req_requester[idx]
+        let caps_m = req_caps[idx]
+        let (ok_slots, s1, s2) = PlanReciprocalGrantSlots(
+            grant_active = grant_active, grant_from = grant_from, grant_to = grant_to,
+            persona_a = req_p, persona_b = target)
+        if not ok_slots then
+            ret idh.ErrIdTableFull()
+        end
+
+        let exp = now_ticks.AddSat(other = grant_duration_ticks)
+        if grant_active[s1] == 0u8 then
+            grant_active[s1] = 1u8
+            grant_from[s1] = req_p
+            grant_to[s1] = target
+            grant_caps[s1] = caps_m
+            grant_not_after[s1] = exp
+            grant_count = grant_count + 1u32
+        else
+            grant_caps[s1] = grant_caps[s1].BitOr(other = caps_m)
+            if exp > grant_not_after[s1] then
+                grant_not_after[s1] = exp
+            end
+        end
+        if grant_active[s2] == 0u8 then
+            grant_active[s2] = 1u8
+            grant_from[s2] = target
+            grant_to[s2] = req_p
+            grant_caps[s2] = caps_m
+            grant_not_after[s2] = exp
+            grant_count = grant_count + 1u32
+        else
+            grant_caps[s2] = grant_caps[s2].BitOr(other = caps_m)
+            if exp > grant_not_after[s2] then
+                grant_not_after[s2] = exp
+            end
+        end
+        req_state[idx] = IntroStateAccepted()
+        ret idh.IdOk()
+    end
+
+    mut func CreateOfflineIntro
+        issuer_persona : u32
+        offered_caps : u8
+        nonce_lo : u64
+        nonce_hi : u64
+        commit_lo : u64
+        commit_hi : u64
+        not_after_ticks : u64
+    yields (u16, u32)
+        if ((issuer_persona == 0u32) or (offered_caps == 0u8)) or (offered_caps > IntroCapBoth()) then
+            ret (idh.ErrUnknownPrincipal(), 0u32)
+        end
+        if (nonce_lo == 0u64) and (nonce_hi == 0u64) then
+            ret (ErrIntroReplay(), 0u32)
+        end
+        var i : i32 = 1
+        while i < 8 do
+            if off_active[i] == 0u8 then
+                off_active[i] = 1u8
+                off_burned[i] = 0u8
+                off_failed_attempts[i] = 0u8
+                off_issuer[i] = issuer_persona
+                off_caps[i] = offered_caps
+                off_nonce_lo[i] = nonce_lo
+                off_nonce_hi[i] = nonce_hi
+                off_commit_lo[i] = commit_lo
+                off_commit_hi[i] = commit_hi
+                off_not_after[i] = not_after_ticks
+                ret (idh.IdOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (idh.ErrIdTableFull(), 0u32)
+    end
+
+    // Draws 128-bit hardware nonce, hashes via live CryptoEdgeActor.Sha256, and WIPES DMA scratch!
+    mut func CreateOfflineIntroHardware
+        entropy_cap : u64
+        crypto_cap : u64
+        dma_buf : hw.DmaBuf
+        scratch_offset : u32
+        issuer_persona : u32
+        offered_caps : u8
+        passphrase_hash : u64
+        not_after_ticks : u64
+    yields (u16, u32)
+        if ((issuer_persona == 0u32) or (offered_caps == 0u8)) or (offered_caps > IntroCapBoth()) then
+            ret (idh.ErrUnknownPrincipal(), 0u32)
+        end
+        let (ent_st, _) = hw.EntropyFillDma(
+            entropy_cap = entropy_cap,
+            dst_buf = dma_buf,
+            dst_offset = scratch_offset + 128u32,
+            byte_count = 16u32)
+        if ent_st != 0u32 then
+            let ze = dma_buf.FillZero(offset = scratch_offset, length = 160u32)
+            if ze == 0u64 then
+                ret (idh.ErrInvalidCertChain(), 0u32)
+            end
+            ret (idh.ErrInvalidCertChain(), 0u32)
+        end
+        let n_lo = dma_buf.LoadU64(offset = scratch_offset + 128u32)
+        let n_hi = dma_buf.LoadU64(offset = scratch_offset + 136u32)
+        // Wipe 128-bit raw nonce from DMA scratch immediately after reading!
+        if (n_lo != 0u64) or (n_hi != 0u64) then
+            let zn = dma_buf.FillZero(offset = scratch_offset + 128u32, length = 32u32)
+            if zn != 0u64 then
+                ret (idh.ErrInvalidCertChain(), 0u32)
+            end
+        end
+        let (h_st, c_lo, c_hi) = ComputeOfflineCommitmentSha256Dma(
+            crypto_cap = crypto_cap,
+            dma_buf = dma_buf,
+            scratch_offset = scratch_offset,
+            issuer_id = issuer_persona,
+            nonce_lo = n_lo,
+            nonce_hi = n_hi,
+            passphrase_hash = passphrase_hash)
+        if h_st != idh.IdOk() then
+            ret (h_st, 0u32)
+        end
+        var i : i32 = 1
+        while i < 8 do
+            if off_active[i] == 0u8 then
+                off_active[i] = 1u8
+                off_burned[i] = 0u8
+                off_failed_attempts[i] = 0u8
+                off_issuer[i] = issuer_persona
+                off_caps[i] = offered_caps
+                off_nonce_lo[i] = n_lo
+                off_nonce_hi[i] = n_hi
+                off_commit_lo[i] = c_lo
+                off_commit_hi[i] = c_hi
+                off_not_after[i] = not_after_ticks
+                ret (idh.IdOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (idh.ErrIdTableFull(), 0u32)
+    end
+
+    // Redeems an Offline Introduction using live CryptoEdgeActor.Sha256 with:
+    //   - Atomic reciprocal grant capacity pre-check BEFORE burning the token!
+    //   - Bounded brute-force retry limit (burns token after 5 bad passphrase attempts!).
+    //   - Complete DMA scratch wiping via FillZero!
+    mut func RedeemOfflineIntroHardware
+        crypto_cap : u64
+        dma_buf : hw.DmaBuf
+        scratch_offset : u32
+        token_id : u32
+        redeemer_persona : u32
+        passphrase_hash : u64
+        now_ticks : u64
+        grant_duration_ticks : u64
+    yields u16
+        if (token_id == 0u32) or (token_id >= 8u32) then
+            ret idh.ErrUnknownPrincipal()
+        end
+        let idx = token_id.ToI32()
+        if off_active[idx] == 0u8 then
+            ret idh.ErrUnknownPrincipal()
+        end
+        if off_burned[idx] == 1u8 then
+            ret ErrIntroReplay()
+        end
+        if now_ticks > off_not_after[idx] then
+            ret ErrIntroExpired()
+        end
+        let iss = off_issuer[idx]
+        if (redeemer_persona == 0u32) or (redeemer_persona == iss) then
+            ret idh.ErrUnknownPrincipal()
+        end
+
+        // Pre-check reciprocal grant capacity BEFORE running crypto or burning token!
+        let (ok_slots, s1, s2) = PlanReciprocalGrantSlots(
+            grant_active = grant_active, grant_from = grant_from, grant_to = grant_to,
+            persona_a = redeemer_persona, persona_b = iss)
+        if not ok_slots then
+            ret idh.ErrIdTableFull()
+        end
+
+        let (h_st, c_lo, c_hi) = ComputeOfflineCommitmentSha256Dma(
+            crypto_cap = crypto_cap,
+            dma_buf = dma_buf,
+            scratch_offset = scratch_offset,
+            issuer_id = iss,
+            nonce_lo = off_nonce_lo[idx],
+            nonce_hi = off_nonce_hi[idx],
+            passphrase_hash = passphrase_hash)
+        if h_st != idh.IdOk() then
+            ret h_st
+        end
+        if (c_lo != off_commit_lo[idx]) or (c_hi != off_commit_hi[idx]) then
+            off_failed_attempts[idx] = off_failed_attempts[idx].AddSat(other = 1u8)
+            if off_failed_attempts[idx] >= MaxOfflineFailedAttempts() then
+                off_burned[idx] = 1u8
+            end
+            ret ErrIntroBadPassphrase()
+        end
+
+        // Atomically burn single-use nonce and commit both pre-verified reciprocal grants!
+        off_burned[idx] = 1u8
+        let exp = now_ticks.AddSat(other = grant_duration_ticks)
+        let caps_m = off_caps[idx]
+        if grant_active[s1] == 0u8 then
+            grant_active[s1] = 1u8
+            grant_from[s1] = redeemer_persona
+            grant_to[s1] = iss
+            grant_caps[s1] = caps_m
+            grant_not_after[s1] = exp
+            grant_count = grant_count + 1u32
+        else
+            grant_caps[s1] = grant_caps[s1].BitOr(other = caps_m)
+            if exp > grant_not_after[s1] then
+                grant_not_after[s1] = exp
+            end
+        end
+        if grant_active[s2] == 0u8 then
+            grant_active[s2] = 1u8
+            grant_from[s2] = iss
+            grant_to[s2] = redeemer_persona
+            grant_caps[s2] = caps_m
+            grant_not_after[s2] = exp
+            grant_count = grant_count + 1u32
+        else
+            grant_caps[s2] = grant_caps[s2].BitOr(other = caps_m)
+            if exp > grant_not_after[s2] then
+                grant_not_after[s2] = exp
+            end
+        end
+        ret idh.IdOk()
+    end
+
+    // Pure-Verdandi offline redemption with identical atomicity & brute-force cap!
+    mut func RedeemOfflineIntroPure
+        token_id : u32
+        redeemer_persona : u32
+        passphrase_hash : u64
+        now_ticks : u64
+        grant_duration_ticks : u64
+    yields u16
+        if (token_id == 0u32) or (token_id >= 8u32) then
+            ret idh.ErrUnknownPrincipal()
+        end
+        let idx = token_id.ToI32()
+        if off_active[idx] == 0u8 then
+            ret idh.ErrUnknownPrincipal()
+        end
+        if off_burned[idx] == 1u8 then
+            ret ErrIntroReplay()
+        end
+        if now_ticks > off_not_after[idx] then
+            ret ErrIntroExpired()
+        end
+        let iss = off_issuer[idx]
+        if (redeemer_persona == 0u32) or (redeemer_persona == iss) then
+            ret idh.ErrUnknownPrincipal()
+        end
+
+        let (ok_slots, s1, s2) = PlanReciprocalGrantSlots(
+            grant_active = grant_active, grant_from = grant_from, grant_to = grant_to,
+            persona_a = redeemer_persona, persona_b = iss)
+        if not ok_slots then
+            ret idh.ErrIdTableFull()
+        end
+
+        let (c_lo, c_hi) = ComputeOfflineCommitmentPure(
+            issuer_id = iss,
+            nonce_lo = off_nonce_lo[idx],
+            nonce_hi = off_nonce_hi[idx],
+            passphrase_hash = passphrase_hash)
+        if (c_lo != off_commit_lo[idx]) or (c_hi != off_commit_hi[idx]) then
+            off_failed_attempts[idx] = off_failed_attempts[idx].AddSat(other = 1u8)
+            if off_failed_attempts[idx] >= MaxOfflineFailedAttempts() then
+                off_burned[idx] = 1u8
+            end
+            ret ErrIntroBadPassphrase()
+        end
+
+        off_burned[idx] = 1u8
+        let exp = now_ticks.AddSat(other = grant_duration_ticks)
+        let caps_m = off_caps[idx]
+        if grant_active[s1] == 0u8 then
+            grant_active[s1] = 1u8
+            grant_from[s1] = redeemer_persona
+            grant_to[s1] = iss
+            grant_caps[s1] = caps_m
+            grant_not_after[s1] = exp
+            grant_count = grant_count + 1u32
+        else
+            grant_caps[s1] = grant_caps[s1].BitOr(other = caps_m)
+            if exp > grant_not_after[s1] then
+                grant_not_after[s1] = exp
+            end
+        end
+        if grant_active[s2] == 0u8 then
+            grant_active[s2] = 1u8
+            grant_from[s2] = iss
+            grant_to[s2] = redeemer_persona
+            grant_caps[s2] = caps_m
+            grant_not_after[s2] = exp
+            grant_count = grant_count + 1u32
+        else
+            grant_caps[s2] = grant_caps[s2].BitOr(other = caps_m)
+            if exp > grant_not_after[s2] then
+                grant_not_after[s2] = exp
+            end
+        end
+        ret idh.IdOk()
+    end
+end
+
+func NewIntroductionLedger yields mut IntroductionLedger
+    ret mut IntroductionLedger with
+        grant_active = mut [0u8; 16]
+        grant_from = mut [0u32; 16]
+        grant_to = mut [0u32; 16]
+        grant_caps = mut [0u8; 16]
+        grant_not_after = mut [0u64; 16]
+        grant_count = 0u32
+        req_state = mut [0u8; 8]
+        req_requester = mut [0u32; 8]
+        req_introducer = mut [0u32; 8]
+        req_target = mut [0u32; 8]
+        req_caps = mut [0u8; 8]
+        req_nonce = mut [0u64; 8]
+        req_not_after = mut [0u64; 8]
+        used_nonces = mut [0u64; 16]
+        used_nonce_count = 0u32
+        off_active = mut [0u8; 8]
+        off_burned = mut [0u8; 8]
+        off_failed_attempts = mut [0u8; 8]
+        off_issuer = mut [0u32; 8]
+        off_caps = mut [0u8; 8]
+        off_nonce_lo = mut [0u64; 8]
+        off_nonce_hi = mut [0u64; 8]
+        off_commit_lo = mut [0u64; 8]
+        off_commit_hi = mut [0u64; 8]
+        off_not_after = mut [0u64; 8]
+    end
+end

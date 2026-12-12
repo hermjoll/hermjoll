@@ -1,0 +1,257 @@
+; ============================================================================
+; HermjollOS Native Identity Unprivileged DMA SEND Adapter (id_dma_bridge.lasm)
+; Passes IsaValidator(AllowPrivilegedCapConstruction = false) — ZERO CAP literals!
+;
+; Exports two status-preserving SEND trampolines over hardware-tagged CAPs so
+; native Verdandi VaultGate & Introductions can inspect edge-actor error codes
+; cleanly without aborting:
+;   1. @id_io_send_chunk  : (cap, cmd, arg, chunk64) -> (status: u32, scalar: u64)
+;   2. @id_io_send_chunk2 : (cap, cmd, arg, chunkA, chunkB) -> (status: u32, scalar: u64)
+;
+; Ordering invariant: `cap` is carried in the DEEPEST CON of the final stage so
+; `SEND` can ONLY meet `cap` AFTER `cmd`, `arg`, `c0`, and `c1` are ALL reduced
+; to leaf normal form AND completely unpacked from every CON!
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; 1. @id_io_send_chunk (roots 2)
+;    Verdandi ABI: (cap: u64, cmd: u64, arg: u64, payload: Array[64, u8]) -> (u32, u64)
+; ----------------------------------------------------------------------------
+template @id_io_send_chunk roots 2
+  seam width=2 work=16 slots=12 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node u2    : CON
+  node env_a : CON
+  node env_b : CON
+  node f1    : REF(@_id_send1_f1, aux=2)
+
+  wire root.0  <-> u0.p
+  wire u0.a1   <-> u1.p
+  wire u1.a1   <-> u2.p
+  ; env_b = CON(arg, payload), env_a = CON(cap, env_b), force cmd
+  wire u2.a0   <-> env_b.a0
+  wire u2.a1   <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a0   <-> f1.p
+  wire env_a.p <-> f1.a0
+  wire f1.a1   <-> root.1
+end
+
+; root.0 = forced cmd, root.1 = CON(cap, CON(arg, payload))
+template @_id_send1_f1 roots 3
+  seam width=3 work=8 slots=8 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node env_a : CON
+  node env_b : CON
+  node f2    : REF(@_id_send1_f2, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  ; env_b = CON(cmd, payload), env_a = CON(cap, env_b), force arg
+  wire root.0  <-> env_b.a0
+  wire u1.a1   <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a0   <-> f2.p
+  wire env_a.p <-> f2.a0
+  wire f2.a1   <-> root.2
+end
+
+; root.0 = forced arg, root.1 = CON(cap, CON(cmd, payload))
+template @_id_send1_f2 roots 3
+  seam width=3 work=8 slots=8 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node env_a : CON
+  node env_b : CON
+  node f3    : REF(@_id_send1_f3, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  ; Pack cap DEEPEST: env_b = CON(arg, cap), env_a = CON(cmd, env_b), force payload!
+  wire root.0  <-> env_b.a0
+  wire u0.a0   <-> env_b.a1
+  wire u1.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a1   <-> f3.p
+  wire env_a.p <-> f3.a0
+  wire f3.a1   <-> root.2
+end
+
+; root.0 = forced payload, root.1 = CON(cmd, CON(arg, cap))
+; cap is unpacked LAST (u1.a1), guaranteeing cmd & arg are already wired before SEND fires!
+template @_id_send1_f3 roots 3
+  seam width=3 work=16 slots=12 hint=@together
+  node u0      : CON
+  node u1      : CON
+  node msg_in  : CON
+  node msg     : CON
+  node send    : SEND
+  node rep_out : CON
+  node rep_in  : CON
+  node pay_era : ERA
+  node res     : CON
+
+  wire root.1     <-> u0.p
+  wire u0.a1      <-> u1.p
+  wire u1.a0      <-> msg_in.a0
+  wire root.0     <-> msg_in.a1
+  wire u0.a0      <-> msg.a0
+  wire msg_in.p   <-> msg.a1
+  wire u1.a1      <-> send.p
+  wire msg.p      <-> send.a0
+  wire send.a1    <-> rep_out.p
+  wire rep_out.a0 <-> res.a0
+  wire rep_out.a1 <-> rep_in.p
+  wire rep_in.a0  <-> res.a1
+  wire rep_in.a1  <-> pay_era.p
+  wire res.p      <-> root.2
+end
+
+; ----------------------------------------------------------------------------
+; 2. @id_io_send_chunk2 (roots 2)
+;    Verdandi ABI: (cap: u64, cmd: u64, arg: u64, c0: Array[64, u8], c1: Array[64, u8]) -> (u32, u64)
+;    Forces cmd, arg, c0, AND c1 to reduced Chunk(Const) leaves, then unpacks
+;    CON(cmd, CON(arg, CON(c0, cap))) so cap meets SEND strictly LAST!
+; ----------------------------------------------------------------------------
+template @id_io_send_chunk2 roots 2
+  seam width=2 work=16 slots=14 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node u2    : CON
+  node u3    : CON
+  node env_a : CON
+  node env_b : CON
+  node env_c : CON
+  node f1    : REF(@_id_send2_f1, aux=2)
+
+  wire root.0  <-> u0.p
+  wire u0.a1   <-> u1.p
+  wire u1.a1   <-> u2.p
+  wire u2.a1   <-> u3.p
+  ; env_c = CON(c0, c1), env_b = CON(arg, env_c), env_a = CON(cap, env_b), force cmd
+  wire u3.a0   <-> env_c.a0
+  wire u3.a1   <-> env_c.a1
+  wire u2.a0   <-> env_b.a0
+  wire env_c.p <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a0   <-> f1.p
+  wire env_a.p <-> f1.a0
+  wire f1.a1   <-> root.1
+end
+
+; root.0 = forced cmd, root.1 = CON(cap, CON(arg, CON(c0, c1)))
+template @_id_send2_f1 roots 3
+  seam width=3 work=8 slots=10 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node env_a : CON
+  node env_b : CON
+  node f2    : REF(@_id_send2_f2, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  ; env_b = CON(cmd, CON(c0, c1)), env_a = CON(cap, env_b), force arg
+  wire root.0  <-> env_b.a0
+  wire u1.a1   <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a0   <-> f2.p
+  wire env_a.p <-> f2.a0
+  wire f2.a1   <-> root.2
+end
+
+; root.0 = forced arg, root.1 = CON(cap, CON(cmd, CON(c0, c1)))
+template @_id_send2_f2 roots 3
+  seam width=3 work=8 slots=12 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node u2    : CON
+  node env_a : CON
+  node env_b : CON
+  node env_c : CON
+  node f3    : REF(@_id_send2_f3, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  wire u1.a1   <-> u2.p
+  ; env_c = CON(arg, c1), env_b = CON(cmd, env_c), env_a = CON(cap, env_b), force c0
+  wire root.0  <-> env_c.a0
+  wire u2.a1   <-> env_c.a1
+  wire u1.a0   <-> env_b.a0
+  wire env_c.p <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u2.a0   <-> f3.p
+  wire env_a.p <-> f3.a0
+  wire f3.a1   <-> root.2
+end
+
+; root.0 = forced c0, root.1 = CON(cap, CON(cmd, CON(arg, c1)))
+template @_id_send2_f3 roots 3
+  seam width=3 work=8 slots=12 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node u2    : CON
+  node env_a : CON
+  node env_b : CON
+  node env_c : CON
+  node f4    : REF(@_id_send2_f4, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  wire u1.a1   <-> u2.p
+  ; Pack cap DEEPEST: env_c = CON(c0, cap), env_b = CON(arg, env_c), env_a = CON(cmd, env_b), force c1!
+  wire root.0  <-> env_c.a0
+  wire u0.a0   <-> env_c.a1
+  wire u2.a0   <-> env_b.a0
+  wire env_c.p <-> env_b.a1
+  wire u1.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u2.a1   <-> f4.p
+  wire env_a.p <-> f4.a0
+  wire f4.a1   <-> root.2
+end
+
+; root.0 = forced c1, root.1 = CON(cmd, CON(arg, CON(c0, cap)))
+; cap is unpacked LAST (u2.a1), guaranteeing cmd, arg, c0, AND c1 are ALL ready before SEND fires!
+template @_id_send2_f4 roots 3
+  seam width=3 work=16 slots=16 hint=@together
+  node u0      : CON
+  node u1      : CON
+  node u2      : CON
+  node pay     : CON
+  node msg_in  : CON
+  node msg     : CON
+  node send    : SEND
+  node rep_out : CON
+  node rep_in  : CON
+  node pay_era : ERA
+  node res     : CON
+
+  wire root.1     <-> u0.p
+  wire u0.a1      <-> u1.p
+  wire u1.a1      <-> u2.p
+  ; pay = CON(c0, c1)
+  wire u2.a0      <-> pay.a0
+  wire root.0     <-> pay.a1
+  ; msg_in = CON(arg, pay)
+  wire u1.a0      <-> msg_in.a0
+  wire pay.p      <-> msg_in.a1
+  ; msg = CON(cmd, msg_in)
+  wire u0.a0      <-> msg.a0
+  wire msg_in.p   <-> msg.a1
+  ; SEND (cap unpacked LAST from u2.a1!)
+  wire u2.a1      <-> send.p
+  wire msg.p      <-> send.a0
+  wire send.a1    <-> rep_out.p
+  wire rep_out.a0 <-> res.a0
+  wire rep_out.a1 <-> rep_in.p
+  wire rep_in.a0  <-> res.a1
+  wire rep_in.a1  <-> pay_era.p
+  wire res.p      <-> root.2
+end

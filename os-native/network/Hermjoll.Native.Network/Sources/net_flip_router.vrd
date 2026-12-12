@@ -1,0 +1,878 @@
+// HermjollOS Native FLIP Peer Table, PQ Handshake State Machine, Replay Window & Causal Router (net/flip_router)
+// Normative Specs: SPEC-NETWORK-IP-PROTOCOL (R3-02), SPEC-NETWORK-CACHING-SEMANTICS (R3-02), ADR-002 (R7-05)
+// 100% pure native Verdandi — zero C# networking logic, unprivileged (AllowExternLasm = false).
+
+import std/io as io
+import persist/hjob_store as hjob
+import net/flip_codec as codec
+
+// Session lifecycle states: Unauthenticated -> Handshaking -> Established -> Closed.
+func StateUnauthenticated yields u8 ret 0u8 end
+func StateHandshaking yields u8 ret 1u8 end
+func StateEstablished yields u8 ret 2u8 end
+func StateClosed yields u8 ret 3u8 end
+
+// Standardized FLIP Router status & error codes.
+func FlipOk yields u16 ret 0u16 end
+func ErrUnauthenticated yields u16 ret 0x8301u16 end
+func ErrReplayDetected yields u16 ret 0x8302u16 end
+func StatusCausalBuffered yields u16 ret 0x8303u16 end
+func ErrCausalGap yields u16 ret 0x8303u16 end
+func ErrInvalidFrame yields u16 ret 0x8304u16 end
+func ErrHopLimitExceeded yields u16 ret 0x8305u16 end
+func ErrPeerTableFull yields u16 ret 0x8306u16 end
+func ErrHandshakeFailed yields u16 ret 0x8307u16 end
+func ErrPeerNotFound yields u16 ret 0x8308u16 end
+func ErrBootCountRegression yields u16 ret 0x8309u16 end
+func ErrRelayDenied yields u16 ret 0x830Au16 end
+func ErrBlockVerifyFailed yields u16 ret 0x830Bu16 end
+func ErrCausalWindowExceeded yields u16 ret 0x830Eu16 end
+func ErrRekeyRequired yields u16 ret 0x830Fu16 end
+
+// Native Verdandi FLIP Peer Table & Session State Machine (16 peer slots, 256-packet sliding replay window,
+// reboot detection on boot_count bump, per-sender causal delivery buffer, HJOB PushBlock verification, and NAT relay).
+struct FlipPeerTable
+has
+    occupied : Array[16, u8]
+    node_w0 : Array[16, u64]
+    node_w1 : Array[16, u64]
+    node_w2 : Array[16, u64]
+    node_w3 : Array[16, u64]
+    hw_addrs : Array[16, u64]
+    boot_counts : Array[16, u64]
+    udp_ports : Array[16, u16]
+    capabilities : Array[16, u32]
+    states : Array[16, u8]
+    local_session_ids : Array[16, u64]
+    remote_session_ids : Array[16, u64]
+    tx_packet_seqs : Array[16, u64]
+    tx_causal_seqs : Array[16, u64]
+
+    // 256-packet sliding anti-replay window per peer (rx_max_seq + 4 x 64-bit bitmask).
+    rx_max_seqs : Array[16, u64]
+    replay_w0 : Array[16, u64]
+    replay_w1 : Array[16, u64]
+    replay_w2 : Array[16, u64]
+    replay_w3 : Array[16, u64]
+
+    // Per-sender causal ActorSend delivery state (expected seq + 64-slot lookahead reorder bitmask).
+    next_causal_seqs : Array[16, u64]
+    causal_buf_mask : Array[16, u64]
+    delivered_msgs : Array[16, u64]
+
+    // Separate directional 256-bit ChaCha20-Poly1305 session keys (tx_key != rx_key, derived with "I->R" / "R->I").
+    tx_key_w0 : Array[16, u64]
+    tx_key_w1 : Array[16, u64]
+    tx_key_w2 : Array[16, u64]
+    tx_key_w3 : Array[16, u64]
+    rx_key_w0 : Array[16, u64]
+    rx_key_w1 : Array[16, u64]
+    rx_key_w2 : Array[16, u64]
+    rx_key_w3 : Array[16, u64]
+
+    // Direct vs. Relay NAT path tracking + authenticated HolePunchProbe challenge nonce.
+    direct_reachable : Array[16, u8]
+    relay_peer_idx : Array[16, i32]
+    pending_punch_nonce : Array[16, u64]
+
+    peer_count : u32
+    reboot_resets : u32
+    replay_rejects : u64
+    relayed_packets : u64
+    verified_blocks : u64
+
+    func PeerCount yields u32
+        ret peer_count
+    end
+
+    func FindPeerByNodeId
+        node_id : hjob.Hash256
+    yields i32
+        var i : i32 = 0
+        while i < 16 do
+            if occupied[i] == 1u8 then
+                let eq = ((node_w0[i] == node_id.w0) and (node_w1[i] == node_id.w1)) and ((node_w2[i] == node_id.w2) and (node_w3[i] == node_id.w3))
+                if eq then
+                    ret i
+                end
+            end
+            i = i + 1
+        end
+        ret -1
+    end
+
+    func FindPeerBySessionId
+        session_id : u64
+    yields i32
+        if session_id == 0u64 then
+            ret -1
+        end
+        var i : i32 = 0
+        while i < 16 do
+            if (occupied[i] == 1u8) and ((states[i] == 2u8) and (local_session_ids[i] == session_id)) then
+                ret i
+            end
+            i = i + 1
+        end
+        ret -1
+    end
+
+    func GetSessionState
+        peer_idx : i32
+    yields u8
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0u8
+        end
+        if occupied[peer_idx] == 0u8 then
+            ret 0u8
+        end
+        ret states[peer_idx]
+    end
+
+    func GetTxSessionKey
+        peer_idx : i32
+    yields hjob.Hash256
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret hjob.ZeroHash256()
+        end
+        ret hjob.MakeHash256(w0 = tx_key_w0[peer_idx], w1 = tx_key_w1[peer_idx], w2 = tx_key_w2[peer_idx], w3 = tx_key_w3[peer_idx])
+    end
+
+    func GetRxSessionKey
+        peer_idx : i32
+    yields hjob.Hash256
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret hjob.ZeroHash256()
+        end
+        ret hjob.MakeHash256(w0 = rx_key_w0[peer_idx], w1 = rx_key_w1[peer_idx], w2 = rx_key_w2[peer_idx], w3 = rx_key_w3[peer_idx])
+    end
+
+    func GetPeerHwAddr
+        peer_idx : i32
+    yields u64
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0u64
+        end
+        ret hw_addrs[peer_idx]
+    end
+
+    func GetPeerUdpPort
+        peer_idx : i32
+    yields u16
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0u16
+        end
+        ret udp_ports[peer_idx]
+    end
+
+    func GetBootCount
+        peer_idx : i32
+    yields u64
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0u64
+        end
+        ret boot_counts[peer_idx]
+    end
+
+    // Ingests a decoded "HDP2" discovery beacon:
+    // - Adds unknown peer in StateUnauthenticated.
+    // - When peer is already Established with same boot_count, REFUSES to overwrite hw_addr/udp_port/capabilities
+    //   from an unsigned HDP2 beacon (prevents unauthenticated route hijacking!).
+    // - If known peer presents boot_count > known_boot_count: cleanly resets stale session & directional keys
+    //   and returns reboot_detected = true so caller initiates a fresh 1-RTT PQ handshake!
+    // - Rejects regressed boot_count < known_boot_count fail-closed (ErrBootCountRegression)!
+    // Returns (status, peer_idx, reboot_detected).
+    mut func IngestHdp2Beacon
+        beacon : codec.Hdp2Beacon
+    yields (u16, i32, bool)
+        if beacon.node_id.IsZero() or (beacon.boot_count == 0u64) then
+            ret (0x8304u16, -1, false)
+        end
+        let existing = self.FindPeerByNodeId(node_id = beacon.node_id)
+        if existing >= 0 then
+            let known_boot = boot_counts[existing]
+            if beacon.boot_count < known_boot then
+                ret (0x8309u16, existing, false)
+            end
+            if beacon.boot_count > known_boot then
+                hw_addrs[existing] = beacon.hw_addr
+                udp_ports[existing] = beacon.udp_port
+                capabilities[existing] = beacon.capabilities
+                boot_counts[existing] = beacon.boot_count
+                states[existing] = 0u8
+                local_session_ids[existing] = 0u64
+                remote_session_ids[existing] = 0u64
+                tx_packet_seqs[existing] = 0u64
+                tx_causal_seqs[existing] = 0u64
+                rx_max_seqs[existing] = 0u64
+                replay_w0[existing] = 0u64
+                replay_w1[existing] = 0u64
+                replay_w2[existing] = 0u64
+                replay_w3[existing] = 0u64
+                next_causal_seqs[existing] = 1u64
+                causal_buf_mask[existing] = 0u64
+                tx_key_w0[existing] = 0u64
+                tx_key_w1[existing] = 0u64
+                tx_key_w2[existing] = 0u64
+                tx_key_w3[existing] = 0u64
+                rx_key_w0[existing] = 0u64
+                rx_key_w1[existing] = 0u64
+                rx_key_w2[existing] = 0u64
+                rx_key_w3[existing] = 0u64
+                pending_punch_nonce[existing] = 0u64
+                reboot_resets = reboot_resets + 1u32
+                ret (0u16, existing, true)
+            end
+            // Same boot_count: NEVER overwrite endpoint metadata of an Established session from unsigned HDP2!
+            if states[existing] != 2u8 then
+                hw_addrs[existing] = beacon.hw_addr
+                udp_ports[existing] = beacon.udp_port
+                capabilities[existing] = beacon.capabilities
+            end
+            ret (0u16, existing, false)
+        end
+
+        var slot : i32 = 0
+        while slot < 16 do
+            if occupied[slot] == 0u8 then
+                occupied[slot] = 1u8
+                node_w0[slot] = beacon.node_id.w0
+                node_w1[slot] = beacon.node_id.w1
+                node_w2[slot] = beacon.node_id.w2
+                node_w3[slot] = beacon.node_id.w3
+                hw_addrs[slot] = beacon.hw_addr
+                boot_counts[slot] = beacon.boot_count
+                udp_ports[slot] = beacon.udp_port
+                capabilities[slot] = beacon.capabilities
+                direct_reachable[slot] = 1u8
+                relay_peer_idx[slot] = -1
+                pending_punch_nonce[slot] = 0u64
+                states[slot] = 0u8
+                local_session_ids[slot] = 0u64
+                remote_session_ids[slot] = 0u64
+                tx_packet_seqs[slot] = 0u64
+                tx_causal_seqs[slot] = 0u64
+                rx_max_seqs[slot] = 0u64
+                replay_w0[slot] = 0u64
+                replay_w1[slot] = 0u64
+                replay_w2[slot] = 0u64
+                replay_w3[slot] = 0u64
+                next_causal_seqs[slot] = 1u64
+                causal_buf_mask[slot] = 0u64
+                tx_key_w0[slot] = 0u64
+                tx_key_w1[slot] = 0u64
+                tx_key_w2[slot] = 0u64
+                tx_key_w3[slot] = 0u64
+                rx_key_w0[slot] = 0u64
+                rx_key_w1[slot] = 0u64
+                rx_key_w2[slot] = 0u64
+                rx_key_w3[slot] = 0u64
+                peer_count = peer_count + 1u32
+                ret (0u16, slot, false)
+            end
+            slot = slot + 1
+        end
+        ret (0x8306u16, -1, false)
+    end
+
+    // Initiator step 1: Unauthenticated -> Handshaking.
+    mut func BeginClientHandshake
+        peer_idx : i32
+        local_session_id : u64
+    yields u16
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0x8308u16
+        end
+        if (occupied[peer_idx] == 0u8) or (local_session_id == 0u64) then
+            ret 0x8308u16
+        end
+        states[peer_idx] = 1u8
+        local_session_ids[peer_idx] = local_session_id
+        remote_session_ids[peer_idx] = 0u64
+        tx_packet_seqs[peer_idx] = 0u64
+        tx_causal_seqs[peer_idx] = 0u64
+        rx_max_seqs[peer_idx] = 0u64
+        replay_w0[peer_idx] = 0u64
+        replay_w1[peer_idx] = 0u64
+        replay_w2[peer_idx] = 0u64
+        replay_w3[peer_idx] = 0u64
+        next_causal_seqs[peer_idx] = 1u64
+        causal_buf_mask[peer_idx] = 0u64
+        tx_key_w0[peer_idx] = 0u64
+        tx_key_w1[peer_idx] = 0u64
+        tx_key_w2[peer_idx] = 0u64
+        tx_key_w3[peer_idx] = 0u64
+        rx_key_w0[peer_idx] = 0u64
+        rx_key_w1[peer_idx] = 0u64
+        rx_key_w2[peer_idx] = 0u64
+        rx_key_w3[peer_idx] = 0u64
+        pending_punch_nonce[peer_idx] = 0u64
+        ret 0u16
+    end
+
+    // Responder step: verifies ClientHello PQ identity signature + boot_count, installs distinct
+    // directional X25519 + ML-KEM-768 hybrid session keys (tx_key != rx_key), and transitions to StateEstablished!
+    mut func AcceptClientHello
+        peer_idx : i32
+        local_session_id : u64
+        remote_session_id : u64
+        client_boot_count : u64
+        sig_verified : bool
+        tx_key : hjob.Hash256
+        rx_key : hjob.Hash256
+    yields u16
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0x8308u16
+        end
+        if occupied[peer_idx] == 0u8 then
+            ret 0x8308u16
+        end
+        let bad_keys = (tx_key.IsZero() or rx_key.IsZero()) or tx_key.Equals(other = rx_key)
+        if ((not sig_verified) or bad_keys) or ((local_session_id == 0u64) or (remote_session_id == 0u64)) then
+            ret 0x8307u16
+        end
+        if client_boot_count < boot_counts[peer_idx] then
+            ret 0x8309u16
+        end
+        boot_counts[peer_idx] = client_boot_count
+        tx_packet_seqs[peer_idx] = 0u64
+        tx_causal_seqs[peer_idx] = 0u64
+        rx_max_seqs[peer_idx] = 0u64
+        replay_w0[peer_idx] = 0u64
+        replay_w1[peer_idx] = 0u64
+        replay_w2[peer_idx] = 0u64
+        replay_w3[peer_idx] = 0u64
+        next_causal_seqs[peer_idx] = 1u64
+        causal_buf_mask[peer_idx] = 0u64
+        pending_punch_nonce[peer_idx] = 0u64
+        local_session_ids[peer_idx] = local_session_id
+        remote_session_ids[peer_idx] = remote_session_id
+        tx_key_w0[peer_idx] = tx_key.w0
+        tx_key_w1[peer_idx] = tx_key.w1
+        tx_key_w2[peer_idx] = tx_key.w2
+        tx_key_w3[peer_idx] = tx_key.w3
+        rx_key_w0[peer_idx] = rx_key.w0
+        rx_key_w1[peer_idx] = rx_key.w1
+        rx_key_w2[peer_idx] = rx_key.w2
+        rx_key_w3[peer_idx] = rx_key.w3
+        states[peer_idx] = 2u8
+        ret 0u16
+    end
+
+    // Initiator step 2: verifies ServerHello PQ identity signature, installs distinct directional keys (tx_key != rx_key), Handshaking -> Established!
+    mut func CompleteClientHandshake
+        peer_idx : i32
+        remote_session_id : u64
+        sig_verified : bool
+        tx_key : hjob.Hash256
+        rx_key : hjob.Hash256
+    yields u16
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0x8308u16
+        end
+        if (occupied[peer_idx] == 0u8) or (states[peer_idx] != 1u8) then
+            ret 0x8307u16
+        end
+        let bad_keys = (tx_key.IsZero() or rx_key.IsZero()) or tx_key.Equals(other = rx_key)
+        if ((not sig_verified) or bad_keys) or (remote_session_id == 0u64) then
+            ret 0x8307u16
+        end
+        remote_session_ids[peer_idx] = remote_session_id
+        tx_key_w0[peer_idx] = tx_key.w0
+        tx_key_w1[peer_idx] = tx_key.w1
+        tx_key_w2[peer_idx] = tx_key.w2
+        tx_key_w3[peer_idx] = tx_key.w3
+        rx_key_w0[peer_idx] = rx_key.w0
+        rx_key_w1[peer_idx] = rx_key.w1
+        rx_key_w2[peer_idx] = rx_key.w2
+        rx_key_w3[peer_idx] = rx_key.w3
+        pending_punch_nonce[peer_idx] = 0u64
+        states[peer_idx] = 2u8
+        ret 0u16
+    end
+
+    // Cleanly closes session and zeroizes BOTH directional session keys (Established -> Closed).
+    mut func CloseSession
+        peer_idx : i32
+    yields u16
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0x8308u16
+        end
+        if occupied[peer_idx] == 0u8 then
+            ret 0x8308u16
+        end
+        states[peer_idx] = 3u8
+        local_session_ids[peer_idx] = 0u64
+        remote_session_ids[peer_idx] = 0u64
+        tx_packet_seqs[peer_idx] = 0u64
+        tx_causal_seqs[peer_idx] = 0u64
+        rx_max_seqs[peer_idx] = 0u64
+        replay_w0[peer_idx] = 0u64
+        replay_w1[peer_idx] = 0u64
+        replay_w2[peer_idx] = 0u64
+        replay_w3[peer_idx] = 0u64
+        next_causal_seqs[peer_idx] = 1u64
+        causal_buf_mask[peer_idx] = 0u64
+        tx_key_w0[peer_idx] = 0u64
+        tx_key_w1[peer_idx] = 0u64
+        tx_key_w2[peer_idx] = 0u64
+        tx_key_w3[peer_idx] = 0u64
+        rx_key_w0[peer_idx] = 0u64
+        rx_key_w1[peer_idx] = 0u64
+        rx_key_w2[peer_idx] = 0u64
+        rx_key_w3[peer_idx] = 0u64
+        pending_punch_nonce[peer_idx] = 0u64
+        ret 0u16
+    end
+
+    // Allocates strictly monotonic outbound (packet_seq, causal_seq, remote_session_id) for an Established peer.
+    // Fails closed with ErrRekeyRequired (0x830F) at 2^32 - 1 packets (never wraps ChaCha20-Poly1305 nonces!).
+    mut func NextOutboundSessionSeq
+        peer_idx : i32
+        allocate_causal : bool
+    yields (u16, u64, u64, u64)
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret (0x8308u16, 0u64, 0u64, 0u64)
+        end
+        if (occupied[peer_idx] == 0u8) or (states[peer_idx] != 2u8) then
+            ret (0x8301u16, 0u64, 0u64, 0u64)
+        end
+        if tx_packet_seqs[peer_idx] >= 0xFFFF_FFFFu64 then
+            ret (0x830Fu16, 0u64, 0u64, 0u64)
+        end
+        if allocate_causal and (tx_causal_seqs[peer_idx] == 0xFFFF_FFFF_FFFF_FFFFu64) then
+            ret (0x830Fu16, 0u64, 0u64, 0u64)
+        end
+        let next_pkt = tx_packet_seqs[peer_idx] + 1u64
+        tx_packet_seqs[peer_idx] = next_pkt
+        var next_causal : u64 = tx_causal_seqs[peer_idx]
+        if allocate_causal then
+            next_causal = next_causal + 1u64
+            tx_causal_seqs[peer_idx] = next_causal
+        end
+        ret (0u16, next_pkt, next_causal, remote_session_ids[peer_idx])
+    end
+
+    // Read-only pre-check against the 256-packet sliding anti-replay window BEFORE AEAD decryption
+    // so tampered/forged packets can NEVER advance or pollute the anti-replay window!
+    func PreCheckReplayWindow
+        peer_idx : i32
+        packet_seq : u64
+    yields u16
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0x8308u16
+        end
+        if (occupied[peer_idx] == 0u8) or (states[peer_idx] != 2u8) then
+            ret 0x8301u16
+        end
+        if packet_seq == 0u64 then
+            ret 0x8304u16
+        end
+        let max_s = rx_max_seqs[peer_idx]
+        if packet_seq > max_s then
+            ret 0u16
+        end
+        let diff = max_s - packet_seq
+        if diff >= 256u64 then
+            ret 0x8302u16
+        end
+        let bit_idx = diff.BitAnd(other = 63u64).ToU32()
+        let mask = 1u64.Shl(bits = bit_idx)
+        let word_sel = diff.Shr(bits = 6u32)
+        var seen : u64 = 0u64
+        if word_sel == 0u64 then
+            seen = replay_w0[peer_idx].BitAnd(other = mask)
+        elsif word_sel == 1u64 then
+            seen = replay_w1[peer_idx].BitAnd(other = mask)
+        elsif word_sel == 2u64 then
+            seen = replay_w2[peer_idx].BitAnd(other = mask)
+        else
+            seen = replay_w3[peer_idx].BitAnd(other = mask)
+        end
+        if seen != 0u64 then
+            ret 0x8302u16
+        end
+        ret 0u16
+    end
+
+    // Commits a verified packet_seq into the 256-packet sliding anti-replay bitmask (call ONLY after AEAD Open succeeds!).
+    mut func CommitReplayWindow
+        peer_idx : i32
+        packet_seq : u64
+    yields u16
+        let check = self.PreCheckReplayWindow(peer_idx = peer_idx, packet_seq = packet_seq)
+        if check != 0u16 then
+            if check == 0x8302u16 then
+                replay_rejects = replay_rejects.AddWrap(other = 1u64)
+            end
+            ret check
+        end
+        let max_s = rx_max_seqs[peer_idx]
+        if max_s == 0u64 then
+            rx_max_seqs[peer_idx] = packet_seq
+            replay_w0[peer_idx] = 1u64
+            replay_w1[peer_idx] = 0u64
+            replay_w2[peer_idx] = 0u64
+            replay_w3[peer_idx] = 0u64
+            ret 0u16
+        end
+        if packet_seq > max_s then
+            let shift = packet_seq - max_s
+            if shift >= 256u64 then
+                replay_w0[peer_idx] = 1u64
+                replay_w1[peer_idx] = 0u64
+                replay_w2[peer_idx] = 0u64
+                replay_w3[peer_idx] = 0u64
+            else
+                // Shift 256-bit window left by `shift` bits iteratively in bounded 64-bit chunks.
+                var rem : u64 = shift
+                while rem >= 64u64 do
+                    replay_w3[peer_idx] = replay_w2[peer_idx]
+                    replay_w2[peer_idx] = replay_w1[peer_idx]
+                    replay_w1[peer_idx] = replay_w0[peer_idx]
+                    replay_w0[peer_idx] = 0u64
+                    rem = rem - 64u64
+                end
+                if rem > 0u64 then
+                    let s_u32 = rem.ToU32()
+                    let inv = 64u32 - s_u32
+                    replay_w3[peer_idx] = replay_w3[peer_idx].Shl(bits = s_u32).BitOr(other = replay_w2[peer_idx].Shr(bits = inv))
+                    replay_w2[peer_idx] = replay_w2[peer_idx].Shl(bits = s_u32).BitOr(other = replay_w1[peer_idx].Shr(bits = inv))
+                    replay_w1[peer_idx] = replay_w1[peer_idx].Shl(bits = s_u32).BitOr(other = replay_w0[peer_idx].Shr(bits = inv))
+                    replay_w0[peer_idx] = replay_w0[peer_idx].Shl(bits = s_u32)
+                end
+                replay_w0[peer_idx] = replay_w0[peer_idx].BitOr(other = 1u64)
+            end
+            rx_max_seqs[peer_idx] = packet_seq
+            ret 0u16
+        end
+
+        // Out-of-order within [max_s - 255 .. max_s]: mark exact bit.
+        let diff = max_s - packet_seq
+        let bit_idx = diff.BitAnd(other = 63u64).ToU32()
+        let mask = 1u64.Shl(bits = bit_idx)
+        let word_sel = diff.Shr(bits = 6u32)
+        if word_sel == 0u64 then
+            replay_w0[peer_idx] = replay_w0[peer_idx].BitOr(other = mask)
+        elsif word_sel == 1u64 then
+            replay_w1[peer_idx] = replay_w1[peer_idx].BitOr(other = mask)
+        elsif word_sel == 2u64 then
+            replay_w2[peer_idx] = replay_w2[peer_idx].BitOr(other = mask)
+        else
+            replay_w3[peer_idx] = replay_w3[peer_idx].BitOr(other = mask)
+        end
+        ret 0u16
+    end
+
+    // Fail-closed validation of an inbound SessionData FlipWireHeader before CryptoEdgeActor AEAD Open.
+    func ValidateInboundSessionHeader
+        peer_idx : i32
+        hdr : codec.FlipWireHeader
+    yields u16
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0x8308u16
+        end
+        if (occupied[peer_idx] == 0u8) or (states[peer_idx] != 2u8) then
+            ret 0x8301u16
+        end
+        if hdr.packet_kind != 4u8 then
+            ret 0x8304u16
+        end
+        if hdr.flags.BitAnd(other = 1u16) == 0u16 then
+            ret 0x8301u16
+        end
+        if hdr.session_id != local_session_ids[peer_idx] then
+            ret 0x8301u16
+        end
+        if hdr.hop_limit == 0u8 then
+            ret 0x8305u16
+        end
+        ret self.PreCheckReplayWindow(peer_idx = peer_idx, packet_seq = hdr.packet_seq)
+    end
+
+    // Per-sender causal delivery buffer for ActorSend frames:
+    // - causal_seq < next_expected -> ErrReplayDetected
+    // - causal_seq == next_expected -> delivers immediately AND drains all contiguous buffered future messages!
+    // - causal_seq > next_expected (within 64-msg window) -> buffers bit & returns ErrCausalGap (buffered)
+    // Returns (status, newly_delivered_count, next_expected_causal_seq).
+    mut func RecordCausalActorSend
+        peer_idx : i32
+        causal_seq : u64
+    yields (u16, u32, u64)
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret (0x8308u16, 0u32, 0u64)
+        end
+        if (occupied[peer_idx] == 0u8) or (states[peer_idx] != 2u8) then
+            ret (0x8301u16, 0u32, 0u64)
+        end
+        if causal_seq == 0u64 then
+            ret (0x8304u16, 0u32, next_causal_seqs[peer_idx])
+        end
+        let expected = next_causal_seqs[peer_idx]
+        if causal_seq < expected then
+            replay_rejects = replay_rejects.AddWrap(other = 1u64)
+            ret (0x8302u16, 0u32, expected)
+        end
+        if causal_seq > expected then
+            let gap = causal_seq - expected
+            if gap >= 64u64 then
+                // Distinct status for dropped causal window overflow vs. buffered in-window gap!
+                ret (0x830Eu16, 0u32, expected)
+            end
+            let bit = 1u64.Shl(bits = gap.ToU32())
+            if causal_buf_mask[peer_idx].BitAnd(other = bit) != 0u64 then
+                replay_rejects = replay_rejects.AddWrap(other = 1u64)
+                ret (0x8302u16, 0u32, expected)
+            end
+            causal_buf_mask[peer_idx] = causal_buf_mask[peer_idx].BitOr(other = bit)
+            ret (0x8303u16, 0u32, expected)
+        end
+
+        // Exact causal match: deliver this message and drain any contiguous buffered successors!
+        var delivered : u32 = 1u32
+        var cur_next : u64 = expected.AddWrap(other = 1u64)
+        var buf_mask : u64 = causal_buf_mask[peer_idx].Shr(bits = 1u32)
+        while buf_mask.BitAnd(other = 1u64) != 0u64 do
+            delivered = delivered + 1u32
+            cur_next = cur_next.AddWrap(other = 1u64)
+            buf_mask = buf_mask.Shr(bits = 1u32)
+        end
+        next_causal_seqs[peer_idx] = cur_next
+        causal_buf_mask[peer_idx] = buf_mask
+        delivered_msgs[peer_idx] = delivered_msgs[peer_idx].AddWrap(other = delivered.ToU64())
+        ret (0u16, delivered, cur_next)
+    end
+
+    // Verifies an incoming PushBlock's HJOB header + CryptoEdgeActor SHA-256 digest AND preserves Merkle child links
+    // before committing to persist/hjob_store! Fails closed with ErrBlockVerifyFailed (0x830B) on corruption or
+    // unsupported child layout, and never silently drops hdr.child_count > 0!
+    mut func VerifyAndCommitPushBlock
+        peer_idx : i32
+        claimed_hash : hjob.Hash256
+        hjob_buf : borrow! io.BufferCap
+        digest_buf : borrow! io.BufferCap
+        store : borrow! hjob.HjobBlockStore
+    yields (u16, u32)
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret (0x8308u16, 0u32)
+        end
+        if (occupied[peer_idx] == 0u8) or (states[peer_idx] != 2u8) then
+            ret (0x8301u16, 0u32)
+        end
+        if hjob_buf.byte_length < 32u32 then
+            ret (0x830Bu16, 0u32)
+        end
+        let (hdr_st, hdr) = hjob.DecodeHjobHeaderFromBuffer(buf = borrow! hjob_buf, offset = 0u32)
+        if hdr_st != 0u16 then
+            ret (0x830Bu16, 0u32)
+        end
+        if (hdr.kind == 2u8) or (hdr.child_count > 2u32) then
+            ret (0x830Bu16, 0u32)
+        end
+        let dig_st = hjob.VerifyHjobDigestInBuffer(digest_buf = borrow! digest_buf, digest_offset = 0u32, expected_hash = claimed_hash)
+        if dig_st != 0u16 then
+            ret (0x830Bu16, 0u32)
+        end
+        var has_c0 : bool = false
+        var c0_h = hjob.ZeroHash256()
+        if hdr.child_count >= 1u32 then
+            if hjob_buf.byte_length < 64u32 then
+                ret (0x830Bu16, 0u32)
+            end
+            has_c0 = true
+            c0_h = hjob.ReadHash256FromBuffer(buf = borrow! hjob_buf, offset = 32u32)
+        end
+        var has_c1 : bool = false
+        var c1_h = hjob.ZeroHash256()
+        if hdr.child_count == 2u32 then
+            if hjob_buf.byte_length < 96u32 then
+                ret (0x830Bu16, 0u32)
+            end
+            has_c1 = true
+            c1_h = hjob.ReadHash256FromBuffer(buf = borrow! hjob_buf, offset = 64u32)
+        end
+        let (put_st, sector_id, _) = store.PutBlock(
+            h = claimed_hash,
+            kind = hdr.kind,
+            payload_len = hdr.payload_len,
+            has_child0 = has_c0,
+            child0_hash = c0_h,
+            has_child1 = has_c1,
+            child1_hash = c1_h)
+        if put_st != 0u16 then
+            ret (put_st, 0u32)
+        end
+        verified_blocks = verified_blocks.AddWrap(other = 1u64)
+        ret (0u16, sector_id)
+    end
+
+    // Binds a relay path when direct connectivity to target_peer_idx is blocked (NAT/partition).
+    // Rejects self-loop relay binding (target_peer_idx == relay_idx) and unestablished relay peers!
+    mut func BindRelayPath
+        target_peer_idx : i32
+        relay_idx : i32
+    yields u16
+        if ((target_peer_idx < 0) or (target_peer_idx >= 16)) or ((relay_idx < 0) or (relay_idx >= 16)) then
+            ret 0x8308u16
+        end
+        if target_peer_idx == relay_idx then
+            ret 0x830Au16
+        end
+        if (occupied[target_peer_idx] == 0u8) or (occupied[relay_idx] == 0u8) then
+            ret 0x8308u16
+        end
+        if states[relay_idx] != 2u8 then
+            ret 0x830Au16
+        end
+        direct_reachable[target_peer_idx] = 0u8
+        relay_peer_idx[target_peer_idx] = relay_idx
+        ret 0u16
+    end
+
+    // Registers an authenticated HolePunchProbe challenge nonce for an Established peer prior to direct promotion.
+    mut func InitiateHolePunch
+        target_peer_idx : i32
+        punch_nonce : u64
+    yields u16
+        if (target_peer_idx < 0) or (target_peer_idx >= 16) then
+            ret 0x8308u16
+        end
+        if (occupied[target_peer_idx] == 0u8) or (states[target_peer_idx] != 2u8) then
+            ret 0x8301u16
+        end
+        if punch_nonce == 0u64 then
+            ret 0x8304u16
+        end
+        pending_punch_nonce[target_peer_idx] = punch_nonce
+        ret 0u16
+    end
+
+    // Promotes a relayed peer back to direct path ONLY when Established AND presenting a matching
+    // verified authenticated HolePunchProbe challenge nonce (prevents unauthenticated route hijacking!).
+    mut func PromoteDirectPath
+        target_peer_idx : i32
+        verified_probe_nonce : u64
+    yields u16
+        if (target_peer_idx < 0) or (target_peer_idx >= 16) then
+            ret 0x8308u16
+        end
+        if occupied[target_peer_idx] == 0u8 then
+            ret 0x8308u16
+        end
+        if states[target_peer_idx] != 2u8 then
+            ret 0x8301u16
+        end
+        if (verified_probe_nonce == 0u64) or (pending_punch_nonce[target_peer_idx] != verified_probe_nonce) then
+            ret 0x830Au16
+        end
+        pending_punch_nonce[target_peer_idx] = 0u64
+        direct_reachable[target_peer_idx] = 1u8
+        relay_peer_idx[target_peer_idx] = -1
+        ret 0u16
+    end
+
+    // Zero-trust Relay forwarding decision: validates RelayForward frame_type (0x0005), non-empty opaque_len,
+    // Established source & destination, non-self-loop routing (dst != src), decrements hop_limit
+    // (dropping hop_limit == 0 fail-closed!), and resolves destination peer's HW address!
+    mut func RouteRelayForward
+        src_peer_idx : i32
+        env : codec.RelayEnvelope
+    yields (u16, i32, u8, u64)
+        if (src_peer_idx < 0) or (src_peer_idx >= 16) then
+            ret (0x8308u16, -1, 0u8, 0u64)
+        end
+        if (occupied[src_peer_idx] == 0u8) or (states[src_peer_idx] != 2u8) then
+            ret (0x830Au16, -1, 0u8, 0u64)
+        end
+        if (env.frame_type != 0x0005u16) or (env.opaque_len == 0u32) then
+            ret (0x8304u16, -1, 0u8, 0u64)
+        end
+        if env.hop_limit == 0u8 then
+            ret (0x8305u16, -1, 0u8, 0u64)
+        end
+        let dst_idx = self.FindPeerByNodeId(node_id = env.target_node_id)
+        if (dst_idx < 0) or (states[dst_idx] != 2u8) then
+            ret (0x8308u16, -1, 0u8, 0u64)
+        end
+        if dst_idx == src_peer_idx then
+            ret (0x830Au16, -1, 0u8, 0u64)
+        end
+        let next_hop = env.hop_limit - 1u8
+        relayed_packets = relayed_packets.AddWrap(other = 1u64)
+        ret (0u16, dst_idx, next_hop, hw_addrs[dst_idx])
+    end
+end
+
+func NewFlipPeerTable yields mut FlipPeerTable
+    ret mut FlipPeerTable with
+        occupied = mut [0u8; 16]
+        node_w0 = mut [0u64; 16]
+        node_w1 = mut [0u64; 16]
+        node_w2 = mut [0u64; 16]
+        node_w3 = mut [0u64; 16]
+        hw_addrs = mut [0u64; 16]
+        boot_counts = mut [0u64; 16]
+        udp_ports = mut [0u16; 16]
+        capabilities = mut [0u32; 16]
+        states = mut [0u8; 16]
+        local_session_ids = mut [0u64; 16]
+        remote_session_ids = mut [0u64; 16]
+        tx_packet_seqs = mut [0u64; 16]
+        tx_causal_seqs = mut [0u64; 16]
+        rx_max_seqs = mut [0u64; 16]
+        replay_w0 = mut [0u64; 16]
+        replay_w1 = mut [0u64; 16]
+        replay_w2 = mut [0u64; 16]
+        replay_w3 = mut [0u64; 16]
+        next_causal_seqs = mut [1u64; 16]
+        causal_buf_mask = mut [0u64; 16]
+        delivered_msgs = mut [0u64; 16]
+        tx_key_w0 = mut [0u64; 16]
+        tx_key_w1 = mut [0u64; 16]
+        tx_key_w2 = mut [0u64; 16]
+        tx_key_w3 = mut [0u64; 16]
+        rx_key_w0 = mut [0u64; 16]
+        rx_key_w1 = mut [0u64; 16]
+        rx_key_w2 = mut [0u64; 16]
+        rx_key_w3 = mut [0u64; 16]
+        direct_reachable = mut [0u8; 16]
+        relay_peer_idx = mut [-1; 16]
+        pending_punch_nonce = mut [0u64; 16]
+        peer_count = 0u32
+        reboot_resets = 0u32
+        replay_rejects = 0u64
+        relayed_packets = 0u64
+        verified_blocks = 0u64
+    end
+end
+
+// Live hardware edge-tile query over Std.Io -> @tcb_io_send:
+// Queries NicEdgeActor (GetNicInfo -> hw_addr), CryptoEdgeActor (GetCryptoInfo -> alg_mask),
+// EntropyEdgeActor (GetRandomBytes -> byte_count), and ClockEdgeActor (ClockNow -> ticks) directly on silicon!
+func QueryNetworkHardwareSuite
+    nic_cap : io.DeviceCap
+    crypto_cap : io.DeviceCap
+    entropy_cap : io.DeviceCap
+    clock_cap : io.DeviceCap
+yields (u64, u64, u64, u64)
+    let hw_addr = nic_cap.Send(command = io.CmdNicGetInfo(), argument = 0u64, payload_buf = 0u64)
+    let crypto_mask = crypto_cap.Send(command = io.CmdCryptoGetInfo(), argument = 0u64, payload_buf = 0u64)
+    let rand_bytes = entropy_cap.Send(command = io.CmdEntropyGetRandom(), argument = 32u64, payload_buf = 0u64)
+    let ticks = clock_cap.Send(command = io.CmdClockNow(), argument = 0u64, payload_buf = 0u64)
+    let _ = nic_cap.Release()
+    let _ = crypto_cap.Release()
+    let _ = entropy_cap.Release()
+    let _ = clock_cap.Release()
+    ret (hw_addr, crypto_mask, rand_bytes, ticks)
+end
+
+// Live NicEdgeActor RX drain & stats query directly over Std.Io -> @tcb_io_send!
+func QueryNicStatsAndDrainRx
+    nic_cap : io.DeviceCap
+    drain_count : u64
+yields (u64, u64)
+    let rx_frames = nic_cap.Send(command = io.CmdNicGetStats(), argument = 0u64, payload_buf = 0u64)
+    let drained = nic_cap.Send(command = io.CmdNicDrainRxBuffers(), argument = drain_count, payload_buf = 0u64)
+    let _ = nic_cap.Release()
+    ret (rx_frames, drained)
+end
