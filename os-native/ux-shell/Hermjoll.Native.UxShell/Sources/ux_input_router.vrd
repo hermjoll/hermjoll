@@ -1,0 +1,623 @@
+// HermjollOS Native 3D Input Router, Security Guard & Typed Drag-and-Drop (ux/input_router)
+// Pure unprivileged Verdandi (AllowExternLasm = false).
+// Implements ray-cylinder spatial hit-testing, local (LocalU, LocalV) CompartmentChromeLayout hit-testing,
+// strict Content Well control allowlist (rejecting spoofed Chrome* kinds), InputLockGuard,
+// Pre-3D Vault Lock strict isolation, zero focus stealing, focused-only Alt Semantic Structure Overlay,
+// Ctrl+N/L/K/H companion sheets, Super+L vault lock, Esc cancel, two-phase typed drag-and-drop,
+// and AccessibilitySettings.
+
+import std/math as math
+import ux/hw_bridge as hw
+import ux/scene_graph as sg
+
+// HUD controls on Layer 3.
+func HudNone yields u8 ret 0u8 end
+func HudRotateLeft yields u8 ret 1u8 end
+func HudRotateRight yields u8 ret 2u8 end
+func HudGallerySwitcher yields u8 ret 3u8 end
+func HudStructureOverlay yields u8 ret 4u8 end
+func HudVirtualKeyboard yields u8 ret 5u8 end
+func HudVaultUnlockCard yields u8 ret 6u8 end
+func HudUtcClockPill yields u8 ret 7u8 end
+
+// Content Well allowlisted interactive control kinds (ONLY 1..4 may be registered by untrusted compartments!).
+func CtrlNone yields u8 ret 0u8 end
+func CtrlButton yields u8 ret 1u8 end
+func CtrlTab yields u8 ret 2u8 end
+func CtrlToggle yields u8 ret 3u8 end
+func CtrlTextField yields u8 ret 4u8 end
+
+// Unspoofable Compositor Chrome control kinds (>= 100 — strictly rejected if registered in Content Well!).
+func CtrlChromeNotes yields u8 ret 100u8 end
+func CtrlChromeLog yields u8 ret 101u8 end
+func CtrlChromeCode yields u8 ret 102u8 end
+func CtrlChromeHistory yields u8 ret 103u8 end
+func CtrlChromeClose yields u8 ret 104u8 end
+
+// Key modifier bitmask.
+func ModNone yields u8 ret 0u8 end
+func ModShift yields u8 ret 1u8 end
+func ModCtrl yields u8 ret 2u8 end
+func ModAlt yields u8 ret 4u8 end
+func ModSuper yields u8 ret 8u8 end
+
+// Canonical key codes.
+func KeyEscape yields u16 ret 27u16 end
+func KeyEnter yields u16 ret 13u16 end
+func KeyAlt yields u16 ret 18u16 end
+func KeyN yields u16 ret 78u16 end
+func KeyL yields u16 ret 76u16 end
+func KeyK yields u16 ret 75u16 end
+func KeyH yields u16 ret 72u16 end
+
+// Routed keyboard actions.
+func KeyActionNone yields u8 ret 0u8 end
+func KeyActionVaultKey yields u8 ret 1u8 end
+func KeyActionCompartmentKey yields u8 ret 2u8 end
+func KeyActionLockVault yields u8 ret 3u8 end
+func KeyActionCancelEsc yields u8 ret 4u8 end
+func KeyActionToggleSemanticOverlay yields u8 ret 5u8 end
+func KeyActionOpenNotesSheet yields u8 ret 6u8 end
+func KeyActionOpenLogSheet yields u8 ret 7u8 end
+func KeyActionOpenCodeSheet yields u8 ret 8u8 end
+func KeyActionOpenHistorySheet yields u8 ret 9u8 end
+func KeyActionBlockedLocked yields u8 ret 10u8 end
+func KeyActionAttenuationCard yields u8 ret 11u8 end
+
+// Two-phase Typed Drag-and-Drop ontology tags (bitmask-compatible).
+func DragTagNone yields u16 ret 0u16 end
+func DragTagCapabilityCard yields u16 ret 1u16 end
+func DragTagJournalNote yields u16 ret 2u16 end
+func DragTagPersonaRef yields u16 ret 4u16 end
+func DragTagCodeModule yields u16 ret 8u16 end
+func DragTagTextSnippet yields u16 ret 16u16 end
+
+// Accessibility settings (SPEC-UX-INTERACTION-GRAMMAR Section 7).
+struct AccessibilitySettings
+has
+    high_contrast : bool
+    reduced_motion : bool
+    text_scale : f64
+end
+
+func MakeAccessibilitySettings
+    high_contrast : bool
+    reduced_motion : bool
+    text_scale : f64
+yields AccessibilitySettings
+    var clamped : f64 = 1.0
+    if hw.IsFiniteF64(v = text_scale) then
+        clamped = sg.ClampF64(v = text_scale, lo = 0.75, hi = 2.50)
+    end
+    ret AccessibilitySettings with
+        high_contrast = high_contrast
+        reduced_motion = reduced_motion
+        text_scale = clamped
+    end
+end
+
+// Result of 4-layer front-to-back spatial raycast hit-testing.
+struct RaycastHit
+has
+    hit : bool
+    layer : u8
+    target_id : u64
+    local_u : f64
+    local_v : f64
+    distance : f64
+    hud_control : u8
+    is_attenuation_card : bool
+end
+
+func RaycastMiss yields RaycastHit
+    ret RaycastHit with
+        hit = false
+        layer = sg.ZLayerRealWorldAnchor()
+        target_id = 0u64
+        local_u = 0.0
+        local_v = 0.0
+        distance = 9999.0
+        hud_control = HudNone()
+        is_attenuation_card = false
+    end
+end
+
+// Result of local compartment (LocalU, LocalV) control hit-test.
+struct ControlHit
+has
+    hit : bool
+    control_id : u32
+    control_kind : u8
+    is_chrome : bool
+end
+
+// Result of keyboard event routing.
+struct KeyRouteResult
+has
+    dispatched : bool
+    status : u16
+    action : u8
+    target_comp_id : u64
+end
+
+// Two-phase typed drag-and-drop session state.
+struct TypedDragSession
+has
+    active : bool
+    phase : u8
+    source_comp_id : u64
+    tag : u16
+    payload_handle : u64
+    committed_target_id : u64
+
+    mut func Begin
+        src_comp_id : u64
+        drag_tag : u16
+        payload : u64
+    yields u16
+        if (src_comp_id == 0u64) or (drag_tag == DragTagNone()) then
+            ret sg.ErrInvalidArgument()
+        end
+        active = true
+        phase = 1u8
+        source_comp_id = src_comp_id
+        tag = drag_tag
+        payload_handle = payload
+        committed_target_id = 0u64
+        ret sg.UxOk()
+    end
+
+    // Phase 1: Hover compatibility check against target's accepted DragTypeTag bitmask.
+    func CanDropOn
+        accepted_tag_mask : u16
+    yields bool
+        if not active then
+            ret false
+        end
+        ret tag.BitAnd(other = accepted_tag_mask) != 0u16
+    end
+
+    // Phase 2: Commit typed drop (rejects incompatible tag with ErrPermissionDenied!).
+    mut func DropOn
+        target_comp_id : u64
+        accepted_tag_mask : u16
+    yields u16
+        if not active then
+            ret sg.ErrInvalidArgument()
+        end
+        if tag.BitAnd(other = accepted_tag_mask) == 0u16 then
+            ret sg.ErrPermissionDenied()
+        end
+        phase = 2u8
+        active = false
+        committed_target_id = target_comp_id
+        ret sg.UxOk()
+    end
+
+    mut func Cancel yields None
+        active = false
+        phase = 0u8
+        tag = DragTagNone()
+        payload_handle = 0u64
+        committed_target_id = 0u64
+        ret
+    end
+end
+
+func NewTypedDragSession yields mut TypedDragSession
+    ret mut TypedDragSession with
+        active = false
+        phase = 0u8
+        source_comp_id = 0u64
+        tag = DragTagNone()
+        payload_handle = 0u64
+        committed_target_id = 0u64
+    end
+end
+
+// Per-compartment Content Well declarative control table (strictly allowlisted!).
+struct ContentControlTable
+has
+    active : Array[16, u8]
+    comp_id : Array[16, u64]
+    ctrl_id : Array[16, u32]
+    ctrl_kind : Array[16, u8]
+    u0 : Array[16, f64]
+    v0 : Array[16, f64]
+    w : Array[16, f64]
+    h : Array[16, f64]
+
+    // Registers an interactive control inside a compartment's Content Well (v in [0.12, 1.0]).
+    // Strictly rejects any spoofed Chrome* kind (>= 100), unknown kind, or out-of-range bounds!
+    mut func RegisterControl
+        owner_comp_id : u64
+        control_id : u32
+        kind : u8
+        rect_u : f64
+        rect_v : f64
+        rect_w : f64
+        rect_h : f64
+    yields u16
+        // Strict Content Well allowlist: ONLY Button(1), Tab(2), Toggle(3), TextField(4)!
+        if (kind < CtrlButton()) or (kind > CtrlTextField()) then
+            ret sg.ErrPermissionDenied()
+        end
+        if (owner_comp_id == 0u64) or (control_id == 0u32) then
+            ret sg.ErrInvalidArgument()
+        end
+        // Reject non-finite floats AND use positive range checks so NaN can never slip past!
+        let all_finite = (hw.IsFiniteF64(v = rect_u) and hw.IsFiniteF64(v = rect_v)) and (hw.IsFiniteF64(v = rect_w) and hw.IsFiniteF64(v = rect_h))
+        if not all_finite then
+            ret sg.ErrInvalidArgument()
+        end
+        let in_bounds = (((rect_u >= 0.0) and (rect_v >= 0.12)) and ((rect_w > 0.0) and (rect_h > 0.0))) and (((rect_u + rect_w) <= 1.0001) and ((rect_v + rect_h) <= 1.0001))
+        if not in_bounds then
+            ret sg.ErrInvalidArgument()
+        end
+
+        var i : i32 = 0
+        while i < 16 do
+            if active[i] == 0u8 then
+                let idx = i
+                active[idx] = 1u8
+                comp_id[idx] = owner_comp_id
+                ctrl_id[idx] = control_id
+                ctrl_kind[idx] = kind
+                u0[idx] = rect_u
+                v0[idx] = rect_v
+                w[idx] = rect_w
+                h[idx] = rect_h
+                ret sg.UxOk()
+            end
+            i = i + 1
+        end
+        ret sg.ErrTableFull()
+    end
+
+    // Hit-tests local (local_u, local_v) in [0,1]x[0,1] against unspoofable Atelier Chrome header
+    // (top strip v in [0.0, 0.12]) and then allowlisted Content Well controls.
+    func HitTestLocal
+        target_comp_id : u64
+        local_u : f64
+        local_v : f64
+    yields ControlHit
+        if (not hw.IsFiniteF64(v = local_u)) or (not hw.IsFiniteF64(v = local_v)) then
+            ret ControlHit with hit = false, control_id = 0u32, control_kind = CtrlNone(), is_chrome = false end
+        end
+        if not (((local_u >= 0.0) and (local_u <= 1.0)) and ((local_v >= 0.0) and (local_v <= 1.0))) then
+            ret ControlHit with hit = false, control_id = 0u32, control_kind = CtrlNone(), is_chrome = false end
+        end
+
+        // Unspoofable Compositor Chrome header strip: v in [0.0, 0.12].
+        // Right-aligned pills: Notes [0.42..0.55], Log [0.56..0.67], Code [0.68..0.80], History [0.81..0.92], Close [0.93..0.99].
+        if local_v < 0.12 then
+            if (local_u >= 0.42) and (local_u < 0.55) then
+                ret ControlHit with hit = true, control_id = 100u32, control_kind = CtrlChromeNotes(), is_chrome = true end
+            elsif (local_u >= 0.56) and (local_u < 0.67) then
+                ret ControlHit with hit = true, control_id = 101u32, control_kind = CtrlChromeLog(), is_chrome = true end
+            elsif (local_u >= 0.68) and (local_u < 0.80) then
+                ret ControlHit with hit = true, control_id = 102u32, control_kind = CtrlChromeCode(), is_chrome = true end
+            elsif (local_u >= 0.81) and (local_u < 0.92) then
+                ret ControlHit with hit = true, control_id = 103u32, control_kind = CtrlChromeHistory(), is_chrome = true end
+            elsif (local_u >= 0.93) and (local_u <= 0.99) then
+                ret ControlHit with hit = true, control_id = 104u32, control_kind = CtrlChromeClose(), is_chrome = true end
+            end
+            ret ControlHit with hit = false, control_id = 0u32, control_kind = CtrlNone(), is_chrome = true end
+        end
+
+        var i : i32 = 15
+        while i >= 0 do
+            if (active[i] == 1u8) and (comp_id[i] == target_comp_id) then
+                let x0 = u0[i]
+                let y0 = v0[i]
+                let x1 = x0 + w[i]
+                let y1 = y0 + h[i]
+                if ((local_u >= x0) and (local_u <= x1)) and ((local_v >= y0) and (local_v <= y1)) then
+                    ret ControlHit with hit = true, control_id = ctrl_id[i], control_kind = ctrl_kind[i], is_chrome = false end
+                end
+            end
+            i = i - 1
+        end
+        ret ControlHit with hit = false, control_id = 0u32, control_kind = CtrlNone(), is_chrome = false end
+    end
+end
+
+func NewContentControlTable yields mut ContentControlTable
+    ret mut ContentControlTable with
+        active = [0u8; 16]
+        comp_id = [0u64; 16]
+        ctrl_id = [0u32; 16]
+        ctrl_kind = [0u8; 16]
+        u0 = [0.0; 16]
+        v0 = [0.0; 16]
+        w = [0.0; 16]
+        h = [0.0; 16]
+    end
+end
+
+func RectContains
+    x : f64
+    y : f64
+    rx : f64
+    ry : f64
+    rw : f64
+    rh : f64
+yields bool
+    ret ((x >= rx) and (x <= (rx + rw))) and ((y >= ry) and (y <= (ry + rh)))
+end
+
+// Strict 4-layer front-to-back spatial hit-testing:
+//   VaultLocked -> ONLY centered Vault Unlock card (never Layer 1/2!)
+//   Layer 3 (ViewportHudLayer) -> Layer 2 (AttenuationCard modal trap -> TransientSheets)
+//   -> Layer 1 (Curved 5.0 m cylinder ray-intersection, enabled Personas ONLY!).
+func HitTestScreen
+    scene : borrow! sg.GalleryScene
+    screen_x : f64
+    screen_y : f64
+    vp_w : i32
+    vp_h : i32
+yields RaycastHit
+    if ((vp_w <= 0) or (vp_h <= 0)) or ((not hw.IsFiniteF64(v = screen_x)) or (not hw.IsFiniteF64(v = screen_y))) then
+        ret RaycastMiss()
+    end
+
+    let fw = vp_w.ToF64()
+    let fh = vp_h.ToF64()
+
+    // Strict Pre-3D Vault Lock isolation: ONLY the centered Vault Unlock card can be hit!
+    if scene.vault_locked then
+        var card_w : f64 = fw * 0.6
+        if card_w > 360.0 then
+            card_w = 360.0
+        end
+        var card_h : f64 = fh * 0.5
+        if card_h > 200.0 then
+            card_h = 200.0
+        end
+        let cx = (fw - card_w) * 0.5
+        let cy = (fh - card_h) * 0.5
+        if RectContains(x = screen_x, y = screen_y, rx = cx, ry = cy, rw = card_w, rh = card_h) then
+            ret RaycastHit with
+                hit = true
+                layer = sg.ZLayerViewportHud()
+                target_id = 0u64
+                local_u = (screen_x - cx) / card_w
+                local_v = (screen_y - cy) / card_h
+                distance = 0.01
+                hud_control = HudVaultUnlockCard()
+                is_attenuation_card = false
+            end
+        end
+        ret RaycastMiss()
+    end
+
+    // LAYER 3: ViewportHudLayer
+    let arrow_y = (fh * 0.5) - 28.0
+    if RectContains(x = screen_x, y = screen_y, rx = 8.0, ry = arrow_y, rw = 32.0, rh = 56.0) then
+        ret RaycastHit with
+            hit = true, layer = sg.ZLayerViewportHud(), target_id = 0u64,
+            local_u = (screen_x - 8.0) / 32.0, local_v = (screen_y - arrow_y) / 56.0,
+            distance = 0.05, hud_control = HudRotateLeft(), is_attenuation_card = false
+        end
+    end
+    if RectContains(x = screen_x, y = screen_y, rx = fw - 40.0, ry = arrow_y, rw = 32.0, rh = 56.0) then
+        ret RaycastHit with
+            hit = true, layer = sg.ZLayerViewportHud(), target_id = 0u64,
+            local_u = (screen_x - (fw - 40.0)) / 32.0, local_v = (screen_y - arrow_y) / 56.0,
+            distance = 0.05, hud_control = HudRotateRight(), is_attenuation_card = false
+        end
+    end
+    let sw_x = (fw * 0.5) - 90.0
+    if RectContains(x = screen_x, y = screen_y, rx = sw_x, ry = 8.0, rw = 180.0, rh = 24.0) then
+        ret RaycastHit with
+            hit = true, layer = sg.ZLayerViewportHud(), target_id = 0u64,
+            local_u = (screen_x - sw_x) / 180.0, local_v = (screen_y - 8.0) / 24.0,
+            distance = 0.05, hud_control = HudGallerySwitcher(), is_attenuation_card = false
+        end
+    end
+    if vp_w >= 600 then
+        var clk_w : f64 = (fw * 0.5) - 106.0
+        if clk_w > 206.0 then
+            clk_w = 206.0
+        end
+        if (clk_w >= 100.0) and RectContains(x = screen_x, y = screen_y, rx = 12.0, ry = 8.0, rw = clk_w, rh = 24.0) then
+            ret RaycastHit with
+                hit = true, layer = sg.ZLayerViewportHud(), target_id = 0u64,
+                local_u = (screen_x - 12.0) / clk_w, local_v = (screen_y - 8.0) / 24.0,
+                distance = 0.05, hud_control = HudUtcClockPill(), is_attenuation_card = false
+            end
+        end
+    end
+    if RectContains(x = screen_x, y = screen_y, rx = fw - 130.0, ry = 8.0, rw = 110.0, rh = 24.0) then
+        ret RaycastHit with
+            hit = true, layer = sg.ZLayerViewportHud(), target_id = 0u64,
+            local_u = (screen_x - (fw - 130.0)) / 110.0, local_v = (screen_y - 8.0) / 24.0,
+            distance = 0.05, hud_control = HudStructureOverlay(), is_attenuation_card = false
+        end
+    end
+
+    // LAYER 2: AttenuationCard modal trap (strictly above Guide/sheets, zero click-through to Layer 1!).
+    if scene.attenuation_card_active then
+        let ax = (fw - 360.0) * 0.5
+        let ay = (fh - 240.0) * 0.5
+        var lu : f64 = 0.0
+        var lv : f64 = 0.0
+        if RectContains(x = screen_x, y = screen_y, rx = ax, ry = ay, rw = 360.0, rh = 240.0) then
+            lu = (screen_x - ax) / 360.0
+            lv = (screen_y - ay) / 240.0
+        end
+        ret RaycastHit with
+            hit = true, layer = sg.ZLayerTransientSheet(), target_id = 0u64,
+            local_u = lu, local_v = lv, distance = 0.14,
+            hud_control = HudNone(), is_attenuation_card = true
+        end
+    end
+
+    // Layer 2 Transient Companion Sheets (top-most first).
+    var s : i32 = 7
+    while s >= 0 do
+        if scene.sheet_active[s] == 1u8 then
+            let sx = scene.sheet_x[s].ToF64()
+            let sy = scene.sheet_y[s].ToF64()
+            let sw = scene.sheet_w[s].ToF64()
+            let sh = scene.sheet_h[s].ToF64()
+            if RectContains(x = screen_x, y = screen_y, rx = sx, ry = sy, rw = sw, rh = sh) then
+                ret RaycastHit with
+                    hit = true, layer = sg.ZLayerTransientSheet(), target_id = scene.sheet_id[s],
+                    local_u = (screen_x - sx) / sw, local_v = (screen_y - sy) / sh,
+                    distance = 0.30, hud_control = HudNone(), is_attenuation_card = false
+                end
+            end
+        end
+        s = s - 1
+    end
+
+    // LAYER 1: Curved 5.0 m cylinder compartments (nearest depth wins; filtered-out Personas skipped!).
+    var best : RaycastHit = RaycastMiss()
+    var i : i32 = 0
+    while i < 16 do
+        let proj = scene.ProjectSlot(slot_index = i, vp_w = vp_w, vp_h = vp_h)
+        if proj.visible then
+            let px = proj.screen_x.ToF64()
+            let py = proj.screen_y.ToF64()
+            let pw = proj.screen_w.ToF64()
+            let ph = proj.screen_h.ToF64()
+            if RectContains(x = screen_x, y = screen_y, rx = px, ry = py, rw = pw, rh = ph) and (proj.depth_m < best.distance) then
+                best = RaycastHit with
+                    hit = true
+                    layer = sg.ZLayerGalleryCylinder()
+                    target_id = proj.comp_id
+                    local_u = (screen_x - px) / pw
+                    local_v = (screen_y - py) / ph
+                    distance = proj.depth_m
+                    hud_control = HudNone()
+                    is_attenuation_card = false
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    ret best
+end
+
+// Dispatches a pointer click through the trusted InputRouter (respects InputLockGuard & explicit focus).
+func DispatchPointerClick
+    scene : borrow! sg.GalleryScene
+    screen_x : f64
+    screen_y : f64
+    vp_w : i32
+    vp_h : i32
+yields (u16, RaycastHit)
+    if scene.input_lock_active then
+        ret (sg.ErrInputLocked(), RaycastMiss())
+    end
+    let hit = HitTestScreen(scene = borrow! scene, screen_x = screen_x, screen_y = screen_y, vp_w = vp_w, vp_h = vp_h)
+    if not hit.hit then
+        ret (sg.UxOk(), hit)
+    end
+    if hit.layer == sg.ZLayerGalleryCylinder() then
+        scene.focused_comp_id = hit.target_id
+        scene.revision = scene.revision + 1u64
+    elsif hit.hud_control == HudRotateLeft() then
+        scene.camera_yaw_deg = sg.WrapDeg180(deg = scene.camera_yaw_deg - sg.SlotPitchDeg())
+        scene.revision = scene.revision + 1u64
+    elsif hit.hud_control == HudRotateRight() then
+        scene.camera_yaw_deg = sg.WrapDeg180(deg = scene.camera_yaw_deg + sg.SlotPitchDeg())
+        scene.revision = scene.revision + 1u64
+    elsif hit.hud_control == HudStructureOverlay() then
+        if scene.focused_comp_id != 0u64 then
+            scene.semantic_overlay_active = not scene.semantic_overlay_active
+            scene.revision = scene.revision + 1u64
+        end
+    end
+    ret (sg.UxOk(), hit)
+end
+
+// Trusted keyboard router enforcing:
+//   1. InputLockGuard suppression during active reflow/drag (except Esc cancel!).
+//   2. Strict Pre-3D Vault Lock isolation (keys route ONLY to Vault Unlock card, NEVER Layer 1!).
+//   3. Super+L immediate vault lock.
+//   4. Esc cancels drag / closes transient sheets / closes semantic overlay.
+//   5. Alt toggles Semantic Structure Overlay ONLY when a compartment has focus (focused-only!).
+//   6. Ctrl+N / Ctrl+L / Ctrl+K / Ctrl+H opens Layer 2 companion sheet without bumping Layer 1 slots.
+func RouteKeyEvent
+    scene : borrow! sg.GalleryScene
+    key_code : u16
+    modifiers : u8
+yields KeyRouteResult
+    // Esc always allowed to cancel an active drag, dismiss AttenuationCard, or close sheets!
+    if key_code == KeyEscape() then
+        if scene.vault_locked then
+            ret KeyRouteResult with dispatched = true, status = sg.UxOk(), action = KeyActionVaultKey(), target_comp_id = 0u64 end
+        end
+        if scene.attenuation_card_active then
+            scene.attenuation_card_active = false
+            scene.revision = scene.revision + 1u64
+            ret KeyRouteResult with dispatched = true, status = sg.UxOk(), action = KeyActionCancelEsc(), target_comp_id = 0u64 end
+        end
+        let _ = scene.CancelDrag()
+        scene.CloseAllTransientSheets()
+        scene.semantic_overlay_active = false
+        ret KeyRouteResult with dispatched = true, status = sg.UxOk(), action = KeyActionCancelEsc(), target_comp_id = scene.focused_comp_id end
+    end
+
+    if scene.input_lock_active then
+        ret KeyRouteResult with dispatched = false, status = sg.ErrInputLocked(), action = KeyActionBlockedLocked(), target_comp_id = 0u64 end
+    end
+
+    // Strict Pre-3D Vault Lock isolation: NEVER route to Layer 1 compartments or Gallery shortcuts!
+    if scene.vault_locked then
+        ret KeyRouteResult with dispatched = true, status = sg.UxOk(), action = KeyActionVaultKey(), target_comp_id = 0u64 end
+    end
+
+    let has_super = modifiers.BitAnd(other = ModSuper()) != 0u8
+    let has_ctrl = modifiers.BitAnd(other = ModCtrl()) != 0u8
+    let has_alt = modifiers.BitAnd(other = ModAlt()) != 0u8
+
+    if has_super and (key_code == KeyL()) then
+        scene.SetVaultLocked(locked = true)
+        ret KeyRouteResult with dispatched = true, status = sg.UxOk(), action = KeyActionLockVault(), target_comp_id = 0u64 end
+    end
+
+    // Strict modal AttenuationCard keyboard trap: NEVER route to Layer 1, Semantic Overlay, or companion sheets!
+    if scene.attenuation_card_active then
+        ret KeyRouteResult with dispatched = true, status = sg.UxOk(), action = KeyActionAttenuationCard(), target_comp_id = 0u64 end
+    end
+
+    // Focused-only Alt Semantic Structure Overlay toggle.
+    if (key_code == KeyAlt()) or (has_alt and (key_code == 0u16)) then
+        if scene.focused_comp_id == 0u64 then
+            ret KeyRouteResult with dispatched = false, status = sg.ErrNotFound(), action = KeyActionNone(), target_comp_id = 0u64 end
+        end
+        scene.semantic_overlay_active = not scene.semantic_overlay_active
+        scene.revision = scene.revision + 1u64
+        ret KeyRouteResult with dispatched = true, status = sg.UxOk(), action = KeyActionToggleSemanticOverlay(), target_comp_id = scene.focused_comp_id end
+    end
+
+    // Ctrl+N/L/K/H companion sheets on Layer 2 for focused compartment.
+    if has_ctrl and (scene.focused_comp_id != 0u64) then
+        let focus_id = scene.focused_comp_id
+        if key_code == KeyN() then
+            let (st, _) = scene.OpenCompanionSheet(parent_comp_id = focus_id, kind = sg.SheetKindNotes(), dock = sg.SheetDockBesideRight(), x = 420, y = 96, w = 340, h = 420)
+            ret KeyRouteResult with dispatched = st == sg.UxOk(), status = st, action = KeyActionOpenNotesSheet(), target_comp_id = focus_id end
+        elsif key_code == KeyL() then
+            let (st, _) = scene.OpenCompanionSheet(parent_comp_id = focus_id, kind = sg.SheetKindLog(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+            ret KeyRouteResult with dispatched = st == sg.UxOk(), status = st, action = KeyActionOpenLogSheet(), target_comp_id = focus_id end
+        elsif key_code == KeyK() then
+            let (st, _) = scene.OpenCompanionSheet(parent_comp_id = focus_id, kind = sg.SheetKindCode(), dock = sg.SheetDockOverParent(), x = 340, y = 90, w = 480, h = 440)
+            ret KeyRouteResult with dispatched = st == sg.UxOk(), status = st, action = KeyActionOpenCodeSheet(), target_comp_id = focus_id end
+        elsif key_code == KeyH() then
+            let (st, _) = scene.OpenCompanionSheet(parent_comp_id = focus_id, kind = sg.SheetKindHistory(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+            ret KeyRouteResult with dispatched = st == sg.UxOk(), status = st, action = KeyActionOpenHistorySheet(), target_comp_id = focus_id end
+        end
+    end
+
+    // Ordinary keystroke routes strictly to the currently focused compartment (zero focus stealing!).
+    ret KeyRouteResult with
+        dispatched = scene.focused_comp_id != 0u64
+        status = sg.UxOk()
+        action = KeyActionCompartmentKey()
+        target_comp_id = scene.focused_comp_id
+    end
+end

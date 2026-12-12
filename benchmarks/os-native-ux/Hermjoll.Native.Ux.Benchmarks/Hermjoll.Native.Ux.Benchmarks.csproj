@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Hermjoll.Native.Ux.Benchmarks</AssemblyName>
+    <RootNamespace>Hermjoll.Native.Ux.Benchmarks</RootNamespace>
+    <TieredCompilation>false</TieredCompilation>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
+    <ProjectReference Include="..\..\..\os-native\tcb\Hermjoll.Native.Tcb\Hermjoll.Native.Tcb.csproj" />
+    <ProjectReference Include="..\..\..\os-native\identity\Hermjoll.Native.Identity\Hermjoll.Native.Identity.csproj" />
+    <ProjectReference Include="..\..\..\os-native\ux-shell\Hermjoll.Native.UxShell\Hermjoll.Native.UxShell.csproj" />
+    <ProjectReference Include="..\..\..\os-native\apps\Hermjoll.Native.Apps\Hermjoll.Native.Apps.csproj" />
+    <ProjectReference Include="..\..\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
+  </ItemGroup>
+</Project>

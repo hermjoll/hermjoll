@@ -65,5 +65,7 @@ dotnet run --project benchmarks/os-native-net-persist/Hermjoll.Native.NetPersist
   --configuration Release --no-build
 dotnet run --project benchmarks/os-native-idpay/Hermjoll.Native.IdPay.Benchmarks/Hermjoll.Native.IdPay.Benchmarks.csproj \
   --configuration Release --no-build
+dotnet run --project benchmarks/os-native-ux/Hermjoll.Native.Ux.Benchmarks/Hermjoll.Native.Ux.Benchmarks.csproj \
+  --configuration Release --no-build
 
 echo "==> All verification checks passed."

@@ -1,0 +1,433 @@
+// HermjollOS Native 3D UX Shell Hardware DMA Bridge (ux/hw_bridge)
+// Compiled with AllowExternLasm = true (thin intrinsic bridge over tcb_core.lasm & id_dma_bridge.lasm).
+// ZERO CAP literals and ZERO UX policy here — strictly marshals Display H3DC, Clock JulianDate, and BufferCap DMA.
+
+import std/bytes as bytes
+import std/io as io
+import std/math as math
+
+extern lasm func _UxIoSendChunk(cap_handle : u64, command : u64, argument : u64, payload : Array[64, u8]) yields (u32, u64) = "@id_io_send_chunk"
+extern lasm func _UxIoSendChunk2(cap_handle : u64, command : u64, argument : u64, chunk0 : Array[64, u8], chunk1 : Array[64, u8]) yields (u32, u64) = "@id_io_send_chunk2"
+extern lasm func _UxIoSendReply(cap_handle : u64, command : u64, argument : u64, payload : Array[64, u8]) yields (u32, u64, Array[64, u8]) = "@ux_io_send_reply"
+extern lasm func _UxBufLoadU8(buf_handle : u64, byte_offset : u32) yields u8 = "@tcb_buf_load_u8"
+extern lasm func _UxBufStoreU8(buf_handle : u64, byte_offset : u32, value : u8) yields u64 = "@tcb_buf_store_u8"
+extern lasm func _UxBufLoadU32(buf_handle : u64, byte_offset : u32) yields u32 = "@tcb_buf_load_u32"
+extern lasm func _UxBufStoreU32(buf_handle : u64, byte_offset : u32, value : u32) yields u64 = "@tcb_buf_store_u32"
+extern lasm func _UxBufLoadU64(buf_handle : u64, byte_offset : u32) yields u64 = "@tcb_buf_load_u64"
+extern lasm func _UxBufStoreU64(buf_handle : u64, byte_offset : u32, value : u64) yields u64 = "@tcb_buf_store_u64"
+extern lasm func _UxBufFillZero(buf_handle : u64, byte_offset : u32, length : u32) yields u64 = "@tcb_extmem_fill_zero"
+extern lasm func _UxBufCopyRange(buf_handle : u64, dst_offset : u32, src_offset : u32, length : u32) yields u64 = "@tcb_extmem_copy"
+
+func H3dcSchemaVersion1 yields u32 ret 1u32 end
+func DisplayPresentImmediateFlag yields u32 ret 1u32 end
+func ErrDmaBounds yields u64 ret 0x84F0u64 end
+
+// Pure IEEE 754 binary32 <-> f64 bit-exact encoding helpers (deterministic across x86-64 and ARM64).
+func IsFiniteF64
+    v : f64
+yields bool
+    ret (v == v) and ((v - v) == 0.0)
+end
+
+func IsFiniteF32Bits
+    bits : u32
+yields bool
+    ret bits.BitAnd(other = 0x7F80_0000u32) != 0x7F80_0000u32
+end
+
+func F32BitsToF64
+    bits : u32
+yields f64
+    let sign = bits.Shr(bits = 31u32)
+    let exp_u = bits.Shr(bits = 23u32).BitAnd(other = 0xFFu32)
+    let frac = bits.BitAnd(other = 0x007F_FFFFu32)
+    if (exp_u == 0u32) and (frac == 0u32) then
+        ret 0.0
+    end
+    if exp_u == 0xFFu32 then
+        ret 0.0
+    end
+
+    var mant : f64 = 0.0
+    var e : i32 = 0
+    if exp_u == 0u32 then
+        mant = frac.ToF64() / 8388608.0
+        e = -126
+    else
+        mant = 1.0 + (frac.ToF64() / 8388608.0)
+        e = exp_u.ToI32() - 127
+    end
+
+    var scale : f64 = 1.0
+    if e > 0 then
+        var p : f64 = 2.0
+        var rem : i32 = e
+        while rem > 0 do
+            if (rem % 2) == 1 then
+                scale = scale * p
+            end
+            p = p * p
+            rem = rem / 2
+        end
+    elsif e < 0 then
+        var p : f64 = 0.5
+        var rem : i32 = -e
+        while rem > 0 do
+            if (rem % 2) == 1 then
+                scale = scale * p
+            end
+            p = p * p
+            rem = rem / 2
+        end
+    end
+
+    let mag = mant * scale
+    if sign != 0u32 then
+        ret -mag
+    end
+    ret mag
+end
+
+func F64ToF32Bits
+    val : f64
+yields u32
+    // Reject NaN/Infinity cleanly (never emit non-finite binary32 bits or wrap huge magnitudes).
+    if not IsFiniteF64(v = val) then
+        ret 0u32
+    end
+    if val == 0.0 then
+        ret 0u32
+    end
+
+    var sign_bit : u32 = 0u32
+    var a : f64 = val
+    if a < 0.0 then
+        sign_bit = 0x8000_0000u32
+        a = -a
+    end
+
+    var exp : i32 = 127
+    // Fast binary range reduction into [1.0, 2.0)
+    while (a >= 256.0) and (exp < 247) do
+        a = a / 256.0
+        exp = exp + 8
+    end
+    while (a >= 2.0) and (exp < 255) do
+        a = a * 0.5
+        exp = exp + 1
+    end
+    while (a < 0.00390625) and (exp > 9) do
+        a = a * 256.0
+        exp = exp - 8
+    end
+    while (a < 1.0) and (exp > 1) do
+        a = a * 2.0
+        exp = exp - 1
+    end
+
+    if (exp >= 255) or (a >= 2.0) then
+        ret sign_bit.BitOr(other = 0x7F7F_FFFFu32)
+    end
+    if a < 1.0 then
+        // Subnormal or underflow
+        let sub_f = ((a * 8388608.0) + 0.5).Floor()
+        if sub_f <= 0.0 then
+            ret sign_bit
+        end
+        ret sign_bit.BitOr(other = sub_f.ToU32().BitAnd(other = 0x007F_FFFFu32))
+    end
+
+    var frac : u32 = (((a - 1.0) * 8388608.0) + 0.5).Floor().ToU32()
+    if frac >= 8388608u32 then
+        frac = 0u32
+        exp = exp + 1
+        if exp >= 255 then
+            ret sign_bit.BitOr(other = 0x7F7F_FFFFu32)
+        end
+    end
+
+    let exp_bits = exp.ToU32().BitAnd(other = 0xFFu32).Shl(bits = 23u32)
+    ret sign_bit.BitOr(other = exp_bits).BitOr(other = frac.BitAnd(other = 0x007F_FFFFu32))
+end
+
+// Bounds check helper (top-level to avoid sibling self-method calls in structs).
+func UxDmaCheckRange
+    byte_length : u32
+    offset : u32
+    width : u32
+yields bool
+    if width > byte_length then
+        ret false
+    end
+    ret offset <= byte_length.SubWrap(other = width)
+end
+
+// Bounds-checked hardware DMA BufferCap descriptor for HVGF fonts, H3DC command lists, HGAL snapshots, and LBC containers.
+struct UxDmaBuf
+has
+    cap_handle : u64
+    buffer_id : u32
+    generation : u32
+    byte_length : u32
+    permissions : u16
+    owner_actor_id : u32
+
+    func LoadU8
+        offset : u32
+    yields u8
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 1u32) then
+            ret 0u8
+        end
+        ret _UxBufLoadU8(buf_handle = cap_handle, byte_offset = offset)
+    end
+
+    func StoreU8
+        offset : u32
+        value : u8
+    yields u64
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 1u32) then
+            ret ErrDmaBounds()
+        end
+        ret _UxBufStoreU8(buf_handle = cap_handle, byte_offset = offset, value = value)
+    end
+
+    func LoadU16Le
+        offset : u32
+    yields u16
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 2u32) then
+            ret 0u16
+        end
+        let b0 = _UxBufLoadU8(buf_handle = cap_handle, byte_offset = offset).ToU16()
+        let b1 = _UxBufLoadU8(buf_handle = cap_handle, byte_offset = offset + 1u32).ToU16().Shl(bits = 8u32)
+        ret b0.BitOr(other = b1)
+    end
+
+    func LoadI16Le
+        offset : u32
+    yields i32
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 2u32) then
+            ret 0
+        end
+        let b0 = _UxBufLoadU8(buf_handle = cap_handle, byte_offset = offset).ToU16()
+        let b1 = _UxBufLoadU8(buf_handle = cap_handle, byte_offset = offset + 1u32).ToU16().Shl(bits = 8u32)
+        let u = b0.BitOr(other = b1).ToI32()
+        if u >= 32768 then
+            ret u - 65536
+        end
+        ret u
+    end
+
+    func StoreU16Le
+        offset : u32
+        value : u16
+    yields u64
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 2u32) then
+            ret ErrDmaBounds()
+        end
+        let s0 = _UxBufStoreU8(buf_handle = cap_handle, byte_offset = offset, value = value.ToU8())
+        let s1 = _UxBufStoreU8(buf_handle = cap_handle, byte_offset = offset + 1u32, value = value.Shr(bits = 8u32).ToU8())
+        ret s0.BitOr(other = s1)
+    end
+
+    func LoadU32
+        offset : u32
+    yields u32
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 4u32) then
+            ret 0u32
+        end
+        ret _UxBufLoadU32(buf_handle = cap_handle, byte_offset = offset)
+    end
+
+    func LoadI32
+        offset : u32
+    yields i32
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 4u32) then
+            ret 0
+        end
+        ret _UxBufLoadU32(buf_handle = cap_handle, byte_offset = offset).ToI32()
+    end
+
+    func StoreU32
+        offset : u32
+        value : u32
+    yields u64
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 4u32) then
+            ret ErrDmaBounds()
+        end
+        ret _UxBufStoreU32(buf_handle = cap_handle, byte_offset = offset, value = value)
+    end
+
+    func StoreI32
+        offset : u32
+        value : i32
+    yields u64
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 4u32) then
+            ret ErrDmaBounds()
+        end
+        ret _UxBufStoreU32(buf_handle = cap_handle, byte_offset = offset, value = value.ToU32())
+    end
+
+    func LoadU64
+        offset : u32
+    yields u64
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 8u32) then
+            ret 0u64
+        end
+        ret _UxBufLoadU64(buf_handle = cap_handle, byte_offset = offset)
+    end
+
+    func StoreU64
+        offset : u32
+        value : u64
+    yields u64
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 8u32) then
+            ret ErrDmaBounds()
+        end
+        ret _UxBufStoreU64(buf_handle = cap_handle, byte_offset = offset, value = value)
+    end
+
+    func LoadF32
+        offset : u32
+    yields f64
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 4u32) then
+            ret 0.0
+        end
+        let bits = _UxBufLoadU32(buf_handle = cap_handle, byte_offset = offset)
+        ret F32BitsToF64(bits = bits)
+    end
+
+    func StoreF32
+        offset : u32
+        value : f64
+    yields u64
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = 4u32) then
+            ret ErrDmaBounds()
+        end
+        let bits = F64ToF32Bits(val = value)
+        ret _UxBufStoreU32(buf_handle = cap_handle, byte_offset = offset, value = bits)
+    end
+
+    func FillZero
+        offset : u32
+        length : u32
+    yields u64
+        if length == 0u32 then
+            ret 0u64
+        end
+        if not UxDmaCheckRange(byte_length = byte_length, offset = offset, width = length) then
+            ret ErrDmaBounds()
+        end
+        ret _UxBufFillZero(buf_handle = cap_handle, byte_offset = offset, length = length)
+    end
+
+    func CopyRange
+        dst_offset : u32
+        src_offset : u32
+        length : u32
+    yields u64
+        if length == 0u32 then
+            ret 0u64
+        end
+        if (not UxDmaCheckRange(byte_length = byte_length, offset = dst_offset, width = length)) or (not UxDmaCheckRange(byte_length = byte_length, offset = src_offset, width = length)) then
+            ret ErrDmaBounds()
+        end
+        ret _UxBufCopyRange(buf_handle = cap_handle, dst_offset = dst_offset, src_offset = src_offset, length = length)
+    end
+end
+
+func MakeUxDmaBuf
+    cap_handle : u64
+    buffer_id : u32
+    generation : u32
+    byte_length : u32
+    permissions : u16
+    owner_actor_id : u32
+yields UxDmaBuf
+    ret UxDmaBuf with
+        cap_handle = cap_handle
+        buffer_id = buffer_id
+        generation = generation
+        byte_length = byte_length
+        permissions = permissions
+        owner_actor_id = owner_actor_id
+    end
+end
+
+// Encodes canonical 32-byte BufferCap wire header at `offset` (0 or 32) inside a 64-byte chunk.
+func EncodeBufferCapIntoChunk
+    chunk : borrow! Array[64, u8]
+    offset : i32
+    buf : UxDmaBuf
+yields None
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 0, value = buf.buffer_id)
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 4, value = buf.generation)
+    bytes.WriteU64Le(buf = borrow! chunk, offset = offset + 8, value = buf.byte_length.ToU64())
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 16, value = 64u32)
+    bytes.WriteU16Le(buf = borrow! chunk, offset = offset + 20, value = buf.permissions)
+    bytes.WriteU16Le(buf = borrow! chunk, offset = offset + 22, value = 0u16)
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 24, value = buf.owner_actor_id)
+    bytes.WriteU32Le(buf = borrow! chunk, offset = offset + 28, value = 0u32)
+    ret
+end
+
+// Submits a finalized H3DC v1 command buffer to DisplayEdgeActor.SubmitCommandList (0x0106).
+// Packs the exact 76-byte SubmitCommandListRequest across two 64-byte chunks:
+//   chunk0[0..32]  = cmd_buf BufferCap
+//   chunk0[32..64] = fb_buf BufferCap
+//   chunk1[0..4]   = cmd_byte_len (u32 LE)
+//   chunk1[4..8]   = schema_ver (1u32 LE)
+//   chunk1[8..12]  = present_flags (u32 LE, bit 0 = PresentImmediateFlag)
+// Returns (status: u32, commands_executed: u64).
+func DisplaySubmitCommandList
+    display_cap : u64
+    cmd_buf : UxDmaBuf
+    fb_buf : UxDmaBuf
+    cmd_byte_len : u32
+    present_flags : u32
+yields (u32, u64)
+    var c0 = mut [0u8; 64]
+    EncodeBufferCapIntoChunk(chunk = borrow! c0, offset = 0, buf = cmd_buf)
+    EncodeBufferCapIntoChunk(chunk = borrow! c0, offset = 32, buf = fb_buf)
+    var c1 = mut [0u8; 64]
+    bytes.WriteU32Le(buf = borrow! c1, offset = 0, value = cmd_byte_len)
+    bytes.WriteU32Le(buf = borrow! c1, offset = 4, value = H3dcSchemaVersion1())
+    bytes.WriteU32Le(buf = borrow! c1, offset = 8, value = present_flags)
+    ret _UxIoSendChunk2(
+        cap_handle = display_cap,
+        command = io.CmdDisplaySubmitCommandList(),
+        argument = 0u64,
+        chunk0 = c0,
+        chunk1 = c1)
+end
+
+// Reads live ClockEdgeActor 32-byte JulianDateClockReading payload via single CmdClockJulianNow (0x0002) SEND!
+// Decodes exact hardware RTC jdn[0..8], day_fraction_ns[8..16], and co-latched monotonic_ticks[16..24]
+// without advancing monotonic ticks or fabricating time-of-day.
+// Returns (status: u32, julian_date: JulianDate, monotonic_ticks: u64).
+func ClockReadJulianNow
+    clock_cap : u64
+yields (u32, math.JulianDate, u64)
+    let empty = [0u8; 64]
+    let (st_jd, _, payload) = _UxIoSendReply(
+        cap_handle = clock_cap,
+        command = io.CmdClockJulianNow(),
+        argument = 0u64,
+        payload = empty)
+    if st_jd != 0u32 then
+        let zero_jd = math.JulianDate with jdn = 0i64, day_fraction_ns = 0u64 end
+        ret (st_jd, zero_jd, 0u64)
+    end
+    let jdn = bytes.ReadU64Le(buf = payload, offset = 0).ToI64()
+    let frac_ns = bytes.ReadU64Le(buf = payload, offset = 8)
+    let mono_ticks = bytes.ReadU64Le(buf = payload, offset = 16)
+    let ns_per_day : u64 = 86_400_000_000_000u64
+    if frac_ns >= ns_per_day then
+        let zero_jd = math.JulianDate with jdn = 0i64, day_fraction_ns = 0u64 end
+        ret (3u32, zero_jd, 0u64)
+    end
+    let jd = math.JulianDate with
+        jdn = jdn
+        day_fraction_ns = frac_ns
+    end
+    ret (0u32, jd, mono_ticks)
+end

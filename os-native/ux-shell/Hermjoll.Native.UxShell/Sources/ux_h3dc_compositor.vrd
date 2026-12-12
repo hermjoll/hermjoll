@@ -1,0 +1,677 @@
+// HermjollOS Native 4-Layer 3D Gallery H3DC v1 Compositor (ux/h3dc_compositor)
+// Pure unprivileged Verdandi (AllowExternLasm = false).
+// Builds canonical H3DC v1 binary command buffers (32B header + N*40B commands + trailing SDF/quad payload)
+// directly into UxDmaBuf and submits them to DisplayEdgeActor.SubmitCommandList (0x0106).
+// Enforces:
+//   1. Pre-3D Vault Lock blank space (ONLY backdrop + centered unlock card + prompt — ZERO compartments/HUD/Guide!)
+//   2. Unlocked 4-layer Atelier 3D Gallery (curved 3:4 portrait slots, drop shadows suppressed in HighContrast,
+//      Atelier chrome header pills, Persona filtering, focused-only Semantic Structure Overlay, Layer 2 companion
+//      sheets + Guide strictly below AttenuationCard, Layer 3 HUD chevrons, Gallery Switcher, attention glow bars,
+//      and live JulianDate + Proleptic Gregorian UTC Clock HUD rendered via DrawSdfGlyph).
+
+import std/math as math
+import ux/hw_bridge as hw
+import ux/scene_graph as sg
+import ux/input_router as ir
+import ux/hvgf_typography as typo
+
+// H3DC v1 wire constants (matching H3dcEdgeRasterizer.cs).
+func H3dcMagic yields u32 ret 0x4344_3348u32 end
+func H3dcHeaderBytes yields u32 ret 32u32 end
+func H3dcCommandBytes yields u32 ret 40u32 end
+
+// Normative H3dcEdgeOpcode values.
+func OpSetClipRect yields u16 ret 1u16 end
+func OpClear yields u16 ret 2u16 end
+func OpFillRect yields u16 ret 3u16 end
+func OpDrawSdfGlyph yields u16 ret 4u16 end
+func OpBlitCurvedQuad yields u16 ret 5u16 end
+func OpDrawDropShadowQuad yields u16 ret 6u16 end
+func OpDrawRoundedRectQuad yields u16 ret 7u16 end
+
+// Decoupled RGBA8888 (0xAABBGGRR little-endian in H3dcEdgeRasterizer: R=bits0..7, G=8..15, B=16..23, A=24..31).
+func PackRgba
+    r : u32
+    g : u32
+    b : u32
+    a : u32
+yields u32
+    ret r.BitOr(other = g.Shl(bits = 8u32)).BitOr(other = b.Shl(bits = 16u32)).BitOr(other = a.Shl(bits = 24u32))
+end
+
+struct ThemePalette
+has
+    backdrop : u32
+    chrome : u32
+    content_well : u32
+    primary_text : u32
+    secondary_text : u32
+    accent : u32
+    attention_glow : u32
+    border : u32
+    pill : u32
+    shadow : u32
+    is_high_contrast : bool
+end
+
+func PaletteForTheme
+    theme_kind : u8
+    high_contrast_override : bool
+yields ThemePalette
+    if high_contrast_override or (theme_kind == sg.ThemeHighContrast()) then
+        ret ThemePalette with
+            backdrop = PackRgba(r = 0u32, g = 0u32, b = 0u32, a = 255u32)
+            chrome = PackRgba(r = 12u32, g = 12u32, b = 12u32, a = 255u32)
+            content_well = PackRgba(r = 0u32, g = 0u32, b = 0u32, a = 255u32)
+            primary_text = PackRgba(r = 255u32, g = 255u32, b = 255u32, a = 255u32)
+            secondary_text = PackRgba(r = 230u32, g = 230u32, b = 230u32, a = 255u32)
+            accent = PackRgba(r = 0u32, g = 229u32, b = 255u32, a = 255u32)
+            attention_glow = PackRgba(r = 255u32, g = 234u32, b = 0u32, a = 255u32)
+            border = PackRgba(r = 255u32, g = 255u32, b = 255u32, a = 255u32)
+            pill = PackRgba(r = 28u32, g = 28u32, b = 28u32, a = 255u32)
+            shadow = 0u32
+            is_high_contrast = true
+        end
+    elsif theme_kind == sg.ThemeDarkDrafting() then
+        ret ThemePalette with
+            backdrop = PackRgba(r = 18u32, g = 21u32, b = 27u32, a = 255u32)
+            chrome = PackRgba(r = 34u32, g = 39u32, b = 49u32, a = 255u32)
+            content_well = PackRgba(r = 25u32, g = 29u32, b = 38u32, a = 255u32)
+            primary_text = PackRgba(r = 242u32, g = 244u32, b = 248u32, a = 255u32)
+            secondary_text = PackRgba(r = 165u32, g = 176u32, b = 194u32, a = 255u32)
+            accent = PackRgba(r = 94u32, g = 161u32, b = 242u32, a = 255u32)
+            attention_glow = PackRgba(r = 245u32, g = 158u32, b = 11u32, a = 255u32)
+            border = PackRgba(r = 71u32, g = 81u32, b = 102u32, a = 255u32)
+            pill = PackRgba(r = 44u32, g = 51u32, b = 64u32, a = 255u32)
+            shadow = PackRgba(r = 0u32, g = 0u32, b = 0u32, a = 128u32)
+            is_high_contrast = false
+        end
+    else
+        // LightAtelier (default).
+        ret ThemePalette with
+            backdrop = PackRgba(r = 236u32, g = 233u32, b = 226u32, a = 255u32)
+            chrome = PackRgba(r = 227u32, g = 222u32, b = 212u32, a = 255u32)
+            content_well = PackRgba(r = 253u32, g = 252u32, b = 249u32, a = 255u32)
+            primary_text = PackRgba(r = 30u32, g = 29u32, b = 27u32, a = 255u32)
+            secondary_text = PackRgba(r = 90u32, g = 86u32, b = 78u32, a = 255u32)
+            accent = PackRgba(r = 43u32, g = 108u32, b = 176u32, a = 255u32)
+            attention_glow = PackRgba(r = 217u32, g = 119u32, b = 6u32, a = 255u32)
+            border = PackRgba(r = 156u32, g = 149u32, b = 136u32, a = 255u32)
+            pill = PackRgba(r = 237u32, g = 234u32, b = 226u32, a = 255u32)
+            shadow = PackRgba(r = 20u32, g = 18u32, b = 14u32, a = 84u32)
+            is_high_contrast = false
+        end
+    end
+end
+
+// Streaming canonical H3DC v1 binary writer over UxDmaBuf.
+// Commands are written sequentially starting at offset 32; trailing SDF/quad payloads are staged
+// at `payload_stage_base` (second half of buffer) and compacted immediately after the command table on Finalize().
+struct H3dcWriter
+has
+    buf : hw.UxDmaBuf
+    width : u32
+    height : u32
+    clear_rgba : u32
+    cmd_count : u32
+    max_cmds : u32
+    payload_stage_base : u32
+    payload_len : u32
+    payload_cap : u32
+    shadow_cmds_emitted : u32
+    glyph_cmds_emitted : u32
+    compartment_cards_emitted : u32
+    has_error : bool
+
+    mut func EmitRaw
+        opcode : u16
+        flags : u16
+        a0 : i32
+        a1 : i32
+        a2 : i32
+        a3 : i32
+        rgba : u32
+        f0 : f64
+        f1 : f64
+        f2 : f64
+        f3 : f64
+    yields None
+        if has_error or (cmd_count >= max_cmds) then
+            has_error = true
+            ret
+        end
+        let off = H3dcHeaderBytes() + (cmd_count * H3dcCommandBytes())
+        let s0 = buf.StoreU16Le(offset = off + 0u32, value = opcode)
+        let s1 = buf.StoreU16Le(offset = off + 2u32, value = flags)
+        let s2 = buf.StoreI32(offset = off + 4u32, value = a0)
+        let s3 = buf.StoreI32(offset = off + 8u32, value = a1)
+        let s4 = buf.StoreI32(offset = off + 12u32, value = a2)
+        let s5 = buf.StoreI32(offset = off + 16u32, value = a3)
+        let s6 = buf.StoreU32(offset = off + 20u32, value = rgba)
+        let s7 = buf.StoreF32(offset = off + 24u32, value = f0)
+        let s8 = buf.StoreF32(offset = off + 28u32, value = f1)
+        let s9 = buf.StoreF32(offset = off + 32u32, value = f2)
+        let s10 = buf.StoreF32(offset = off + 36u32, value = f3)
+        let err = (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + ((s8 + s9) + s10)
+        if err != 0u64 then
+            has_error = true
+            ret
+        end
+        cmd_count = cmd_count + 1u32
+        ret
+    end
+
+    // Reserves `nbytes` inside the payload staging region and returns (ok, relative_payload_offset, abs_dma_offset).
+    mut func AllocPayload
+        nbytes : u32
+    yields (bool, u32, u32)
+        if has_error or ((payload_len + nbytes) > payload_cap) then
+            has_error = true
+            ret (false, 0u32, 0u32)
+        end
+        let rel_off = payload_len
+        let abs_off = payload_stage_base + rel_off
+        payload_len = payload_len + nbytes
+        ret (true, rel_off, abs_off)
+    end
+
+    // Finalizes the 32-byte H3DC v1 header and compacts staged trailing payload bytes directly after commands.
+    mut func Finalize yields (bool, u32)
+        if has_error then
+            ret (false, 0u32)
+        end
+        let cmd_table_end = H3dcHeaderBytes() + (cmd_count * H3dcCommandBytes())
+        if payload_len > 0u32 then
+            if (cmd_table_end + payload_len) > payload_stage_base then
+                // Check non-overlapping copy (stage_base sits at half buffer, cmd_table_end < stage_base).
+                if cmd_table_end > payload_stage_base then
+                    has_error = true
+                    ret (false, 0u32)
+                end
+            end
+            let c_err = buf.CopyRange(dst_offset = cmd_table_end, src_offset = payload_stage_base, length = payload_len)
+            if c_err != 0u64 then
+                has_error = true
+                ret (false, 0u32)
+            end
+        end
+
+        let h0 = buf.StoreU32(offset = 0u32, value = H3dcMagic())
+        let h1 = buf.StoreU32(offset = 4u32, value = hw.H3dcSchemaVersion1())
+        let h2 = buf.StoreU32(offset = 8u32, value = width)
+        let h3 = buf.StoreU32(offset = 12u32, value = height)
+        let h4 = buf.StoreU32(offset = 16u32, value = clear_rgba)
+        let h5 = buf.StoreU32(offset = 20u32, value = cmd_count)
+        let h6 = buf.StoreU16Le(offset = 24u32, value = 0u16)
+        let h7 = buf.StoreU16Le(offset = 26u32, value = 0u16)
+        let h8 = buf.StoreU16Le(offset = 28u32, value = 0u16)
+        let h9 = buf.StoreU16Le(offset = 30u32, value = 0u16)
+        let herr = (((h0 + h1) + (h2 + h3)) + ((h4 + h5) + (h6 + h7))) + (h8 + h9)
+        if herr != 0u64 then
+            has_error = true
+            ret (false, 0u32)
+        end
+        ret (true, cmd_table_end + payload_len)
+    end
+end
+
+func NewH3dcWriter
+    buf : hw.UxDmaBuf
+    width : u32
+    height : u32
+    clear_rgba : u32
+yields mut H3dcWriter
+    let half = buf.byte_length / 2u32
+    var max_c : u32 = 0u32
+    if half > H3dcHeaderBytes() then
+        max_c = (half - H3dcHeaderBytes()) / H3dcCommandBytes()
+    end
+    ret mut H3dcWriter with
+        buf = buf
+        width = width
+        height = height
+        clear_rgba = clear_rgba
+        cmd_count = 0u32
+        max_cmds = max_c
+        payload_stage_base = half
+        payload_len = 0u32
+        payload_cap = buf.byte_length - half
+        shadow_cmds_emitted = 0u32
+        glyph_cmds_emitted = 0u32
+        compartment_cards_emitted = 0u32
+        has_error = false
+    end
+end
+
+// Emits a single ASCII character via DrawSdfGlyph (0x04), using real HVGF contours if `use_hvgf_font` is true
+// or the fast built-in 6x8 analytical SDF micro-glyph otherwise.
+func EmitCharSdf
+    w : borrow! H3dcWriter
+    font_buf : hw.UxDmaBuf
+    font : typo.HvgfFontView
+    use_hvgf_font : bool
+    ch : u8
+    x : i32
+    y : i32
+    gw : i32
+    gh : i32
+    rgba : u32
+yields None
+    if ch == 32u8 then
+        ret
+    end
+    if use_hvgf_font and font.valid then
+        let tw = 8
+        let th = 10
+        let (ok, rel_off, abs_off) = w.AllocPayload(nbytes = 80u32)
+        if not ok then
+            ret
+        end
+        let gid = typo.LookupGlyph(buf = font_buf, font = font, codepoint = ch.ToU32())
+        let wrote = typo.RasterizeHvgfGlyphSdf(
+            font_buf = font_buf,
+            font = font,
+            glyph_id = gid,
+            dst_buf = w.buf,
+            dst_offset = abs_off,
+            tile_w = tw,
+            tile_h = th)
+        if wrote == 0u32 then
+            ret
+        end
+        w.EmitRaw(
+            opcode = OpDrawSdfGlyph(), flags = 0u16,
+            a0 = x, a1 = y, a2 = gw, a3 = gh,
+            rgba = rgba, f0 = rel_off.ToF64(), f1 = tw.ToF64(), f2 = th.ToF64(), f3 = 0.5)
+        w.glyph_cmds_emitted = w.glyph_cmds_emitted + 1u32
+        ret
+    end
+
+    let (ok, rel_off, abs_off) = w.AllocPayload(nbytes = 48u32)
+    if not ok then
+        ret
+    end
+    let wrote_micro = typo.RasterizeAsciiMicroSdf(ch = ch, dst_buf = w.buf, dst_offset = abs_off)
+    if wrote_micro == 0u32 then
+        ret
+    end
+    w.EmitRaw(
+        opcode = OpDrawSdfGlyph(), flags = 0u16,
+        a0 = x, a1 = y, a2 = gw, a3 = gh,
+        rgba = rgba, f0 = rel_off.ToF64(), f1 = 6.0, f2 = 8.0, f3 = 0.5)
+    w.glyph_cmds_emitted = w.glyph_cmds_emitted + 1u32
+    ret
+end
+
+// Formats a live JulianDate + Proleptic Gregorian UTC timestamp into an Array[32, u8] ASCII label:
+//   "YYYY-MM-DD HH:MM:SS UTC" (23 bytes) using Std.Math.JulianDateToGregorianUtc!
+func FormatGregorianUtcLabel
+    jd : math.JulianDate
+yields (i32, Array[32, u8])
+    let utc = math.JulianDateToGregorianUtc(jd = jd)
+    var out : Array[32, u8] = mut [32u8; 32]
+    var y : i64 = utc.year
+    if y < 0i64 then
+        y = 0i64
+    end
+    out[0] = (48i64 + ((y / 1000i64) % 10i64)).ToU8()
+    out[1] = (48i64 + ((y / 100i64) % 10i64)).ToU8()
+    out[2] = (48i64 + ((y / 10i64) % 10i64)).ToU8()
+    out[3] = (48i64 + (y % 10i64)).ToU8()
+    out[4] = 45u8 // '-'
+    out[5] = (48 + ((utc.month / 10) % 10)).ToU8()
+    out[6] = (48 + (utc.month % 10)).ToU8()
+    out[7] = 45u8 // '-'
+    out[8] = (48 + ((utc.day / 10) % 10)).ToU8()
+    out[9] = (48 + (utc.day % 10)).ToU8()
+    out[10] = 32u8 // ' '
+    out[11] = (48 + ((utc.hour / 10) % 10)).ToU8()
+    out[12] = (48 + (utc.hour % 10)).ToU8()
+    out[13] = 58u8 // ':'
+    out[14] = (48 + ((utc.minute / 10) % 10)).ToU8()
+    out[15] = (48 + (utc.minute % 10)).ToU8()
+    out[16] = 58u8 // ':'
+    out[17] = (48 + ((utc.second / 10) % 10)).ToU8()
+    out[18] = (48 + (utc.second % 10)).ToU8()
+    out[19] = 32u8 // ' '
+    out[20] = 85u8 // 'U'
+    out[21] = 84u8 // 'T'
+    out[22] = 67u8 // 'C'
+    ret (23, out)
+end
+
+// Summary returned by native H3DC frame composition.
+struct FrameComposeSummary
+has
+    ok : bool
+    display_status : u32
+    commands_emitted : u32
+    commands_executed : u64
+    total_bytes : u32
+    compartment_cards : u32
+    shadow_commands : u32
+    glyph_commands : u32
+    vault_blank_mode : bool
+end
+
+// Composes a full deterministic 4-layer Atelier 3D Gallery (or Pre-3D Vault Lock blank space)
+// into `cmd_buf` in canonical H3DC v1 format!
+func ComposeFrameToH3dc
+    scene : sg.GalleryScene
+    a11y : ir.AccessibilitySettings
+    jd : math.JulianDate
+    cmd_buf : hw.UxDmaBuf
+    font_buf : hw.UxDmaBuf
+    font : typo.HvgfFontView
+    use_hvgf_font : bool
+    vp_w : i32
+    vp_h : i32
+yields FrameComposeSummary
+    let pal = PaletteForTheme(theme_kind = scene.theme_kind, high_contrast_override = a11y.high_contrast)
+    var w = NewH3dcWriter(buf = cmd_buf, width = vp_w.ToU32(), height = vp_h.ToU32(), clear_rgba = pal.backdrop)
+
+    // Full-frame clip + Clear backdrop.
+    w.EmitRaw(opcode = OpSetClipRect(), flags = 0u16, a0 = 0, a1 = 0, a2 = vp_w, a3 = vp_h, rgba = 0u32, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpClear(), flags = 0u16, a0 = 0, a1 = 0, a2 = 0, a3 = 0, rgba = pal.backdrop, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+    // =========================================================================
+    // 1. PRE-3D VAULT LOCK BLANK SPACE (STRICT ISOLATION!)
+    //    Emits ONLY blank backdrop + centered rounded unlock card + SDF prompt.
+    //    ZERO Layer 1 compartments, ZERO Layer 2 Guide/sheets, ZERO Layer 3 HUD!
+    // =========================================================================
+    if scene.vault_locked then
+        var card_w : i32 = (vp_w * 6) / 10
+        if card_w > 360 then
+            card_w = 360
+        end
+        var card_h : i32 = vp_h / 2
+        if card_h > 200 then
+            card_h = 200
+        end
+        let cx = (vp_w - card_w) / 2
+        let cy = (vp_h - card_h) / 2
+
+        if not pal.is_high_contrast then
+            w.EmitRaw(
+                opcode = OpDrawDropShadowQuad(), flags = 0u16,
+                a0 = cx, a1 = cy, a2 = card_w, a3 = card_h,
+                rgba = pal.shadow, f0 = 14.0, f1 = 16.0, f2 = 0.0, f3 = 6.0)
+            w.shadow_cmds_emitted = w.shadow_cmds_emitted + 1u32
+        end
+
+        w.EmitRaw(
+            opcode = OpDrawRoundedRectQuad(), flags = 0u16,
+            a0 = cx, a1 = cy, a2 = card_w, a3 = card_h,
+            rgba = pal.chrome, f0 = 14.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        // Border stroke
+        w.EmitRaw(
+            opcode = OpDrawRoundedRectQuad(), flags = 0u16,
+            a0 = cx, a1 = cy, a2 = card_w, a3 = card_h,
+            rgba = pal.border, f0 = 14.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+        // Passphrase well
+        w.EmitRaw(
+            opcode = OpDrawRoundedRectQuad(), flags = 0u16,
+            a0 = cx + 28, a1 = cy + (card_h / 2), a2 = card_w - 56, a3 = 34,
+            rgba = pal.content_well, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        // SDF prompt "VAULT"
+        let py = cy + 28
+        let px0 = cx + 28
+        EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = 86u8, x = px0 + 0, y = py, gw = 10, gh = 14, rgba = pal.primary_text)
+        EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = 65u8, x = px0 + 12, y = py, gw = 10, gh = 14, rgba = pal.primary_text)
+        EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = 85u8, x = px0 + 24, y = py, gw = 10, gh = 14, rgba = pal.primary_text)
+        EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = 76u8, x = px0 + 36, y = py, gw = 10, gh = 14, rgba = pal.primary_text)
+        EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = 84u8, x = px0 + 48, y = py, gw = 10, gh = 14, rgba = pal.primary_text)
+
+        let (fin_ok, total_b) = w.Finalize()
+        ret FrameComposeSummary with
+            ok = fin_ok
+            display_status = 0u32
+            commands_emitted = w.cmd_count
+            commands_executed = 0u64
+            total_bytes = total_b
+            compartment_cards = 0u32
+            shadow_commands = w.shadow_cmds_emitted
+            glyph_commands = w.glyph_cmds_emitted
+            vault_blank_mode = true
+        end
+    end
+
+    // =========================================================================
+    // 2. LAYER 1: UNLOCKED 3D CURVED GALLERY COMPARTMENT SLOTS
+    // =========================================================================
+    var left_edge_glow : bool = false
+    var right_edge_glow : bool = false
+    var i : i32 = 0
+    while i < 16 do
+        if (scene.comp_active[i] == 1u8) and (scene.comp_gallery_id[i] == scene.active_gallery_id) then
+            let pid = scene.comp_persona_id[i]
+            if scene.IsPersonaVisible(pid = pid) then
+                let proj = scene.ProjectSlot(slot_index = i, vp_w = vp_w, vp_h = vp_h)
+                let att = scene.comp_attention[i]
+                if not proj.visible then
+                    // Off-screen compartment with attention glow illuminates the nearest viewport edge!
+                    if att > sg.AttentionNone() then
+                        if proj.rel_yaw_deg < 0.0 then
+                            left_edge_glow = true
+                        else
+                            right_edge_glow = true
+                        end
+                    end
+                else
+                    let sx = proj.screen_x
+                    let sy = proj.screen_y
+                    let sw = proj.screen_w
+                    let sh = proj.screen_h
+                    let cid = proj.comp_id
+                    let is_focused = cid == scene.focused_comp_id
+
+                    // Curved drop shadow (strictly suppressed in HighContrast mode!).
+                    if not pal.is_high_contrast then
+                        w.EmitRaw(
+                            opcode = OpDrawDropShadowQuad(), flags = 0u16,
+                            a0 = sx, a1 = sy, a2 = sw, a3 = sh,
+                            rgba = pal.shadow, f0 = 10.0, f1 = 12.0, f2 = 0.0, f3 = 5.0)
+                        w.shadow_cmds_emitted = w.shadow_cmds_emitted + 1u32
+                    end
+
+                    // Curved cylindrical backing quad (BlitCurvedQuad 0x05).
+                    w.EmitRaw(
+                        opcode = OpBlitCurvedQuad(), flags = 0u16,
+                        a0 = sx, a1 = sy, a2 = sw, a3 = sh,
+                        rgba = pal.chrome, f0 = proj.curvature, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+                    // Rounded portrait card frame.
+                    w.EmitRaw(
+                        opcode = OpDrawRoundedRectQuad(), flags = 0u16,
+                        a0 = sx, a1 = sy, a2 = sw, a3 = sh,
+                        rgba = pal.chrome, f0 = 10.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+                    // Atelier chrome header bar + 4 tactile header pills (Notes/Log/Code/History).
+                    let hdr_h = (sh * 12) / 100
+                    w.EmitRaw(
+                        opcode = OpFillRect(), flags = 0u16,
+                        a0 = sx + 4, a1 = sy + hdr_h, a2 = sw - 8, a3 = (sh - hdr_h) - 4,
+                        rgba = pal.content_well, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+                    let pill_w = (sw * 11) / 100
+                    let pill_h = hdr_h - 6
+                    if (pill_w >= 8) and (pill_h >= 6) then
+                        let py = sy + 3
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx + ((sw * 42) / 100), a1 = py, a2 = pill_w, a3 = pill_h, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx + ((sw * 56) / 100), a1 = py, a2 = pill_w, a3 = pill_h, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx + ((sw * 68) / 100), a1 = py, a2 = pill_w, a3 = pill_h, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx + ((sw * 81) / 100), a1 = py, a2 = pill_w, a3 = pill_h, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    end
+
+                    // Focused border / attention glow border.
+                    var frame_col : u32 = pal.border
+                    var stroke_w : f64 = 1.5
+                    if pal.is_high_contrast then
+                        stroke_w = 3.0
+                    end
+                    if att > sg.AttentionNone() then
+                        frame_col = pal.attention_glow
+                        stroke_w = 3.0
+                    elsif is_focused then
+                        frame_col = pal.accent
+                        stroke_w = 2.5
+                    end
+                    w.EmitRaw(
+                        opcode = OpDrawRoundedRectQuad(), flags = 0u16,
+                        a0 = sx, a1 = sy, a2 = sw, a3 = sh,
+                        rgba = frame_col, f0 = 10.0, f1 = stroke_w, f2 = 0.0, f3 = 0.0)
+
+                    // Focused-only Semantic Structure Overlay (ONLY on focused_comp_id when toggled via Alt!).
+                    if is_focused and scene.semantic_overlay_active then
+                        w.EmitRaw(
+                            opcode = OpDrawRoundedRectQuad(), flags = 0u16,
+                            a0 = sx + 6, a1 = sy + hdr_h + 4, a2 = sw - 12, a3 = (sh - hdr_h) - 10,
+                            rgba = pal.accent, f0 = 4.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+                    end
+
+                    // Compartment ID digit glyph inside header.
+                    let digit_ch = (48u64 + (cid % 10u64)).ToU8()
+                    EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = digit_ch, x = sx + 10, y = sy + 6, gw = 8, gh = 12, rgba = pal.primary_text)
+
+                    w.compartment_cards_emitted = w.compartment_cards_emitted + 1u32
+                end
+            end
+        end
+        i = i + 1
+    end
+
+    // =========================================================================
+    // 3. LAYER 2: TRANSIENT COMPANION SHEETS + GUIDE (STRICTLY BELOW ATTENUATION CARD!)
+    // =========================================================================
+    var s : i32 = 0
+    while s < 8 do
+        if scene.sheet_active[s] == 1u8 then
+            let sx = scene.sheet_x[s]
+            let sy = scene.sheet_y[s]
+            let sw = scene.sheet_w[s]
+            let sh = scene.sheet_h[s]
+            if not pal.is_high_contrast then
+                w.EmitRaw(opcode = OpDrawDropShadowQuad(), flags = 0u16, a0 = sx, a1 = sy, a2 = sw, a3 = sh, rgba = pal.shadow, f0 = 8.0, f1 = 10.0, f2 = 0.0, f3 = 4.0)
+                w.shadow_cmds_emitted = w.shadow_cmds_emitted + 1u32
+            end
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx, a1 = sy, a2 = sw, a3 = sh, rgba = pal.content_well, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx, a1 = sy, a2 = sw, a3 = sh, rgba = pal.accent, f0 = 8.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+        end
+        s = s + 1
+    end
+
+    // Guide callout overlay strictly below AttenuationCard!
+    if scene.guide_overlay_active then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 48, a1 = vp_h - 92, a2 = 300, a3 = 68, rgba = pal.chrome, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 48, a1 = vp_h - 92, a2 = 300, a3 = 68, rgba = pal.accent, f0 = 8.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+    end
+
+    // AttenuationCard strictly on TOP of Layer 2 (with dim veil).
+    if scene.attenuation_card_active then
+        let veil = PackRgba(r = 0u32, g = 0u32, b = 0u32, a = 120u32)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 0, a1 = 0, a2 = vp_w, a3 = vp_h, rgba = veil, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let ax = (vp_w - 360) / 2
+        let ay = (vp_h - 240) / 2
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax, a1 = ay, a2 = 360, a3 = 240, rgba = pal.chrome, f0 = 12.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax, a1 = ay, a2 = 360, a3 = 240, rgba = pal.attention_glow, f0 = 12.0, f1 = 2.5, f2 = 0.0, f3 = 0.0)
+    end
+
+    // =========================================================================
+    // 4. LAYER 3: VIEWPORT HUD (Chevrons, Gallery Switcher, Edge Glow, JulianDate UTC Clock)
+    // =========================================================================
+    let arrow_y = (vp_h / 2) - 28
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 8, a1 = arrow_y, a2 = 32, a3 = 56, rgba = pal.pill, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = 60u8, x = 18, y = arrow_y + 20, gw = 10, gh = 14, rgba = pal.primary_text)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = vp_w - 40, a1 = arrow_y, a2 = 32, a3 = 56, rgba = pal.pill, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = 62u8, x = vp_w - 30, y = arrow_y + 20, gw = 10, gh = 14, rgba = pal.primary_text)
+
+    // Bloomy edge attention glow bars for off-screen compartments needing attention.
+    if left_edge_glow then
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 0, a1 = 48, a2 = 6, a3 = vp_h - 96, rgba = pal.attention_glow, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    end
+    if right_edge_glow then
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = vp_w - 6, a1 = 48, a2 = 6, a3 = vp_h - 96, rgba = pal.attention_glow, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    end
+
+    // Gallery Switcher pill (top center).
+    let sw_x = (vp_w / 2) - 90
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sw_x, a1 = 8, a2 = 180, a3 = 24, rgba = pal.pill, f0 = 10.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sw_x, a1 = 8, a2 = 180, a3 = 24, rgba = pal.border, f0 = 10.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+
+    // Live JulianDate + Proleptic Gregorian UTC Clock HUD pill (top-left on viewports >= 600 px).
+    if vp_w >= 600 then
+        var clk_w : i32 = (vp_w / 2) - 106
+        if clk_w > 206 then
+            clk_w = 206
+        end
+        if clk_w >= 100 then
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 8, a2 = clk_w, a3 = 24, rgba = pal.pill, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            let (lbl_len, lbl_bytes) = FormatGregorianUtcLabel(jd = jd)
+            var ci : i32 = 0
+            while (ci < lbl_len) and ((18 + (ci * 8)) < ((12 + clk_w) - 6)) do
+                let ch = lbl_bytes[ci]
+                EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = ch, x = 18 + (ci * 8), y = 14, gw = 7, gh = 11, rgba = pal.primary_text)
+                ci = ci + 1
+            end
+        end
+    end
+
+    let (fin_ok, total_b) = w.Finalize()
+    ret FrameComposeSummary with
+        ok = fin_ok
+        display_status = 0u32
+        commands_emitted = w.cmd_count
+        commands_executed = 0u64
+        total_bytes = total_b
+        compartment_cards = w.compartment_cards_emitted
+        shadow_commands = w.shadow_cmds_emitted
+        glyph_commands = w.glyph_cmds_emitted
+        vault_blank_mode = false
+    end
+end
+
+// End-to-end native compose + live DisplayEdgeActor.SubmitCommandList (0x0106) presentation!
+func ComposeAndPresentFrame
+    display_cap : u64
+    scene : sg.GalleryScene
+    a11y : ir.AccessibilitySettings
+    jd : math.JulianDate
+    cmd_buf : hw.UxDmaBuf
+    fb_buf : hw.UxDmaBuf
+    font_buf : hw.UxDmaBuf
+    font : typo.HvgfFontView
+    use_hvgf_font : bool
+    vp_w : i32
+    vp_h : i32
+yields FrameComposeSummary
+    let composed = ComposeFrameToH3dc(
+        scene = scene,
+        a11y = a11y,
+        jd = jd,
+        cmd_buf = cmd_buf,
+        font_buf = font_buf,
+        font = font,
+        use_hvgf_font = use_hvgf_font,
+        vp_w = vp_w,
+        vp_h = vp_h)
+    if not composed.ok then
+        ret composed
+    end
+    let (disp_st, executed) = hw.DisplaySubmitCommandList(
+        display_cap = display_cap,
+        cmd_buf = cmd_buf,
+        fb_buf = fb_buf,
+        cmd_byte_len = composed.total_bytes,
+        present_flags = hw.DisplayPresentImmediateFlag())
+    ret FrameComposeSummary with
+        ok = (disp_st == 0u32)
+        display_status = disp_st
+        commands_emitted = composed.commands_emitted
+        commands_executed = executed
+        total_bytes = composed.total_bytes
+        compartment_cards = composed.compartment_cards
+        shadow_commands = composed.shadow_commands
+        glyph_commands = composed.glyph_commands
+        vault_blank_mode = composed.vault_blank_mode
+    end
+end

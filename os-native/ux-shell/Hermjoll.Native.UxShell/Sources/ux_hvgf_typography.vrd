@@ -1,0 +1,1404 @@
+// HermjollOS Native HVGF v1 Typography Parser, Unicode Shaper & Analytical SDF Generator (ux/hvgf_typography)
+// Pure unprivileged Verdandi (AllowExternLasm = false).
+// Directly parses immutable "HVGF" v1 containers over UxDmaBuf (zero executable bytecode!),
+// performs O(log G) binary search cmap lookup with .notdef(0) fallback, UAX #29 grapheme clustering,
+// UAX #9 Bidirectional resolution (preserving LTR IPv4 & digits AND RTL Arabic + embedded digits),
+// UAX #14 grapheme-safe line wrapping, Latin combining mark attachment, Arabic contextual shaping
+// (Isolated/Initial/Medial/Final + mandatory Lam-Alef ligature across intervening harakat),
+// and analytical Bezier-contour glyph SDF rasterization into H3DC payload buffers.
+
+import ux/hw_bridge as hw
+import ux/scene_graph as sg
+
+// "HVGF" magic ("HVGF" LE = 0x46475648) & version 1.
+func HvgfMagic yields u32 ret 0x4647_5648u32 end
+func HvgfVersion1 yields u16 ret 1u16 end
+func HvgfHeaderBytes yields u32 ret 40u32 end
+
+// Contour command kinds.
+func ContourMoveTo yields u8 ret 1u8 end
+func ContourLineTo yields u8 ret 2u8 end
+func ContourQuadTo yields u8 ret 3u8 end
+func ContourCubicTo yields u8 ret 4u8 end
+func ContourClose yields u8 ret 5u8 end
+
+// Arabic joining classes (SPEC-UX-RENDERING-PIPELINE Section 4.2).
+func ArabicNonJoining yields u8 ret 0u8 end
+func ArabicRightJoining yields u8 ret 1u8 end
+func ArabicDualJoining yields u8 ret 2u8 end
+func ArabicJoinCausing yields u8 ret 3u8 end
+func ArabicTransparent yields u8 ret 4u8 end
+
+// Bidi character classes (UAX #9 subset).
+func BidiL yields u8 ret 0u8 end
+func BidiR yields u8 ret 1u8 end
+func BidiAL yields u8 ret 2u8 end
+func BidiEN yields u8 ret 3u8 end
+func BidiAN yields u8 ret 4u8 end
+func BidiES yields u8 ret 5u8 end
+func BidiCS yields u8 ret 6u8 end
+func BidiET yields u8 ret 7u8 end
+func BidiNSM yields u8 ret 8u8 end
+func BidiWS yields u8 ret 9u8 end
+func BidiON yields u8 ret 10u8 end
+
+// Parsed zero-copy view over an "HVGF" v1 container inside UxDmaBuf.
+struct HvgfFontView
+has
+    valid : bool
+    units_per_em : u16
+    ascender : i32
+    descender : i32
+    line_gap : i32
+    glyph_count : u32
+    cmap_entries : u32
+    shaping_rules_count : u32
+    total_contours : u32
+    px_range : f64
+    cmap_offset : u32
+    glyphs_offset : u32
+    contours_offset : u32
+    anchor_count : u32
+    arabic_count : u32
+    ligature_count : u32
+    anchors_offset : u32
+    arabic_offset : u32
+    ligatures_offset : u32
+    total_bytes : u32
+end
+
+struct HvgfGlyphMetric
+has
+    glyph_id : u32
+    advance_width : i32
+    lsb : i32
+    min_x : i32
+    min_y : i32
+    max_x : i32
+    max_y : i32
+    contour_start : i32
+    contour_count : i32
+end
+
+struct HvgfArabicForm
+has
+    found : bool
+    joining_class : u8
+    iso_glyph : u32
+    ini_glyph : u32
+    med_glyph : u32
+    fin_glyph : u32
+end
+
+struct HvgfMarkAnchor
+has
+    found : bool
+    dx : i32
+    dy : i32
+end
+
+// Shaped text run result (up to 64 glyphs).
+struct ShapedRun
+has
+    glyph_count : i32
+    is_rtl_base : bool
+    total_advance_fu : i32
+    grapheme_count : i32
+    line_count : i32
+    glyph_ids : Array[64, u32]
+    bidi_levels : Array[64, u8]
+    visual_order : Array[64, i32]
+    x_advances : Array[64, i32]
+    mark_dx : Array[64, i32]
+    mark_dy : Array[64, i32]
+    is_mark : Array[64, u8]
+    line_breaks : Array[16, i32]
+end
+
+func EmptyFontView yields HvgfFontView
+    ret HvgfFontView with
+        valid = false, units_per_em = 1000u16, ascender = 800, descender = -200, line_gap = 0,
+        glyph_count = 0u32, cmap_entries = 0u32, shaping_rules_count = 0u32, total_contours = 0u32,
+        px_range = 4.0, cmap_offset = 0u32, glyphs_offset = 0u32, contours_offset = 0u32,
+        anchor_count = 0u32, arabic_count = 0u32, ligature_count = 0u32,
+        anchors_offset = 0u32, arabic_offset = 0u32, ligatures_offset = 0u32, total_bytes = 0u32
+    end
+end
+
+// Strictly parses and validates an "HVGF" v1 binary container directly in UxDmaBuf.
+// Performs overflow-safe 64-bit section bounds validation and rejects corrupt headers/counts/tables.
+func ParseHvgfContainer
+    buf : hw.UxDmaBuf
+    base_offset : u32
+    byte_len : u32
+yields (u16, HvgfFontView)
+    let empty = EmptyFontView()
+    if (byte_len < HvgfHeaderBytes()) or (not hw.UxDmaCheckRange(byte_length = buf.byte_length, offset = base_offset, width = byte_len)) then
+        ret (sg.ErrInvalidArgument(), empty)
+    end
+
+    let magic = buf.LoadU32(offset = base_offset + 0u32)
+    let version = buf.LoadU16Le(offset = base_offset + 4u32)
+    let upem = buf.LoadU16Le(offset = base_offset + 6u32)
+    let asc = buf.LoadI16Le(offset = base_offset + 8u32)
+    let desc = buf.LoadI16Le(offset = base_offset + 10u32)
+    let lgap = buf.LoadI16Le(offset = base_offset + 12u32)
+    let g_count = buf.LoadU32(offset = base_offset + 16u32)
+    let c_count = buf.LoadU32(offset = base_offset + 20u32)
+    let s_count = buf.LoadU32(offset = base_offset + 24u32)
+    let px_bits = buf.LoadU32(offset = base_offset + 32u32)
+    let t_contours = buf.LoadU32(offset = base_offset + 36u32)
+
+    if ((magic != HvgfMagic()) or (version != HvgfVersion1())) or ((upem < 64u16) or (upem > 16384u16)) then
+        ret (sg.ErrInvalidArgument(), empty)
+    end
+    if ((asc <= desc) or (g_count == 0u32)) or ((g_count > 65535u32) or (c_count > 131072u32)) then
+        ret (sg.ErrInvalidArgument(), empty)
+    end
+    if ((s_count > 131072u32) or (t_contours > 262144u32)) or (not hw.IsFiniteF32Bits(bits = px_bits)) then
+        ret (sg.ErrInvalidArgument(), empty)
+    end
+    let px_range = hw.F32BitsToF64(bits = px_bits)
+    if px_range <= 0.0 then
+        ret (sg.ErrInvalidArgument(), empty)
+    end
+
+    // Overflow-safe 64-bit section layout calculation.
+    let len64 = byte_len.ToU64()
+    let cmap_off64 = 40u64
+    let cmap_bytes = c_count.ToU64() * 8u64
+    let glyphs_off64 = cmap_off64 + cmap_bytes
+    let glyphs_bytes = g_count.ToU64() * 24u64
+    let contours_off64 = glyphs_off64 + glyphs_bytes
+    let contours_bytes = t_contours.ToU64() * 28u64
+    let shape_hdr_off64 = contours_off64 + contours_bytes
+
+    if (shape_hdr_off64 + 12u64) > len64 then
+        ret (sg.ErrInvalidArgument(), empty)
+    end
+
+    let sh_off = base_offset + shape_hdr_off64.ToU32()
+    let anc_count = buf.LoadU32(offset = sh_off + 0u32)
+    let arb_count = buf.LoadU32(offset = sh_off + 4u32)
+    let lig_count = buf.LoadU32(offset = sh_off + 8u32)
+
+    if ((anc_count.ToU64() + arb_count.ToU64()) + lig_count.ToU64()) != s_count.ToU64() then
+        ret (sg.ErrInvalidArgument(), empty)
+    end
+
+    let anc_off64 = shape_hdr_off64 + 12u64
+    let arb_off64 = anc_off64 + (anc_count.ToU64() * 12u64)
+    let lig_off64 = arb_off64 + (arb_count.ToU64() * 24u64)
+    let end64 = lig_off64 + (lig_count.ToU64() * 12u64)
+    if end64 != len64 then
+        ret (sg.ErrInvalidArgument(), empty)
+    end
+
+    let cmap_abs = base_offset + cmap_off64.ToU32()
+    let glyphs_abs = base_offset + glyphs_off64.ToU32()
+    let contours_abs = base_offset + contours_off64.ToU32()
+    let anc_abs = base_offset + anc_off64.ToU32()
+    let arb_abs = base_offset + arb_off64.ToU32()
+    let lig_abs = base_offset + lig_off64.ToU32()
+
+    // 1. Full cmap validation: strictly ascending codepoints and every glyph_id < glyph_count!
+    var prev_cp : u32 = 0u32
+    var ci : u32 = 0u32
+    while ci < c_count do
+        let eoff = cmap_abs + (ci * 8u32)
+        let cp = buf.LoadU32(offset = eoff)
+        let gid = buf.LoadU32(offset = eoff + 4u32)
+        if ((ci > 0u32) and (cp <= prev_cp)) or (gid >= g_count) then
+            ret (sg.ErrInvalidArgument(), empty)
+        end
+        prev_cp = cp
+        ci = ci + 1u32
+    end
+
+    // 2. Full glyph metric validation: matching glyph_id and valid contour slice [contour_start .. +contour_count] <= total_contours!
+    var gi : u32 = 0u32
+    while gi < g_count do
+        let goff = glyphs_abs + (gi * 24u32)
+        let gid = buf.LoadU32(offset = goff)
+        let cs = buf.LoadI32(offset = goff + 16u32)
+        let cc = buf.LoadI32(offset = goff + 20u32)
+        if ((gid != gi) or (cs < 0)) or (cc < 0) then
+            ret (sg.ErrInvalidArgument(), empty)
+        end
+        if (cs.ToU64() + cc.ToU64()) > t_contours.ToU64() then
+            ret (sg.ErrInvalidArgument(), empty)
+        end
+        gi = gi + 1u32
+    end
+
+    // 3. Full Bezier contour validation: command kind strictly in [MoveTo(1)..Close(5)]!
+    var ki : u32 = 0u32
+    while ki < t_contours do
+        let koff = contours_abs + (ki * 28u32)
+        let kind = buf.LoadU8(offset = koff)
+        if (kind < ContourMoveTo()) or (kind > ContourClose()) then
+            ret (sg.ErrInvalidArgument(), empty)
+        end
+        ki = ki + 1u32
+    end
+
+    // 4. Full shaping table glyph ID & joining-class validation!
+    var ai : u32 = 0u32
+    while ai < anc_count do
+        let aoff = anc_abs + (ai * 12u32)
+        let bg = buf.LoadU32(offset = aoff)
+        let mg = buf.LoadU32(offset = aoff + 4u32)
+        if (bg >= g_count) or (mg >= g_count) then
+            ret (sg.ErrInvalidArgument(), empty)
+        end
+        ai = ai + 1u32
+    end
+
+    var ri : u32 = 0u32
+    while ri < arb_count do
+        let roff = arb_abs + (ri * 24u32)
+        let jc_raw = buf.LoadU8(offset = roff + 4u32)
+        let iso = buf.LoadU32(offset = roff + 8u32)
+        let ini = buf.LoadU32(offset = roff + 12u32)
+        let med = buf.LoadU32(offset = roff + 16u32)
+        let fin = buf.LoadU32(offset = roff + 20u32)
+        if ((jc_raw > ArabicTransparent()) or (iso >= g_count)) or (((ini >= g_count) or (med >= g_count)) or (fin >= g_count)) then
+            ret (sg.ErrInvalidArgument(), empty)
+        end
+        ri = ri + 1u32
+    end
+
+    var li : u32 = 0u32
+    while li < lig_count do
+        let loff = lig_abs + (li * 12u32)
+        let g1 = buf.LoadU32(offset = loff)
+        let g2 = buf.LoadU32(offset = loff + 4u32)
+        let lg = buf.LoadU32(offset = loff + 8u32)
+        if ((g1 >= g_count) or (g2 >= g_count)) or (lg >= g_count) then
+            ret (sg.ErrInvalidArgument(), empty)
+        end
+        li = li + 1u32
+    end
+
+    ret (sg.UxOk(), HvgfFontView with
+        valid = true
+        units_per_em = upem
+        ascender = asc
+        descender = desc
+        line_gap = lgap
+        glyph_count = g_count
+        cmap_entries = c_count
+        shaping_rules_count = s_count
+        total_contours = t_contours
+        px_range = px_range
+        cmap_offset = cmap_abs
+        glyphs_offset = glyphs_abs
+        contours_offset = contours_abs
+        anchor_count = anc_count
+        arabic_count = arb_count
+        ligature_count = lig_count
+        anchors_offset = anc_abs
+        arabic_offset = arb_abs
+        ligatures_offset = lig_abs
+        total_bytes = byte_len
+    end)
+end
+
+// O(log G) binary search over the sorted HVGF cmap table directly in UxDmaBuf.
+// Returns glyph 0 (.notdef tofu) when codepoint is not present.
+func LookupGlyph
+    buf : hw.UxDmaBuf
+    font : HvgfFontView
+    codepoint : u32
+yields u32
+    if (not font.valid) or (font.cmap_entries == 0u32) then
+        ret 0u32
+    end
+    var lo : i32 = 0
+    var hi : i32 = font.cmap_entries.ToI32() - 1
+    while lo <= hi do
+        let mid = lo + ((hi - lo) / 2)
+        let entry_off = font.cmap_offset + (mid.ToU32() * 8u32)
+        let cp = buf.LoadU32(offset = entry_off)
+        if cp == codepoint then
+            let gid = buf.LoadU32(offset = entry_off + 4u32)
+            if gid < font.glyph_count then
+                ret gid
+            end
+            ret 0u32
+        elsif cp < codepoint then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    ret 0u32
+end
+
+func ReadGlyphMetric
+    buf : hw.UxDmaBuf
+    font : HvgfFontView
+    glyph_id : u32
+yields HvgfGlyphMetric
+    var gid : u32 = glyph_id
+    if (not font.valid) or (gid >= font.glyph_count) then
+        gid = 0u32
+    end
+    if not font.valid then
+        ret HvgfGlyphMetric with
+            glyph_id = 0u32, advance_width = 600, lsb = 0,
+            min_x = 0, min_y = 0, max_x = 500, max_y = 700,
+            contour_start = 0, contour_count = 0
+        end
+    end
+    let off = font.glyphs_offset + (gid * 24u32)
+    ret HvgfGlyphMetric with
+        glyph_id = buf.LoadU32(offset = off + 0u32)
+        advance_width = buf.LoadI16Le(offset = off + 4u32)
+        lsb = buf.LoadI16Le(offset = off + 6u32)
+        min_x = buf.LoadI16Le(offset = off + 8u32)
+        min_y = buf.LoadI16Le(offset = off + 10u32)
+        max_x = buf.LoadI16Le(offset = off + 12u32)
+        max_y = buf.LoadI16Le(offset = off + 14u32)
+        contour_start = buf.LoadI32(offset = off + 16u32)
+        contour_count = buf.LoadI32(offset = off + 20u32)
+    end
+end
+
+func LookupArabicForm
+    buf : hw.UxDmaBuf
+    font : HvgfFontView
+    codepoint : u32
+yields HvgfArabicForm
+    let miss = HvgfArabicForm with
+        found = false, joining_class = ArabicNonJoining(),
+        iso_glyph = 0u32, ini_glyph = 0u32, med_glyph = 0u32, fin_glyph = 0u32
+    end
+    if not font.valid then
+        ret miss
+    end
+    var i : u32 = 0u32
+    while i < font.arabic_count do
+        let off = font.arabic_offset + (i * 24u32)
+        if buf.LoadU32(offset = off) == codepoint then
+            ret HvgfArabicForm with
+                found = true
+                joining_class = buf.LoadU8(offset = off + 4u32)
+                iso_glyph = buf.LoadU32(offset = off + 8u32)
+                ini_glyph = buf.LoadU32(offset = off + 12u32)
+                med_glyph = buf.LoadU32(offset = off + 16u32)
+                fin_glyph = buf.LoadU32(offset = off + 20u32)
+            end
+        end
+        i = i + 1u32
+    end
+    ret miss
+end
+
+func LookupLigature
+    buf : hw.UxDmaBuf
+    font : HvgfFontView
+    first_g : u32
+    second_g : u32
+yields (bool, u32)
+    if not font.valid then
+        ret (false, 0u32)
+    end
+    var i : u32 = 0u32
+    while i < font.ligature_count do
+        let off = font.ligatures_offset + (i * 12u32)
+        let g1 = buf.LoadU32(offset = off + 0u32)
+        let g2 = buf.LoadU32(offset = off + 4u32)
+        if (g1 == first_g) and (g2 == second_g) then
+            ret (true, buf.LoadU32(offset = off + 8u32))
+        end
+        i = i + 1u32
+    end
+    ret (false, 0u32)
+end
+
+func LookupMarkAnchor
+    buf : hw.UxDmaBuf
+    font : HvgfFontView
+    base_g : u32
+    mark_g : u32
+yields HvgfMarkAnchor
+    let miss = HvgfMarkAnchor with found = false, dx = 0, dy = 0 end
+    if not font.valid then
+        ret miss
+    end
+    var i : u32 = 0u32
+    while i < font.anchor_count do
+        let off = font.anchors_offset + (i * 12u32)
+        let bg = buf.LoadU32(offset = off + 0u32)
+        let mg = buf.LoadU32(offset = off + 4u32)
+        if (bg == base_g) and (mg == mark_g) then
+            ret HvgfMarkAnchor with
+                found = true
+                dx = buf.LoadI16Le(offset = off + 8u32)
+                dy = buf.LoadI16Le(offset = off + 10u32)
+            end
+        end
+        i = i + 1u32
+    end
+    ret miss
+end
+
+// Strict RFC 3629 UTF-8 decoder over UxDmaBuf (validates continuations, rejects overlongs, UTF-16 surrogates,
+// and codepoints > U+10FFFF; emits U+FFFD advancing only 1 byte on error so subsequent valid ASCII is never swallowed).
+func DecodeUtf8FromDma
+    buf : hw.UxDmaBuf
+    offset : u32
+    byte_len : u32
+yields (i32, Array[64, u32])
+    var cps : Array[64, u32] = mut [0u32; 64]
+    var count : i32 = 0
+    var pos : u32 = 0u32
+    while (pos < byte_len) and (count < 64) do
+        let b0 = buf.LoadU8(offset = offset + pos)
+        if b0 < 0x80u8 then
+            let idx = count
+            cps[idx] = b0.ToU32()
+            count = count + 1
+            pos = pos + 1u32
+        elsif ((b0 >= 0xC2u8) and (b0 <= 0xDFu8)) and ((pos + 1u32) < byte_len) then
+            let b1 = buf.LoadU8(offset = (offset + pos) + 1u32)
+            if b1.BitAnd(other = 0xC0u8) == 0x80u8 then
+                let cp = b0.BitAnd(other = 0x1Fu8).ToU32().Shl(bits = 6u32).BitOr(other = b1.BitAnd(other = 0x3Fu8).ToU32())
+                let idx = count
+                cps[idx] = cp
+                count = count + 1
+                pos = pos + 2u32
+            else
+                let idx = count
+                cps[idx] = 0xFFFDu32
+                count = count + 1
+                pos = pos + 1u32
+            end
+        elsif ((b0 >= 0xE0u8) and (b0 <= 0xEFu8)) and ((pos + 2u32) < byte_len) then
+            let b1 = buf.LoadU8(offset = (offset + pos) + 1u32)
+            let b2 = buf.LoadU8(offset = (offset + pos) + 2u32)
+            let cont_ok = (b1.BitAnd(other = 0xC0u8) == 0x80u8) and (b2.BitAnd(other = 0xC0u8) == 0x80u8)
+            let p0 = b0.BitAnd(other = 0x0Fu8).ToU32().Shl(bits = 12u32)
+            let p1 = b1.BitAnd(other = 0x3Fu8).ToU32().Shl(bits = 6u32)
+            let p2 = b2.BitAnd(other = 0x3Fu8).ToU32()
+            let cp = p0.BitOr(other = p1).BitOr(other = p2)
+            let valid3 = (cont_ok and (cp >= 0x0800u32)) and ((cp < 0xD800u32) or (cp > 0xDFFFu32))
+            if valid3 then
+                let idx = count
+                cps[idx] = cp
+                count = count + 1
+                pos = pos + 3u32
+            else
+                let idx = count
+                cps[idx] = 0xFFFDu32
+                count = count + 1
+                pos = pos + 1u32
+            end
+        elsif ((b0 >= 0xF0u8) and (b0 <= 0xF4u8)) and ((pos + 3u32) < byte_len) then
+            let b1 = buf.LoadU8(offset = (offset + pos) + 1u32)
+            let b2 = buf.LoadU8(offset = (offset + pos) + 2u32)
+            let b3 = buf.LoadU8(offset = (offset + pos) + 3u32)
+            let cont_ok = ((b1.BitAnd(other = 0xC0u8) == 0x80u8) and (b2.BitAnd(other = 0xC0u8) == 0x80u8)) and (b3.BitAnd(other = 0xC0u8) == 0x80u8)
+            let p0 = b0.BitAnd(other = 0x07u8).ToU32().Shl(bits = 18u32)
+            let p1 = b1.BitAnd(other = 0x3Fu8).ToU32().Shl(bits = 12u32)
+            let p2 = b2.BitAnd(other = 0x3Fu8).ToU32().Shl(bits = 6u32)
+            let p3 = b3.BitAnd(other = 0x3Fu8).ToU32()
+            let cp = p0.BitOr(other = p1).BitOr(other = p2).BitOr(other = p3)
+            let valid4 = (cont_ok and (cp >= 0x0001_0000u32)) and (cp <= 0x0010_FFFFu32)
+            if valid4 then
+                let idx = count
+                cps[idx] = cp
+                count = count + 1
+                pos = pos + 4u32
+            else
+                let idx = count
+                cps[idx] = 0xFFFDu32
+                count = count + 1
+                pos = pos + 1u32
+            end
+        else
+            let idx = count
+            cps[idx] = 0xFFFDu32
+            count = count + 1
+            pos = pos + 1u32
+        end
+    end
+    ret (count, cps)
+end
+
+// Unicode combining mark / Arabic harakat / transparent check (UAX #29 + Arabic).
+func IsCombiningMark
+    cp : u32
+yields bool
+    if (cp >= 0x0300u32) and (cp <= 0x036Fu32) then
+        ret true
+    end
+    if (cp >= 0x064Bu32) and (cp <= 0x065Fu32) then
+        ret true
+    end
+    if cp == 0x0670u32 then
+        ret true
+    end
+    if (cp >= 0xFE00u32) and (cp <= 0xFE0Fu32) then
+        ret true
+    end
+    ret false
+end
+
+func IsArabicAlef
+    cp : u32
+yields bool
+    ret ((cp == 0x0622u32) or (cp == 0x0623u32)) or ((cp == 0x0625u32) or (cp == 0x0627u32))
+end
+
+func IsArabicLetter
+    cp : u32
+yields bool
+    ret ((cp >= 0x0600u32) and (cp <= 0x06FFu32)) or ((cp >= 0x0750u32) and (cp <= 0x077Fu32))
+end
+
+// Classifies Arabic joining class (falling back to Unicode standard ranges when not explicitly in HVGF table).
+func ClassifyArabicJoining
+    buf : hw.UxDmaBuf
+    font : HvgfFontView
+    cp : u32
+yields u8
+    if IsCombiningMark(cp = cp) then
+        ret ArabicTransparent()
+    end
+    if (cp == 0x0640u32) or (cp == 0x200Du32) then
+        ret ArabicJoinCausing()
+    end
+    let rule = LookupArabicForm(buf = buf, font = font, codepoint = cp)
+    if rule.found then
+        ret rule.joining_class
+    end
+    if not IsArabicLetter(cp = cp) then
+        ret ArabicNonJoining()
+    end
+    // Right-joining Arabic letters: Alef forms, Teh Marbuta, Dal/Thal, Reh/Zain, Waw forms, Alef Maksura.
+    if IsArabicAlef(cp = cp) or ((cp == 0x0629u32) or ((cp >= 0x062Fu32) and (cp <= 0x0632u32))) then
+        ret ArabicRightJoining()
+    end
+    if (cp == 0x0648u32) or (cp == 0x0624u32) then
+        ret ArabicRightJoining()
+    end
+    ret ArabicDualJoining()
+end
+
+// UAX #9 Bidi character classification.
+func ClassifyBidi
+    cp : u32
+yields u8
+    if IsCombiningMark(cp = cp) then
+        ret BidiNSM()
+    end
+    if (cp >= 0x0030u32) and (cp <= 0x0039u32) then
+        ret BidiEN()
+    end
+    if (cp >= 0x0660u32) and (cp <= 0x0669u32) then
+        ret BidiAN()
+    end
+    if (((cp >= 0x0600u32) and (cp <= 0x06FFu32)) or ((cp >= 0x0750u32) and (cp <= 0x077Fu32))) or (((cp >= 0xFB50u32) and (cp <= 0xFDFFu32)) or ((cp >= 0xFE70u32) and (cp <= 0xFEFFu32))) then
+        ret BidiAL()
+    end
+    if (cp >= 0x0590u32) and (cp <= 0x05FFu32) then
+        ret BidiR()
+    end
+    if (cp == 0x002Bu32) or (cp == 0x002Du32) then
+        ret BidiES()
+    end
+    if ((cp == 0x002Eu32) or (cp == 0x003Au32)) or (cp == 0x002Cu32) then
+        ret BidiCS()
+    end
+    if (cp == 0x0020u32) or (cp == 0x0009u32) then
+        ret BidiWS()
+    end
+    if (((cp >= 0x0041u32) and (cp <= 0x005Au32)) or ((cp >= 0x0061u32) and (cp <= 0x007Au32))) or ((cp >= 0x00C0u32) and (cp <= 0x024Fu32)) then
+        ret BidiL()
+    end
+    ret BidiON()
+end
+
+// Full Unicode shaping pipeline:
+//   1. UAX #29 grapheme cluster boundary count
+//   2. UAX #9 Bidi paragraph direction + weak/neutral/numeric resolution + visual level reordering
+//      (strictly preserving LTR IPv4 & ports like "127.0.0.1:4318" and RTL Arabic + embedded LTR digits!)
+//   3. Arabic contextual joining (Isolated/Initial/Medial/Final) + mandatory Lam-Alef ligature
+//      (including intervening transparent harakat!)
+//   4. Latin combining mark anchor attachment
+//   5. UAX #14 grapheme-safe line wrapping against max_width_fu (0 = no wrap).
+func ShapeCodepoints
+    buf : hw.UxDmaBuf
+    font : HvgfFontView
+    cps : Array[64, u32]
+    cp_count : i32
+    max_width_fu : i32
+yields ShapedRun
+    var out_gids : Array[64, u32] = mut [0u32; 64]
+    var out_levels : Array[64, u8] = mut [0u8; 64]
+    var out_vis : Array[64, i32] = mut [0; 64]
+    var out_adv : Array[64, i32] = mut [0; 64]
+    var out_mdx : Array[64, i32] = mut [0; 64]
+    var out_mdy : Array[64, i32] = mut [0; 64]
+    var out_mark : Array[64, u8] = mut [0u8; 64]
+    var out_breaks : Array[16, i32] = mut [0; 16]
+
+    if (cp_count <= 0) or (cp_count > 64) then
+        ret ShapedRun with
+            glyph_count = 0, is_rtl_base = false, total_advance_fu = 0,
+            grapheme_count = 0, line_count = 1,
+            glyph_ids = out_gids, bidi_levels = out_levels, visual_order = out_vis,
+            x_advances = out_adv, mark_dx = out_mdx, mark_dy = out_mdy,
+            is_mark = out_mark, line_breaks = out_breaks
+        end
+    end
+
+    // 1. Determine base paragraph direction (first strong L/R/AL) and UAX #29 grapheme count.
+    var is_rtl : bool = false
+    var found_strong : bool = false
+    var g_clusters : i32 = 0
+    var i : i32 = 0
+    while i < cp_count do
+        let cp = cps[i]
+        let bc = ClassifyBidi(cp = cp)
+        if not found_strong then
+            if bc == BidiL() then
+                is_rtl = false
+                found_strong = true
+            elsif (bc == BidiR()) or (bc == BidiAL()) then
+                is_rtl = true
+                found_strong = true
+            end
+        end
+        // UAX #29 cluster boundary: new cluster unless combining mark, ZWJ-joined, or LF after CR.
+        var starts_cluster : bool = true
+        if i > 0 then
+            let prev_cp = cps[i - 1]
+            if IsCombiningMark(cp = cp) or (cp == 0x200Du32) or (prev_cp == 0x200Du32) then
+                starts_cluster = false
+            elsif (prev_cp == 0x000Du32) and (cp == 0x000Au32) then
+                starts_cluster = false
+            end
+        end
+        if starts_cluster then
+            g_clusters = g_clusters + 1
+        end
+        i = i + 1
+    end
+
+    // 2. Classify Arabic joining classes for all input codepoints.
+    var jc : Array[64, u8] = mut [0u8; 64]
+    i = 0
+    while i < cp_count do
+        jc[i] = ClassifyArabicJoining(buf = buf, font = font, cp = cps[i])
+        i = i + 1
+    end
+
+    // 3. Emit shaped glyphs with Arabic contextual forms + mandatory Lam-(harakat*)-Alef ligature + mark anchors.
+    var g_count : i32 = 0
+    var last_base_gid : u32 = 0u32
+    var has_base_gid : bool = false
+    var glyph_cp : Array[64, u32] = mut [0u32; 64]
+    var consumed : Array[64, u8] = mut [0u8; 64]
+
+    i = 0
+    while (i < cp_count) and (g_count < 64) do
+        if consumed[i] == 1u8 then
+            i = i + 1
+        else
+            let cp = cps[i]
+            let cls = jc[i]
+
+            // Check mandatory Lam (U+0644) + optional transparent harakat + Alef ligature!
+            var did_lig : bool = false
+            if cp == 0x0644u32 then
+                var look : i32 = i + 1
+                var scan_look : bool = true
+                while (look < cp_count) and scan_look do
+                    if jc[look] == ArabicTransparent() then
+                        look = look + 1
+                    else
+                        scan_look = false
+                    end
+                end
+                var found_alef : bool = false
+                if look < cp_count then
+                    found_alef = IsArabicAlef(cp = cps[look])
+                end
+                if found_alef then
+                    // Check whether Lam joins to preceding letter (Final vs Isolated Lam-Alef).
+                    var prev_joins : bool = false
+                    var p : i32 = i - 1
+                    var scan_p : bool = true
+                    while (p >= 0) and scan_p do
+                        if jc[p] == ArabicTransparent() then
+                            p = p - 1
+                        else
+                            scan_p = false
+                        end
+                    end
+                    if p >= 0 then
+                        let pcls = jc[p]
+                        if (pcls == ArabicDualJoining()) or (pcls == ArabicJoinCausing()) then
+                            prev_joins = true
+                        end
+                    end
+
+                    let lam_rule = LookupArabicForm(buf = buf, font = font, codepoint = 0x0644u32)
+                    let alef_rule = LookupArabicForm(buf = buf, font = font, codepoint = cps[look])
+                    var lam_g : u32 = LookupGlyph(buf = buf, font = font, codepoint = 0x0644u32)
+                    var alef_g : u32 = LookupGlyph(buf = buf, font = font, codepoint = cps[look])
+                    if lam_rule.found then
+                        if prev_joins then
+                            lam_g = lam_rule.med_glyph
+                        else
+                            lam_g = lam_rule.ini_glyph
+                        end
+                    end
+                    if alef_rule.found then
+                        alef_g = alef_rule.fin_glyph
+                    end
+
+                    let (has_lig, lig_gid) = LookupLigature(buf = buf, font = font, first_g = lam_g, second_g = alef_g)
+                    // Also check isolated/base pair fallback in HVGF ligature table.
+                    var final_lig_g : u32 = lig_gid
+                    var got_lig : bool = has_lig
+                    if not got_lig then
+                        let base_lam = LookupGlyph(buf = buf, font = font, codepoint = 0x0644u32)
+                        let base_alef = LookupGlyph(buf = buf, font = font, codepoint = cps[look])
+                        let (has_lig2, lig_gid2) = LookupLigature(buf = buf, font = font, first_g = base_lam, second_g = base_alef)
+                        if has_lig2 then
+                            got_lig = true
+                            final_lig_g = lig_gid2
+                        end
+                    end
+                    if not got_lig then
+                        // Fallback to Arabic Presentation Forms-B Lam-Alef codepoint (U+FEFB isolated / U+FEFC final).
+                        var pres_cp : u32 = 0xFEFBu32
+                        if prev_joins then
+                            pres_cp = 0xFEFCu32
+                        end
+                        let pres_g = LookupGlyph(buf = buf, font = font, codepoint = pres_cp)
+                        if pres_g != 0u32 then
+                            got_lig = true
+                            final_lig_g = pres_g
+                        end
+                    end
+
+                    if got_lig then
+                        let gi = g_count
+                        out_gids[gi] = final_lig_g
+                        glyph_cp[gi] = 0xFEFBu32
+                        out_mark[gi] = 0u8
+                        last_base_gid = final_lig_g
+                        has_base_gid = true
+                        let met = ReadGlyphMetric(buf = buf, font = font, glyph_id = final_lig_g)
+                        out_adv[gi] = met.advance_width
+                        g_count = g_count + 1
+                        consumed[look] = 1u8
+                        // Emit any intervening transparent harakat attached to this ligature!
+                        var h_idx : i32 = i + 1
+                        while (h_idx < look) and (g_count < 64) do
+                            let h_cp = cps[h_idx]
+                            let h_gid = LookupGlyph(buf = buf, font = font, codepoint = h_cp)
+                            let anchor = LookupMarkAnchor(buf = buf, font = font, base_g = final_lig_g, mark_g = h_gid)
+                            let mi = g_count
+                            out_gids[mi] = h_gid
+                            glyph_cp[mi] = h_cp
+                            out_mark[mi] = 1u8
+                            out_adv[mi] = 0
+                            if anchor.found then
+                                out_mdx[mi] = anchor.dx
+                                out_mdy[mi] = anchor.dy
+                            end
+                            g_count = g_count + 1
+                            consumed[h_idx] = 1u8
+                            h_idx = h_idx + 1
+                        end
+                        did_lig = true
+                    end
+                end
+            end
+
+            if not did_lig then
+                var gid : u32 = LookupGlyph(buf = buf, font = font, codepoint = cp)
+                let arule = LookupArabicForm(buf = buf, font = font, codepoint = cp)
+                if arule.found and ((cls == ArabicRightJoining()) or (cls == ArabicDualJoining())) then
+                    // Check join-prev (skipping transparent marks)
+                    var join_prev : bool = false
+                    var p : i32 = i - 1
+                    var scan_p2 : bool = true
+                    while (p >= 0) and scan_p2 do
+                        if jc[p] == ArabicTransparent() then
+                            p = p - 1
+                        else
+                            scan_p2 = false
+                        end
+                    end
+                    if p >= 0 then
+                        let pc = jc[p]
+                        if (pc == ArabicDualJoining()) or (pc == ArabicJoinCausing()) then
+                            join_prev = true
+                        end
+                    end
+                    // Check join-next (skipping transparent marks)
+                    var join_next : bool = false
+                    if cls == ArabicDualJoining() then
+                        var nx : i32 = i + 1
+                        var scan_nx : bool = true
+                        while (nx < cp_count) and scan_nx do
+                            if jc[nx] == ArabicTransparent() then
+                                nx = nx + 1
+                            else
+                                scan_nx = false
+                            end
+                        end
+                        if nx < cp_count then
+                            let nc = jc[nx]
+                            if ((nc == ArabicRightJoining()) or (nc == ArabicDualJoining())) or (nc == ArabicJoinCausing()) then
+                                join_next = true
+                            end
+                        end
+                    end
+                    if join_prev and join_next then
+                        gid = arule.med_glyph
+                    elsif join_prev then
+                        gid = arule.fin_glyph
+                    elsif join_next then
+                        gid = arule.ini_glyph
+                    else
+                        gid = arule.iso_glyph
+                    end
+                end
+
+                let gi = g_count
+                out_gids[gi] = gid
+                glyph_cp[gi] = cp
+                if IsCombiningMark(cp = cp) then
+                    out_mark[gi] = 1u8
+                    out_adv[gi] = 0
+                    if has_base_gid then
+                        let anchor = LookupMarkAnchor(buf = buf, font = font, base_g = last_base_gid, mark_g = gid)
+                        if anchor.found then
+                            out_mdx[gi] = anchor.dx
+                            out_mdy[gi] = anchor.dy
+                        else
+                            // Default centered diacritic offset when anchor not listed explicitly.
+                            out_mdx[gi] = 0
+                            out_mdy[gi] = 160
+                        end
+                    end
+                else
+                    out_mark[gi] = 0u8
+                    last_base_gid = gid
+                    has_base_gid = true
+                    let met = ReadGlyphMetric(buf = buf, font = font, glyph_id = gid)
+                    out_adv[gi] = met.advance_width
+                end
+                g_count = g_count + 1
+            end
+            i = i + 1
+        end
+    end
+
+    // 4. UAX #9 Bidi level resolution over emitted glyphs.
+    var base_lvl : u8 = 0u8
+    if is_rtl then
+        base_lvl = 1u8
+    end
+    var btypes : Array[64, u8] = mut [0u8; 64]
+    i = 0
+    while i < g_count do
+        btypes[i] = ClassifyBidi(cp = glyph_cp[i])
+        i = i + 1
+    end
+
+    // W1 (NSM inherits previous) & W4 (EN CS/ES EN -> EN, e.g., 127.0.0.1:4318!).
+    i = 0
+    while i < g_count do
+        if btypes[i] == BidiNSM() then
+            if i > 0 then
+                btypes[i] = btypes[i - 1]
+            else
+                if is_rtl then
+                    btypes[i] = BidiR()
+                else
+                    btypes[i] = BidiL()
+                end
+            end
+        end
+        i = i + 1
+    end
+    i = 1
+    while (i + 1) < g_count do
+        if (btypes[i] == BidiCS()) or (btypes[i] == BidiES()) then
+            if (btypes[i - 1] == BidiEN()) and (btypes[i + 1] == BidiEN()) then
+                btypes[i] = BidiEN()
+            elsif (btypes[i - 1] == BidiAN()) and (btypes[i + 1] == BidiAN()) then
+                btypes[i] = BidiAN()
+            end
+        end
+        i = i + 1
+    end
+
+    // Assign resolved embedding levels (I1/I2):
+    //   LTR base (0): L/EN/CS-in-EN -> 0, R/AL -> 1, AN -> 2
+    //   RTL base (1): R/AL -> 1, L/EN/AN -> 2 (embedded LTR runs & digits stay LTR inside RTL!)
+    i = 0
+    while i < g_count do
+        let bt = btypes[i]
+        if base_lvl == 0u8 then
+            if (bt == BidiR()) or (bt == BidiAL()) then
+                out_levels[i] = 1u8
+            elsif bt == BidiAN() then
+                out_levels[i] = 2u8
+            else
+                out_levels[i] = 0u8
+            end
+        else
+            if ((bt == BidiL()) or (bt == BidiEN())) or (bt == BidiAN()) then
+                out_levels[i] = 2u8
+            else
+                out_levels[i] = 1u8
+            end
+        end
+        out_vis[i] = i
+        i = i + 1
+    end
+
+    // L2 visual reordering: reverse contiguous runs at level >= 2, then level >= 1.
+    var lvl_pass : u8 = 2u8
+    while lvl_pass >= 1u8 do
+        var s : i32 = 0
+        while s < g_count do
+            if out_levels[out_vis[s]] >= lvl_pass then
+                var e : i32 = s
+                var scan_e : bool = true
+                while ((e + 1) < g_count) and scan_e do
+                    if out_levels[out_vis[e + 1]] >= lvl_pass then
+                        e = e + 1
+                    else
+                        scan_e = false
+                    end
+                end
+                var l : i32 = s
+                var r : i32 = e
+                while l < r do
+                    let tmp = out_vis[l]
+                    out_vis[l] = out_vis[r]
+                    out_vis[r] = tmp
+                    l = l + 1
+                    r = r - 1
+                end
+                s = e + 1
+            else
+                s = s + 1
+            end
+        end
+        lvl_pass = lvl_pass - 1u8
+    end
+
+    // 5. Total advance & UAX #14 grapheme-safe line wrapping (never splits between base and combining mark!).
+    var total_adv : i32 = 0
+    var cur_w : i32 = 0
+    var lines : i32 = 1
+    var last_space_break : i32 = -1
+    var line_start : i32 = 0
+    i = 0
+    while i < g_count do
+        let adv = out_adv[i]
+        total_adv = total_adv + adv
+        if glyph_cp[i] == 0x0020u32 then
+            last_space_break = i + 1
+        end
+        if max_width_fu > 0 then
+            if ((cur_w + adv) > max_width_fu) and ((i > line_start) and (out_mark[i] == 0u8)) then
+                var brk : i32 = i
+                if last_space_break > line_start then
+                    brk = last_space_break
+                end
+                if (lines - 1) < 16 then
+                    let b_idx = lines - 1
+                    out_breaks[b_idx] = brk
+                end
+                lines = lines + 1
+                line_start = brk
+                last_space_break = -1
+                cur_w = 0
+                var k : i32 = brk
+                while k <= i do
+                    cur_w = cur_w + out_adv[k]
+                    k = k + 1
+                end
+            else
+                cur_w = cur_w + adv
+            end
+        end
+        i = i + 1
+    end
+
+    ret ShapedRun with
+        glyph_count = g_count
+        is_rtl_base = is_rtl
+        total_advance_fu = total_adv
+        grapheme_count = g_clusters
+        line_count = lines
+        glyph_ids = out_gids
+        bidi_levels = out_levels
+        visual_order = out_vis
+        x_advances = out_adv
+        mark_dx = out_mdx
+        mark_dy = out_mdy
+        is_mark = out_mark
+        line_breaks = out_breaks
+    end
+end
+
+// Point-to-segment squared distance helper for analytical SDF glyph rasterization.
+func PointSegDistSq
+    px : f64
+    py : f64
+    ax : f64
+    ay : f64
+    bx : f64
+    by : f64
+yields f64
+    let abx = bx - ax
+    let aby = by - ay
+    let apx = px - ax
+    let apy = py - ay
+    let ab_len2 = (abx * abx) + (aby * aby)
+    if ab_len2 <= 1.0e-9 then
+        ret (apx * apx) + (apy * apy)
+    end
+    var t : f64 = ((apx * abx) + (apy * aby)) / ab_len2
+    if t < 0.0 then
+        t = 0.0
+    elsif t > 1.0 then
+        t = 1.0
+    end
+    let dx = apx - (abx * t)
+    let dy = apy - (aby * t)
+    ret (dx * dx) + (dy * dy)
+end
+
+// Evaluates analytical signed distance field from an HVGF glyph's pure Bezier contours
+// directly into an 8-bit SDF tile in `dst_buf` at `dst_offset` (tile_w * tile_h bytes).
+// Value 128 = contour boundary, > 128 = inside glyph, < 128 = outside glyph.
+func RasterizeHvgfGlyphSdf
+    font_buf : hw.UxDmaBuf
+    font : HvgfFontView
+    glyph_id : u32
+    dst_buf : hw.UxDmaBuf
+    dst_offset : u32
+    tile_w : i32
+    tile_h : i32
+yields u32
+    if (tile_w <= 0) or (tile_h <= 0) then
+        ret 0u32
+    end
+    let tile_bytes = (tile_w * tile_h).ToU32()
+    if not hw.UxDmaCheckRange(byte_length = dst_buf.byte_length, offset = dst_offset, width = tile_bytes) then
+        ret 0u32
+    end
+
+    let met = ReadGlyphMetric(buf = font_buf, font = font, glyph_id = glyph_id)
+    var contour_range_valid : bool = false
+    if (met.contour_start >= 0) and (met.contour_count > 0) then
+        if (met.contour_start.ToU64() + met.contour_count.ToU64()) <= font.total_contours.ToU64() then
+            contour_range_valid = true
+        end
+    end
+    if (not font.valid) or (not contour_range_valid) then
+        // Empty whitespace or fallback tofu outline box.
+        var bar0 : u64 = 0u64
+        var py : i32 = 0
+        while py < tile_h do
+            var px : i32 = 0
+            while px < tile_w do
+                var val : u8 = 0u8
+                if glyph_id == 0u32 then
+                    let border = ((px == 1) or (px == (tile_w - 2))) or ((py == 1) or (py == (tile_h - 2)))
+                    if border and ((px >= 1) and ((px <= (tile_w - 2)) and ((py >= 1) and (py <= (tile_h - 2))))) then
+                        val = 220u8
+                    else
+                        val = 32u8
+                    end
+                end
+                bar0 = bar0 + dst_buf.StoreU8(offset = dst_offset + ((py * tile_w) + px).ToU32(), value = val)
+                px = px + 1
+            end
+            py = py + 1
+        end
+        if bar0 != 0u64 then
+            ret 0u32
+        end
+        ret tile_bytes
+    end
+
+    // Flatten HVGF glyph Bezier contour commands into up to 64 oriented polyline edges.
+    var seg_ax : Array[64, f64] = mut [0.0; 64]
+    var seg_ay : Array[64, f64] = mut [0.0; 64]
+    var seg_bx : Array[64, f64] = mut [0.0; 64]
+    var seg_by : Array[64, f64] = mut [0.0; 64]
+    var seg_count : i32 = 0
+
+    var cur_x : f64 = 0.0
+    var cur_y : f64 = 0.0
+    var start_x : f64 = 0.0
+    var start_y : f64 = 0.0
+    var has_start : bool = false
+
+    var c_limit : i32 = met.contour_count
+    if c_limit > 48 then
+        c_limit = 48
+    end
+
+    var ci : i32 = 0
+    while (ci < c_limit) and (seg_count < 60) do
+        let c_idx = (met.contour_start + ci).ToU32()
+        let coff = font.contours_offset + (c_idx * 28u32)
+        let kind = font_buf.LoadU8(offset = coff)
+        let x1 = font_buf.LoadF32(offset = coff + 4u32)
+        let y1 = font_buf.LoadF32(offset = coff + 8u32)
+        let x2 = font_buf.LoadF32(offset = coff + 12u32)
+        let y2 = font_buf.LoadF32(offset = coff + 16u32)
+        let x3 = font_buf.LoadF32(offset = coff + 20u32)
+        let y3 = font_buf.LoadF32(offset = coff + 24u32)
+
+        if kind == ContourMoveTo() then
+            cur_x = x1
+            cur_y = y1
+            start_x = x1
+            start_y = y1
+            has_start = true
+        elsif kind == ContourLineTo() then
+            let si = seg_count
+            seg_ax[si] = cur_x
+            seg_ay[si] = cur_y
+            seg_bx[si] = x1
+            seg_by[si] = y1
+            seg_count = seg_count + 1
+            cur_x = x1
+            cur_y = y1
+        elsif kind == ContourQuadTo() then
+            // Subdivide quadratic Bezier into 2 linear chords for crisp compact SDF.
+            let mx = ((0.25 * cur_x) + (0.5 * x1)) + (0.25 * x2)
+            let my = ((0.25 * cur_y) + (0.5 * y1)) + (0.25 * y2)
+            let s0 = seg_count
+            seg_ax[s0] = cur_x
+            seg_ay[s0] = cur_y
+            seg_bx[s0] = mx
+            seg_by[s0] = my
+            let s1 = seg_count + 1
+            seg_ax[s1] = mx
+            seg_ay[s1] = my
+            seg_bx[s1] = x2
+            seg_by[s1] = y2
+            seg_count = seg_count + 2
+            cur_x = x2
+            cur_y = y2
+        elsif kind == ContourCubicTo() then
+            let mx = (((0.125 * cur_x) + (0.375 * x1)) + (0.375 * x2)) + (0.125 * x3)
+            let my = (((0.125 * cur_y) + (0.375 * y1)) + (0.375 * y2)) + (0.125 * y3)
+            let s0 = seg_count
+            seg_ax[s0] = cur_x
+            seg_ay[s0] = cur_y
+            seg_bx[s0] = mx
+            seg_by[s0] = my
+            let s1 = seg_count + 1
+            seg_ax[s1] = mx
+            seg_ay[s1] = my
+            seg_bx[s1] = x3
+            seg_by[s1] = y3
+            seg_count = seg_count + 2
+            cur_x = x3
+            cur_y = y3
+        elsif (kind == ContourClose()) and has_start then
+            if ((cur_x - start_x).Abs() > 0.01) or ((cur_y - start_y).Abs() > 0.01) then
+                let si = seg_count
+                seg_ax[si] = cur_x
+                seg_ay[si] = cur_y
+                seg_bx[si] = start_x
+                seg_by[si] = start_y
+                seg_count = seg_count + 1
+            end
+            cur_x = start_x
+            cur_y = start_y
+            has_start = false
+        end
+        ci = ci + 1
+    end
+
+    // Map glyph bounding box with 12% margin into [0..tile_w] x [0..tile_h] (Y-flipped: font Y up, screen Y down).
+    var bx0 : f64 = met.min_x.ToF64()
+    var by0 : f64 = met.min_y.ToF64()
+    var bx1 : f64 = met.max_x.ToF64()
+    var by1 : f64 = met.max_y.ToF64()
+    if (bx1 - bx0) < 10.0 then
+        bx0 = 0.0
+        bx1 = font.units_per_em.ToF64() * 0.6
+    end
+    if (by1 - by0) < 10.0 then
+        by0 = font.descender.ToF64()
+        by1 = font.ascender.ToF64()
+    end
+    let pad_x = (bx1 - bx0) * 0.12
+    let pad_y = (by1 - by0) * 0.12
+    let min_fx = bx0 - pad_x
+    let max_fx = bx1 + pad_x
+    let min_fy = by0 - pad_y
+    let max_fy = by1 + pad_y
+    let span_x = max_fx - min_fx
+    let span_y = max_fy - min_fy
+    var spread : f64 = span_x * 0.18
+    if (span_y * 0.18) > spread then
+        spread = span_y * 0.18
+    end
+    if spread < 1.0 then
+        spread = 1.0
+    end
+
+    var bar : u64 = 0u64
+    var py : i32 = 0
+    while py < tile_h do
+        let fy = max_fy - (((py.ToF64() + 0.5) / tile_h.ToF64()) * span_y)
+        var px : i32 = 0
+        while px < tile_w do
+            let fx = min_fx + (((px.ToF64() + 0.5) / tile_w.ToF64()) * span_x)
+            var min_d2 : f64 = 1.0e18
+            var crossings : i32 = 0
+            var si : i32 = 0
+            while si < seg_count do
+                let ax = seg_ax[si]
+                let ay = seg_ay[si]
+                let bx = seg_bx[si]
+                let by = seg_by[si]
+                let d2 = PointSegDistSq(px = fx, py = fy, ax = ax, ay = ay, bx = bx, by = by)
+                if d2 < min_d2 then
+                    min_d2 = d2
+                end
+                // Horizontal ray crossing test for inside/outside parity.
+                if ((ay > fy) != (by > fy)) then
+                    let x_int = ax + (((fy - ay) * (bx - ax)) / (by - ay))
+                    if fx < x_int then
+                        crossings = crossings + 1
+                    end
+                end
+                si = si + 1
+            end
+
+            let dist = min_d2.Sqrt()
+            var signed_d : f64 = -dist
+            if (crossings % 2) == 1 then
+                signed_d = dist
+            end
+            let norm = sg.ClampF64(v = 0.5 + (signed_d / (2.0 * spread)), lo = 0.0, hi = 1.0)
+            let bval = (norm * 255.0).Floor().ToU8()
+            bar = bar + dst_buf.StoreU8(offset = dst_offset + ((py * tile_w) + px).ToU32(), value = bval)
+            px = px + 1
+        end
+        py = py + 1
+    end
+
+    if bar != 0u64 then
+        ret 0u32
+    end
+    ret tile_bytes
+end
+
+// Fast built-in analytical 6x8 SDF micro-glyph generator for HUD digits, uppercase, and punctuation
+// (used by the JulianDate UTC Clock HUD and Vault Unlock prompt even without a 407 KiB font buffer attached).
+func MicroGlyphRowBits
+    ch : u8
+    row : i32
+yields u8
+    // 5-bit rows (bit 4..0 left-to-right), rows 0..6.
+    if (row < 0) or (row > 6) then
+        ret 0u8
+    end
+    if ch == 48u8 then // '0'
+        if (row == 0) or (row == 6) then ret 14u8 elsif row == 3 then ret 21u8 else ret 17u8 end
+    elsif ch == 49u8 then // '1'
+        if row == 0 then ret 4u8 elsif row == 1 then ret 12u8 elsif row == 6 then ret 14u8 else ret 4u8 end
+    elsif ch == 50u8 then // '2'
+        if row == 0 then ret 14u8 elsif row == 1 then ret 17u8 elsif row == 2 then ret 1u8 elsif row == 3 then ret 6u8 elsif row == 4 then ret 8u8 elsif row == 5 then ret 16u8 else ret 31u8 end
+    elsif ch == 51u8 then // '3'
+        if (row == 0) or (row == 6) then ret 14u8 elsif row == 3 then ret 6u8 elsif (row == 1) or (row == 5) then ret 17u8 else ret 1u8 end
+    elsif ch == 52u8 then // '4'
+        if row < 3 then ret 17u8 elsif row == 3 then ret 31u8 else ret 1u8 end
+    elsif ch == 53u8 then // '5'
+        if row == 0 then ret 31u8 elsif row < 3 then ret 16u8 elsif row == 3 then ret 30u8 elsif row == 6 then ret 30u8 else ret 1u8 end
+    elsif ch == 54u8 then // '6'
+        if row == 0 then ret 14u8 elsif row < 3 then ret 16u8 elsif row == 3 then ret 30u8 elsif row == 6 then ret 14u8 else ret 17u8 end
+    elsif ch == 55u8 then // '7'
+        if row == 0 then ret 31u8 elsif row == 1 then ret 1u8 elsif row == 2 then ret 2u8 elsif row == 3 then ret 4u8 else ret 8u8 end
+    elsif ch == 56u8 then // '8'
+        if ((row == 0) or (row == 3)) or (row == 6) then ret 14u8 else ret 17u8 end
+    elsif ch == 57u8 then // '9'
+        if (row == 0) or (row == 3) then ret 14u8 elsif row < 3 then ret 17u8 elsif row == 6 then ret 14u8 else ret 1u8 end
+    elsif ch == 45u8 then // '-'
+        if row == 3 then ret 14u8 else ret 0u8 end
+    elsif ch == 58u8 then // ':'
+        if (row == 2) or (row == 5) then ret 4u8 else ret 0u8 end
+    elsif ch == 46u8 then // '.'
+        if row == 6 then ret 4u8 else ret 0u8 end
+    elsif ch == 60u8 then // '<'
+        if row == 3 then ret 16u8 elsif (row == 2) or (row == 4) then ret 8u8 elsif (row == 1) or (row == 5) then ret 4u8 else ret 2u8 end
+    elsif ch == 62u8 then // '>'
+        if row == 3 then ret 1u8 elsif (row == 2) or (row == 4) then ret 2u8 elsif (row == 1) or (row == 5) then ret 4u8 else ret 8u8 end
+    elsif ch == 32u8 then // ' '
+        ret 0u8
+    elsif (ch == 85u8) or (ch == 117u8) then // 'U'
+        if row == 6 then ret 14u8 else ret 17u8 end
+    elsif (ch == 84u8) or (ch == 116u8) then // 'T'
+        if row == 0 then ret 31u8 else ret 4u8 end
+    elsif (ch == 67u8) or (ch == 99u8) then // 'C'
+        if (row == 0) or (row == 6) then ret 14u8 else ret 16u8 end
+    elsif (ch == 74u8) or (ch == 106u8) then // 'J'
+        if row == 0 then ret 7u8 elsif row == 6 then ret 14u8 elsif row == 5 then ret 17u8 else ret 2u8 end
+    elsif (ch == 68u8) or (ch == 100u8) then // 'D'
+        if (row == 0) or (row == 6) then ret 28u8 else ret 18u8 end
+    elsif (ch == 86u8) or (ch == 118u8) then // 'V'
+        if row < 4 then ret 17u8 elsif row < 6 then ret 10u8 else ret 4u8 end
+    elsif (ch == 76u8) or (ch == 108u8) then // 'L'
+        if row == 6 then ret 31u8 else ret 16u8 end
+    elsif (ch == 75u8) or (ch == 107u8) then // 'K'
+        if row == 3 then ret 24u8 elsif (row == 2) or (row == 4) then ret 20u8 else ret 18u8 end
+    else
+        // Crisp geometric glyph block for other printable characters.
+        if (row == 0) or (row == 6) then ret 14u8 else ret 17u8 end
+    end
+end
+
+// Writes a compact 6x8 = 48-byte 8-bit SDF tile for an ASCII character into `dst_buf` at `dst_offset`.
+func RasterizeAsciiMicroSdf
+    ch : u8
+    dst_buf : hw.UxDmaBuf
+    dst_offset : u32
+yields u32
+    var bar : u64 = 0u64
+    var row : i32 = 0
+    while row < 8 do
+        let bits = MicroGlyphRowBits(ch = ch, row = row)
+        var col : i32 = 0
+        while col < 6 do
+            var v : u8 = 24u8
+            if col < 5 then
+                let shift = (4 - col).ToU32()
+                if bits.Shr(bits = shift).BitAnd(other = 1u8) != 0u8 then
+                    v = 232u8
+                end
+            end
+            bar = bar + dst_buf.StoreU8(offset = dst_offset + ((row * 6) + col).ToU32(), value = v)
+            col = col + 1
+        end
+        row = row + 1
+    end
+    if bar != 0u64 then
+        ret 0u32
+    end
+    ret 48u32
+end

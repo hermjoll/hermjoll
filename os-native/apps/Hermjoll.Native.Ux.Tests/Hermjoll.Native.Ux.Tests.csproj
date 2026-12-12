@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <AssemblyName>Hermjoll.Native.Ux.Tests</AssemblyName>
+    <RootNamespace>Hermjoll.Native.Ux.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\tcb\Hermjoll.Native.Tcb\Hermjoll.Native.Tcb.csproj" />
+    <ProjectReference Include="..\..\identity\Hermjoll.Native.Identity\Hermjoll.Native.Identity.csproj" />
+    <ProjectReference Include="..\..\ux-shell\Hermjoll.Native.UxShell\Hermjoll.Native.UxShell.csproj" />
+    <ProjectReference Include="..\Hermjoll.Native.Apps\Hermjoll.Native.Apps.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\isa\Laeradr.Isa\Laeradr.Isa.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\simulator\Laeradr.Simulator\Laeradr.Simulator.csproj" />
+    <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\frontend\Verdandi.Frontend\Verdandi.Frontend.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\compiler\Verdandi.Compiler\Verdandi.Compiler.csproj" />
+    <ProjectReference Include="..\..\..\verdandi\stdlib\Verdandi.Stdlib\Verdandi.Stdlib.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,1262 @@
+// HermjollOS Native 3D Atelier Gallery Scene Graph (ux/scene_graph)
+// Pure unprivileged Verdandi (AllowExternLasm = false).
+// Implements canonical 5.0 m curved cylinder Gallery, 3:4 portrait compartment slots,
+// non-clumping RememberedSlot placement, drag preview with neighbor displacement & exact snap-back,
+// middle-drag yaw orbit + Y-translation (never Y-rotation), wheel FOV zoom, 4-layer Z-order,
+// Layer 2 companion sheets, Persona filter visibility/audio-mute, and "HGAL" binary snapshot codec.
+
+import std/math as math
+import ux/hw_bridge as hw
+
+// Standardized UX error codes (matching SPEC-UX-SPATIAL-WORKSPACES).
+func UxOk yields u16 ret 0x0000u16 end
+func ErrInvalidArgument yields u16 ret 0x0002u16 end
+func ErrPermissionDenied yields u16 ret 0x8001u16 end
+func ErrVaultLocked yields u16 ret 0x8280u16 end
+func ErrSlotOverlap yields u16 ret 0x8400u16 end
+func ErrNotFound yields u16 ret 0x8401u16 end
+func ErrInputLocked yields u16 ret 0x8402u16 end
+func ErrPersonaFilteredOut yields u16 ret 0x8403u16 end
+func ErrTableFull yields u16 ret 0x8405u16 end
+
+// Canonical 3D Gallery geometry constants (SPEC-UX-SPATIAL-WORKSPACES).
+func CylinderRadiusMeters yields f64 ret 5.0 end
+func SlotPitchDeg yields f64 ret 16.0 end
+func SlotWidthMeters yields f64 ret 1.222 end
+func SlotHeightMeters yields f64 ret 1.62 end
+func NominalSurfaceWidthPx yields i32 ret 390 end
+func NominalSurfaceHeightPx yields i32 ret 520 end
+func DefaultRowCount yields i32 ret 3 end
+func MaxRowCount yields i32 ret 4 end
+func RowSpacingMeters yields f64 ret 1.82 end
+func DefaultCameraFovDeg yields f64 ret 48.0 end
+func MinCameraFovDeg yields f64 ret 24.0 end
+func MaxCameraFovDeg yields f64 ret 118.0 end
+
+// Device profiles.
+func DeviceProfileDesktop yields u8 ret 0u8 end
+func DeviceProfileArPassThrough yields u8 ret 1u8 end
+func DeviceProfilePhone yields u8 ret 2u8 end
+
+// Strict 4-layer Z-order (Back -> Front).
+func ZLayerRealWorldAnchor yields u8 ret 0u8 end
+func ZLayerGalleryCylinder yields u8 ret 1u8 end
+func ZLayerTransientSheet yields u8 ret 2u8 end
+func ZLayerViewportHud yields u8 ret 3u8 end
+
+// Companion sheet kinds on Layer 2.
+func SheetKindNotes yields u8 ret 0u8 end
+func SheetKindLog yields u8 ret 1u8 end
+func SheetKindCode yields u8 ret 2u8 end
+func SheetKindHistory yields u8 ret 3u8 end
+func SheetKindForkMerge yields u8 ret 4u8 end
+func SheetKindSystemLog yields u8 ret 5u8 end
+
+// Sheet docking placements.
+func SheetDockOverParent yields u8 ret 0u8 end
+func SheetDockBesideRight yields u8 ret 1u8 end
+func SheetDockBesideLeft yields u8 ret 2u8 end
+
+// Attention urgency levels (never steal keyboard focus).
+func AttentionNone yields u8 ret 0u8 end
+func AttentionAmbient yields u8 ret 1u8 end
+func AttentionActionRequired yields u8 ret 2u8 end
+
+// Migration transit states.
+func TransitLocal yields u8 ret 0u8 end
+func TransitRemote yields u8 ret 1u8 end
+func TransitMigrating yields u8 ret 2u8 end
+
+// Themes.
+func ThemeLightAtelier yields u8 ret 0u8 end
+func ThemeDarkDrafting yields u8 ret 1u8 end
+func ThemeHighContrast yields u8 ret 2u8 end
+
+// "HGAL" binary snapshot header magic ("HGAL" LE = 0x4C414748) & version 1.
+func HgalMagic yields u32 ret 0x4C41_4748u32 end
+func HgalVersion1 yields u16 ret 1u16 end
+
+// Projected 2D screen quad for a 3D curved cylinder slot.
+struct ProjectedSlot
+has
+    visible : bool
+    slot_index : i32
+    comp_id : u64
+    screen_x : i32
+    screen_y : i32
+    screen_w : i32
+    screen_h : i32
+    curvature : f64
+    depth_m : f64
+    rel_yaw_deg : f64
+end
+
+// Helper: wrap angle in degrees into [-180.0, 180.0) in O(1), safe on NaN/Infinity!
+func WrapDeg180
+    deg : f64
+yields f64
+    if not hw.IsFiniteF64(v = deg) then
+        ret 0.0
+    end
+    let k = ((deg + 180.0) / 360.0).Floor()
+    var a : f64 = deg - (k * 360.0)
+    if a >= 180.0 then
+        a = a - 360.0
+    elsif a < (-180.0) then
+        a = a + 360.0
+    end
+    ret a
+end
+
+func ClampF64
+    v : f64
+    lo : f64
+    hi : f64
+yields f64
+    if not hw.IsFiniteF64(v = v) then
+        ret lo
+    end
+    if v < lo then
+        ret lo
+    elsif v > hi then
+        ret hi
+    end
+    ret v
+end
+
+func DegToRad
+    deg : f64
+yields f64
+    ret deg * (math.Pi() / 180.0)
+end
+
+// Top-level lookup helpers over fixed tables (no sibling self-method calls inside structs).
+func FindCompartmentIdx
+    active : Array[16, u8]
+    ids : Array[16, u64]
+    comp_id : u64
+yields i32
+    var i : i32 = 0
+    while i < 16 do
+        if (active[i] == 1u8) and (ids[i] == comp_id) then
+            ret i
+        end
+        i = i + 1
+    end
+    ret -1
+end
+
+func FindCompartmentAtSlot
+    active : Array[16, u8]
+    galleries : Array[16, u32]
+    cols : Array[16, i32]
+    rows : Array[16, i32]
+    gallery_id : u32
+    col : i32
+    row : i32
+    ignore_idx : i32
+yields i32
+    var i : i32 = 0
+    while i < 16 do
+        if ((i != ignore_idx) and (active[i] == 1u8)) and ((galleries[i] == gallery_id) and ((cols[i] == col) and (rows[i] == row))) then
+            ret i
+        end
+        i = i + 1
+    end
+    ret -1
+end
+
+func IsPersonaVisibleInTable
+    p_active : Array[8, u8]
+    p_ids : Array[8, u32]
+    p_vis : Array[8, u8]
+    persona_id : u32
+yields bool
+    var i : i32 = 0
+    while i < 8 do
+        if (p_active[i] == 1u8) and (p_ids[i] == persona_id) then
+            ret p_vis[i] != 0u8
+        end
+        i = i + 1
+    end
+    // Unregistered persona defaults to visible so default compartments render cleanly.
+    ret true
+end
+
+func IsPersonaMutedInTable
+    p_active : Array[8, u8]
+    p_ids : Array[8, u32]
+    p_muted : Array[8, u8]
+    persona_id : u32
+yields bool
+    var i : i32 = 0
+    while i < 8 do
+        if (p_active[i] == 1u8) and (p_ids[i] == persona_id) then
+            ret p_muted[i] != 0u8
+        end
+        i = i + 1
+    end
+    ret false
+end
+
+// Computes 3D cylinder world position (x, y, z) for a (col, row) RememberedSlot.
+func ComputeSlotWorldPos
+    col : i32
+    row : i32
+    row_count : i32
+yields math.Vec3
+    let yaw_rad = DegToRad(deg = col.ToF64() * SlotPitchDeg())
+    let r = CylinderRadiusMeters()
+    let wx = r * math.Sin(angle = yaw_rad)
+    let wz = -(r * math.Cos(angle = yaw_rad))
+    let mid_row = (row_count.ToF64() - 1.0) * 0.5
+    let wy = (mid_row - row.ToF64()) * RowSpacingMeters()
+    ret math.Vec3 with x = wx, y = wy, z = wz end
+end
+
+// Projects a single compartment slot on the curved 5.0 m cylinder into 2D screen coordinates.
+func ProjectCylinderSlot
+    col : i32
+    row : i32
+    row_count : i32
+    camera_yaw_deg : f64
+    camera_y_m : f64
+    camera_fov_deg : f64
+    device_profile : u8
+    phone_overview : bool
+    vp_w : i32
+    vp_h : i32
+    slot_index : i32
+    comp_id : u64
+yields ProjectedSlot
+    if (vp_w <= 0) or (vp_h <= 0) then
+        ret ProjectedSlot with
+            visible = false, slot_index = slot_index, comp_id = comp_id,
+            screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
+            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0
+        end
+    end
+
+    if (device_profile == DeviceProfilePhone()) and (not phone_overview) then
+        let pw = vp_w - 32
+        let ph = vp_h - 48
+        ret ProjectedSlot with
+            visible = true, slot_index = slot_index, comp_id = comp_id,
+            screen_x = 16, screen_y = 24,
+            screen_w = pw, screen_h = ph,
+            curvature = 0.0, depth_m = 1.0, rel_yaw_deg = 0.0
+        end
+    end
+
+    let slot_yaw = col.ToF64() * SlotPitchDeg()
+    let rel_yaw = WrapDeg180(deg = slot_yaw - camera_yaw_deg)
+    let half_fov = ClampF64(v = camera_fov_deg, lo = MinCameraFovDeg(), hi = MaxCameraFovDeg()) * 0.5
+    if rel_yaw.Abs() > (half_fov + 18.0) then
+        ret ProjectedSlot with
+            visible = false, slot_index = slot_index, comp_id = comp_id,
+            screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
+            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = rel_yaw
+        end
+    end
+
+    let rel_rad = DegToRad(deg = rel_yaw)
+    let r = CylinderRadiusMeters()
+    let vx = r * math.Sin(angle = rel_rad)
+    let vz = r * math.Cos(angle = rel_rad)
+    if vz <= 0.35 then
+        ret ProjectedSlot with
+            visible = false, slot_index = slot_index, comp_id = comp_id,
+            screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
+            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = rel_yaw
+        end
+    end
+
+    let mid_row = (row_count.ToF64() - 1.0) * 0.5
+    let wy = ((mid_row - row.ToF64()) * RowSpacingMeters()) - camera_y_m
+
+    let half_w = vp_w.ToF64() * 0.5
+    let half_h = vp_h.ToF64() * 0.5
+    let focal = half_w / math.Tan(angle = DegToRad(deg = half_fov))
+
+    let cx = half_w + ((vx / vz) * focal)
+    let cy = half_h - ((wy / vz) * focal)
+    let proj_w = (SlotWidthMeters() / vz) * focal
+    // Strictly preserve 3:4 portrait aspect ratio (390:520 = 0.75) on screen.
+    let proj_h = proj_w * (4.0 / 3.0)
+
+    let sx = (cx - (proj_w * 0.5)).Floor().ToI32()
+    let sy = (cy - (proj_h * 0.5)).Floor().ToI32()
+    var sw : i32 = proj_w.Floor().ToI32()
+    var sh : i32 = proj_h.Floor().ToI32()
+    if sw < 24 then
+        sw = 24
+    end
+    if sh < 32 then
+        sh = 32
+    end
+
+    // Subtle concave cylindrical curve amplitude (bounded within H3DC [-0.35, 0.35]).
+    let curve = ClampF64(v = 0.045 * math.Cos(angle = rel_rad), lo = 0.01, hi = 0.08)
+
+    ret ProjectedSlot with
+        visible = true
+        slot_index = slot_index
+        comp_id = comp_id
+        screen_x = sx
+        screen_y = sy
+        screen_w = sw
+        screen_h = sh
+        curvature = curve
+        depth_m = vz
+        rel_yaw_deg = rel_yaw
+    end
+end
+
+// Complete persistent 3D Atelier Gallery scene graph.
+struct GalleryScene
+has
+    active_gallery_id : u32
+    gallery_count : u32
+    row_count : i32
+    camera_yaw_deg : f64
+    camera_y_m : f64
+    camera_fov_deg : f64
+    device_profile : u8
+    phone_overview_mode : bool
+    active_phone_comp_id : u64
+    theme_kind : u8
+    vault_locked : bool
+    focused_comp_id : u64
+    semantic_overlay_active : bool
+    attenuation_card_active : bool
+    guide_overlay_active : bool
+    input_lock_active : bool
+    revision : u64
+
+    // Active drag-and-drop preview with single-neighbor displacement and exact snap-back.
+    drag_active : bool
+    drag_comp_idx : i32
+    drag_orig_col : i32
+    drag_orig_row : i32
+    drag_preview_col : i32
+    drag_preview_row : i32
+    drag_displaced_idx : i32
+    drag_displaced_orig_col : i32
+    drag_displaced_orig_row : i32
+
+    // Sparse RememberedSlot compartment table (16 slots).
+    comp_active : Array[16, u8]
+    comp_id : Array[16, u64]
+    comp_gallery_id : Array[16, u32]
+    comp_persona_id : Array[16, u32]
+    comp_app_kind : Array[16, u8]
+    comp_col : Array[16, i32]
+    comp_row : Array[16, i32]
+    comp_attention : Array[16, u8]
+    comp_transit : Array[16, u8]
+    comp_title_hash : Array[16, u64]
+
+    // Persona visibility & spatial audio-mute filter table (8 personas).
+    persona_active : Array[8, u8]
+    persona_id : Array[8, u32]
+    persona_visible : Array[8, u8]
+    persona_audio_muted : Array[8, u8]
+
+    // Layer 2 Transient Companion Sheets (8 sheets — never bump Layer 1 slots!).
+    sheet_active : Array[8, u8]
+    sheet_id : Array[8, u64]
+    sheet_parent_comp_id : Array[8, u64]
+    sheet_kind : Array[8, u8]
+    sheet_dock : Array[8, u8]
+    sheet_x : Array[8, i32]
+    sheet_y : Array[8, i32]
+    sheet_w : Array[8, i32]
+    sheet_h : Array[8, i32]
+    next_sheet_id : u64
+
+    func CompartmentCount yields i32
+        var n : i32 = 0
+        var i : i32 = 0
+        while i < 16 do
+            if comp_active[i] == 1u8 then
+                n = n + 1
+            end
+            i = i + 1
+        end
+        ret n
+    end
+
+    func ActiveSheetCount yields i32
+        var n : i32 = 0
+        var i : i32 = 0
+        while i < 8 do
+            if sheet_active[i] == 1u8 then
+                n = n + 1
+            end
+            i = i + 1
+        end
+        ret n
+    end
+
+    func IsPersonaVisible
+        pid : u32
+    yields bool
+        ret IsPersonaVisibleInTable(p_active = persona_active, p_ids = persona_id, p_vis = persona_visible, persona_id = pid)
+    end
+
+    func IsPersonaAudioMuted
+        pid : u32
+    yields bool
+        ret IsPersonaMutedInTable(p_active = persona_active, p_ids = persona_id, p_muted = persona_audio_muted, persona_id = pid)
+    end
+
+    func GetCompartmentSlot
+        target_comp_id : u64
+    yields (bool, i32, i32)
+        let idx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)
+        if idx < 0 then
+            ret (false, 0, 0)
+        end
+        ret (true, comp_col[idx], comp_row[idx])
+    end
+
+    func ProjectSlot
+        slot_index : i32
+        vp_w : i32
+        vp_h : i32
+    yields ProjectedSlot
+        if (slot_index < 0) or (slot_index >= 16) then
+            ret ProjectedSlot with
+                visible = false, slot_index = slot_index, comp_id = 0u64,
+                screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
+                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0
+            end
+        end
+        if (comp_active[slot_index] == 0u8) or (comp_gallery_id[slot_index] != active_gallery_id) then
+            ret ProjectedSlot with
+                visible = false, slot_index = slot_index, comp_id = 0u64,
+                screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
+                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0
+            end
+        end
+        let pid = comp_persona_id[slot_index]
+        if not IsPersonaVisibleInTable(p_active = persona_active, p_ids = persona_id, p_vis = persona_visible, persona_id = pid) then
+            ret ProjectedSlot with
+                visible = false, slot_index = slot_index, comp_id = comp_id[slot_index],
+                screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
+                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0
+            end
+        end
+        ret ProjectCylinderSlot(
+            col = comp_col[slot_index],
+            row = comp_row[slot_index],
+            row_count = row_count,
+            camera_yaw_deg = camera_yaw_deg,
+            camera_y_m = camera_y_m,
+            camera_fov_deg = camera_fov_deg,
+            device_profile = device_profile,
+            phone_overview = phone_overview_mode,
+            vp_w = vp_w,
+            vp_h = vp_h,
+            slot_index = slot_index,
+            comp_id = comp_id[slot_index])
+    end
+
+    // Places a compartment at an explicit sparse RememberedSlot (rejects overlapping slot!).
+    mut func PlaceCompartment
+        new_comp_id : u64
+        gallery_id : u32
+        persona_id_val : u32
+        app_kind : u8
+        col : i32
+        row : i32
+        title_hash : u64
+    yields u16
+        if (new_comp_id == 0u64) or ((row < 0) or (row >= row_count)) then
+            ret ErrInvalidArgument()
+        end
+        let dup = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = new_comp_id)
+        if dup >= 0 then
+            ret ErrSlotOverlap()
+        end
+        let occ = FindCompartmentAtSlot(
+            active = comp_active,
+            galleries = comp_gallery_id,
+            cols = comp_col,
+            rows = comp_row,
+            gallery_id = gallery_id,
+            col = col,
+            row = row,
+            ignore_idx = -1)
+        if occ >= 0 then
+            ret ErrSlotOverlap()
+        end
+
+        var i : i32 = 0
+        while i < 16 do
+            if comp_active[i] == 0u8 then
+                let idx = i
+                comp_active[idx] = 1u8
+                comp_id[idx] = new_comp_id
+                comp_gallery_id[idx] = gallery_id
+                comp_persona_id[idx] = persona_id_val
+                comp_app_kind[idx] = app_kind
+                comp_col[idx] = col
+                comp_row[idx] = row
+                comp_attention[idx] = AttentionNone()
+                comp_transit[idx] = TransitLocal()
+                comp_title_hash[idx] = title_hash
+                if active_phone_comp_id == 0u64 then
+                    active_phone_comp_id = new_comp_id
+                end
+                revision = revision + 1u64
+                ret UxOk()
+            end
+            i = i + 1
+        end
+        ret ErrTableFull()
+    end
+
+    // Registers or updates a Persona visibility & audio-mute filter entry.
+    // Rejects pid == 0; when hiding a Persona, clears focus/semantic overlay and closes Layer 2 sheets for its compartments!
+    mut func SetPersonaFilter
+        pid : u32
+        visible : bool
+        audio_muted : bool
+    yields u16
+        if pid == 0u32 then
+            ret ErrInvalidArgument()
+        end
+        var vis_b : u8 = 0u8
+        if visible then
+            vis_b = 1u8
+        end
+        var mute_b : u8 = 0u8
+        if audio_muted then
+            mute_b = 1u8
+        end
+
+        var stored : bool = false
+        var i : i32 = 0
+        while (i < 8) and (not stored) do
+            if (persona_active[i] == 1u8) and (persona_id[i] == pid) then
+                let idx = i
+                persona_visible[idx] = vis_b
+                persona_audio_muted[idx] = mute_b
+                stored = true
+            end
+            i = i + 1
+        end
+
+        if not stored then
+            i = 0
+            while (i < 8) and (not stored) do
+                if persona_active[i] == 0u8 then
+                    let idx = i
+                    persona_active[idx] = 1u8
+                    persona_id[idx] = pid
+                    persona_visible[idx] = vis_b
+                    persona_audio_muted[idx] = mute_b
+                    stored = true
+                end
+                i = i + 1
+            end
+        end
+
+        if not stored then
+            ret ErrTableFull()
+        end
+
+        // If hiding this Persona, clear focus/overlay if focused compartment belongs to it and close its Layer 2 sheets!
+        if not visible then
+            if focused_comp_id != 0u64 then
+                let fidx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = focused_comp_id)
+                if fidx >= 0 then
+                    if comp_persona_id[fidx] == pid then
+                        focused_comp_id = 0u64
+                        semantic_overlay_active = false
+                    end
+                end
+            end
+            var s : i32 = 0
+            while s < 8 do
+                if sheet_active[s] == 1u8 then
+                    let p_cid = sheet_parent_comp_id[s]
+                    if p_cid != 0u64 then
+                        let pidx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = p_cid)
+                        if pidx >= 0 then
+                            if comp_persona_id[pidx] == pid then
+                                let sidx = s
+                                sheet_active[sidx] = 0u8
+                            end
+                        end
+                    end
+                end
+                s = s + 1
+            end
+        end
+
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Middle-drag camera navigation: yaw orbit around Y-axis + vertical Y-axis translation (NEVER Y-rotation/pitch!).
+    // No-op when vault_locked or inputs are non-finite!
+    mut func MiddleDragOrbitPan
+        dx_px : f64
+        dy_px : f64
+    yields None
+        if vault_locked or ((not hw.IsFiniteF64(v = dx_px)) or (not hw.IsFiniteF64(v = dy_px))) then
+            ret
+        end
+        camera_yaw_deg = WrapDeg180(deg = camera_yaw_deg - (dx_px * 0.22))
+        camera_y_m = ClampF64(v = camera_y_m + (dy_px * 0.008), lo = -3.2, hi = 3.2)
+        revision = revision + 1u64
+        ret
+    end
+
+    // Mouse-wheel FOV zoom clamped strictly to [24.0 deg, 118.0 deg]. No-op when vault_locked or non-finite!
+    mut func WheelFovZoom
+        delta_deg : f64
+    yields f64
+        if vault_locked or (not hw.IsFiniteF64(v = delta_deg)) then
+            ret camera_fov_deg
+        end
+        camera_fov_deg = ClampF64(v = camera_fov_deg + delta_deg, lo = MinCameraFovDeg(), hi = MaxCameraFovDeg())
+        revision = revision + 1u64
+        ret camera_fov_deg
+    end
+
+    // Centers the curved Gallery camera directly on a compartment's RememberedSlot (blocked while vault_locked!).
+    mut func CenterOnCompartment
+        target_comp_id : u64
+    yields u16
+        if vault_locked then
+            ret ErrVaultLocked()
+        end
+        let idx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)
+        if idx < 0 then
+            ret ErrNotFound()
+        end
+        let c = comp_col[idx]
+        let r = comp_row[idx]
+        let g = comp_gallery_id[idx]
+        active_gallery_id = g
+        camera_yaw_deg = WrapDeg180(deg = c.ToF64() * SlotPitchDeg())
+        let mid_row = (row_count.ToF64() - 1.0) * 0.5
+        camera_y_m = (mid_row - r.ToF64()) * RowSpacingMeters()
+        active_phone_comp_id = target_comp_id
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    mut func SwitchGallery
+        next_gallery_id : u32
+    yields u16
+        if vault_locked then
+            ret ErrVaultLocked()
+        end
+        if next_gallery_id >= gallery_count then
+            ret ErrInvalidArgument()
+        end
+        active_gallery_id = next_gallery_id
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    mut func SetDeviceProfile
+        profile : u8
+    yields u16
+        if profile > DeviceProfilePhone() then
+            ret ErrInvalidArgument()
+        end
+        device_profile = profile
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    mut func SetTheme
+        theme : u8
+    yields u16
+        if theme > ThemeHighContrast() then
+            ret ErrInvalidArgument()
+        end
+        theme_kind = theme
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Signals ambient/action-required edge attention glow WITHOUT ever stealing keyboard focus!
+    mut func SignalAttention
+        target_comp_id : u64
+        urgency : u8
+    yields u16
+        let idx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)
+        if idx < 0 then
+            ret ErrNotFound()
+        end
+        comp_attention[idx] = urgency
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    mut func SetTransitState
+        target_comp_id : u64
+        transit : u8
+    yields u16
+        let idx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)
+        if idx < 0 then
+            ret ErrNotFound()
+        end
+        comp_transit[idx] = transit
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Begins dragging a compartment, engaging InputLockGuard against stray clicks during reflow.
+    mut func BeginDrag
+        target_comp_id : u64
+    yields u16
+        if vault_locked then
+            ret ErrVaultLocked()
+        end
+        let idx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)
+        if idx < 0 then
+            ret ErrNotFound()
+        end
+        let oc = comp_col[idx]
+        let orow = comp_row[idx]
+        drag_active = true
+        drag_comp_idx = idx
+        drag_orig_col = oc
+        drag_orig_row = orow
+        drag_preview_col = oc
+        drag_preview_row = orow
+        drag_displaced_idx = -1
+        drag_displaced_orig_col = 0
+        drag_displaced_orig_row = 0
+        input_lock_active = true
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Previews dragging to (dest_col, dest_row).
+    // If occupied, displaces the neighbor by +1 column (free slot); if destination later moves away
+    // so it no longer impinges on that neighbor's original slot, the neighbor snaps back EXACTLY!
+    mut func PreviewDrag
+        dest_col : i32
+        dest_row : i32
+    yields u16
+        if not drag_active then
+            ret ErrInvalidArgument()
+        end
+        if (dest_row < 0) or (dest_row >= row_count) then
+            ret ErrInvalidArgument()
+        end
+
+        let d_idx = drag_comp_idx
+        let g = comp_gallery_id[d_idx]
+
+        // 1. Always restore any previously displaced neighbor first so exact snap-back holds when we move away!
+        let prev_disp = drag_displaced_idx
+        if prev_disp >= 0 then
+            let orig_c = drag_displaced_orig_col
+            let orig_r = drag_displaced_orig_row
+            comp_col[prev_disp] = orig_c
+            comp_row[prev_disp] = orig_r
+            drag_displaced_idx = -1
+        end
+
+        // 2. Check whether (dest_col, dest_row) impinges on another compartment.
+        let occ = FindCompartmentAtSlot(
+            active = comp_active,
+            galleries = comp_gallery_id,
+            cols = comp_col,
+            rows = comp_row,
+            gallery_id = g,
+            col = dest_col,
+            row = dest_row,
+            ignore_idx = d_idx)
+
+        if occ >= 0 then
+            // Find nearest free shift (+1, -1, +2, -2) to displace neighbor cleanly without clumping.
+            let occ_c = comp_col[occ]
+            let occ_r = comp_row[occ]
+            var shift : i32 = 1
+            var placed_disp : bool = false
+            while (shift <= 4) and (not placed_disp) do
+                let cand_r = occ_c + shift
+                let hit_r = FindCompartmentAtSlot(
+                    active = comp_active, galleries = comp_gallery_id, cols = comp_col, rows = comp_row,
+                    gallery_id = g, col = cand_r, row = occ_r, ignore_idx = d_idx)
+                if hit_r < 0 then
+                    drag_displaced_idx = occ
+                    drag_displaced_orig_col = occ_c
+                    drag_displaced_orig_row = occ_r
+                    comp_col[occ] = cand_r
+                    placed_disp = true
+                else
+                    let cand_l = occ_c - shift
+                    let hit_l = FindCompartmentAtSlot(
+                        active = comp_active, galleries = comp_gallery_id, cols = comp_col, rows = comp_row,
+                        gallery_id = g, col = cand_l, row = occ_r, ignore_idx = d_idx)
+                    if hit_l < 0 then
+                        drag_displaced_idx = occ
+                        drag_displaced_orig_col = occ_c
+                        drag_displaced_orig_row = occ_r
+                        comp_col[occ] = cand_l
+                        placed_disp = true
+                    end
+                end
+                shift = shift + 1
+            end
+            if not placed_disp then
+                ret ErrSlotOverlap()
+            end
+        end
+
+        drag_preview_col = dest_col
+        drag_preview_row = dest_row
+        comp_col[d_idx] = dest_col
+        comp_row[d_idx] = dest_row
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Commits the active drag preview at its current RememberedSlot and releases InputLockGuard.
+    mut func CommitDrag yields u16
+        if not drag_active then
+            ret ErrInvalidArgument()
+        end
+        drag_active = false
+        drag_comp_idx = -1
+        drag_displaced_idx = -1
+        input_lock_active = false
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Cancels active drag (Esc): restores BOTH the dragged compartment and any displaced neighbor exactly!
+    mut func CancelDrag yields u16
+        if not drag_active then
+            ret UxOk()
+        end
+        let d_idx = drag_comp_idx
+        let oc = drag_orig_col
+        let orow = drag_orig_row
+        if d_idx >= 0 then
+            comp_col[d_idx] = oc
+            comp_row[d_idx] = orow
+        end
+        let prev_disp = drag_displaced_idx
+        if prev_disp >= 0 then
+            let dc = drag_displaced_orig_col
+            let dr = drag_displaced_orig_row
+            comp_col[prev_disp] = dc
+            comp_row[prev_disp] = dr
+        end
+        drag_active = false
+        drag_comp_idx = -1
+        drag_displaced_idx = -1
+        input_lock_active = false
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Opens a Layer 2 Transient Companion Sheet (Notes/Log/Code/History/ForkMerge/SystemLog)
+    // WITHOUT bumping or moving any Layer 1 compartment slot!
+    mut func OpenCompanionSheet
+        parent_comp_id : u64
+        kind : u8
+        dock : u8
+        x : i32
+        y : i32
+        w : i32
+        h : i32
+    yields (u16, u64)
+        if vault_locked then
+            ret (ErrVaultLocked(), 0u64)
+        end
+        if (w <= 0) or (h <= 0) then
+            ret (ErrInvalidArgument(), 0u64)
+        end
+        var i : i32 = 0
+        while i < 8 do
+            if sheet_active[i] == 0u8 then
+                let idx = i
+                let sid = next_sheet_id
+                next_sheet_id = next_sheet_id + 1u64
+                sheet_active[idx] = 1u8
+                sheet_id[idx] = sid
+                sheet_parent_comp_id[idx] = parent_comp_id
+                sheet_kind[idx] = kind
+                sheet_dock[idx] = dock
+                sheet_x[idx] = x
+                sheet_y[idx] = y
+                sheet_w[idx] = w
+                sheet_h[idx] = h
+                revision = revision + 1u64
+                ret (UxOk(), sid)
+            end
+            i = i + 1
+        end
+        ret (ErrTableFull(), 0u64)
+    end
+
+    mut func CloseCompanionSheet
+        target_sheet_id : u64
+    yields u16
+        var i : i32 = 0
+        while i < 8 do
+            if (sheet_active[i] == 1u8) and (sheet_id[i] == target_sheet_id) then
+                let idx = i
+                sheet_active[idx] = 0u8
+                revision = revision + 1u64
+                ret UxOk()
+            end
+            i = i + 1
+        end
+        ret ErrNotFound()
+    end
+
+    mut func CloseAllTransientSheets yields None
+        var i : i32 = 0
+        while i < 8 do
+            let idx = i
+            sheet_active[idx] = 0u8
+            i = i + 1
+        end
+        revision = revision + 1u64
+        ret
+    end
+
+    mut func SetVaultLocked
+        locked : bool
+    yields None
+        vault_locked = locked
+        if locked then
+            // If locking mid-drag, restore BOTH dragged compartment and displaced neighbor to original slots!
+            if drag_active then
+                let d_idx = drag_comp_idx
+                let oc = drag_orig_col
+                let orow = drag_orig_row
+                if d_idx >= 0 then
+                    comp_col[d_idx] = oc
+                    comp_row[d_idx] = orow
+                end
+                let prev_disp = drag_displaced_idx
+                if prev_disp >= 0 then
+                    let dc = drag_displaced_orig_col
+                    let dr = drag_displaced_orig_row
+                    comp_col[prev_disp] = dc
+                    comp_row[prev_disp] = dr
+                end
+            end
+            semantic_overlay_active = false
+            guide_overlay_active = false
+            attenuation_card_active = false
+            drag_active = false
+            drag_comp_idx = -1
+            drag_displaced_idx = -1
+            input_lock_active = false
+            var i : i32 = 0
+            while i < 8 do
+                let idx = i
+                sheet_active[idx] = 0u8
+                i = i + 1
+            end
+        end
+        revision = revision + 1u64
+        ret
+    end
+
+    // Encodes canonical "HGAL" v1 binary snapshot directly into UxDmaBuf.
+    // Layout:
+    //   Header (48 bytes):
+    //     [0..4]   magic "HGAL" (0x4C414748)
+    //     [4..6]   version = 1 (u16)
+    //     [6]      device_profile (u8)
+    //     [7]      theme_kind (u8)
+    //     [8..12]  active_gallery_id (u32)
+    //     [12..16] gallery_count (u32)
+    //     [16..20] row_count (i32)
+    //     [20..24] camera_yaw_deg (f32)
+    //     [24..28] camera_y_m (f32)
+    //     [28..32] camera_fov_deg (f32)
+    //     [32..40] focused_comp_id (u64)
+    //     [40..44] comp_count (u32)
+    //     [44..48] persona_count (u32)
+    //   Compartment records (36 bytes each):
+    //     comp_id(8), gallery_id(4), persona_id(4), col(4), row(4),
+    //     app_kind(1), attention(1), transit(1), pad(1), title_hash(8)
+    //   Persona filter records (8 bytes each):
+    //     persona_id(4), visible(1), muted(1), pad(2)
+    func EncodeHgalSnapshot
+        buf : hw.UxDmaBuf
+        offset : u32
+    yields (u16, u32)
+        var c_count : u32 = 0u32
+        var i : i32 = 0
+        while i < 16 do
+            if comp_active[i] == 1u8 then
+                c_count = c_count + 1u32
+            end
+            i = i + 1
+        end
+        var p_count : u32 = 0u32
+        i = 0
+        while i < 8 do
+            if persona_active[i] == 1u8 then
+                p_count = p_count + 1u32
+            end
+            i = i + 1
+        end
+
+        let total_len = 48u32 + (c_count * 36u32) + (p_count * 8u32)
+        if not hw.UxDmaCheckRange(byte_length = buf.byte_length, offset = offset, width = total_len) then
+            ret (ErrInvalidArgument(), 0u32)
+        end
+
+        let s0 = buf.StoreU32(offset = offset + 0u32, value = HgalMagic())
+        let s1 = buf.StoreU16Le(offset = offset + 4u32, value = HgalVersion1())
+        let s2 = buf.StoreU8(offset = offset + 6u32, value = device_profile)
+        let s3 = buf.StoreU8(offset = offset + 7u32, value = theme_kind)
+        let s4 = buf.StoreU32(offset = offset + 8u32, value = active_gallery_id)
+        let s5 = buf.StoreU32(offset = offset + 12u32, value = gallery_count)
+        let s6 = buf.StoreI32(offset = offset + 16u32, value = row_count)
+        let s7 = buf.StoreF32(offset = offset + 20u32, value = camera_yaw_deg)
+        let s8 = buf.StoreF32(offset = offset + 24u32, value = camera_y_m)
+        let s9 = buf.StoreF32(offset = offset + 28u32, value = camera_fov_deg)
+        let s10 = buf.StoreU64(offset = offset + 32u32, value = focused_comp_id)
+        let s11 = buf.StoreU32(offset = offset + 40u32, value = c_count)
+        let s12 = buf.StoreU32(offset = offset + 44u32, value = p_count)
+        let hdr_err = (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + (((s8 + s9) + (s10 + s11)) + s12)
+        if hdr_err != 0u64 then
+            ret (ErrInvalidArgument(), 0u32)
+        end
+
+        var cursor : u32 = offset + 48u32
+        i = 0
+        while i < 16 do
+            if comp_active[i] == 1u8 then
+                let idx = i
+                let w0 = buf.StoreU64(offset = cursor + 0u32, value = comp_id[idx])
+                let w1 = buf.StoreU32(offset = cursor + 8u32, value = comp_gallery_id[idx])
+                let w2 = buf.StoreU32(offset = cursor + 12u32, value = comp_persona_id[idx])
+                let w3 = buf.StoreI32(offset = cursor + 16u32, value = comp_col[idx])
+                let w4 = buf.StoreI32(offset = cursor + 20u32, value = comp_row[idx])
+                let w5 = buf.StoreU8(offset = cursor + 24u32, value = comp_app_kind[idx])
+                let w6 = buf.StoreU8(offset = cursor + 25u32, value = comp_attention[idx])
+                let w7 = buf.StoreU8(offset = cursor + 26u32, value = comp_transit[idx])
+                let w8 = buf.StoreU8(offset = cursor + 27u32, value = 0u8)
+                let w9 = buf.StoreU64(offset = cursor + 28u32, value = comp_title_hash[idx])
+                if ((((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7))) + (w8 + w9)) != 0u64 then
+                    ret (ErrInvalidArgument(), 0u32)
+                end
+                cursor = cursor + 36u32
+            end
+            i = i + 1
+        end
+
+        i = 0
+        while i < 8 do
+            if persona_active[i] == 1u8 then
+                let idx = i
+                let p0 = buf.StoreU32(offset = cursor + 0u32, value = persona_id[idx])
+                let p1 = buf.StoreU8(offset = cursor + 4u32, value = persona_visible[idx])
+                let p2 = buf.StoreU8(offset = cursor + 5u32, value = persona_audio_muted[idx])
+                let p3 = buf.StoreU16Le(offset = cursor + 6u32, value = 0u16)
+                if ((p0 + p1) + (p2 + p3)) != 0u64 then
+                    ret (ErrInvalidArgument(), 0u32)
+                end
+                cursor = cursor + 8u32
+            end
+            i = i + 1
+        end
+
+        ret (UxOk(), total_len)
+    end
+end
+
+func NewGalleryScene yields mut GalleryScene
+    ret mut GalleryScene with
+        active_gallery_id = 0u32
+        gallery_count = 3u32
+        row_count = DefaultRowCount()
+        camera_yaw_deg = 0.0
+        camera_y_m = 0.0
+        camera_fov_deg = DefaultCameraFovDeg()
+        device_profile = DeviceProfileDesktop()
+        phone_overview_mode = false
+        active_phone_comp_id = 0u64
+        theme_kind = ThemeLightAtelier()
+        vault_locked = false
+        focused_comp_id = 0u64
+        semantic_overlay_active = false
+        attenuation_card_active = false
+        guide_overlay_active = false
+        input_lock_active = false
+        revision = 1u64
+        drag_active = false
+        drag_comp_idx = -1
+        drag_orig_col = 0
+        drag_orig_row = 0
+        drag_preview_col = 0
+        drag_preview_row = 0
+        drag_displaced_idx = -1
+        drag_displaced_orig_col = 0
+        drag_displaced_orig_row = 0
+        comp_active = [0u8; 16]
+        comp_id = [0u64; 16]
+        comp_gallery_id = [0u32; 16]
+        comp_persona_id = [0u32; 16]
+        comp_app_kind = [0u8; 16]
+        comp_col = [0; 16]
+        comp_row = [0; 16]
+        comp_attention = [0u8; 16]
+        comp_transit = [0u8; 16]
+        comp_title_hash = [0u64; 16]
+        persona_active = [0u8; 8]
+        persona_id = [0u32; 8]
+        persona_visible = [0u8; 8]
+        persona_audio_muted = [0u8; 8]
+        sheet_active = [0u8; 8]
+        sheet_id = [0u64; 8]
+        sheet_parent_comp_id = [0u64; 8]
+        sheet_kind = [0u8; 8]
+        sheet_dock = [0u8; 8]
+        sheet_x = [0; 8]
+        sheet_y = [0; 8]
+        sheet_w = [0; 8]
+        sheet_h = [0; 8]
+        next_sheet_id = 1u64
+    end
+end
+
+// Decodes and strictly validates an "HGAL" v1 binary snapshot from UxDmaBuf.
+// Rejects bad magic, unsupported version, non-finite camera floats, truncated payloads, or overlapping slots.
+func DecodeHgalSnapshot
+    buf : hw.UxDmaBuf
+    offset : u32
+    byte_len : u32
+yields (u16, mut GalleryScene)
+    let empty_scene = NewGalleryScene()
+    if (byte_len < 48u32) or (not hw.UxDmaCheckRange(byte_length = buf.byte_length, offset = offset, width = byte_len)) then
+        ret (ErrInvalidArgument(), empty_scene)
+    end
+
+    let magic = buf.LoadU32(offset = offset + 0u32)
+    let ver = buf.LoadU16Le(offset = offset + 4u32)
+    let prof = buf.LoadU8(offset = offset + 6u32)
+    let theme = buf.LoadU8(offset = offset + 7u32)
+    let active_g = buf.LoadU32(offset = offset + 8u32)
+    let g_count = buf.LoadU32(offset = offset + 12u32)
+    let rows = buf.LoadI32(offset = offset + 16u32)
+    let yaw_bits = buf.LoadU32(offset = offset + 20u32)
+    let y_bits = buf.LoadU32(offset = offset + 24u32)
+    let fov_bits = buf.LoadU32(offset = offset + 28u32)
+    let focused_id = buf.LoadU64(offset = offset + 32u32)
+    let c_count = buf.LoadU32(offset = offset + 40u32)
+    let p_count = buf.LoadU32(offset = offset + 44u32)
+
+    if ((magic != HgalMagic()) or (ver != HgalVersion1())) or ((prof > DeviceProfilePhone()) or (theme > ThemeHighContrast())) then
+        ret (ErrInvalidArgument(), empty_scene)
+    end
+    if ((g_count == 0u32) or (active_g >= g_count)) or ((rows < 1) or (rows > MaxRowCount())) then
+        ret (ErrInvalidArgument(), empty_scene)
+    end
+    if ((not hw.IsFiniteF32Bits(bits = yaw_bits)) or (not hw.IsFiniteF32Bits(bits = y_bits))) or (not hw.IsFiniteF32Bits(bits = fov_bits)) then
+        ret (ErrInvalidArgument(), empty_scene)
+    end
+    if (c_count > 16u32) or (p_count > 8u32) then
+        ret (ErrInvalidArgument(), empty_scene)
+    end
+
+    let expected_len = 48u32 + (c_count * 36u32) + (p_count * 8u32)
+    if expected_len != byte_len then
+        ret (ErrInvalidArgument(), empty_scene)
+    end
+
+    var scene = NewGalleryScene()
+    scene.active_gallery_id = active_g
+    scene.gallery_count = g_count
+    scene.row_count = rows
+    scene.device_profile = prof
+    scene.theme_kind = theme
+    scene.camera_yaw_deg = WrapDeg180(deg = hw.F32BitsToF64(bits = yaw_bits))
+    scene.camera_y_m = ClampF64(v = hw.F32BitsToF64(bits = y_bits), lo = -3.2, hi = 3.2)
+    scene.camera_fov_deg = ClampF64(v = hw.F32BitsToF64(bits = fov_bits), lo = MinCameraFovDeg(), hi = MaxCameraFovDeg())
+    scene.focused_comp_id = focused_id
+
+    var cursor : u32 = offset + 48u32
+    var found_focus : bool = (focused_id == 0u64)
+    var i : u32 = 0u32
+    while i < c_count do
+        let cid = buf.LoadU64(offset = cursor + 0u32)
+        let cg = buf.LoadU32(offset = cursor + 8u32)
+        let cp = buf.LoadU32(offset = cursor + 12u32)
+        let col = buf.LoadI32(offset = cursor + 16u32)
+        let row = buf.LoadI32(offset = cursor + 20u32)
+        let ak = buf.LoadU8(offset = cursor + 24u32)
+        let att = buf.LoadU8(offset = cursor + 25u32)
+        let tr = buf.LoadU8(offset = cursor + 26u32)
+        let th = buf.LoadU64(offset = cursor + 28u32)
+
+        if ((cg >= g_count) or (att > AttentionActionRequired())) or (tr > TransitMigrating()) then
+            ret (ErrInvalidArgument(), empty_scene)
+        end
+
+        let st = scene.PlaceCompartment(
+            new_comp_id = cid,
+            gallery_id = cg,
+            persona_id_val = cp,
+            app_kind = ak,
+            col = col,
+            row = row,
+            title_hash = th)
+        if st != UxOk() then
+            ret (st, empty_scene)
+        end
+        let _ = scene.SignalAttention(target_comp_id = cid, urgency = att)
+        let _ = scene.SetTransitState(target_comp_id = cid, transit = tr)
+        if cid == focused_id then
+            found_focus = true
+        end
+        cursor = cursor + 36u32
+        i = i + 1u32
+    end
+
+    if not found_focus then
+        ret (ErrInvalidArgument(), empty_scene)
+    end
+
+    var seen_pids : Array[8, u32] = mut [0u32; 8]
+    var seen_cnt : i32 = 0
+    i = 0u32
+    while i < p_count do
+        let pid = buf.LoadU32(offset = cursor + 0u32)
+        let vis = buf.LoadU8(offset = cursor + 4u32) != 0u8
+        let mut_b = buf.LoadU8(offset = cursor + 5u32) != 0u8
+        if pid == 0u32 then
+            ret (ErrInvalidArgument(), empty_scene)
+        end
+        var k : i32 = 0
+        while k < seen_cnt do
+            if seen_pids[k] == pid then
+                ret (ErrInvalidArgument(), empty_scene)
+            end
+            k = k + 1
+        end
+        let s_idx = seen_cnt
+        seen_pids[s_idx] = pid
+        seen_cnt = s_idx + 1
+        let st = scene.SetPersonaFilter(pid = pid, visible = vis, audio_muted = mut_b)
+        if st != UxOk() then
+            ret (st, empty_scene)
+        end
+        cursor = cursor + 8u32
+        i = i + 1u32
+    end
+
+    ret (UxOk(), scene)
+end

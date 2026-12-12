@@ -1,0 +1,98 @@
+; ============================================================================
+; HermjollOS Native UX Shell Unprivileged Reply-Preserving SEND Bridge (ux_io_bridge.lasm)
+; Passes IsaValidator(AllowPrivilegedCapConstruction = false) — ZERO CAP literals!
+;
+; Exports:
+;   @ux_io_send_reply : (cap: u64, cmd: u64, arg: u64, payload: Array[64, u8])
+;                       -> (status: u32, scalar: u64, reply_payload: Array[64, u8])
+;
+; Preserves the full EdgeIoResponse payload (e.g., 32-byte JulianDateClockReading from
+; ClockEdgeActor.GetUtcJulianDate = 0x0002) without erasing rep_in.a1!
+; Ordering invariant: `cap` is carried in the DEEPEST CON of the final stage so `SEND`
+; fires strictly AFTER `cmd`, `arg`, and `payload` are reduced to leaf normal form.
+; ============================================================================
+
+template @ux_io_send_reply roots 2
+  seam width=2 work=16 slots=12 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node u2    : CON
+  node env_a : CON
+  node env_b : CON
+  node f1    : REF(@_ux_sendr_f1, aux=2)
+
+  wire root.0  <-> u0.p
+  wire u0.a1   <-> u1.p
+  wire u1.a1   <-> u2.p
+  ; env_b = CON(arg, payload), env_a = CON(cap, env_b), force cmd
+  wire u2.a0   <-> env_b.a0
+  wire u2.a1   <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a0   <-> f1.p
+  wire env_a.p <-> f1.a0
+  wire f1.a1   <-> root.1
+end
+
+; root.0 = forced cmd, root.1 = CON(cap, CON(arg, payload))
+template @_ux_sendr_f1 roots 3
+  seam width=3 work=8 slots=8 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node env_a : CON
+  node env_b : CON
+  node f2    : REF(@_ux_sendr_f2, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  ; env_b = CON(cmd, payload), env_a = CON(cap, env_b), force arg
+  wire root.0  <-> env_b.a0
+  wire u1.a1   <-> env_b.a1
+  wire u0.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a0   <-> f2.p
+  wire env_a.p <-> f2.a0
+  wire f2.a1   <-> root.2
+end
+
+; root.0 = forced arg, root.1 = CON(cap, CON(cmd, payload))
+template @_ux_sendr_f2 roots 3
+  seam width=3 work=8 slots=8 hint=@together
+  node u0    : CON
+  node u1    : CON
+  node env_a : CON
+  node env_b : CON
+  node f3    : REF(@_ux_sendr_f3, aux=2)
+
+  wire root.1  <-> u0.p
+  wire u0.a1   <-> u1.p
+  ; Pack cap DEEPEST: env_b = CON(arg, cap), env_a = CON(cmd, env_b), force payload!
+  wire root.0  <-> env_b.a0
+  wire u0.a0   <-> env_b.a1
+  wire u1.a0   <-> env_a.a0
+  wire env_b.p <-> env_a.a1
+  wire u1.a1   <-> f3.p
+  wire env_a.p <-> f3.a0
+  wire f3.a1   <-> root.2
+end
+
+; root.0 = forced payload, root.1 = CON(cmd, CON(arg, cap))
+; send.a1 already yields CON(status: u32, CON(scalar: u64, payload_chunk: Array[64, u8]))!
+template @_ux_sendr_f3 roots 3
+  seam width=3 work=12 slots=8 hint=@together
+  node u0      : CON
+  node u1      : CON
+  node msg_in  : CON
+  node msg     : CON
+  node send    : SEND
+
+  wire root.1     <-> u0.p
+  wire u0.a1      <-> u1.p
+  wire u1.a0      <-> msg_in.a0
+  wire root.0     <-> msg_in.a1
+  wire u0.a0      <-> msg.a0
+  wire msg_in.p   <-> msg.a1
+  wire u1.a1      <-> send.p
+  wire msg.p      <-> send.a0
+  wire send.a1    <-> root.2
+end

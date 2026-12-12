@@ -1,0 +1,1568 @@
+// HermjollOS Native Verdandi-in-Verdandi Mini-Compiler & On-Chip .lbc Validator (apps/verdandi_mini_compiler)
+// Pure unprivileged Verdandi (AllowExternLasm = false) — ADR-002 Decision #5!
+// Compiles Verdandi source bytes directly from UxDmaBuf into canonical SHA-256-verified Laeradr .lbc v1
+// binary containers in an output UxDmaBuf, and provides a standalone on-chip .lbc structural,
+// exact-once linearity, and capability-unforgeability (ZERO NodeKind.Cap!) validator.
+
+import ux/hw_bridge as hw
+
+// Compiler & validator status codes.
+func CompOk yields u16 ret 0x0000u16 end
+func ErrSyntax yields u16 ret 0x8501u16 end
+func ErrUnknownIdent yields u16 ret 0x8502u16 end
+func ErrCapacity yields u16 ret 0x8503u16 end
+func ErrBufferTooSmall yields u16 ret 0x8504u16 end
+func ErrBadMagicOrVersion yields u16 ret 0x8510u16 end
+func ErrBadSectionLayout yields u16 ret 0x8511u16 end
+func ErrBadNodeOrArity yields u16 ret 0x8512u16 end
+func ErrBadWireLinearity yields u16 ret 0x8513u16 end
+func ErrBadActivePair yields u16 ret 0x8514u16 end
+func ErrCapForgery yields u16 ret 0x8520u16 end
+
+// Laeradr ISA v1 constants (matching Laeradr.Isa.Model & LbcFormat.cs).
+func LbcMagicLo yields u32 ret 0x5245_414Cu32 end // "LAER"
+func LbcMagicHi yields u32 ret 0x0052_4441u32 end // "ADR\0"
+func LbcVersion1 yields u32 ret 1u32 end
+
+func NkEra yields u8 ret 0u8 end
+func NkComb yields u8 ret 1u8 end
+func NkSwi yields u8 ret 3u8 end
+func NkOpInt yields u8 ret 7u8 end
+func NkOpCmp yields u8 ret 9u8 end
+func NkCap yields u8 ret 16u8 end
+func NkImmI32 yields u8 ret 19u8 end
+
+func IntOpAdd yields u16 ret 0u16 end
+func IntOpSub yields u16 ret 1u16 end
+func IntOpMul yields u16 ret 2u16 end
+func IntOpDiv yields u16 ret 3u16 end
+func IntOpRem yields u16 ret 4u16 end
+
+func CmpOpEq yields u16 ret 0u16 end
+func CmpOpNe yields u16 ret 1u16 end
+func CmpOpLt yields u16 ret 2u16 end
+func CmpOpLe yields u16 ret 3u16 end
+func CmpOpGt yields u16 ret 4u16 end
+func CmpOpGe yields u16 ret 5u16 end
+
+// Token kinds.
+func TokEof yields u8 ret 0u8 end
+func TokInt yields u8 ret 1u8 end
+func TokIdent yields u8 ret 2u8 end
+func TokFunc yields u8 ret 3u8 end
+func TokYields yields u8 ret 4u8 end
+func TokLet yields u8 ret 5u8 end
+func TokRet yields u8 ret 6u8 end
+func TokIf yields u8 ret 7u8 end
+func TokThen yields u8 ret 8u8 end
+func TokElse yields u8 ret 9u8 end
+func TokEnd yields u8 ret 10u8 end
+func TokAssign yields u8 ret 11u8 end
+func TokPlus yields u8 ret 12u8 end
+func TokMinus yields u8 ret 13u8 end
+func TokStar yields u8 ret 14u8 end
+func TokSlash yields u8 ret 15u8 end
+func TokPercent yields u8 ret 16u8 end
+func TokLParen yields u8 ret 17u8 end
+func TokRParen yields u8 ret 18u8 end
+func TokEq yields u8 ret 19u8 end
+func TokNe yields u8 ret 20u8 end
+func TokLt yields u8 ret 21u8 end
+func TokLe yields u8 ret 22u8 end
+func TokGt yields u8 ret 23u8 end
+func TokGe yields u8 ret 24u8 end
+func TokBad yields u8 ret 255u8 end
+
+// ============================================================================
+// Pure Verdandi FIPS 180-4 SHA-256 over UxDmaBuf (writes 32-byte digest into dst_buf)
+// Zero hardware capabilities required — ensures 100% canonical LbcCodec template hashes!
+// ============================================================================
+func Sha256K
+    i : i32
+yields u32
+    if i < 16 then
+        if i == 0 then ret 0x428A_2F98u32 elsif i == 1 then ret 0x7137_4491u32
+        elsif i == 2 then ret 0xB5C0_FBCFu32 elsif i == 3 then ret 0xE9B5_DBA5u32
+        elsif i == 4 then ret 0x3956_C25Bu32 elsif i == 5 then ret 0x59F1_11F1u32
+        elsif i == 6 then ret 0x923F_82A4u32 elsif i == 7 then ret 0xAB1C_5ED5u32
+        elsif i == 8 then ret 0xD807_AA98u32 elsif i == 9 then ret 0x1283_5B01u32
+        elsif i == 10 then ret 0x2431_85BEu32 elsif i == 11 then ret 0x550C_7DC3u32
+        elsif i == 12 then ret 0x72BE_5D74u32 elsif i == 13 then ret 0x80DE_B1FEu32
+        elsif i == 14 then ret 0x9BDC_06A7u32 else ret 0xC19B_F174u32 end
+    elsif i < 32 then
+        if i == 16 then ret 0xE49B_69C1u32 elsif i == 17 then ret 0xEFBE_4786u32
+        elsif i == 18 then ret 0x0FC1_9DC6u32 elsif i == 19 then ret 0x240C_A1CCu32
+        elsif i == 20 then ret 0x2DE9_2C6Fu32 elsif i == 21 then ret 0x4A74_84AAu32
+        elsif i == 22 then ret 0x5CB0_A9DCu32 elsif i == 23 then ret 0x76F9_88DAu32
+        elsif i == 24 then ret 0x983E_5152u32 elsif i == 25 then ret 0xA831_C66Du32
+        elsif i == 26 then ret 0xB003_27C8u32 elsif i == 27 then ret 0xBF59_7FC7u32
+        elsif i == 28 then ret 0xC6E0_0BF3u32 elsif i == 29 then ret 0xD5A7_9147u32
+        elsif i == 30 then ret 0x06CA_6351u32 else ret 0x1429_2967u32 end
+    elsif i < 48 then
+        if i == 32 then ret 0x27B7_0A85u32 elsif i == 33 then ret 0x2E1B_2138u32
+        elsif i == 34 then ret 0x4D2C_6DFCu32 elsif i == 35 then ret 0x5338_0D13u32
+        elsif i == 36 then ret 0x650A_7354u32 elsif i == 37 then ret 0x766A_0ABBu32
+        elsif i == 38 then ret 0x81C2_C92Eu32 elsif i == 39 then ret 0x9272_2C85u32
+        elsif i == 40 then ret 0xA2BF_E8A1u32 elsif i == 41 then ret 0xA81A_664Bu32
+        elsif i == 42 then ret 0xC24B_8B70u32 elsif i == 43 then ret 0xC76C_51A3u32
+        elsif i == 44 then ret 0xD192_E819u32 elsif i == 45 then ret 0xD699_0624u32
+        elsif i == 46 then ret 0xF40E_3585u32 else ret 0x106A_A070u32 end
+    else
+        if i == 48 then ret 0x19A4_C116u32 elsif i == 49 then ret 0x1E37_6C08u32
+        elsif i == 50 then ret 0x2748_774Cu32 elsif i == 51 then ret 0x34B0_BCB5u32
+        elsif i == 52 then ret 0x391C_0CB3u32 elsif i == 53 then ret 0x4ED8_AA4Au32
+        elsif i == 54 then ret 0x5B9C_CA4Fu32 elsif i == 55 then ret 0x682E_6FF3u32
+        elsif i == 56 then ret 0x748F_82EEu32 elsif i == 57 then ret 0x78A5_636Fu32
+        elsif i == 58 then ret 0x84C8_7814u32 elsif i == 59 then ret 0x8CC7_0208u32
+        elsif i == 60 then ret 0x90BE_FFFAu32 elsif i == 61 then ret 0xA450_6CEBu32
+        elsif i == 62 then ret 0xBEF9_A3F7u32 else ret 0xC671_78F2u32 end
+    end
+end
+
+func LoadBeU32
+    buf : hw.UxDmaBuf
+    offset : u32
+yields u32
+    let b0 = buf.LoadU8(offset = offset + 0u32).ToU32().Shl(bits = 24u32)
+    let b1 = buf.LoadU8(offset = offset + 1u32).ToU32().Shl(bits = 16u32)
+    let b2 = buf.LoadU8(offset = offset + 2u32).ToU32().Shl(bits = 8u32)
+    let b3 = buf.LoadU8(offset = offset + 3u32).ToU32()
+    ret b0.BitOr(other = b1).BitOr(other = b2).BitOr(other = b3)
+end
+
+// Read-only FIPS 180-4 SHA-256 verification comparing SHA-256(buf[msg_offset..+msg_len]) against buf[expected_offset..+32].
+func VerifySha256InDma
+    buf : hw.UxDmaBuf
+    msg_offset : u32
+    msg_len : u32
+    expected_offset : u32
+yields bool
+    var h0 : u32 = 0x6A09_E667u32
+    var h1 : u32 = 0xBB67_AE85u32
+    var h2 : u32 = 0x3C6E_F372u32
+    var h3 : u32 = 0xA54F_F53Au32
+    var h4 : u32 = 0x510E_527Fu32
+    var h5 : u32 = 0x9B05_688Cu32
+    var h6 : u32 = 0x1F83_D9ABu32
+    var h7 : u32 = 0x5BE0_CD19u32
+
+    let total_padded64 = (((msg_len.ToU64() + 9u64) + 63u64) / 64u64) * 64u64
+    let bit_len : u64 = msg_len.ToU64() * 8u64
+
+    var w : Array[64, u32] = mut [0u32; 64]
+    var blk : u64 = 0u64
+    while blk < total_padded64 do
+        var wi : i32 = 0
+        while wi < 16 do
+            var word : u32 = 0u32
+            var bi : u64 = 0u64
+            while bi < 4u64 do
+                let pos = blk + (wi.ToU64() * 4u64) + bi
+                var bv : u8 = 0u8
+                if pos < msg_len.ToU64() then
+                    bv = buf.LoadU8(offset = msg_offset + pos.ToU32())
+                elsif pos == msg_len.ToU64() then
+                    bv = 0x80u8
+                elsif pos >= (total_padded64 - 8u64) then
+                    let shift = ((total_padded64 - 1u64) - pos).ToU32() * 8u32
+                    bv = bit_len.Shr(bits = shift).ToU8()
+                end
+                word = word.Shl(bits = 8u32).BitOr(other = bv.ToU32())
+                bi = bi + 1u64
+            end
+            w[wi] = word
+            wi = wi + 1
+        end
+
+        wi = 16
+        while wi < 64 do
+            let wm15 = w[wi - 15]
+            let wm2 = w[wi - 2]
+            let s0 = wm15.Rotr(bits = 7u32).BitXor(other = wm15.Rotr(bits = 18u32)).BitXor(other = wm15.Shr(bits = 3u32))
+            let s1 = wm2.Rotr(bits = 17u32).BitXor(other = wm2.Rotr(bits = 19u32)).BitXor(other = wm2.Shr(bits = 10u32))
+            w[wi] = w[wi - 16].AddWrap(other = s0).AddWrap(other = w[wi - 7]).AddWrap(other = s1)
+            wi = wi + 1
+        end
+
+        var a : u32 = h0
+        var b : u32 = h1
+        var c : u32 = h2
+        var d : u32 = h3
+        var e : u32 = h4
+        var f : u32 = h5
+        var g : u32 = h6
+        var hv : u32 = h7
+
+        var r : i32 = 0
+        while r < 64 do
+            let S1 = e.Rotr(bits = 6u32).BitXor(other = e.Rotr(bits = 11u32)).BitXor(other = e.Rotr(bits = 25u32))
+            let ch = e.BitAnd(other = f).BitXor(other = e.BitNot().BitAnd(other = g))
+            let temp1 = hv.AddWrap(other = S1).AddWrap(other = ch).AddWrap(other = Sha256K(i = r)).AddWrap(other = w[r])
+            let S0 = a.Rotr(bits = 2u32).BitXor(other = a.Rotr(bits = 13u32)).BitXor(other = a.Rotr(bits = 22u32))
+            let maj = a.BitAnd(other = b).BitXor(other = a.BitAnd(other = c)).BitXor(other = b.BitAnd(other = c))
+            let temp2 = S0.AddWrap(other = maj)
+
+            hv = g
+            g = f
+            f = e
+            e = d.AddWrap(other = temp1)
+            d = c
+            c = b
+            b = a
+            a = temp1.AddWrap(other = temp2)
+            r = r + 1
+        end
+
+        h0 = h0.AddWrap(other = a)
+        h1 = h1.AddWrap(other = b)
+        h2 = h2.AddWrap(other = c)
+        h3 = h3.AddWrap(other = d)
+        h4 = h4.AddWrap(other = e)
+        h5 = h5.AddWrap(other = f)
+        h6 = h6.AddWrap(other = g)
+        h7 = h7.AddWrap(other = hv)
+        blk = blk + 64u64
+    end
+
+    let m0 = (h0 == LoadBeU32(buf = buf, offset = expected_offset + 0u32)) and (h1 == LoadBeU32(buf = buf, offset = expected_offset + 4u32))
+    let m1 = (h2 == LoadBeU32(buf = buf, offset = expected_offset + 8u32)) and (h3 == LoadBeU32(buf = buf, offset = expected_offset + 12u32))
+    let m2 = (h4 == LoadBeU32(buf = buf, offset = expected_offset + 16u32)) and (h5 == LoadBeU32(buf = buf, offset = expected_offset + 20u32))
+    let m3 = (h6 == LoadBeU32(buf = buf, offset = expected_offset + 24u32)) and (h7 == LoadBeU32(buf = buf, offset = expected_offset + 28u32))
+    ret (m0 and m1) and (m2 and m3)
+end
+
+func StoreBeU32
+    buf : hw.UxDmaBuf
+    offset : u32
+    val : u32
+yields u64
+    let t0 = buf.StoreU8(offset = offset + 0u32, value = val.Shr(bits = 24u32).ToU8())
+    let t1 = buf.StoreU8(offset = offset + 1u32, value = val.Shr(bits = 16u32).ToU8())
+    let t2 = buf.StoreU8(offset = offset + 2u32, value = val.Shr(bits = 8u32).ToU8())
+    let t3 = buf.StoreU8(offset = offset + 3u32, value = val.ToU8())
+    ret (t0 + t1) + (t2 + t3)
+end
+
+func ComputeSha256IntoDma
+    buf : hw.UxDmaBuf
+    msg_offset : u32
+    msg_len : u32
+    digest_offset : u32
+yields u64
+    var h0 : u32 = 0x6A09_E667u32
+    var h1 : u32 = 0xBB67_AE85u32
+    var h2 : u32 = 0x3C6E_F372u32
+    var h3 : u32 = 0xA54F_F53Au32
+    var h4 : u32 = 0x510E_527Fu32
+    var h5 : u32 = 0x9B05_688Cu32
+    var h6 : u32 = 0x1F83_D9ABu32
+    var h7 : u32 = 0x5BE0_CD19u32
+
+    let total_padded = (((msg_len + 9u32) + 63u32) / 64u32) * 64u32
+    let bit_len : u64 = msg_len.ToU64() * 8u64
+
+    var w : Array[64, u32] = mut [0u32; 64]
+    var blk : u32 = 0u32
+    while blk < total_padded do
+        // Build 16 big-endian words for this 64-byte block with FIPS 180-4 0x80 + length padding.
+        var wi : i32 = 0
+        while wi < 16 do
+            var word : u32 = 0u32
+            var bi : u32 = 0u32
+            while bi < 4u32 do
+                let pos = blk + (wi.ToU32() * 4u32) + bi
+                var bv : u8 = 0u8
+                if pos < msg_len then
+                    bv = buf.LoadU8(offset = msg_offset + pos)
+                elsif pos == msg_len then
+                    bv = 0x80u8
+                elsif pos >= (total_padded - 8u32) then
+                    let shift = ((total_padded - 1u32) - pos) * 8u32
+                    bv = bit_len.Shr(bits = shift).ToU8()
+                end
+                word = word.Shl(bits = 8u32).BitOr(other = bv.ToU32())
+                bi = bi + 1u32
+            end
+            w[wi] = word
+            wi = wi + 1
+        end
+
+        // Expand message schedule w[16..63].
+        wi = 16
+        while wi < 64 do
+            let wm15 = w[wi - 15]
+            let wm2 = w[wi - 2]
+            let s0 = wm15.Rotr(bits = 7u32).BitXor(other = wm15.Rotr(bits = 18u32)).BitXor(other = wm15.Shr(bits = 3u32))
+            let s1 = wm2.Rotr(bits = 17u32).BitXor(other = wm2.Rotr(bits = 19u32)).BitXor(other = wm2.Shr(bits = 10u32))
+            w[wi] = w[wi - 16].AddWrap(other = s0).AddWrap(other = w[wi - 7]).AddWrap(other = s1)
+            wi = wi + 1
+        end
+
+        var a : u32 = h0
+        var b : u32 = h1
+        var c : u32 = h2
+        var d : u32 = h3
+        var e : u32 = h4
+        var f : u32 = h5
+        var g : u32 = h6
+        var hv : u32 = h7
+
+        var r : i32 = 0
+        while r < 64 do
+            let S1 = e.Rotr(bits = 6u32).BitXor(other = e.Rotr(bits = 11u32)).BitXor(other = e.Rotr(bits = 25u32))
+            let ch = e.BitAnd(other = f).BitXor(other = e.BitNot().BitAnd(other = g))
+            let temp1 = hv.AddWrap(other = S1).AddWrap(other = ch).AddWrap(other = Sha256K(i = r)).AddWrap(other = w[r])
+            let S0 = a.Rotr(bits = 2u32).BitXor(other = a.Rotr(bits = 13u32)).BitXor(other = a.Rotr(bits = 22u32))
+            let maj = a.BitAnd(other = b).BitXor(other = a.BitAnd(other = c)).BitXor(other = b.BitAnd(other = c))
+            let temp2 = S0.AddWrap(other = maj)
+
+            hv = g
+            g = f
+            f = e
+            e = d.AddWrap(other = temp1)
+            d = c
+            c = b
+            b = a
+            a = temp1.AddWrap(other = temp2)
+            r = r + 1
+        end
+
+        h0 = h0.AddWrap(other = a)
+        h1 = h1.AddWrap(other = b)
+        h2 = h2.AddWrap(other = c)
+        h3 = h3.AddWrap(other = d)
+        h4 = h4.AddWrap(other = e)
+        h5 = h5.AddWrap(other = f)
+        h6 = h6.AddWrap(other = g)
+        h7 = h7.AddWrap(other = hv)
+        blk = blk + 64u32
+    end
+
+    let d0 = StoreBeU32(buf = buf, offset = digest_offset + 0u32, val = h0)
+    let d1 = StoreBeU32(buf = buf, offset = digest_offset + 4u32, val = h1)
+    let d2 = StoreBeU32(buf = buf, offset = digest_offset + 8u32, val = h2)
+    let d3 = StoreBeU32(buf = buf, offset = digest_offset + 12u32, val = h3)
+    let d4 = StoreBeU32(buf = buf, offset = digest_offset + 16u32, val = h4)
+    let d5 = StoreBeU32(buf = buf, offset = digest_offset + 20u32, val = h5)
+    let d6 = StoreBeU32(buf = buf, offset = digest_offset + 24u32, val = h6)
+    let d7 = StoreBeU32(buf = buf, offset = digest_offset + 28u32, val = h7)
+    ret ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7))
+end
+
+// ============================================================================
+// Lexer (tokenizes Verdandi source directly from UxDmaBuf into up to 64 tokens)
+// ============================================================================
+func IsSpace
+    b : u8
+yields bool
+    ret ((b == 32u8) or (b == 9u8)) or ((b == 10u8) or (b == 13u8))
+end
+
+func IsDigit
+    b : u8
+yields bool
+    ret (b >= 48u8) and (b <= 57u8)
+end
+
+func IsAlpha
+    b : u8
+yields bool
+    ret (((b >= 65u8) and (b <= 90u8)) or ((b >= 97u8) and (b <= 122u8))) or (b == 95u8)
+end
+
+func HashSpan
+    buf : hw.UxDmaBuf
+    start : u32
+    len : u32
+yields u64
+    var h : u64 = 0xCBF2_9CE4_8422_2325u64
+    var i : u32 = 0u32
+    while i < len do
+        let b = buf.LoadU8(offset = start + i)
+        h = h.BitXor(other = b.ToU64()).MulWrap(other = 0x0000_0100_0000_01B3u64)
+        i = i + 1u32
+    end
+    ret h
+end
+
+func MatchKw2
+    buf : hw.UxDmaBuf
+    start : u32
+    len : u32
+    c0 : u8
+    c1 : u8
+yields bool
+    if len != 2u32 then ret false end
+    ret (buf.LoadU8(offset = start) == c0) and (buf.LoadU8(offset = start + 1u32) == c1)
+end
+
+func MatchKw3
+    buf : hw.UxDmaBuf
+    start : u32
+    len : u32
+    c0 : u8
+    c1 : u8
+    c2 : u8
+yields bool
+    if len != 3u32 then ret false end
+    ret ((buf.LoadU8(offset = start) == c0) and (buf.LoadU8(offset = start + 1u32) == c1)) and (buf.LoadU8(offset = start + 2u32) == c2)
+end
+
+func MatchKw4
+    buf : hw.UxDmaBuf
+    start : u32
+    len : u32
+    c0 : u8
+    c1 : u8
+    c2 : u8
+    c3 : u8
+yields bool
+    if len != 4u32 then ret false end
+    ret ((buf.LoadU8(offset = start) == c0) and (buf.LoadU8(offset = start + 1u32) == c1)) and ((buf.LoadU8(offset = start + 2u32) == c2) and (buf.LoadU8(offset = start + 3u32) == c3))
+end
+
+func MatchKw6
+    buf : hw.UxDmaBuf
+    start : u32
+    len : u32
+    c0 : u8
+    c1 : u8
+    c2 : u8
+    c3 : u8
+    c4 : u8
+    c5 : u8
+yields bool
+    if len != 6u32 then ret false end
+    let a = (buf.LoadU8(offset = start) == c0) and (buf.LoadU8(offset = start + 1u32) == c1)
+    let b = (buf.LoadU8(offset = start + 2u32) == c2) and (buf.LoadU8(offset = start + 3u32) == c3)
+    let c = (buf.LoadU8(offset = start + 4u32) == c4) and (buf.LoadU8(offset = start + 5u32) == c5)
+    ret (a and b) and c
+end
+
+struct TokenStream
+has
+    ok : bool
+    count : i32
+    kinds : Array[64, u8]
+    ints : Array[64, i32]
+    hashes : Array[64, u64]
+end
+
+func TokenizeSource
+    src_buf : hw.UxDmaBuf
+    src_offset : u32
+    src_len : u32
+yields TokenStream
+    var kinds : Array[64, u8] = mut [0u8; 64]
+    var ints : Array[64, i32] = mut [0; 64]
+    var hashes : Array[64, u64] = mut [0u64; 64]
+    var count : i32 = 0
+    var pos : u32 = 0u32
+
+    while pos < src_len do
+        let b = src_buf.LoadU8(offset = src_offset + pos)
+        if IsSpace(b = b) then
+            pos = pos + 1u32
+        elsif (b == 47u8) and (((pos + 1u32) < src_len) and (src_buf.LoadU8(offset = (src_offset + pos) + 1u32) == 47u8)) then
+            // Line comment // ...
+            pos = pos + 2u32
+            var scan_cmt : bool = true
+            while (pos < src_len) and scan_cmt do
+                if src_buf.LoadU8(offset = src_offset + pos) != 10u8 then
+                    pos = pos + 1u32
+                else
+                    scan_cmt = false
+                end
+            end
+        elsif count >= 63 then
+            ret TokenStream with ok = false, count = count, kinds = kinds, ints = ints, hashes = hashes end
+        elsif IsDigit(b = b) then
+            var val64 : u64 = 0u64
+            var scan_dig : bool = true
+            while (pos < src_len) and scan_dig do
+                let d = src_buf.LoadU8(offset = src_offset + pos)
+                if IsDigit(b = d) then
+                    let dig = (d.SubWrap(other = 48u8)).ToU64()
+                    if (val64 > 214_748_364u64) or ((val64 == 214_748_364u64) and (dig > 7u64)) then
+                        ret TokenStream with ok = false, count = count, kinds = kinds, ints = ints, hashes = hashes end
+                    end
+                    val64 = (val64 * 10u64) + dig
+                    pos = pos + 1u32
+                elsif d == 95u8 then
+                    pos = pos + 1u32
+                else
+                    scan_dig = false
+                end
+            end
+            // Skip optional integer type suffix like i32/u32.
+            var scan_suf : bool = true
+            while (pos < src_len) and scan_suf do
+                let sb = src_buf.LoadU8(offset = src_offset + pos)
+                if IsAlpha(b = sb) or IsDigit(b = sb) then
+                    pos = pos + 1u32
+                else
+                    scan_suf = false
+                end
+            end
+            let ti = count
+            kinds[ti] = TokInt()
+            ints[ti] = val64.ToI32()
+            count = count + 1
+        elsif IsAlpha(b = b) then
+            let start = src_offset + pos
+            let p0 = pos
+            var scan_id : bool = true
+            while (pos < src_len) and scan_id do
+                let ib = src_buf.LoadU8(offset = src_offset + pos)
+                if IsAlpha(b = ib) or IsDigit(b = ib) then
+                    pos = pos + 1u32
+                else
+                    scan_id = false
+                end
+            end
+            let wlen = pos - p0
+            var tk : u8 = TokIdent()
+            if MatchKw4(buf = src_buf, start = start, len = wlen, c0 = 102u8, c1 = 117u8, c2 = 110u8, c3 = 99u8) then // func
+                tk = TokFunc()
+            elsif MatchKw6(buf = src_buf, start = start, len = wlen, c0 = 121u8, c1 = 105u8, c2 = 101u8, c3 = 108u8, c4 = 100u8, c5 = 115u8) then // yields
+                tk = TokYields()
+            elsif MatchKw3(buf = src_buf, start = start, len = wlen, c0 = 108u8, c1 = 101u8, c2 = 116u8) then // let
+                tk = TokLet()
+            elsif MatchKw3(buf = src_buf, start = start, len = wlen, c0 = 114u8, c1 = 101u8, c2 = 116u8) then // ret
+                tk = TokRet()
+            elsif MatchKw2(buf = src_buf, start = start, len = wlen, c0 = 105u8, c1 = 102u8) then // if
+                tk = TokIf()
+            elsif MatchKw4(buf = src_buf, start = start, len = wlen, c0 = 116u8, c1 = 104u8, c2 = 101u8, c3 = 110u8) then // then
+                tk = TokThen()
+            elsif MatchKw4(buf = src_buf, start = start, len = wlen, c0 = 101u8, c1 = 108u8, c2 = 115u8, c3 = 101u8) then // else
+                tk = TokElse()
+            elsif MatchKw3(buf = src_buf, start = start, len = wlen, c0 = 101u8, c1 = 110u8, c2 = 100u8) then // end
+                tk = TokEnd()
+            end
+            let ti = count
+            kinds[ti] = tk
+            hashes[ti] = HashSpan(buf = src_buf, start = start, len = wlen)
+            count = count + 1
+        else
+            var next_b : u8 = 0u8
+            if (pos + 1u32) < src_len then
+                next_b = src_buf.LoadU8(offset = (src_offset + pos) + 1u32)
+            end
+            let ti = count
+            if (b == 61u8) and (next_b == 61u8) then // ==
+                kinds[ti] = TokEq()
+                pos = pos + 2u32
+            elsif (b == 33u8) and (next_b == 61u8) then // !=
+                kinds[ti] = TokNe()
+                pos = pos + 2u32
+            elsif (b == 60u8) and (next_b == 61u8) then // <=
+                kinds[ti] = TokLe()
+                pos = pos + 2u32
+            elsif (b == 62u8) and (next_b == 61u8) then // >=
+                kinds[ti] = TokGe()
+                pos = pos + 2u32
+            elsif b == 61u8 then // =
+                kinds[ti] = TokAssign()
+                pos = pos + 1u32
+            elsif b == 43u8 then // +
+                kinds[ti] = TokPlus()
+                pos = pos + 1u32
+            elsif b == 45u8 then // -
+                kinds[ti] = TokMinus()
+                pos = pos + 1u32
+            elsif b == 42u8 then // *
+                kinds[ti] = TokStar()
+                pos = pos + 1u32
+            elsif b == 47u8 then // /
+                kinds[ti] = TokSlash()
+                pos = pos + 1u32
+            elsif b == 37u8 then // %
+                kinds[ti] = TokPercent()
+                pos = pos + 1u32
+            elsif b == 40u8 then // (
+                kinds[ti] = TokLParen()
+                pos = pos + 1u32
+            elsif b == 41u8 then // )
+                kinds[ti] = TokRParen()
+                pos = pos + 1u32
+            elsif b == 60u8 then // <
+                kinds[ti] = TokLt()
+                pos = pos + 1u32
+            elsif b == 62u8 then // >
+                kinds[ti] = TokGt()
+                pos = pos + 1u32
+            else
+                kinds[ti] = TokBad()
+                ret TokenStream with ok = false, count = count, kinds = kinds, ints = ints, hashes = hashes end
+            end
+            count = count + 1
+        end
+    end
+
+    let eof_i = count
+    kinds[eof_i] = TokEof()
+    ret TokenStream with ok = true, count = count, kinds = kinds, ints = ints, hashes = hashes end
+end
+
+// ============================================================================
+// Linear Interaction-Net Builder + Recursive-Descent Compiler
+// ============================================================================
+// Port reference packed into a compact struct (is_root: 0/1, slot: 0/1/2, index: u32).
+struct NetPort
+has
+    is_root : u8
+    slot : u8
+    index : u32
+end
+
+struct CompilerState
+has
+    ts : TokenStream
+    pos : i32
+    err : u16
+
+    // Interaction net nodes (up to 48 nodes).
+    node_count : i32
+    n_kind : Array[48, u8]
+    n_aux : Array[48, u8]
+    n_sub : Array[48, u16]
+    n_pay : Array[48, u64]
+    next_dup_label : u16
+
+    // Interaction net wires (up to 64 wires).
+    wire_count : i32
+    wa_root : Array[64, u8]
+    wa_slot : Array[64, u8]
+    wa_idx : Array[64, u32]
+    wb_root : Array[64, u8]
+    wb_slot : Array[64, u8]
+    wb_idx : Array[64, u32]
+
+    // Local `let` symbol table (up to 16 variables) tracking open producer port + remaining use count.
+    var_count : i32
+    v_hash : Array[16, u64]
+    v_root : Array[16, u8]
+    v_slot : Array[16, u8]
+    v_idx : Array[16, u32]
+    v_rem : Array[16, i32]
+end
+
+func NewCompilerState
+    ts : TokenStream
+yields mut CompilerState
+    ret mut CompilerState with
+        ts = ts
+        pos = 0
+        err = CompOk()
+        node_count = 0
+        n_kind = [0u8; 48]
+        n_aux = [0u8; 48]
+        n_sub = [0u16; 48]
+        n_pay = [0u64; 48]
+        next_dup_label = 1u16
+        wire_count = 0
+        wa_root = [0u8; 64]
+        wa_slot = [0u8; 64]
+        wa_idx = [0u32; 64]
+        wb_root = [0u8; 64]
+        wb_slot = [0u8; 64]
+        wb_idx = [0u32; 64]
+        var_count = 0
+        v_hash = [0u64; 16]
+        v_root = [0u8; 16]
+        v_slot = [0u8; 16]
+        v_idx = [0u32; 16]
+        v_rem = [0; 16]
+    end
+end
+
+func AddNode
+    st : borrow! CompilerState
+    kind : u8
+    aux : u8
+    sub : u16
+    pay : u64
+yields u32
+    if (st.err != CompOk()) or (st.node_count >= 48) then
+        if st.err == CompOk() then
+            st.err = ErrCapacity()
+        end
+        ret 0u32
+    end
+    let idx = st.node_count
+    st.n_kind[idx] = kind
+    st.n_aux[idx] = aux
+    st.n_sub[idx] = sub
+    st.n_pay[idx] = pay
+    st.node_count = idx + 1
+    ret idx.ToU32()
+end
+
+func AddWire
+    st : borrow! CompilerState
+    a : NetPort
+    b : NetPort
+yields i32
+    if (st.err != CompOk()) or (st.wire_count >= 64) then
+        if st.err == CompOk() then
+            st.err = ErrCapacity()
+        end
+        ret -1
+    end
+    let wi = st.wire_count
+    st.wa_root[wi] = a.is_root
+    st.wa_slot[wi] = a.slot
+    st.wa_idx[wi] = a.index
+    st.wb_root[wi] = b.is_root
+    st.wb_slot[wi] = b.slot
+    st.wb_idx[wi] = b.index
+    st.wire_count = wi + 1
+    ret wi
+end
+
+func AddWireTrackingVar
+    st : borrow! CompilerState
+    var_slot_idx : i32
+    p : NetPort
+    dst : NetPort
+yields None
+    let _ = AddWire(st = borrow! st, a = p, b = dst)
+    ret
+end
+
+func PeekKind
+    st : borrow! CompilerState
+yields u8
+    let p = st.pos
+    if p >= st.ts.count then
+        ret TokEof()
+    end
+    ret st.ts.kinds[p]
+end
+
+// Counts remaining identifier uses of `name_hash` in `ts` starting at `start_pos` (respecting shadowing by later `let`).
+func CountIdentifierUses
+    ts : TokenStream
+    start_pos : i32
+    name_hash : u64
+yields i32
+    var uses : i32 = 0
+    var i : i32 = start_pos
+    while i < ts.count do
+        let k = ts.kinds[i]
+        var handled_let : bool = false
+        if (k == TokLet()) and ((i + 1) < ts.count) then
+            if ts.kinds[i + 1] == TokIdent() then
+                handled_let = true
+                // Skip the `let <ident> =` binding header; if shadowed, stop counting after its RHS!
+                let is_shadow = ts.hashes[i + 1] == name_hash
+                i = i + 2
+                if is_shadow then
+                    // Still count uses in the RHS before the next let/ret!
+                    var scan_rhs : bool = true
+                    while (i < ts.count) and scan_rhs do
+                        let rk = ts.kinds[i]
+                        if (rk == TokLet()) or (rk == TokRet()) then
+                            scan_rhs = false
+                        else
+                            if (rk == TokIdent()) and (ts.hashes[i] == name_hash) then
+                                uses = uses + 1
+                            end
+                            i = i + 1
+                        end
+                    end
+                    ret uses
+                end
+            end
+        end
+        if not handled_let then
+            if (k == TokIdent()) and (ts.hashes[i] == name_hash) then
+                uses = uses + 1
+            end
+            i = i + 1
+        end
+    end
+    ret uses
+end
+
+// Resolves a variable reference, emitting a fresh DUP (Comb label >= 1) whenever remaining uses > 1!
+func UseVariable
+    st : borrow! CompilerState
+    name_hash : u64
+yields (NetPort, i32)
+    let zero_p = NetPort with is_root = 0u8, slot = 0u8, index = 0u32 end
+    var vi : i32 = st.var_count - 1
+    while vi >= 0 do
+        if st.v_hash[vi] == name_hash then
+            let rem = st.v_rem[vi]
+            if rem <= 0 then
+                st.err = ErrSyntax()
+                ret (zero_p, -1)
+            elsif rem == 1 then
+                st.v_rem[vi] = 0
+                let vp = NetPort with is_root = st.v_root[vi], slot = st.v_slot[vi], index = st.v_idx[vi] end
+                ret (vp, -1)
+            else
+                // Split current producer via DUP: return dup.a0 now, keep dup.a1 for remaining (rem - 1) uses!
+                let lbl = st.next_dup_label
+                st.next_dup_label = lbl + 1u16
+                let dup_id = AddNode(st = borrow! st, kind = NkComb(), aux = 2u8, sub = lbl, pay = 0u64)
+                let cur_prod = NetPort with is_root = st.v_root[vi], slot = st.v_slot[vi], index = st.v_idx[vi] end
+                let dup_p = NetPort with is_root = 0u8, slot = 0u8, index = dup_id end
+                let dup_a0 = NetPort with is_root = 0u8, slot = 1u8, index = dup_id end
+                let dup_a1 = NetPort with is_root = 0u8, slot = 2u8, index = dup_id end
+                let _ = AddWire(st = borrow! st, a = cur_prod, b = dup_p)
+                st.v_root[vi] = dup_a1.is_root
+                st.v_slot[vi] = dup_a1.slot
+                st.v_idx[vi] = dup_a1.index
+                st.v_rem[vi] = rem - 1
+                ret (dup_a0, -1)
+            end
+        end
+        vi = vi - 1
+    end
+    st.err = ErrUnknownIdent()
+    ret (zero_p, -1)
+end
+
+// Forward-friendly expression parser (supports parens, unary -, *, /, %, +, -, comparisons, and if/then/else/end).
+func ParseAtom
+    st : borrow! CompilerState
+yields (NetPort, i32)
+    let zero_p = NetPort with is_root = 0u8, slot = 0u8, index = 0u32 end
+    if st.err != CompOk() then
+        ret (zero_p, -1)
+    end
+    let tk = PeekKind(st = borrow! st)
+    if tk == TokInt() then
+        let p = st.pos
+        let iv = st.ts.ints[p]
+        st.pos = p + 1
+        let nid = AddNode(st = borrow! st, kind = NkImmI32(), aux = 0u8, sub = 0u16, pay = iv.ToU32().ToU64())
+        ret (NetPort with is_root = 0u8, slot = 0u8, index = nid end, -1)
+    elsif tk == TokMinus() then
+        st.pos = st.pos + 1
+        let (sub_p, sub_v) = ParseAtom(st = borrow! st)
+        if st.err != CompOk() then
+            ret (zero_p, -1)
+        end
+        let zero_n = AddNode(st = borrow! st, kind = NkImmI32(), aux = 0u8, sub = 0u16, pay = 0u64)
+        let op_n = AddNode(st = borrow! st, kind = NkOpInt(), aux = 2u8, sub = IntOpSub(), pay = 0u64)
+        let _ = AddWire(st = borrow! st, a = NetPort with is_root = 0u8, slot = 0u8, index = zero_n end, b = NetPort with is_root = 0u8, slot = 0u8, index = op_n end)
+        AddWireTrackingVar(st = borrow! st, var_slot_idx = sub_v, p = sub_p, dst = NetPort with is_root = 0u8, slot = 1u8, index = op_n end)
+        ret (NetPort with is_root = 0u8, slot = 2u8, index = op_n end, -1)
+    elsif tk == TokIdent() then
+        let p = st.pos
+        let nh = st.ts.hashes[p]
+        st.pos = p + 1
+        ret UseVariable(st = borrow! st, name_hash = nh)
+    elsif tk == TokLParen() then
+        st.pos = st.pos + 1
+        let (inner_p, inner_v) = ParseExpr(st = borrow! st)
+        if PeekKind(st = borrow! st) != TokRParen() then
+            st.err = ErrSyntax()
+            ret (zero_p, -1)
+        end
+        st.pos = st.pos + 1
+        ret (inner_p, inner_v)
+    elsif tk == TokIf() then
+        st.pos = st.pos + 1
+        let (cond_p, cond_v) = ParseExpr(st = borrow! st)
+        if PeekKind(st = borrow! st) != TokThen() then
+            st.err = ErrSyntax()
+            ret (zero_p, -1)
+        end
+        st.pos = st.pos + 1
+        let (then_p, then_v) = ParseExpr(st = borrow! st)
+        if PeekKind(st = borrow! st) != TokElse() then
+            st.err = ErrSyntax()
+            ret (zero_p, -1)
+        end
+        st.pos = st.pos + 1
+        let (else_p, else_v) = ParseExpr(st = borrow! st)
+        if PeekKind(st = borrow! st) != TokEnd() then
+            st.err = ErrSyntax()
+            ret (zero_p, -1)
+        end
+        st.pos = st.pos + 1
+
+        // Emit CON(else_p, then_p) and SWI(cond_p, CON) -> swi.a1!
+        let con_n = AddNode(st = borrow! st, kind = NkComb(), aux = 2u8, sub = 0u16, pay = 0u64)
+        let swi_n = AddNode(st = borrow! st, kind = NkSwi(), aux = 2u8, sub = 0u16, pay = 0u64)
+        AddWireTrackingVar(st = borrow! st, var_slot_idx = else_v, p = else_p, dst = NetPort with is_root = 0u8, slot = 1u8, index = con_n end)
+        AddWireTrackingVar(st = borrow! st, var_slot_idx = then_v, p = then_p, dst = NetPort with is_root = 0u8, slot = 2u8, index = con_n end)
+        AddWireTrackingVar(st = borrow! st, var_slot_idx = cond_v, p = cond_p, dst = NetPort with is_root = 0u8, slot = 0u8, index = swi_n end)
+        let _ = AddWire(st = borrow! st, a = NetPort with is_root = 0u8, slot = 0u8, index = con_n end, b = NetPort with is_root = 0u8, slot = 1u8, index = swi_n end)
+        ret (NetPort with is_root = 0u8, slot = 2u8, index = swi_n end, -1)
+    end
+
+    st.err = ErrSyntax()
+    ret (zero_p, -1)
+end
+
+func ParseMul
+    st : borrow! CompilerState
+yields (NetPort, i32)
+    var (lhs_p, lhs_v) = ParseAtom(st = borrow! st)
+    var running : bool = true
+    while running and (st.err == CompOk()) do
+        let tk = PeekKind(st = borrow! st)
+        if ((tk == TokStar()) or (tk == TokSlash())) or (tk == TokPercent()) then
+            st.pos = st.pos + 1
+            let (rhs_p, rhs_v) = ParseAtom(st = borrow! st)
+            var sub : u16 = IntOpMul()
+            if tk == TokSlash() then
+                sub = IntOpDiv()
+            elsif tk == TokPercent() then
+                sub = IntOpRem()
+            end
+            let op_n = AddNode(st = borrow! st, kind = NkOpInt(), aux = 2u8, sub = sub, pay = 0u64)
+            AddWireTrackingVar(st = borrow! st, var_slot_idx = lhs_v, p = lhs_p, dst = NetPort with is_root = 0u8, slot = 0u8, index = op_n end)
+            AddWireTrackingVar(st = borrow! st, var_slot_idx = rhs_v, p = rhs_p, dst = NetPort with is_root = 0u8, slot = 1u8, index = op_n end)
+            lhs_p = NetPort with is_root = 0u8, slot = 2u8, index = op_n end
+            lhs_v = -1
+        else
+            running = false
+        end
+    end
+    ret (lhs_p, lhs_v)
+end
+
+func ParseAdd
+    st : borrow! CompilerState
+yields (NetPort, i32)
+    var (lhs_p, lhs_v) = ParseMul(st = borrow! st)
+    var running : bool = true
+    while running and (st.err == CompOk()) do
+        let tk = PeekKind(st = borrow! st)
+        if (tk == TokPlus()) or (tk == TokMinus()) then
+            st.pos = st.pos + 1
+            let (rhs_p, rhs_v) = ParseMul(st = borrow! st)
+            var sub : u16 = IntOpAdd()
+            if tk == TokMinus() then
+                sub = IntOpSub()
+            end
+            let op_n = AddNode(st = borrow! st, kind = NkOpInt(), aux = 2u8, sub = sub, pay = 0u64)
+            AddWireTrackingVar(st = borrow! st, var_slot_idx = lhs_v, p = lhs_p, dst = NetPort with is_root = 0u8, slot = 0u8, index = op_n end)
+            AddWireTrackingVar(st = borrow! st, var_slot_idx = rhs_v, p = rhs_p, dst = NetPort with is_root = 0u8, slot = 1u8, index = op_n end)
+            lhs_p = NetPort with is_root = 0u8, slot = 2u8, index = op_n end
+            lhs_v = -1
+        else
+            running = false
+        end
+    end
+    ret (lhs_p, lhs_v)
+end
+
+func ParseExpr
+    st : borrow! CompilerState
+yields (NetPort, i32)
+    let (lhs_p, lhs_v) = ParseAdd(st = borrow! st)
+    if st.err != CompOk() then
+        ret (lhs_p, lhs_v)
+    end
+    let tk = PeekKind(st = borrow! st)
+    if (((tk == TokEq()) or (tk == TokNe())) or ((tk == TokLt()) or (tk == TokLe()))) or ((tk == TokGt()) or (tk == TokGe())) then
+        st.pos = st.pos + 1
+        let (rhs_p, rhs_v) = ParseAdd(st = borrow! st)
+        var sub : u16 = CmpOpEq()
+        if tk == TokNe() then sub = CmpOpNe()
+        elsif tk == TokLt() then sub = CmpOpLt()
+        elsif tk == TokLe() then sub = CmpOpLe()
+        elsif tk == TokGt() then sub = CmpOpGt()
+        elsif tk == TokGe() then sub = CmpOpGe()
+        end
+        let op_n = AddNode(st = borrow! st, kind = NkOpCmp(), aux = 2u8, sub = sub, pay = 0u64)
+        AddWireTrackingVar(st = borrow! st, var_slot_idx = lhs_v, p = lhs_p, dst = NetPort with is_root = 0u8, slot = 0u8, index = op_n end)
+        AddWireTrackingVar(st = borrow! st, var_slot_idx = rhs_v, p = rhs_p, dst = NetPort with is_root = 0u8, slot = 1u8, index = op_n end)
+        ret (NetPort with is_root = 0u8, slot = 2u8, index = op_n end, -1)
+    end
+    ret (lhs_p, lhs_v)
+end
+
+struct MiniCompileResult
+has
+    status : u16
+    lbc_byte_len : u32
+    node_count : u32
+    wire_count : u32
+    active_pair_count : u32
+    validator_status : u16
+end
+
+// Compiles Verdandi source in `src_buf` directly on-chip into a valid, SHA-256-verified,
+// unprivileged Laeradr `.lbc` v1 binary container in `out_buf`, and validates it on-chip!
+func CompileVerdandiToLbc
+    src_buf : hw.UxDmaBuf
+    src_offset : u32
+    src_len : u32
+    out_buf : hw.UxDmaBuf
+    out_offset : u32
+    out_cap : u32
+yields MiniCompileResult
+    let ts = TokenizeSource(src_buf = src_buf, src_offset = src_offset, src_len = src_len)
+    if not ts.ok then
+        ret MiniCompileResult with status = ErrSyntax(), lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = ErrSyntax() end
+    end
+
+    var st = NewCompilerState(ts = ts)
+
+    // Expect: func <Ident> yields <Ident> (let <Ident> = <Expr>)* ret <Expr> end
+    if PeekKind(st = borrow! st) != TokFunc() then
+        ret MiniCompileResult with status = ErrSyntax(), lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = ErrSyntax() end
+    end
+    st.pos = st.pos + 1
+    if PeekKind(st = borrow! st) != TokIdent() then
+        ret MiniCompileResult with status = ErrSyntax(), lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = ErrSyntax() end
+    end
+    st.pos = st.pos + 1
+    if PeekKind(st = borrow! st) != TokYields() then
+        ret MiniCompileResult with status = ErrSyntax(), lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = ErrSyntax() end
+    end
+    st.pos = st.pos + 1
+    if PeekKind(st = borrow! st) != TokIdent() then
+        ret MiniCompileResult with status = ErrSyntax(), lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = ErrSyntax() end
+    end
+    st.pos = st.pos + 1
+
+    // Parse zero or more `let <ident> = <expr>` bindings.
+    while (PeekKind(st = borrow! st) == TokLet()) and (st.err == CompOk()) do
+        st.pos = st.pos + 1
+        if PeekKind(st = borrow! st) != TokIdent() then
+            st.err = ErrSyntax()
+        else
+            let p_name = st.pos
+            let name_h = st.ts.hashes[p_name]
+            st.pos = p_name + 1
+            if PeekKind(st = borrow! st) != TokAssign() then
+                st.err = ErrSyntax()
+            else
+                st.pos = st.pos + 1
+                let (val_p, _) = ParseExpr(st = borrow! st)
+                if st.err == CompOk() then
+                    if st.var_count >= 16 then
+                        st.err = ErrCapacity()
+                    else
+                        let total_uses = CountIdentifierUses(ts = st.ts, start_pos = st.pos, name_hash = name_h)
+                        if total_uses == 0 then
+                            let era_n = AddNode(st = borrow! st, kind = NkEra(), aux = 0u8, sub = 0u16, pay = 0u64)
+                            let _ = AddWire(st = borrow! st, a = val_p, b = NetPort with is_root = 0u8, slot = 0u8, index = era_n end)
+                        else
+                            let vi = st.var_count
+                            st.v_hash[vi] = name_h
+                            st.v_root[vi] = val_p.is_root
+                            st.v_slot[vi] = val_p.slot
+                            st.v_idx[vi] = val_p.index
+                            st.v_rem[vi] = total_uses
+                            st.var_count = vi + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if (st.err != CompOk()) or (PeekKind(st = borrow! st) != TokRet()) then
+        var err_c : u16 = st.err
+        if err_c == CompOk() then err_c = ErrSyntax() end
+        ret MiniCompileResult with status = err_c, lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = err_c end
+    end
+    st.pos = st.pos + 1
+
+    let (ret_p, ret_v) = ParseExpr(st = borrow! st)
+    if (st.err != CompOk()) or (PeekKind(st = borrow! st) != TokEnd()) then
+        var err_c : u16 = st.err
+        if err_c == CompOk() then err_c = ErrSyntax() end
+        ret MiniCompileResult with status = err_c, lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = err_c end
+    end
+    st.pos = st.pos + 1
+    if PeekKind(st = borrow! st) != TokEof() then
+        ret MiniCompileResult with status = ErrSyntax(), lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = ErrSyntax() end
+    end
+
+    // Connect return port to root.0!
+    AddWireTrackingVar(st = borrow! st, var_slot_idx = ret_v, p = ret_p, dst = NetPort with is_root = 1u8, slot = 0u8, index = 0u32 end)
+
+    // Attach ERA to any variable with unconsumed remaining uses (defensive exact-once guarantee).
+    var vi : i32 = 0
+    while (vi < st.var_count) and (st.err == CompOk()) do
+        if st.v_rem[vi] > 0 then
+            let era_n = AddNode(st = borrow! st, kind = NkEra(), aux = 0u8, sub = 0u16, pay = 0u64)
+            let vp = NetPort with is_root = st.v_root[vi], slot = st.v_slot[vi], index = st.v_idx[vi] end
+            let _ = AddWire(st = borrow! st, a = vp, b = NetPort with is_root = 0u8, slot = 0u8, index = era_n end)
+        end
+        vi = vi + 1
+    end
+
+    if st.err != CompOk() then
+        ret MiniCompileResult with status = st.err, lbc_byte_len = 0u32, node_count = 0u32, wire_count = 0u32, active_pair_count = 0u32, validator_status = st.err end
+    end
+
+    // Collect canonical initial active pairs (all principal-to-principal node wires).
+    var ap_a : Array[32, u32] = mut [0u32; 32]
+    var ap_b : Array[32, u32] = mut [0u32; 32]
+    var ap_count : i32 = 0
+    var wi : i32 = 0
+    while wi < st.wire_count do
+        if ((st.wa_root[wi] == 0u8) and (st.wb_root[wi] == 0u8)) and ((st.wa_slot[wi] == 0u8) and (st.wb_slot[wi] == 0u8)) then
+            if ap_count < 32 then
+                let ai = ap_count
+                ap_a[ai] = st.wa_idx[wi]
+                ap_b[ai] = st.wb_idx[wi]
+                ap_count = ai + 1
+            end
+        end
+        wi = wi + 1
+    end
+
+    // Compute exact canonical .lbc v1 section sizes and 64-byte-aligned total file length.
+    let nc = st.node_count.ToU32()
+    let wc = st.wire_count.ToU32()
+    let ac = ap_count.ToU32()
+    let name_len : u32 = 4u32 // "Main"
+    let tpl_payload_len : u32 = ((64u32 + (nc * 16u32)) + (wc * 16u32)) + ((ac * 8u32) + name_len)
+    let tpl_payload_off : u32 = 80u32 // 64 (header) + 16 (1 template dir entry)
+    let chunk_dir_off : u32 = tpl_payload_off + tpl_payload_len
+    let str_pool_off : u32 = chunk_dir_off
+    let rem64 = str_pool_off % 64u32
+    var total_len : u32 = str_pool_off
+    if rem64 != 0u32 then
+        total_len = str_pool_off + (64u32 - rem64)
+    end
+
+    if (total_len > out_cap) or (not hw.UxDmaCheckRange(byte_length = out_buf.byte_length, offset = out_offset, width = total_len)) then
+        ret MiniCompileResult with status = ErrBufferTooSmall(), lbc_byte_len = 0u32, node_count = nc, wire_count = wc, active_pair_count = ac, validator_status = ErrBufferTooSmall() end
+    end
+
+    // Zero output region cleanly BEFORE writing any header/body bytes (strict completion-token barrier!).
+    let z_tok = out_buf.FillZero(offset = out_offset, length = total_len)
+    if z_tok != 0u64 then
+        ret MiniCompileResult with status = ErrBufferTooSmall(), lbc_byte_len = 0u32, node_count = nc, wire_count = wc, active_pair_count = ac, validator_status = ErrBufferTooSmall() end
+    end
+
+    // 1. Write 64-byte .lbc v1 File Header (strict completion-token accumulation).
+    var w_bar : u64 = 0u64
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 0u32, value = LbcMagicLo())
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 4u32, value = LbcMagicHi())
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 8u32, value = LbcVersion1())
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 12u32, value = 0u32) // featureFlags
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 16u32, value = 0u32) // importCount
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 20u32, value = 1u32) // templateCount
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 24u32, value = 0u32) // chunkCount
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 28u32, value = 0u32) // entryTemplateIndex
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 32u32, value = 64u32) // importTableOffset
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 36u32, value = 64u32) // templateDirOffset
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 40u32, value = tpl_payload_off)
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 44u32, value = chunk_dir_off)
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 48u32, value = str_pool_off)
+    w_bar = w_bar + out_buf.StoreU32(offset = out_offset + 52u32, value = total_len) // chunkDataOffset (64B aligned)
+    w_bar = w_bar + out_buf.StoreU64(offset = out_offset + 56u32, value = total_len.ToU64())
+
+    // 2. Write Template Directory entry 0 (16 bytes at offset 64).
+    let dir_off = out_offset + 64u32
+    w_bar = w_bar + out_buf.StoreU32(offset = dir_off + 0u32, value = tpl_payload_off)
+    w_bar = w_bar + out_buf.StoreU32(offset = dir_off + 4u32, value = tpl_payload_len)
+    w_bar = w_bar + out_buf.StoreU32(offset = dir_off + 8u32, value = 0u32)
+    w_bar = w_bar + out_buf.StoreU32(offset = dir_off + 12u32, value = 0u32)
+
+    // 3. Write Template 0 Header + Canonical Structural Body (at out_offset + 80).
+    let tp = out_offset + tpl_payload_off
+    w_bar = w_bar + out_buf.StoreU32(offset = tp + 32u32, value = name_len)
+    w_bar = w_bar + out_buf.StoreU32(offset = tp + 36u32, value = 1u32) // rootPortCount = 1
+    w_bar = w_bar + out_buf.StoreU32(offset = tp + 40u32, value = nc)
+    w_bar = w_bar + out_buf.StoreU32(offset = tp + 44u32, value = wc)
+    w_bar = w_bar + out_buf.StoreU32(offset = tp + 48u32, value = ac)
+    w_bar = w_bar + out_buf.StoreU16Le(offset = tp + 52u32, value = 1u16) // boundaryWidth
+    w_bar = w_bar + out_buf.StoreU8(offset = tp + 54u32, value = 1u8) // PlacementHint.Together
+    w_bar = w_bar + out_buf.StoreU8(offset = tp + 55u32, value = 0u8) // reserved
+    w_bar = w_bar + out_buf.StoreU32(offset = tp + 56u32, value = nc) // estimatedWork
+    w_bar = w_bar + out_buf.StoreU32(offset = tp + 60u32, value = nc) // estimatedSlots
+
+    var cursor : u32 = tp + 64u32
+    var ni : i32 = 0
+    while ni < st.node_count do
+        w_bar = w_bar + out_buf.StoreU8(offset = cursor + 0u32, value = st.n_kind[ni])
+        w_bar = w_bar + out_buf.StoreU8(offset = cursor + 1u32, value = st.n_aux[ni])
+        w_bar = w_bar + out_buf.StoreU16Le(offset = cursor + 2u32, value = st.n_sub[ni])
+        w_bar = w_bar + out_buf.StoreU32(offset = cursor + 4u32, value = 0u32)
+        w_bar = w_bar + out_buf.StoreU64(offset = cursor + 8u32, value = st.n_pay[ni])
+        cursor = cursor + 16u32
+        ni = ni + 1
+    end
+
+    wi = 0
+    while wi < st.wire_count do
+        w_bar = w_bar + out_buf.StoreU8(offset = cursor + 0u32, value = st.wa_root[wi])
+        w_bar = w_bar + out_buf.StoreU8(offset = cursor + 1u32, value = st.wa_slot[wi])
+        w_bar = w_bar + out_buf.StoreU16Le(offset = cursor + 2u32, value = 0u16)
+        w_bar = w_bar + out_buf.StoreU32(offset = cursor + 4u32, value = st.wa_idx[wi])
+        w_bar = w_bar + out_buf.StoreU8(offset = cursor + 8u32, value = st.wb_root[wi])
+        w_bar = w_bar + out_buf.StoreU8(offset = cursor + 9u32, value = st.wb_slot[wi])
+        w_bar = w_bar + out_buf.StoreU16Le(offset = cursor + 10u32, value = 0u16)
+        w_bar = w_bar + out_buf.StoreU32(offset = cursor + 12u32, value = st.wb_idx[wi])
+        cursor = cursor + 16u32
+        wi = wi + 1
+    end
+
+    var ai : i32 = 0
+    while ai < ap_count do
+        w_bar = w_bar + out_buf.StoreU32(offset = cursor + 0u32, value = ap_a[ai])
+        w_bar = w_bar + out_buf.StoreU32(offset = cursor + 4u32, value = ap_b[ai])
+        cursor = cursor + 8u32
+        ai = ai + 1
+    end
+
+    // Write UTF-8 template name "Main" (4 bytes).
+    w_bar = w_bar + out_buf.StoreU8(offset = cursor + 0u32, value = 77u8) // 'M'
+    w_bar = w_bar + out_buf.StoreU8(offset = cursor + 1u32, value = 97u8) // 'a'
+    w_bar = w_bar + out_buf.StoreU8(offset = cursor + 2u32, value = 105u8) // 'i'
+    w_bar = w_bar + out_buf.StoreU8(offset = cursor + 3u32, value = 110u8) // 'n'
+
+    // Strict DMA write barrier BEFORE SHA-256 reads the canonical body!
+    if w_bar != 0u64 then
+        ret MiniCompileResult with status = ErrBufferTooSmall(), lbc_byte_len = 0u32, node_count = nc, wire_count = wc, active_pair_count = ac, validator_status = ErrBufferTooSmall() end
+    end
+
+    // Compute canonical SHA-256 over [tp + 36 .. cursor) and store at [tp .. tp + 32)!
+    let canonical_body_len = cursor - (tp + 36u32)
+    let sha_bar = ComputeSha256IntoDma(buf = out_buf, msg_offset = tp + 36u32, msg_len = canonical_body_len, digest_offset = tp)
+    if sha_bar != 0u64 then
+        ret MiniCompileResult with status = ErrBufferTooSmall(), lbc_byte_len = 0u32, node_count = nc, wire_count = wc, active_pair_count = ac, validator_status = ErrBufferTooSmall() end
+    end
+
+    // 4. Immediately run on-chip unprivileged .lbc validator before returning!
+    let v_st = ValidateLbcUnprivileged(buf = out_buf, offset = out_offset, byte_len = total_len)
+    ret MiniCompileResult with
+        status = v_st
+        lbc_byte_len = total_len
+        node_count = nc
+        wire_count = wc
+        active_pair_count = ac
+        validator_status = v_st
+    end
+end
+
+// Per-NodeKind structural arity, sub-op, and payload validator matching Laeradr IsaValidator.cs (VAL010-VAL020).
+func ValidateSingleNodeRecord
+    kind : u8
+    aux : u8
+    sub : u16
+    nrsv : u32
+    pay : u64
+    tpl_cnt : u32
+    imp_cnt : u32
+    chk_cnt : u32
+yields u16
+    if kind == NkCap() then
+        ret ErrCapForgery()
+    end
+    if ((kind > 25u8) or (aux > 2u8)) or (nrsv != 0u32) then
+        ret ErrBadNodeOrArity()
+    end
+
+    if kind == 0u8 then // Era
+        if ((aux != 0u8) or (sub != 0u16)) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+    elsif kind == 1u8 then // Comb
+        if (aux != 2u8) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+    elsif kind == 2u8 then // Ref
+        if ((aux != 1u8) and (aux != 2u8)) or ((sub != 0u16) or (pay > 0xFFFF_FFFFu64)) then ret ErrBadNodeOrArity() end
+        let raw_t = pay.ToU32()
+        let is_ext = raw_t.BitAnd(other = 0x8000_0000u32) != 0u32
+        let tidx = raw_t.BitAnd(other = 0x7FFF_FFFFu32)
+        if is_ext then
+            if tidx >= imp_cnt then ret ErrBadNodeOrArity() end
+        else
+            if tidx >= tpl_cnt then ret ErrBadNodeOrArity() end
+        end
+    elsif ((kind == 3u8) or (kind == 14u8)) or (kind == 15u8) then // Swi, Send, Merge
+        if ((aux != 2u8) or (sub != 0u16)) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+    elsif kind == 4u8 then // Tag
+        if ((aux != 1u8) or (sub != 0u16)) or (pay > 0xFFFF_FFFFu64) then ret ErrBadNodeOrArity() end
+    elsif kind == 5u8 then // Num64
+        if (aux != 0u8) or (sub > 2u16) then ret ErrBadNodeOrArity() end
+    elsif kind == 6u8 then // Err
+        let err_ok = ((sub >= 1u16) and (sub <= 4u16)) or (sub >= 0x8000u16)
+        if ((aux != 0u8) or (pay != 0u64)) or (not err_ok) then ret ErrBadNodeOrArity() end
+    elsif kind == 7u8 then // OpInt
+        if ((aux != 2u8) or (sub > 21u16)) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+    elsif kind == 8u8 then // OpBit
+        if ((aux != 2u8) or (sub > 12u16)) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+    elsif kind == 9u8 then // OpCmp
+        if ((aux != 2u8) or (sub > 15u16)) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+    elsif kind == 10u8 then // OpFlt
+        if ((aux != 2u8) or (sub > 16u16)) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+    elsif kind == 11u8 then // Chunk
+        if sub > 4u16 then ret ErrBadNodeOrArity() end
+        if sub == 0u16 then
+            if (aux != 0u8) or (pay >= chk_cnt.ToU64()) then ret ErrBadNodeOrArity() end
+        else
+            if ((aux != 1u8) and (aux != 2u8)) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+        end
+    elsif kind == 12u8 then // Proxy
+        if (aux != 1u8) or (sub != 0u16) then ret ErrBadNodeOrArity() end
+    elsif kind == 13u8 then // ExtMem
+        if ((aux != 2u8) or (sub > 9u16)) or (pay != 0u64) then ret ErrBadNodeOrArity() end
+    elsif (kind == 17u8) or (kind == 20u8) then // ImmI8, ImmU8
+        if ((aux != 0u8) or (sub != 0u16)) or (pay > 0xFFu64) then ret ErrBadNodeOrArity() end
+    elsif (kind == 18u8) or (kind == 21u8) then // ImmI16, ImmU16
+        if ((aux != 0u8) or (sub != 0u16)) or (pay > 0xFFFFu64) then ret ErrBadNodeOrArity() end
+    elsif kind == 24u8 then // ImmBool
+        if ((aux != 0u8) or (sub != 0u16)) or (pay > 1u64) then ret ErrBadNodeOrArity() end
+    else // ImmI32 (19), ImmU32 (22), ImmF32 (23), ImmSingleton (25)
+        if ((aux != 0u8) or (sub != 0u16)) or (pay > 0xFFFF_FFFFu64) then ret ErrBadNodeOrArity() end
+    end
+
+    ret CompOk()
+end
+
+// ============================================================================
+// On-Chip Unprivileged .lbc v1 Structural, Linearity, SHA-256 & Zero-CAP Validator
+// Strictly fail-closed: rejects oversized templates (> 64 nodes / > 16 roots / > 104 wires),
+// unverified imports/chunks, bad seam headers, SHA-256 mismatches, invalid node arity/sub-op/payload,
+// ANY NodeKind.Cap (16) literal, non-zero wire reserved bytes, non-exact-once ports, and duplicate active pairs!
+// ============================================================================
+func ValidateLbcUnprivileged
+    buf : hw.UxDmaBuf
+    offset : u32
+    byte_len : u32
+yields u16
+    if (byte_len < 64u32) or (not hw.UxDmaCheckRange(byte_length = buf.byte_length, offset = offset, width = byte_len)) then
+        ret ErrBadMagicOrVersion()
+    end
+
+    let m0 = buf.LoadU32(offset = offset + 0u32)
+    let m1 = buf.LoadU32(offset = offset + 4u32)
+    let ver = buf.LoadU32(offset = offset + 8u32)
+    let flags = buf.LoadU32(offset = offset + 12u32)
+    let imp_cnt = buf.LoadU32(offset = offset + 16u32)
+    let tpl_cnt = buf.LoadU32(offset = offset + 20u32)
+    let chk_cnt = buf.LoadU32(offset = offset + 24u32)
+    let entry_idx = buf.LoadU32(offset = offset + 28u32)
+    let imp_off = buf.LoadU32(offset = offset + 32u32)
+    let tdir_off = buf.LoadU32(offset = offset + 36u32)
+    let tpay_off = buf.LoadU32(offset = offset + 40u32)
+    let cdir_off = buf.LoadU32(offset = offset + 44u32)
+    let spool_off = buf.LoadU32(offset = offset + 48u32)
+    let cdata_off = buf.LoadU32(offset = offset + 52u32)
+    let decl_len = buf.LoadU64(offset = offset + 56u32)
+
+    if ((m0 != LbcMagicLo()) or (m1 != LbcMagicHi())) or ((ver != LbcVersion1()) or (flags != 0u32)) then
+        ret ErrBadMagicOrVersion()
+    end
+    if decl_len != byte_len.ToU64() then
+        ret ErrBadSectionLayout()
+    end
+    // Reject unvalidated external imports or constant chunks in unprivileged self-contained bundles (fail-closed!).
+    if (imp_cnt != 0u32) or (chk_cnt != 0u32) then
+        ret ErrBadSectionLayout()
+    end
+    if (entry_idx != 0xFFFF_FFFFu32) and (entry_idx >= tpl_cnt) then
+        ret ErrBadSectionLayout()
+    end
+
+    // Monotonic section cursor & 64-byte alignment checks.
+    let imp_end = imp_off.ToU64() + (imp_cnt.ToU64() * 44u64)
+    let tdir_end = tdir_off.ToU64() + (tpl_cnt.ToU64() * 16u64)
+    let cdir_end = cdir_off.ToU64() + (chk_cnt.ToU64() * 48u64)
+    if ((imp_off < 64u32) or (imp_end > tdir_off.ToU64())) or ((tdir_end > tpay_off.ToU64()) or (tpay_off > cdir_off)) then
+        ret ErrBadSectionLayout()
+    end
+    if ((cdir_end > spool_off.ToU64()) or (spool_off > cdata_off)) or ((cdata_off > byte_len) or ((cdata_off % 64u32) != 0u32)) then
+        ret ErrBadSectionLayout()
+    end
+
+    // Validate each template directory entry (strictly monotonic cursors, zero NodeKind.Cap, SHA-256, exact-once wires!).
+    var expected_off : u64 = tpay_off.ToU64()
+    var ti : u32 = 0u32
+    while ti < tpl_cnt do
+        let doff = (offset + tdir_off) + (ti * 16u32)
+        let poff = buf.LoadU32(offset = doff + 0u32)
+        let plen = buf.LoadU32(offset = doff + 4u32)
+        let midx = buf.LoadU32(offset = doff + 8u32)
+        let rsv = buf.LoadU32(offset = doff + 12u32)
+        if ((midx != ti) or (rsv != 0u32)) or ((poff.ToU64() < expected_off) or (plen < 64u32)) then
+            ret ErrBadSectionLayout()
+        end
+        if (poff.ToU64() + plen.ToU64()) > cdir_off.ToU64() then
+            ret ErrBadSectionLayout()
+        end
+        expected_off = poff.ToU64() + plen.ToU64()
+
+        let tp = offset + poff
+        let name_len = buf.LoadU32(offset = tp + 32u32)
+        let r_cnt = buf.LoadU32(offset = tp + 36u32)
+        let n_cnt = buf.LoadU32(offset = tp + 40u32)
+        let w_cnt = buf.LoadU32(offset = tp + 44u32)
+        let a_cnt = buf.LoadU32(offset = tp + 48u32)
+        let bnd_w = buf.LoadU16Le(offset = tp + 52u32)
+        let phint = buf.LoadU8(offset = tp + 54u32)
+        let hdr_rsv = buf.LoadU8(offset = tp + 55u32)
+        let est_slots = buf.LoadU32(offset = tp + 60u32)
+
+        // Seam metadata sanity (VAL006-VAL008) & reserved byte (LBC015).
+        if (hdr_rsv != 0u8) or (phint > 4u8) then
+            ret ErrBadSectionLayout()
+        end
+        if ((bnd_w > 0u16) and (bnd_w.ToU32() > r_cnt)) or ((est_slots > 0u32) and (est_slots < n_cnt)) then
+            ret ErrBadSectionLayout()
+        end
+
+        // Overflow-safe 64-bit padded name & payload length validation (LBC016).
+        let padded_name64 = ((name_len.ToU64() + 3u64) / 4u64) * 4u64
+        let calc_len = ((64u64 + (n_cnt.ToU64() * 16u64)) + (w_cnt.ToU64() * 16u64)) + ((a_cnt.ToU64() * 8u64) + padded_name64)
+        if calc_len != plen.ToU64() then
+            ret ErrBadSectionLayout()
+        end
+
+        // Strict fail-closed capacity bounds: NEVER bypass wire/linearity validation!
+        if (n_cnt > 64u32) or (r_cnt > 16u32) then
+            ret ErrCapacity()
+        end
+        if w_cnt > 104u32 then
+            ret ErrBadWireLinearity()
+        end
+
+        // Verify canonical 32-byte SHA-256 content hash over [tp + 36 .. tp + plen - padded_name64) (LBC017/VAL009)!
+        let canon_body_len = (plen.ToU64() - padded_name64) - 36u64
+        if not VerifySha256InDma(buf = buf, msg_offset = tp + 36u32, msg_len = canon_body_len.ToU32(), expected_offset = tp) then
+            ret ErrBadSectionLayout()
+        end
+
+        // Validate EVERY node (per-NodeKind arity, sub-op, payload bounds, and ZERO NodeKind.Cap!).
+        var n_aux : Array[64, u8] = mut [0u8; 64]
+        let nodes_base = tp + 64u32
+        var ni : u32 = 0u32
+        while ni < n_cnt do
+            let noff = nodes_base + (ni * 16u32)
+            let kind = buf.LoadU8(offset = noff + 0u32)
+            let aux = buf.LoadU8(offset = noff + 1u32)
+            let sub = buf.LoadU16Le(offset = noff + 2u32)
+            let nrsv = buf.LoadU32(offset = noff + 4u32)
+            let pay = buf.LoadU64(offset = noff + 8u32)
+            let n_st = ValidateSingleNodeRecord(
+                kind = kind, aux = aux, sub = sub, nrsv = nrsv, pay = pay,
+                tpl_cnt = tpl_cnt, imp_cnt = imp_cnt, chk_cnt = chk_cnt)
+            if n_st != CompOk() then
+                ret n_st
+            end
+            n_aux[ni.ToI32()] = aux
+            ni = ni + 1u32
+        end
+
+        // Mandatory exact-once linearity check (non-bypassable, eager-or safe, saturating hit counters!).
+        var r_hits : Array[16, u8] = mut [0u8; 16]
+        var p0_hits : Array[64, u8] = mut [0u8; 64]
+        var p1_hits : Array[64, u8] = mut [0u8; 64]
+        var p2_hits : Array[64, u8] = mut [0u8; 64]
+        var p_partner : Array[64, i32] = mut [-1; 64]
+
+        let wires_base = nodes_base + (n_cnt * 16u32)
+        var wi : u32 = 0u32
+        while wi < w_cnt do
+            let woff = wires_base + (wi * 16u32)
+            let ar = buf.LoadU8(offset = woff + 0u32)
+            let aslot = buf.LoadU8(offset = woff + 1u32)
+            let arsv = buf.LoadU16Le(offset = woff + 2u32)
+            let aidx = buf.LoadU32(offset = woff + 4u32)
+            let br = buf.LoadU8(offset = woff + 8u32)
+            let bslot = buf.LoadU8(offset = woff + 9u32)
+            let brsv = buf.LoadU16Le(offset = woff + 10u32)
+            let bidx = buf.LoadU32(offset = woff + 12u32)
+
+            // Reject self-wires, invalid IsRoot, or non-zero PortRef reserved bytes (LBC020/LBC022/VAL025).
+            if ((arsv != 0u16) or (brsv != 0u16)) or ((ar > 1u8) or (br > 1u8)) then
+                ret ErrBadWireLinearity()
+            end
+            if ((ar == br) and (aslot == bslot)) and (aidx == bidx) then
+                ret ErrBadWireLinearity()
+            end
+
+            // Record endpoint A (bounds checked BEFORE indexing n_aux so eager `or` never crashes OOB!).
+            if ar == 1u8 then
+                if (aidx >= r_cnt) or (aslot != 0u8) then ret ErrBadWireLinearity() end
+                let ri = aidx.ToI32()
+                if r_hits[ri] < 2u8 then r_hits[ri] = r_hits[ri] + 1u8 end
+            else
+                if aidx >= n_cnt then ret ErrBadWireLinearity() end
+                let ai = aidx.ToI32()
+                if aslot > n_aux[ai] then ret ErrBadWireLinearity() end
+                if aslot == 0u8 then
+                    if p0_hits[ai] < 2u8 then p0_hits[ai] = p0_hits[ai] + 1u8 end
+                elsif aslot == 1u8 then
+                    if p1_hits[ai] < 2u8 then p1_hits[ai] = p1_hits[ai] + 1u8 end
+                else
+                    if p2_hits[ai] < 2u8 then p2_hits[ai] = p2_hits[ai] + 1u8 end
+                end
+            end
+
+            // Record endpoint B (bounds checked BEFORE indexing n_aux!).
+            if br == 1u8 then
+                if (bidx >= r_cnt) or (bslot != 0u8) then ret ErrBadWireLinearity() end
+                let ri = bidx.ToI32()
+                if r_hits[ri] < 2u8 then r_hits[ri] = r_hits[ri] + 1u8 end
+            else
+                if bidx >= n_cnt then ret ErrBadWireLinearity() end
+                let bi = bidx.ToI32()
+                if bslot > n_aux[bi] then ret ErrBadWireLinearity() end
+                if bslot == 0u8 then
+                    if p0_hits[bi] < 2u8 then p0_hits[bi] = p0_hits[bi] + 1u8 end
+                elsif bslot == 1u8 then
+                    if p1_hits[bi] < 2u8 then p1_hits[bi] = p1_hits[bi] + 1u8 end
+                else
+                    if p2_hits[bi] < 2u8 then p2_hits[bi] = p2_hits[bi] + 1u8 end
+                end
+            end
+
+            if ((ar == 0u8) and (br == 0u8)) and ((aslot == 0u8) and (bslot == 0u8)) then
+                p_partner[aidx.ToI32()] = bidx.ToI32()
+                p_partner[bidx.ToI32()] = aidx.ToI32()
+            end
+            wi = wi + 1u32
+        end
+
+        var ri_chk : u32 = 0u32
+        while ri_chk < r_cnt do
+            if r_hits[ri_chk.ToI32()] != 1u8 then
+                ret ErrBadWireLinearity()
+            end
+            ri_chk = ri_chk + 1u32
+        end
+
+        var ni_chk : u32 = 0u32
+        while ni_chk < n_cnt do
+            let idx = ni_chk.ToI32()
+            if p0_hits[idx] != 1u8 then ret ErrBadWireLinearity() end
+            if (n_aux[idx] >= 1u8) and (p1_hits[idx] != 1u8) then ret ErrBadWireLinearity() end
+            if (n_aux[idx] >= 2u8) and (p2_hits[idx] != 1u8) then ret ErrBadWireLinearity() end
+            ni_chk = ni_chk + 1u32
+        end
+
+        // Verify every declared active pair is valid, principal-to-principal, and NOT duplicated (VAL030-VAL032)!
+        var seen_active : Array[64, u8] = mut [0u8; 64]
+        let ap_base = wires_base + (w_cnt * 16u32)
+        var ap_i : u32 = 0u32
+        while ap_i < a_cnt do
+            let aoff = ap_base + (ap_i * 8u32)
+            let na = buf.LoadU32(offset = aoff + 0u32)
+            let nb = buf.LoadU32(offset = aoff + 4u32)
+            if ((na >= n_cnt) or (nb >= n_cnt)) or (na == nb) then
+                ret ErrBadActivePair()
+            end
+            let ia = na.ToI32()
+            let ib = nb.ToI32()
+            if p_partner[ia] != ib then
+                ret ErrBadActivePair()
+            end
+            if (seen_active[ia] != 0u8) or (seen_active[ib] != 0u8) then
+                ret ErrBadActivePair()
+            end
+            seen_active[ia] = 1u8
+            seen_active[ib] = 1u8
+            ap_i = ap_i + 1u32
+        end
+
+        ti = ti + 1u32
+    end
+
+    ret CompOk()
+end

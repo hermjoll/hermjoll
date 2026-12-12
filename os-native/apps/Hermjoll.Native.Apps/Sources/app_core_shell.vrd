@@ -1,0 +1,970 @@
+// HermjollOS Native Core Shell Applications (apps/core_shell)
+// Pure unprivileged Verdandi (AllowExternLasm = false).
+// Implements complete state machines, control dispatch, and surface/layout descriptors for all 7 core native apps:
+//   1. Pre-3D Vault Lock (centered unlock card, passphrase zeroization on lock/failure, vault lock/unlock policy)
+//   2. Persona Picker (Machine -> PersonalDomain -> Personas, uJ..GJ balance tiering, [ON]/[OFF] vis & audio mute, + New Persona)
+//   3. System Status + System Log (live ops/tile telemetry, T0..T3 persistence stats, FLIP peers, JulianDate+UTC, secret-redacting ring log)
+//   4. Guide & Tutorial (exclusive TransientOverlayCap gated callouts, suppressed when locked & strictly below AttenuationCard)
+//   5. Journal & Mesh (browser-tabbed journal, dual BoxFlow & FrameMaker MasterPageFrameFlow modes, HJOB feed/publish, link open modes)
+//   6. Contacts & Introductions (peer roster with uJ balances, online/offline nonce-passphrase intros, typed DragTagCapabilityCard target)
+//   7. Live Verdandi Code (foldable happy-path / right-rail handler view, on-chip VerdandiMiniCompiler Run, viewer vs. sandboxed doc code, CoW Commit/Rollback)
+
+import std/math as math
+import ux/hw_bridge as hw
+import ux/scene_graph as sg
+import ux/input_router as ir
+import apps/verdandi_mini_compiler as mc
+
+// Core App IDs.
+func AppVaultLock yields u8 ret 1u8 end
+func AppPersonaPicker yields u8 ret 2u8 end
+func AppSystemStatus yields u8 ret 3u8 end
+func AppGuide yields u8 ret 4u8 end
+func AppJournalMesh yields u8 ret 5u8 end
+func AppContactsIntro yields u8 ret 6u8 end
+func AppLiveVerdandiCode yields u8 ret 7u8 end
+
+// Balance unit tiers (uJ -> mJ -> J -> kJ -> MJ -> GJ).
+func UnitMicroJoule yields u8 ret 0u8 end
+func UnitMilliJoule yields u8 ret 1u8 end
+func UnitJoule yields u8 ret 2u8 end
+func UnitKiloJoule yields u8 ret 3u8 end
+func UnitMegaJoule yields u8 ret 4u8 end
+func UnitGigaJoule yields u8 ret 5u8 end
+
+// Journal layout modes & link open modes.
+func LayoutBoxFlow yields u8 ret 0u8 end
+func LayoutMasterPageFrameFlow yields u8 ret 1u8 end
+
+func LinkOpenInPlace yields u8 ret 0u8 end
+func LinkOpenNewTab yields u8 ret 1u8 end
+func LinkOpenNewCompartment yields u8 ret 2u8 end
+
+// Live Verdandi Code view & execution security domains.
+func CodeFoldHappyPathOnly yields u8 ret 0u8 end
+func CodeFoldWithRightRailHandlers yields u8 ret 1u8 end
+
+func CodeDomainSandboxedDocument yields u8 ret 0u8 end
+func CodeDomainViewerTemplate yields u8 ret 1u8 end
+
+// Helper: simple deterministic hash for passphrase / secret checking inside app state.
+func HashPassphraseBytes
+    buf : Array[32, u8]
+    len : i32
+yields u64
+    var h : u64 = 0xCBF2_9CE4_8422_2325u64
+    var i : i32 = 0
+    while (i < len) and (i < 32) do
+        h = h.BitXor(other = buf[i].ToU64()).MulWrap(other = 0x0000_0100_0000_01B3u64)
+        h = h.Rotl(bits = 7u32)
+        i = i + 1
+    end
+    ret h
+end
+
+// Formats a micro-Joule balance into canonical (whole_units, unit_tier: uJ..GJ).
+func ClassifyEnergyBalance
+    balance_uj : u64
+yields (u64, u8)
+    if balance_uj >= 1_000_000_000_000_000u64 then
+        ret (balance_uj / 1_000_000_000_000_000u64, UnitGigaJoule())
+    elsif balance_uj >= 1_000_000_000_000u64 then
+        ret (balance_uj / 1_000_000_000_000u64, UnitMegaJoule())
+    elsif balance_uj >= 1_000_000_000u64 then
+        ret (balance_uj / 1_000_000_000u64, UnitKiloJoule())
+    elsif balance_uj >= 1_000_000u64 then
+        ret (balance_uj / 1_000_000u64, UnitJoule())
+    elsif balance_uj >= 1_000u64 then
+        ret (balance_uj / 1_000u64, UnitMilliJoule())
+    end
+    ret (balance_uj, UnitMicroJoule())
+end
+
+// ============================================================================
+// 1. PRE-3D VAULT LOCK APP
+// ============================================================================
+struct VaultLockApp
+has
+    is_locked : bool
+    expected_pass_hash : u64
+    pass_buf : Array[32, u8]
+    pass_len : i32
+    failed_attempts : u32
+    zeroize_count : u32
+
+    mut func TypeChar
+        ch : u8
+    yields bool
+        if (not is_locked) or (pass_len >= 32) then
+            ret false
+        end
+        let idx = pass_len
+        pass_buf[idx] = ch
+        pass_len = idx + 1
+        ret true
+    end
+
+    // Wipes every passphrase byte to 0x00 in constant time (called on lock, unlock, and failure!).
+    mut func ZeroizePassphrase yields None
+        var i : i32 = 0
+        while i < 32 do
+            let idx = i
+            pass_buf[idx] = 0u8
+            i = i + 1
+        end
+        pass_len = 0
+        zeroize_count = zeroize_count + 1u32
+        ret
+    end
+
+    // Attempts unlock against expected_pass_hash; ALWAYS wipes passphrase buffer immediately afterwards!
+    mut func SubmitUnlock
+        scene : borrow! sg.GalleryScene
+    yields u16
+        if not is_locked then
+            ret sg.UxOk()
+        end
+        let h = HashPassphraseBytes(buf = pass_buf, len = pass_len)
+        // Always wipe secret bytes immediately regardless of match outcome.
+        var i : i32 = 0
+        while i < 32 do
+            let idx = i
+            pass_buf[idx] = 0u8
+            i = i + 1
+        end
+        pass_len = 0
+        zeroize_count = zeroize_count + 1u32
+
+        if h == expected_pass_hash then
+            is_locked = false
+            scene.SetVaultLocked(locked = false)
+            ret sg.UxOk()
+        end
+        failed_attempts = failed_attempts + 1u32
+        ret sg.ErrVaultLocked()
+    end
+
+    mut func LockNow
+        scene : borrow! sg.GalleryScene
+    yields None
+        is_locked = true
+        var i : i32 = 0
+        while i < 32 do
+            let idx = i
+            pass_buf[idx] = 0u8
+            i = i + 1
+        end
+        pass_len = 0
+        zeroize_count = zeroize_count + 1u32
+        scene.SetVaultLocked(locked = true)
+        ret
+    end
+
+    func IsPassBufferZeroed yields bool
+        var i : i32 = 0
+        while i < 32 do
+            if pass_buf[i] != 0u8 then
+                ret false
+            end
+            i = i + 1
+        end
+        ret pass_len == 0
+    end
+end
+
+func NewVaultLockApp
+    pass_hash : u64
+    start_locked : bool
+yields mut VaultLockApp
+    ret mut VaultLockApp with
+        is_locked = start_locked
+        expected_pass_hash = pass_hash
+        pass_buf = [0u8; 32]
+        pass_len = 0
+        failed_attempts = 0u32
+        zeroize_count = 0u32
+    end
+end
+
+// ============================================================================
+// 2. PERSONA PICKER APP (MachineDomain -> PersonalDomain -> Personas)
+// ============================================================================
+struct PersonaPickerApp
+has
+    machine_domain_id : u32
+    personal_domain_id : u32
+    active_creation_persona_id : u32
+    count : i32
+    persona_ids : Array[8, u32]
+    domain_ids : Array[8, u32]
+    balances_uj : Array[8, u64]
+    visible : Array[8, u8]
+    audio_muted : Array[8, u8]
+    next_persona_id : u32
+
+    mut func CreatePersona
+        domain_id : u32
+        initial_uj : u64
+        scene : borrow! sg.GalleryScene
+    yields (u16, u32)
+        if domain_id == 0u32 then
+            ret (sg.ErrInvalidArgument(), 0u32)
+        end
+        if count >= 8 then
+            ret (sg.ErrTableFull(), 0u32)
+        end
+        let idx = count
+        let pid = next_persona_id
+        next_persona_id = pid + 1u32
+        persona_ids[idx] = pid
+        domain_ids[idx] = domain_id
+        balances_uj[idx] = initial_uj
+        visible[idx] = 1u8
+        audio_muted[idx] = 0u8
+        count = idx + 1
+        if active_creation_persona_id == 0u32 then
+            active_creation_persona_id = pid
+        end
+        let _ = scene.SetPersonaFilter(pid = pid, visible = true, audio_muted = false)
+        ret (sg.UxOk(), pid)
+    end
+
+    mut func ToggleVisibility
+        pid : u32
+        scene : borrow! sg.GalleryScene
+    yields (u16, bool)
+        if pid == 0u32 then
+            ret (sg.ErrInvalidArgument(), false)
+        end
+        var i : i32 = 0
+        while i < count do
+            if persona_ids[i] == pid then
+                let idx = i
+                var next_vis : bool = true
+                if visible[idx] == 1u8 then
+                    visible[idx] = 0u8
+                    next_vis = false
+                else
+                    visible[idx] = 1u8
+                    next_vis = true
+                end
+                let muted = audio_muted[idx] != 0u8
+                let _ = scene.SetPersonaFilter(pid = pid, visible = next_vis, audio_muted = muted)
+                ret (sg.UxOk(), next_vis)
+            end
+            i = i + 1
+        end
+        ret (sg.ErrNotFound(), false)
+    end
+
+    mut func ToggleAudioMute
+        pid : u32
+        scene : borrow! sg.GalleryScene
+    yields (u16, bool)
+        if pid == 0u32 then
+            ret (sg.ErrInvalidArgument(), false)
+        end
+        var i : i32 = 0
+        while i < count do
+            if persona_ids[i] == pid then
+                let idx = i
+                var next_muted : bool = true
+                if audio_muted[idx] == 1u8 then
+                    audio_muted[idx] = 0u8
+                    next_muted = false
+                else
+                    audio_muted[idx] = 1u8
+                    next_muted = true
+                end
+                let vis = visible[idx] != 0u8
+                let _ = scene.SetPersonaFilter(pid = pid, visible = vis, audio_muted = next_muted)
+                ret (sg.UxOk(), next_muted)
+            end
+            i = i + 1
+        end
+        ret (sg.ErrNotFound(), false)
+    end
+
+    mut func SetActiveCreationPersona
+        pid : u32
+    yields u16
+        if pid == 0u32 then
+            ret sg.ErrInvalidArgument()
+        end
+        var i : i32 = 0
+        while i < count do
+            if persona_ids[i] == pid then
+                active_creation_persona_id = pid
+                ret sg.UxOk()
+            end
+            i = i + 1
+        end
+        ret sg.ErrNotFound()
+    end
+
+    func GetBalanceTier
+        pid : u32
+    yields (bool, u64, u8)
+        var i : i32 = 0
+        while i < count do
+            if persona_ids[i] == pid then
+                let (whole, tier) = ClassifyEnergyBalance(balance_uj = balances_uj[i])
+                ret (true, whole, tier)
+            end
+            i = i + 1
+        end
+        ret (false, 0u64, UnitMicroJoule())
+    end
+end
+
+func NewPersonaPickerApp
+    machine_dom : u32
+    personal_dom : u32
+yields mut PersonaPickerApp
+    ret mut PersonaPickerApp with
+        machine_domain_id = machine_dom
+        personal_domain_id = personal_dom
+        active_creation_persona_id = 0u32
+        count = 0
+        persona_ids = [0u32; 8]
+        domain_ids = [0u32; 8]
+        balances_uj = [0u64; 8]
+        visible = [0u8; 8]
+        audio_muted = [0u8; 8]
+        next_persona_id = 1u32
+    end
+end
+
+func AsciiLower
+    b : u8
+yields u8
+    if (b >= 65u8) and (b <= 90u8) then
+        ret b.AddWrap(other = 32u8)
+    end
+    ret b
+end
+
+func IsAsciiIdentChar
+    b : u8
+yields bool
+    let lo = AsciiLower(b = b)
+    ret ((lo >= 97u8) and (lo <= 122u8)) or (b == 95u8)
+end
+
+// ============================================================================
+// 3. SYSTEM STATUS + SECRET-REDACTING SYSTEM LOG RING BUFFER
+// ============================================================================
+// Log flags: bit 0 = contains_secret_pattern (auto-redacted before storing!).
+func LogFlagNone yields u8 ret 0u8 end
+func LogFlagContainsSecret yields u8 ret 1u8 end
+func RedactedPayloadSentinel yields u64 ret 0x5245_4441_4354_4544u64 end // "REDACTED"
+
+struct SystemStatusApp
+has
+    active_tiles : u32
+    interactions_total : u64
+    t0_sram_kb : u32
+    t1_journal_kb : u32
+    t2_merkle_kb : u32
+    t3_peer_replicas : u32
+    flip_peer_count : u32
+    last_jd_jdn : i64
+    last_utc_year : i64
+    last_utc_month : i32
+    last_utc_day : i32
+    last_utc_hour : i32
+    last_utc_minute : i32
+
+    // 16-entry ring buffer for secret-redacting SystemLog.
+    log_head : i32
+    log_count : i32
+    log_redacted_total : u32
+    log_seq : Array[16, u64]
+    log_cat : Array[16, u8]
+    log_payload_hash : Array[16, u64]
+    log_was_redacted : Array[16, u8]
+    next_seq : u64
+
+    mut func UpdateTelemetry
+        tiles : u32
+        ops : u64
+        t0 : u32
+        t1 : u32
+        t2 : u32
+        t3 : u32
+        peers : u32
+        jd : math.JulianDate
+    yields None
+        active_tiles = tiles
+        interactions_total = ops
+        t0_sram_kb = t0
+        t1_journal_kb = t1
+        t2_merkle_kb = t2
+        t3_peer_replicas = t3
+        flip_peer_count = peers
+        last_jd_jdn = jd.jdn
+        let utc = math.JulianDateToGregorianUtc(jd = jd)
+        last_utc_year = utc.year
+        last_utc_month = utc.month
+        last_utc_day = utc.day
+        last_utc_hour = utc.hour
+        last_utc_minute = utc.minute
+        ret
+    end
+
+    // Appends a log entry to the 16-slot ring buffer, unconditionally redacting secret payloads
+    // (passphrase/token/key material) so raw secrets NEVER enter SystemLog!
+    mut func AppendLog
+        category : u8
+        payload_hash : u64
+        flags : u8
+    yields u64
+        let idx = log_head
+        let seq = next_seq
+        next_seq = seq + 1u64
+        log_seq[idx] = seq
+        log_cat[idx] = category
+        if flags.BitAnd(other = LogFlagContainsSecret()) != 0u8 then
+            log_payload_hash[idx] = RedactedPayloadSentinel()
+            log_was_redacted[idx] = 1u8
+            log_redacted_total = log_redacted_total + 1u32
+        else
+            log_payload_hash[idx] = payload_hash
+            log_was_redacted[idx] = 0u8
+        end
+        log_head = (idx + 1) % 16
+        if log_count < 16 then
+            log_count = log_count + 1
+        end
+        ret seq
+    end
+
+    // Case-insensitive secret redactor clamping `len` to [0, 32] (zero OOB!).
+    // Matches "pass*" / "key" / "tok*" / "secr*" with '=' / ':' / whitespace delimiters
+    // (handling "PASS=hunter2", "KEY=abc", "token=xyz", "secret=xyz", "passphrase: hunter2", "pass: hunter2").
+    func RedactMessageBytes
+        msg : Array[32, u8]
+        len : i32
+    yields (bool, Array[32, u8])
+        var out : Array[32, u8] = msg
+        if len <= 0 then
+            ret (false, out)
+        end
+        var eff_len : i32 = len
+        if eff_len > 32 then
+            eff_len = 32
+        end
+        var redacted : bool = false
+        var i : i32 = 0
+        while (i + 2) < eff_len do
+            let c0 = AsciiLower(b = out[i])
+            let c1 = AsciiLower(b = out[i + 1])
+            let c2 = AsciiLower(b = out[i + 2])
+            var c3 : u8 = 0u8
+            if (i + 3) < eff_len then
+                c3 = AsciiLower(b = out[i + 3])
+            end
+            let is_pass = (((i + 3) < eff_len) and ((c0 == 112u8) and (c1 == 97u8))) and ((c2 == 115u8) and (c3 == 115u8))
+            let is_secr = (((i + 3) < eff_len) and ((c0 == 115u8) and (c1 == 101u8))) and ((c2 == 99u8) and (c3 == 114u8))
+            let is_key = ((c0 == 107u8) and (c1 == 101u8)) and (c2 == 121u8)
+            let is_tok = ((c0 == 116u8) and (c1 == 111u8)) and (c2 == 107u8)
+
+            if (is_pass or is_secr) or (is_key or is_tok) then
+                // Advance past the remainder of the keyword identifier (e.g. "passphrase", "token", "secret").
+                var j : i32 = i + 3
+                var skip_kw : bool = true
+                while (j < eff_len) and skip_kw do
+                    if IsAsciiIdentChar(b = out[j]) then
+                        j = j + 1
+                    else
+                        skip_kw = false
+                    end
+                end
+                // Check for delimiter ('=', ':', or space) and skip delimiters/whitespace.
+                var has_delim : bool = false
+                var skip_del : bool = true
+                while (j < eff_len) and skip_del do
+                    let db = out[j]
+                    if ((db == 61u8) or (db == 58u8)) or ((db == 32u8) or (db == 9u8)) then
+                        has_delim = true
+                        j = j + 1
+                    else
+                        skip_del = false
+                    end
+                end
+                if has_delim and (j < eff_len) then
+                    redacted = true
+                    var red_loop : bool = true
+                    while (j < eff_len) and red_loop do
+                        let vb = out[j]
+                        if ((vb == 32u8) or (vb == 9u8)) or ((vb == 10u8) or (vb == 13u8)) then
+                            red_loop = false
+                        else
+                            let idx = j
+                            out[idx] = 42u8 // '*'
+                            j = j + 1
+                        end
+                    end
+                    i = j
+                else
+                    i = i + 1
+                end
+            else
+                i = i + 1
+            end
+        end
+        ret (redacted, out)
+    end
+end
+
+func NewSystemStatusApp yields mut SystemStatusApp
+    ret mut SystemStatusApp with
+        active_tiles = 64u32
+        interactions_total = 0u64
+        t0_sram_kb = 0u32
+        t1_journal_kb = 0u32
+        t2_merkle_kb = 0u32
+        t3_peer_replicas = 0u32
+        flip_peer_count = 0u32
+        last_jd_jdn = 2451545i64
+        last_utc_year = 2000i64
+        last_utc_month = 1
+        last_utc_day = 1
+        last_utc_hour = 12
+        last_utc_minute = 0
+        log_head = 0
+        log_count = 0
+        log_redacted_total = 0u32
+        log_seq = [0u64; 16]
+        log_cat = [0u8; 16]
+        log_payload_hash = [0u64; 16]
+        log_was_redacted = [0u8; 16]
+        next_seq = 1u64
+    end
+end
+
+// ============================================================================
+// 4. GUIDE & TUTORIAL APP (Exclusive TransientOverlayCap Gated Callouts)
+// ============================================================================
+struct GuideApp
+has
+    has_transient_overlay_cap : bool
+    step_index : i32
+    total_steps : i32
+    visible : bool
+    suppressed_by_attenuation : bool
+
+    mut func ShowCallout
+        scene : borrow! sg.GalleryScene
+        step : i32
+    yields u16
+        if not has_transient_overlay_cap then
+            visible = false
+            scene.guide_overlay_active = false
+            ret sg.ErrPermissionDenied()
+        end
+        if scene.vault_locked then
+            visible = false
+            scene.guide_overlay_active = false
+            ret sg.ErrVaultLocked()
+        end
+        if (step < 0) or (step >= total_steps) then
+            ret sg.ErrInvalidArgument()
+        end
+        step_index = step
+        visible = true
+        suppressed_by_attenuation = scene.attenuation_card_active
+        // Compositor draws Guide strictly BELOW AttenuationCard!
+        scene.guide_overlay_active = true
+        ret sg.UxOk()
+    end
+
+    mut func Dismiss
+        scene : borrow! sg.GalleryScene
+    yields None
+        visible = false
+        scene.guide_overlay_active = false
+        ret
+    end
+end
+
+func NewGuideApp
+    granted_overlay_cap : bool
+yields mut GuideApp
+    ret mut GuideApp with
+        has_transient_overlay_cap = granted_overlay_cap
+        step_index = 0
+        total_steps = 5
+        visible = false
+        suppressed_by_attenuation = false
+    end
+end
+
+// ============================================================================
+// 5. JOURNAL & MESH APP (Browser-Tabbed Dual BoxFlow / FrameMaker FrameFlow + HJOB Feed)
+// ============================================================================
+struct JournalMeshApp
+has
+    active_tab_idx : i32
+    tab_count : i32
+    tab_doc_hashes : Array[8, u64]
+    tab_layout_modes : Array[8, u8]
+    tab_scroll_y : Array[8, i32]
+    tab_master_page_idx : Array[8, i32]
+    tab_frame_cols : Array[8, u8]
+
+    // Published HJOB feed entries (8 entries).
+    feed_count : i32
+    feed_hjob_hashes : Array[8, u64]
+    feed_author_personas : Array[8, u32]
+    opened_comp_requests : u32
+
+    mut func OpenLink
+        doc_hash : u64
+        open_mode : u8
+        layout_mode : u8
+    yields (u16, i32)
+        if doc_hash == 0u64 then
+            ret (sg.ErrInvalidArgument(), -1)
+        end
+        if open_mode == LinkOpenNewCompartment() then
+            opened_comp_requests = opened_comp_requests + 1u32
+            ret (sg.UxOk(), active_tab_idx)
+        elsif open_mode == LinkOpenInPlace() then
+            if tab_count == 0 then
+                tab_doc_hashes[0] = doc_hash
+                tab_layout_modes[0] = layout_mode
+                tab_scroll_y[0] = 0
+                tab_master_page_idx[0] = 0
+                tab_frame_cols[0] = 2u8
+                tab_count = 1
+                active_tab_idx = 0
+                ret (sg.UxOk(), 0)
+            end
+            let idx = active_tab_idx
+            tab_doc_hashes[idx] = doc_hash
+            tab_layout_modes[idx] = layout_mode
+            tab_scroll_y[idx] = 0
+            ret (sg.UxOk(), idx)
+        else
+            // LinkOpenNewTab
+            if tab_count >= 8 then
+                ret (sg.ErrTableFull(), -1)
+            end
+            let idx = tab_count
+            tab_doc_hashes[idx] = doc_hash
+            tab_layout_modes[idx] = layout_mode
+            tab_scroll_y[idx] = 0
+            tab_master_page_idx[idx] = 0
+            tab_frame_cols[idx] = 2u8
+            tab_count = idx + 1
+            active_tab_idx = idx
+            ret (sg.UxOk(), idx)
+        end
+    end
+
+    mut func ToggleLayoutMode yields u8
+        if tab_count == 0 then
+            ret LayoutBoxFlow()
+        end
+        let idx = active_tab_idx
+        if tab_layout_modes[idx] == LayoutBoxFlow() then
+            tab_layout_modes[idx] = LayoutMasterPageFrameFlow()
+        else
+            tab_layout_modes[idx] = LayoutBoxFlow()
+        end
+        ret tab_layout_modes[idx]
+    end
+
+    mut func PublishHjobNote
+        hjob_hash : u64
+        author_persona : u32
+    yields u16
+        if (hjob_hash == 0u64) or (author_persona == 0u32) then
+            ret sg.ErrInvalidArgument()
+        end
+        if feed_count >= 8 then
+            ret sg.ErrTableFull()
+        end
+        let idx = feed_count
+        feed_hjob_hashes[idx] = hjob_hash
+        feed_author_personas[idx] = author_persona
+        feed_count = idx + 1
+        ret sg.UxOk()
+    end
+end
+
+func NewJournalMeshApp yields mut JournalMeshApp
+    ret mut JournalMeshApp with
+        active_tab_idx = 0
+        tab_count = 0
+        tab_doc_hashes = [0u64; 8]
+        tab_layout_modes = [0u8; 8]
+        tab_scroll_y = [0; 8]
+        tab_master_page_idx = [0; 8]
+        tab_frame_cols = [2u8; 8]
+        feed_count = 0
+        feed_hjob_hashes = [0u64; 8]
+        feed_author_personas = [0u32; 8]
+        opened_comp_requests = 0u32
+    end
+end
+
+// ============================================================================
+// 6. CONTACTS & INTRODUCTIONS APP (Peer Roster + Nonce-Passphrase Intros + Typed Cap Drag Target)
+// ============================================================================
+func MaxIntroFailedAttempts yields u8 ret 5u8 end
+
+struct ContactsIntroApp
+has
+    peer_count : i32
+    peer_ids : Array[8, u32]
+    peer_balances_uj : Array[8, u64]
+    peer_introduced : Array[8, u8]
+    peer_msg_count : Array[8, u32]
+    pending_intro_nonce : u64
+    pending_intro_pass_hash : u64
+    pending_intro_active : bool
+    pending_failed_attempts : u8
+    burned_nonces : Array[16, u64]
+    burned_count : i32
+    burned_head : i32
+
+    mut func AddPeer
+        pid : u32
+        balance_uj : u64
+        introduced : bool
+    yields u16
+        if pid == 0u32 then
+            ret sg.ErrInvalidArgument()
+        end
+        if peer_count >= 8 then
+            ret sg.ErrTableFull()
+        end
+        let idx = peer_count
+        peer_ids[idx] = pid
+        peer_balances_uj[idx] = balance_uj
+        if introduced then
+            peer_introduced[idx] = 1u8
+        else
+            peer_introduced[idx] = 0u8
+        end
+        peer_msg_count[idx] = 0u32
+        peer_count = idx + 1
+        ret sg.UxOk()
+    end
+
+    mut func CreateOfflineIntro
+        nonce : u64
+        pass_hash : u64
+    yields u16
+        if nonce == 0u64 then
+            ret sg.ErrInvalidArgument()
+        end
+        // Reject ANY previously burned nonce across the 16-entry history table!
+        var bi : i32 = 0
+        while bi < burned_count do
+            if burned_nonces[bi] == nonce then
+                ret sg.ErrInvalidArgument()
+            end
+            bi = bi + 1
+        end
+        pending_intro_nonce = nonce
+        pending_intro_pass_hash = pass_hash
+        pending_intro_active = true
+        pending_failed_attempts = 0u8
+        ret sg.UxOk()
+    end
+
+    mut func RedeemOfflineIntro
+        peer_id : u32
+        nonce : u64
+        pass_hash : u64
+    yields u16
+        if (not pending_intro_active) or (nonce != pending_intro_nonce) then
+            ret sg.ErrPermissionDenied()
+        end
+        if pass_hash != pending_intro_pass_hash then
+            let next_fail = pending_failed_attempts + 1u8
+            pending_failed_attempts = next_fail
+            // Brute-force mitigation: burn pending introduction after MaxIntroFailedAttempts (5)!
+            if next_fail >= MaxIntroFailedAttempts() then
+                let bh = burned_head
+                burned_nonces[bh] = nonce
+                burned_head = (bh + 1) % 16
+                if burned_count < 16 then
+                    burned_count = burned_count + 1
+                end
+                pending_intro_active = false
+            end
+            ret sg.ErrPermissionDenied()
+        end
+        pending_intro_active = false
+        let bh = burned_head
+        burned_nonces[bh] = nonce
+        burned_head = (bh + 1) % 16
+        if burned_count < 16 then
+            burned_count = burned_count + 1
+        end
+        var i : i32 = 0
+        while i < peer_count do
+            if peer_ids[i] == peer_id then
+                let idx = i
+                peer_introduced[idx] = 1u8
+                ret sg.UxOk()
+            end
+            i = i + 1
+        end
+        ret sg.ErrNotFound()
+    end
+
+    // Accepts ONLY DragTagCapabilityCard typed drops targeting an existing, introduced peer!
+    // Validates target peer existence & introduced state BEFORE committing `drag.DropOn(...)`!
+    mut func AcceptDroppedCapabilityCard
+        drag : borrow! ir.TypedDragSession
+        target_peer_id : u32
+    yields u16
+        var target_idx : i32 = -1
+        var i : i32 = 0
+        while i < peer_count do
+            if peer_ids[i] == target_peer_id then
+                target_idx = i
+            end
+            i = i + 1
+        end
+        if target_idx < 0 then
+            ret sg.ErrNotFound()
+        end
+        if peer_introduced[target_idx] == 0u8 then
+            ret sg.ErrPermissionDenied()
+        end
+        let drop_st = drag.DropOn(target_comp_id = target_peer_id.ToU64(), accepted_tag_mask = ir.DragTagCapabilityCard())
+        if drop_st != sg.UxOk() then
+            ret drop_st
+        end
+        let idx = target_idx
+        peer_msg_count[idx] = peer_msg_count[idx] + 1u32
+        ret sg.UxOk()
+    end
+end
+
+func NewContactsIntroApp yields mut ContactsIntroApp
+    ret mut ContactsIntroApp with
+        peer_count = 0
+        peer_ids = [0u32; 8]
+        peer_balances_uj = [0u64; 8]
+        peer_introduced = [0u8; 8]
+        peer_msg_count = [0u32; 8]
+        pending_intro_nonce = 0u64
+        pending_intro_pass_hash = 0u64
+        pending_intro_active = false
+        pending_failed_attempts = 0u8
+        burned_nonces = [0u64; 16]
+        burned_count = 0
+        burned_head = 0
+    end
+end
+
+// ============================================================================
+// 7. LIVE VERDANDI CODE APP (Foldable Right-Rail + On-Chip Mini-Compiler + CoW Preview)
+// ============================================================================
+struct LiveVerdandiCodeApp
+has
+    fold_mode : u8
+    code_domain : u8
+    cow_preview_active : bool
+    committed_lbc_len : u32
+    preview_lbc_len : u32
+    committed_revision : u32
+    last_compile_status : u16
+    last_node_count : u32
+    last_wire_count : u32
+    run_count : u32
+
+    mut func ToggleHandlerFold yields u8
+        if fold_mode == CodeFoldHappyPathOnly() then
+            fold_mode = CodeFoldWithRightRailHandlers()
+        else
+            fold_mode = CodeFoldHappyPathOnly()
+        end
+        ret fold_mode
+    end
+
+    // Enforces strict viewer-code vs. sandboxed document-code separation:
+    // Document code can NEVER escalate to ViewerTemplate privileges without explicit capability grant!
+    mut func SetCodeDomain
+        requested_domain : u8
+        has_viewer_upgrade_cap : bool
+    yields u16
+        if requested_domain > CodeDomainViewerTemplate() then
+            ret sg.ErrInvalidArgument()
+        end
+        if (requested_domain == CodeDomainViewerTemplate()) and (not has_viewer_upgrade_cap) then
+            ret sg.ErrPermissionDenied()
+        end
+        code_domain = requested_domain
+        ret sg.UxOk()
+    end
+
+    // Invokes native on-chip VerdandiMiniCompiler (apps/verdandi_mini_compiler) to compile & validate
+    // source bytes from `src_buf` into `out_buf` inside a Copy-on-Write preview transaction!
+    mut func RunCompilePreview
+        src_buf : hw.UxDmaBuf
+        src_offset : u32
+        src_len : u32
+        out_buf : hw.UxDmaBuf
+        out_offset : u32
+        out_cap : u32
+    yields mc.MiniCompileResult
+        let res = mc.CompileVerdandiToLbc(
+            src_buf = src_buf,
+            src_offset = src_offset,
+            src_len = src_len,
+            out_buf = out_buf,
+            out_offset = out_offset,
+            out_cap = out_cap)
+        last_compile_status = res.status
+        last_node_count = res.node_count
+        last_wire_count = res.wire_count
+        run_count = run_count + 1u32
+        if res.status == mc.CompOk() then
+            cow_preview_active = true
+            preview_lbc_len = res.lbc_byte_len
+        else
+            cow_preview_active = false
+            preview_lbc_len = 0u32
+        end
+        ret res
+    end
+
+    mut func CommitCowPreview yields u16
+        if not cow_preview_active then
+            ret sg.ErrInvalidArgument()
+        end
+        committed_lbc_len = preview_lbc_len
+        committed_revision = committed_revision + 1u32
+        cow_preview_active = false
+        ret sg.UxOk()
+    end
+
+    mut func RollbackCowPreview yields None
+        cow_preview_active = false
+        preview_lbc_len = 0u32
+        ret
+    end
+end
+
+func NewLiveVerdandiCodeApp yields mut LiveVerdandiCodeApp
+    ret mut LiveVerdandiCodeApp with
+        fold_mode = CodeFoldHappyPathOnly()
+        code_domain = CodeDomainSandboxedDocument()
+        cow_preview_active = false
+        committed_lbc_len = 0u32
+        preview_lbc_len = 0u32
+        committed_revision = 0u32
+        last_compile_status = mc.CompOk()
+        last_node_count = 0u32
+        last_wire_count = 0u32
+        run_count = 0u32
+    end
+end
