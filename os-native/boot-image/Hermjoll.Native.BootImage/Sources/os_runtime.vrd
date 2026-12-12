@@ -2005,6 +2005,242 @@ yields u64
     ret w
 end
 
+// Reads live native OS UI state directly from on-chip os_ram + lbc_buf for the H3DC compositor.
+func BuildShellUiRenderState
+    ram : uxhw.UxDmaBuf
+    lbc_buf : uxhw.UxDmaBuf
+    tick_seq : u32
+yields comp.ShellUiRenderState
+    ret comp.ShellUiRenderState with
+        pass_len = ram.LoadU32(offset = 120u32)
+        vault_enrolled = ram.LoadU32(offset = 272u32) != 0u32
+        vault_auth_failed = ram.LoadU32(offset = 284u32) != 0u32
+        tick_seq = tick_seq
+        boot_count = ram.LoadU64(offset = 16u32).ToU32()
+        node_id_hi = ram.LoadU64(offset = 32u32)
+        flip_peers = ram.LoadU32(offset = 140u32)
+        flip_msgs_rx = ram.LoadU32(offset = 144u32)
+        hjob_blocks_rx = ram.LoadU32(offset = 148u32)
+        live_code_runs = ram.LoadU32(offset = 200u32)
+        live_code_last_result = lbc_buf.LoadU64(offset = 16u32).ToI64()
+        live_code_last_status = ram.LoadU32(offset = 192u32)
+    end
+end
+
+// Compiles & validates Live Verdandi Code on-chip and arms the isolated hardware .lbc coprocessor!
+func TriggerLiveCodeCompile
+    ram : uxhw.UxDmaBuf
+    lbc_buf : uxhw.UxDmaBuf
+yields u64
+    let src_len = ram.LoadU32(offset = 204u32)
+    var code_app = apps.NewLiveVerdandiCodeApp()
+    let z_lbc = lbc_buf.FillZero(offset = 0u32, length = 64u32)
+    if z_lbc != 0u64 then
+        ret z_lbc
+    end
+    let cres = code_app.RunCompilePreview(
+        src_buf = ram,
+        src_offset = RamLiveCodeSrcOff(),
+        src_len = src_len,
+        out_buf = lbc_buf,
+        out_offset = 64u32,
+        out_cap = 8128u32)
+    var wl : u64 = 0u64
+    wl = wl.BitOr(other = ram.StoreU32(offset = 192u32, value = cres.status.ToU32()))
+    wl = wl.BitOr(other = ram.StoreU32(offset = 196u32, value = cres.lbc_byte_len))
+    wl = wl.BitOr(other = ram.StoreU32(offset = 200u32, value = ram.LoadU32(offset = 200u32) + 1u32))
+    wl = wl.BitOr(other = lbc_buf.StoreU32(offset = 0u32, value = cres.lbc_byte_len))
+    wl = wl.BitOr(other = lbc_buf.StoreU32(offset = 4u32, value = cres.status.ToU32()))
+    if (wl == 0u64) and (cres.status == mc.CompOk()) then
+        let val_st = mc.ValidateLbcUnprivileged(
+            buf = lbc_buf,
+            offset = 64u32,
+            byte_len = cres.lbc_byte_len)
+        if val_st == mc.CompOk() then
+            wl = wl.BitOr(other = lbc_buf.StoreU32(offset = 8u32, value = 1u32))
+        else
+            wl = wl.BitOr(other = ram.StoreU32(offset = 192u32, value = val_st.ToU32()))
+            wl = wl.BitOr(other = lbc_buf.StoreU32(offset = 4u32, value = val_st.ToU32()))
+        end
+    end
+    ret wl
+end
+
+// Shared Argon2id Vault Enrollment / Unlock submission path invoked by BOTH Enter key AND clicking the amber Unlock button!
+func SubmitVaultPassphrase
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    scene : borrow! sg.GalleryScene
+    vg : borrow! vault.VaultGate
+    entropy_cap : u64
+    crypto_cap : u64
+    disk_cap : u64
+    clock_cap : u64
+yields u64
+    var w_res : u64 = 0u64
+    let plen = ram.LoadU32(offset = 120u32)
+    let z_p = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32)
+    var wp : u64 = z_p
+    let plen_valid = (plen > 0u32) and (plen <= 200u32)
+    if (z_p == 0u64) and plen_valid then
+        var pi : u32 = 0u32
+        while pi < plen do
+            let ch = ram.LoadU8(offset = RamPassInputOff() + pi)
+            if ForceU8(b = ch) then
+                wp = wp.BitOr(other = dma_ux.StoreU8(offset = vault.OffsetPassphrase() + pi, value = ch))
+            end
+            pi = pi + 1u32
+        end
+    end
+    // Strictly ordered SWI barrier on wp BEFORE zeroizing volatile typing buffer in os_ram [P2-1]!
+    var z_r : u64 = 0u64
+    if wp == 0u64 then
+        z_r = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
+    else
+        z_r = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
+    end
+    w_res = w_res.BitOr(other = z_r)
+
+    if (wp == 0u64) and plen_valid then
+        let is_enrolled = ram.LoadU32(offset = 272u32) != 0u32
+        let def_pid = ram.LoadU32(offset = 64u32)
+        if not is_enrolled then
+            // FIRST-BOOT INTERACTIVE ENROLLMENT [H-3]: provision real hardware Ed25519 identity
+            // and seal "HVLT" with user's chosen passphrase via Argon2id + ChaCha20-Poly1305!
+            var enrolled_ok : bool = false
+            let (ent_st, _) = idhw.EntropyFillDma(entropy_cap = entropy_cap, dst_buf = dma_id, dst_offset = 7680u32, byte_count = 32u32)
+            if ent_st == 0u32 then
+                let (kg_st, _) = idhw.CryptoEd25519KeygenDma(
+                    crypto_cap = crypto_cap,
+                    buf = dma_id,
+                    seed_offset = 7680u32,
+                    seed_length = 32u32,
+                    out_offset = vault.OffsetActiveKeySlot())
+                if kg_st == 0u32 then
+                    let (nh_st, _) = idhw.CryptoSha256Dma(
+                        crypto_cap = crypto_cap,
+                        buf = dma_id,
+                        in_offset = vault.OffsetActiveKeySlot(),
+                        in_length = 32u32,
+                        out_offset = 7744u32)
+                    if nh_st == 0u32 then
+                        let fn0 = dma_ux.LoadU64(offset = 7744u32)
+                        let fn1 = dma_ux.LoadU64(offset = 7752u32)
+                        let fn2 = dma_ux.LoadU64(offset = 7760u32)
+                        let fn3 = dma_ux.LoadU64(offset = 7768u32)
+                        let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
+                        if (w_k == 0u64) and ForceU64x4(a = fn0, b = fn1, c = fn2, d = fn3) then
+                            var w_nid : u64 = 0u64
+                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 32u32, value = fn0))
+                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 40u32, value = fn1))
+                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 48u32, value = fn2))
+                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 56u32, value = fn3))
+                            if w_nid == 0u64 then
+                                var id_reg = idh.NewIdentityRegistry()
+                                let (_, m_dom) = id_reg.CreateDomain(parent_domain_id = 0u32, tier = idh.DomainTierMachine(), root_key_hash = fn0, auto_intro = idh.AutoIntroDisabled(), peering = idh.PeeringStandard())
+                                let (_, p_dom) = id_reg.CreateDomain(parent_domain_id = m_dom, tier = idh.DomainTierPersonal(), root_key_hash = fn1, auto_intro = idh.AutoIntroAllowMembers(), peering = idh.PeeringFreeWithinDomain())
+                                let (_, _) = id_reg.CreatePersona(owner_domain_id = p_dom, root_key_hash = fn2, sig_alg = idh.SigAlgHybridDefault())
+
+                                let seal_st = vg.SealVaultToDisk(
+                                    entropy_cap = entropy_cap,
+                                    crypto_cap = crypto_cap,
+                                    disk_cap = disk_cap,
+                                    dma_buf = dma_id,
+                                    pass_len = plen,
+                                    payload_len = 64u32,
+                                    argon2_mem_kib = 1024u32,
+                                    argon2_iters = 1u32,
+                                    argon2_parallelism = 1u32)
+                                w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = seal_st.ToU32()))
+                                if seal_st == idh.IdOk() then
+                                    let (e_st, h_len) = scene.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
+                                    if e_st == sg.UxOk() then
+                                        let pers_st = PersistHgalAndSuperblockToDisk(
+                                            disk_cap = disk_cap,
+                                            dma_ux = dma_ux,
+                                            dma_id = dma_id,
+                                            ram = ram,
+                                            hgal_len = h_len)
+                                        if pers_st == 0u32 then
+                                            enrolled_ok = true
+                                            vg.state = vault.VaultStateUnlocked()
+                                            vg.active_persona_id = def_pid
+                                            vg.key_slot_loaded = true
+                                            vg.unlocked_payload_len = 64u32
+                                            scene.SetVaultLocked(locked = false)
+                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 272u32, value = 1u32))
+                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
+                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 68u32, value = def_pid))
+                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if not enrolled_ok then
+                let lk_e = vg.LockVault(dma_buf = dma_id)
+                w_res = w_res.BitOr(other = lk_e.ToU64())
+                w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+                w_res = w_res.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
+                scene.SetVaultLocked(locked = true)
+                w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+                w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 1u32))
+            end
+        else
+            // ENROLLED VAULT UNLOCK: live Argon2id + ChaCha20-Poly1305 verification against Disk Block 4!
+            let u_st = vg.UnlockVaultFromDisk(
+                crypto_cap = crypto_cap,
+                disk_cap = disk_cap,
+                clock_cap = clock_cap,
+                dma_buf = dma_id,
+                auth_factor = vault.AuthFactorPassphrase(),
+                pass_len = plen,
+                default_persona_id = def_pid)
+            w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = u_st.ToU32()))
+            if u_st == idh.IdOk() then
+                let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
+                if w_k == 0u64 then
+                    scene.SetVaultLocked(locked = false)
+                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
+                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 68u32, value = def_pid))
+                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
+                else
+                    let lk_u = vg.LockVault(dma_buf = dma_id)
+                    w_res = w_res.BitOr(other = lk_u.ToU64())
+                    w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+                    scene.SetVaultLocked(locked = true)
+                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 1u32))
+                end
+            else
+                w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+                scene.SetVaultLocked(locked = true)
+                w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+                w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 1u32))
+            end
+            w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
+        end
+    else
+        // Empty/oversized passphrase or DMA error: reject cleanly & increment failed_attempts!
+        vg.failed_attempts = vg.failed_attempts + 1u32
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = idh.ErrVaultLocked().ToU32()))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 1u32))
+    end
+
+    // UNCONDITIONALLY zeroize DMA passphrase slot on EVERY path AFTER vault op completes [H-2]!
+    if w_res == 0u64 then
+        w_res = w_res.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
+    else
+        w_res = w_res.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
+    end
+    ret w_res
+end
+
 // ============================================================================
 // 5. ENTRYPOINT 1: OsColdBoot (Hardware Reset -> Font + Disk + Locked Pre-3D Frame)
 // ============================================================================
@@ -2249,11 +2485,18 @@ yields u64
     // Present initial Pre-3D Vault Lock blank-space screen via H3DC -> DisplayEdgeActor
     // using real NotoSans-Hermjoll.hvgf Bezier SDF glyphs directly from BootRomBufferCap!
     let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
-    let frame_res = comp.ComposeAndPresentFrame(
+    var ui_boot = comp.DefaultShellUiRenderState()
+    if boot_w == 0u64 then
+        ui_boot = BuildShellUiRenderState(ram = ram, lbc_buf = lbc_buf, tick_seq = 0u32)
+    else
+        ui_boot = BuildShellUiRenderState(ram = ram, lbc_buf = lbc_buf, tick_seq = 0u32)
+    end
+    let frame_res = comp.ComposeAndPresentFrameEx(
         display_cap = display_cap,
         scene = scene,
         a11y = a11y,
         jd = live_jd,
+        ui = ui_boot,
         cmd_buf = h3dc_buf,
         fb_buf = fb_buf,
         font_buf = rom_buf,
@@ -2392,161 +2635,17 @@ yields u64
             if k_res.action == ir.KeyActionVaultKey() then
                 // Strictly trapped by Pre-3D Vault Lock / First-Boot Enrollment!
                 if key_code == ir.KeyEnter() then
-                    let plen = ram.LoadU32(offset = 120u32)
-                    let z_p = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32)
-                    var wp : u64 = z_p
-                    let plen_valid = (plen > 0u32) and (plen <= 200u32)
-                    if (z_p == 0u64) and plen_valid then
-                        var pi : u32 = 0u32
-                        while pi < plen do
-                            let ch = ram.LoadU8(offset = RamPassInputOff() + pi)
-                            if ForceU8(b = ch) then
-                                wp = wp.BitOr(other = dma_ux.StoreU8(offset = vault.OffsetPassphrase() + pi, value = ch))
-                            end
-                            pi = pi + 1u32
-                        end
-                    end
-                    // Strictly ordered SWI barrier on wp BEFORE zeroizing volatile typing buffer in os_ram [P2-1]!
-                    var z_r : u64 = 0u64
-                    if wp == 0u64 then
-                        z_r = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
-                    else
-                        z_r = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
-                    end
-                    tick_w = tick_w.BitOr(other = z_r)
-
-                    if (wp == 0u64) and plen_valid then
-                        let is_enrolled = ram.LoadU32(offset = 272u32) != 0u32
-                        let def_pid = ram.LoadU32(offset = 64u32)
-                        if not is_enrolled then
-                            // FIRST-BOOT INTERACTIVE ENROLLMENT [H-3]: provision real hardware Ed25519 identity
-                            // and seal "HVLT" with user's chosen passphrase via Argon2id + ChaCha20-Poly1305!
-                            var enrolled_ok : bool = false
-                            let (ent_st, _) = idhw.EntropyFillDma(entropy_cap = entropy_cap, dst_buf = dma_id, dst_offset = 7680u32, byte_count = 32u32)
-                            if ent_st == 0u32 then
-                                let (kg_st, _) = idhw.CryptoEd25519KeygenDma(
-                                    crypto_cap = crypto_cap,
-                                    buf = dma_id,
-                                    seed_offset = 7680u32,
-                                    seed_length = 32u32,
-                                    out_offset = vault.OffsetActiveKeySlot())
-                                if kg_st == 0u32 then
-                                    let (nh_st, _) = idhw.CryptoSha256Dma(
-                                        crypto_cap = crypto_cap,
-                                        buf = dma_id,
-                                        in_offset = vault.OffsetActiveKeySlot(),
-                                        in_length = 32u32,
-                                        out_offset = 7744u32)
-                                    if nh_st == 0u32 then
-                                        let fn0 = dma_ux.LoadU64(offset = 7744u32)
-                                        let fn1 = dma_ux.LoadU64(offset = 7752u32)
-                                        let fn2 = dma_ux.LoadU64(offset = 7760u32)
-                                        let fn3 = dma_ux.LoadU64(offset = 7768u32)
-                                        let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
-                                        if (w_k == 0u64) and ForceU64x4(a = fn0, b = fn1, c = fn2, d = fn3) then
-                                            var w_nid : u64 = 0u64
-                                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 32u32, value = fn0))
-                                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 40u32, value = fn1))
-                                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 48u32, value = fn2))
-                                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 56u32, value = fn3))
-                                            if w_nid == 0u64 then
-                                                // Register three-tier Machine -> Personal -> Persona 1 in IdentityRegistry!
-                                                var id_reg = idh.NewIdentityRegistry()
-                                                let (_, m_dom) = id_reg.CreateDomain(parent_domain_id = 0u32, tier = idh.DomainTierMachine(), root_key_hash = fn0, auto_intro = idh.AutoIntroDisabled(), peering = idh.PeeringStandard())
-                                                let (_, p_dom) = id_reg.CreateDomain(parent_domain_id = m_dom, tier = idh.DomainTierPersonal(), root_key_hash = fn1, auto_intro = idh.AutoIntroAllowMembers(), peering = idh.PeeringFreeWithinDomain())
-                                                let (_, _) = id_reg.CreatePersona(owner_domain_id = p_dom, root_key_hash = fn2, sig_alg = idh.SigAlgHybridDefault())
-
-                                                // Seal 64-byte Ed25519 keypair to Disk Block 4 using real RFC 9106 Argon2id + ChaCha20-Poly1305!
-                                                let seal_st = vg.SealVaultToDisk(
-                                                    entropy_cap = entropy_cap,
-                                                    crypto_cap = crypto_cap,
-                                                    disk_cap = disk_cap,
-                                                    dma_buf = dma_id,
-                                                    pass_len = plen,
-                                                    payload_len = 64u32,
-                                                    argon2_mem_kib = 1024u32,
-                                                    argon2_iters = 1u32,
-                                                    argon2_parallelism = 1u32)
-                                                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 252u32, value = seal_st.ToU32()))
-                                                if seal_st == idh.IdOk() then
-                                                    let (e_st, h_len) = scene.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
-                                                    if e_st == sg.UxOk() then
-                                                        let pers_st = PersistHgalAndSuperblockToDisk(
-                                                            disk_cap = disk_cap,
-                                                            dma_ux = dma_ux,
-                                                            dma_id = dma_id,
-                                                            ram = ram,
-                                                            hgal_len = h_len)
-                                                        if pers_st == 0u32 then
-                                                            enrolled_ok = true
-                                                            vg.state = vault.VaultStateUnlocked()
-                                                            vg.active_persona_id = def_pid
-                                                            vg.key_slot_loaded = true
-                                                            vg.unlocked_payload_len = 64u32
-                                                            scene.SetVaultLocked(locked = false)
-                                                            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 272u32, value = 1u32))
-                                                            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
-                                                            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 68u32, value = def_pid))
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                            // Fail-closed on any enrollment/disk/crypto failure: wipe all secrets and stay Locked!
-                            if not enrolled_ok then
-                                let lk_e = vg.LockVault(dma_buf = dma_id)
-                                tick_w = tick_w.BitOr(other = lk_e.ToU64())
-                                tick_w = tick_w.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
-                                tick_w = tick_w.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
-                                scene.SetVaultLocked(locked = true)
-                                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
-                            end
-                        else
-                            // ENROLLED VAULT UNLOCK: live Argon2id + ChaCha20-Poly1305 verification against Disk Block 4!
-                            let u_st = vg.UnlockVaultFromDisk(
-                                crypto_cap = crypto_cap,
-                                disk_cap = disk_cap,
-                                clock_cap = clock_cap,
-                                dma_buf = dma_id,
-                                auth_factor = vault.AuthFactorPassphrase(),
-                                pass_len = plen,
-                                default_persona_id = def_pid)
-                            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 252u32, value = u_st.ToU32()))
-                            if u_st == idh.IdOk() then
-                                let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
-                                if w_k == 0u64 then
-                                    scene.SetVaultLocked(locked = false)
-                                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
-                                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 68u32, value = def_pid))
-                                else
-                                    let lk_u = vg.LockVault(dma_buf = dma_id)
-                                    tick_w = tick_w.BitOr(other = lk_u.ToU64())
-                                    tick_w = tick_w.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
-                                    scene.SetVaultLocked(locked = true)
-                                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
-                                end
-                            else
-                                tick_w = tick_w.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
-                                scene.SetVaultLocked(locked = true)
-                                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
-                            end
-                            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
-                        end
-                    else
-                        // Empty/oversized passphrase or DMA error: reject cleanly & increment failed_attempts!
-                        vg.failed_attempts = vg.failed_attempts + 1u32
-                        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
-                        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 252u32, value = idh.ErrVaultLocked().ToU32()))
-                    end
-                    // UNCONDITIONALLY zeroize DMA passphrase slot on EVERY path AFTER vault op completes [H-2]!
-                    if tick_w == 0u64 then
-                        tick_w = tick_w.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
-                    else
-                        tick_w = tick_w.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
-                    end
+                    let sub_w = SubmitVaultPassphrase(
+                        ram = ram,
+                        dma_ux = dma_ux,
+                        dma_id = dma_id,
+                        scene = borrow! scene,
+                        vg = borrow! vg,
+                        entropy_cap = entropy_cap,
+                        crypto_cap = crypto_cap,
+                        disk_cap = disk_cap,
+                        clock_cap = clock_cap)
+                    tick_w = tick_w.BitOr(other = sub_w)
                 elsif key_code == 8u16 then
                     let plen = ram.LoadU32(offset = 120u32)
                     if plen > 0u32 then
@@ -2554,15 +2653,18 @@ yields u64
                         tick_w = tick_w.BitOr(other = ram.StoreU8(offset = RamPassInputOff() + np, value = 0u8))
                         tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 120u32, value = np))
                     end
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
                 elsif key_code == ir.KeyEscape() then
                     tick_w = tick_w.BitOr(other = ram.FillZero(offset = RamPassInputOff(), length = 256u32))
                     tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
                 elsif (codepoint >= 32u32) and (codepoint <= 126u32) then
                     let plen = ram.LoadU32(offset = 120u32)
                     if plen < 200u32 then
                         let wc = ram.StoreU8(offset = RamPassInputOff() + plen, value = codepoint.ToU8()).BitOr(other = ram.StoreU32(offset = 120u32, value = plen + 1u32))
                         tick_w = tick_w.BitOr(other = wc)
                     end
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
                 end
             elsif k_res.action == ir.KeyActionLockVault() then
                 // Super+L immediate Vault relock: zeroize ALL keys & passphrase buffers and return to Pre-3D blank space!
@@ -2573,21 +2675,73 @@ yields u64
                 tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
                 tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
                 tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 68u32, value = 0u32))
+                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
             end
         elsif ekind == EvPointerDown() then
-            if not scene.vault_locked then
-                let buttons = a2.ToU32()
+            let buttons = a2.ToU32()
+            if scene.vault_locked then
+                // Clicking inside the amber Unlock button on the Vault Lock card triggers passphrase submission!
+                if buttons.BitAnd(other = 1u32) != 0u32 then
+                    var card_w : i32 = (vp_w * 85) / 100
+                    if card_w > 420 then card_w = 420 end
+                    var card_h : i32 = (vp_h * 80) / 100
+                    if card_h > 236 then card_h = 236 end
+                    let cx = (vp_w - card_w) / 2
+                    let cy = (vp_h - card_h) / 2
+                    let btn_x = cx + 28
+                    var btn_y : i32 = cy + 142
+                    let btn_w = card_w - 56
+                    let btn_h = 38
+                    if (btn_y + btn_h) > ((cy + card_h) - 10) then
+                        btn_y = ((cy + card_h) - btn_h) - 10
+                    end
+                    if ((a0 >= btn_x) and (a0 <= (btn_x + btn_w))) and ((a1 >= btn_y) and (a1 <= (btn_y + btn_h))) then
+                        let sub_w = SubmitVaultPassphrase(
+                            ram = ram,
+                            dma_ux = dma_ux,
+                            dma_id = dma_id,
+                            scene = borrow! scene,
+                            vg = borrow! vg,
+                            entropy_cap = entropy_cap,
+                            crypto_cap = crypto_cap,
+                            disk_cap = disk_cap,
+                            clock_cap = clock_cap)
+                        tick_w = tick_w.BitOr(other = sub_w)
+                    end
+                end
+            else
                 if buttons.BitAnd(other = 4u32) != 0u32 then
                     tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 124u32, value = 1u32))
                     tick_w = tick_w.BitOr(other = ram.StoreI32(offset = 128u32, value = a0))
                     tick_w = tick_w.BitOr(other = ram.StoreI32(offset = 132u32, value = a1))
                 elsif buttons.BitAnd(other = 1u32) != 0u32 then
-                    let (_, _) = ir.DispatchPointerClick(
+                    let (_, hit) = ir.DispatchPointerClick(
                         scene = borrow! scene,
                         screen_x = a0.ToF64(),
                         screen_y = a1.ToF64(),
                         vp_w = vp_w,
                         vp_h = vp_h)
+                    if hit.hit and (hit.layer == sg.ZLayerGalleryCylinder()) then
+                        // Header pill click opens Layer 2 companion sheet; Live Verdandi Run button triggers on-chip compiler!
+                        if hit.local_v < 0.09 then
+                            if (hit.local_u >= 0.42) and (hit.local_u < 0.55) then
+                                let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindNotes(), dock = sg.SheetDockBesideRight(), x = 420, y = 96, w = 340, h = 420)
+                            elsif (hit.local_u >= 0.56) and (hit.local_u < 0.67) then
+                                let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindLog(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                            elsif (hit.local_u >= 0.68) and (hit.local_u < 0.80) then
+                                let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindCode(), dock = sg.SheetDockOverParent(), x = 340, y = 90, w = 480, h = 440)
+                            elsif (hit.local_u >= 0.81) and (hit.local_u <= 0.96) then
+                                let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindHistory(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                            end
+                        elsif ((hit.local_u >= 0.05) and (hit.local_u <= 0.95)) and ((hit.local_v >= 0.58) and (hit.local_v <= 0.74)) then
+                            let cidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = hit.target_id)
+                            if cidx >= 0 then
+                                if scene.comp_app_kind[cidx] == apps.AppLiveVerdandiCode() then
+                                    tick_w = tick_w.BitOr(other = TriggerLiveCodeCompile(ram = ram, lbc_buf = lbc_buf))
+                                end
+                            end
+                        end
+                    end
                 end
             end
         elsif ekind == EvPointerMove() then
@@ -2660,37 +2814,7 @@ yields u64
                 end
             elsif a0 == TrigRunLiveCode() then
                 if not scene.vault_locked then
-                    let src_len = ram.LoadU32(offset = 204u32)
-                    var code_app = apps.NewLiveVerdandiCodeApp()
-                    let z_lbc = lbc_buf.FillZero(offset = 0u32, length = 64u32)
-                    if z_lbc == 0u64 then
-                        let cres = code_app.RunCompilePreview(
-                            src_buf = ram,
-                            src_offset = RamLiveCodeSrcOff(),
-                            src_len = src_len,
-                            out_buf = lbc_buf,
-                            out_offset = 64u32,
-                            out_cap = 8128u32)
-                        var wl : u64 = 0u64
-                        wl = wl.BitOr(other = ram.StoreU32(offset = 192u32, value = cres.status.ToU32()))
-                        wl = wl.BitOr(other = ram.StoreU32(offset = 196u32, value = cres.lbc_byte_len))
-                        wl = wl.BitOr(other = ram.StoreU32(offset = 200u32, value = ram.LoadU32(offset = 200u32) + 1u32))
-                        wl = wl.BitOr(other = lbc_buf.StoreU32(offset = 0u32, value = cres.lbc_byte_len))
-                        wl = wl.BitOr(other = lbc_buf.StoreU32(offset = 4u32, value = cres.status.ToU32()))
-                        tick_w = tick_w.BitOr(other = wl)
-                        if (wl == 0u64) and (cres.status == mc.CompOk()) then
-                            let val_st = mc.ValidateLbcUnprivileged(
-                                buf = lbc_buf,
-                                offset = 64u32,
-                                byte_len = cres.lbc_byte_len)
-                            if val_st == mc.CompOk() then
-                                tick_w = tick_w.BitOr(other = lbc_buf.StoreU32(offset = 8u32, value = 1u32))
-                            else
-                                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 192u32, value = val_st.ToU32()))
-                                tick_w = tick_w.BitOr(other = lbc_buf.StoreU32(offset = 4u32, value = val_st.ToU32()))
-                            end
-                        end
-                    end
+                    tick_w = tick_w.BitOr(other = TriggerLiveCodeCompile(ram = ram, lbc_buf = lbc_buf))
                 end
             elsif a0 == TrigNetSendActorMsg() then
                 if not scene.vault_locked then
@@ -2770,11 +2894,19 @@ yields u64
     tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 256u32, value = cur_locked_u32))
 
     let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
-    let frame_res = comp.ComposeAndPresentFrame(
+    let tick_seq = ev_buf.LoadU32(offset = DescTickSeq())
+    var ui_state = comp.DefaultShellUiRenderState()
+    if tick_w == 0u64 then
+        ui_state = BuildShellUiRenderState(ram = ram, lbc_buf = lbc_buf, tick_seq = tick_seq)
+    else
+        ui_state = BuildShellUiRenderState(ram = ram, lbc_buf = lbc_buf, tick_seq = tick_seq)
+    end
+    let frame_res = comp.ComposeAndPresentFrameEx(
         display_cap = display_cap,
         scene = scene,
         a11y = a11y,
         jd = live_jd,
+        ui = ui_state,
         cmd_buf = h3dc_buf,
         fb_buf = fb_buf,
         font_buf = rom_buf,

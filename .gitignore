@@ -16,3 +16,9 @@ artifacts/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Generated local native boot images, trust anchors, and virtual disks
+*.hnbi
+*.trust
+*.hdsk
+*.hrpl

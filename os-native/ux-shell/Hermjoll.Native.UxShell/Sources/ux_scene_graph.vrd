@@ -22,6 +22,7 @@ func ErrTableFull yields u16 ret 0x8405u16 end
 // Canonical 3D Gallery geometry constants (SPEC-UX-SPATIAL-WORKSPACES).
 func CylinderRadiusMeters yields f64 ret 5.0 end
 func SlotPitchDeg yields f64 ret 16.0 end
+func SlotArcDeg yields f64 ret 14.0 end
 func SlotWidthMeters yields f64 ret 1.222 end
 func SlotHeightMeters yields f64 ret 1.62 end
 func NominalSurfaceWidthPx yields i32 ret 390 end
@@ -89,6 +90,10 @@ has
     curvature : f64
     depth_m : f64
     rel_yaw_deg : f64
+    rel_yaw_rad : f64
+    slot_arc_rad : f64
+    y_center_offset_m : f64
+    focal_px : f64
 end
 
 // Helper: wrap angle in degrees into [-180.0, 180.0) in O(1), safe on NaN/Infinity!
@@ -233,7 +238,8 @@ yields ProjectedSlot
         ret ProjectedSlot with
             visible = false, slot_index = slot_index, comp_id = comp_id,
             screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
-            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0
+            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0,
+            rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
         end
     end
 
@@ -244,7 +250,8 @@ yields ProjectedSlot
             visible = true, slot_index = slot_index, comp_id = comp_id,
             screen_x = 16, screen_y = 24,
             screen_w = pw, screen_h = ph,
-            curvature = 0.0, depth_m = 1.0, rel_yaw_deg = 0.0
+            curvature = 0.0, depth_m = 1.0, rel_yaw_deg = 0.0,
+            rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
         end
     end
 
@@ -255,7 +262,8 @@ yields ProjectedSlot
         ret ProjectedSlot with
             visible = false, slot_index = slot_index, comp_id = comp_id,
             screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
-            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = rel_yaw
+            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = rel_yaw,
+            rel_yaw_rad = DegToRad(deg = rel_yaw), slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
         end
     end
 
@@ -267,7 +275,8 @@ yields ProjectedSlot
         ret ProjectedSlot with
             visible = false, slot_index = slot_index, comp_id = comp_id,
             screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
-            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = rel_yaw
+            curvature = 0.0, depth_m = 999.0, rel_yaw_deg = rel_yaw,
+            rel_yaw_rad = rel_rad, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
         end
     end
 
@@ -309,6 +318,10 @@ yields ProjectedSlot
         curvature = curve
         depth_m = vz
         rel_yaw_deg = rel_yaw
+        rel_yaw_rad = rel_rad
+        slot_arc_rad = DegToRad(deg = SlotArcDeg())
+        y_center_offset_m = wy
+        focal_px = focal
     end
 end
 
@@ -429,14 +442,16 @@ has
             ret ProjectedSlot with
                 visible = false, slot_index = slot_index, comp_id = 0u64,
                 screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
-                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0
+                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0,
+                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
             end
         end
         if (comp_active[slot_index] == 0u8) or (comp_gallery_id[slot_index] != active_gallery_id) then
             ret ProjectedSlot with
                 visible = false, slot_index = slot_index, comp_id = 0u64,
                 screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
-                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0
+                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0,
+                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
             end
         end
         let pid = comp_persona_id[slot_index]
@@ -444,7 +459,8 @@ has
             ret ProjectedSlot with
                 visible = false, slot_index = slot_index, comp_id = comp_id[slot_index],
                 screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
-                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0
+                curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0,
+                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
             end
         end
         ret ProjectCylinderSlot(

@@ -1309,68 +1309,142 @@ yields u32
     ret tile_bytes
 end
 
-// Fast built-in analytical 6x8 SDF micro-glyph generator for HUD digits, uppercase, and punctuation
-// (used by the JulianDate UTC Clock HUD and Vault Unlock prompt even without a 407 KiB font buffer attached).
+// Complete O(1) printable ASCII 5x7 micro-glyph bitmap tables packed into 35 bits per u64
+// (5 bits/row, bit 4..0 left-to-right, rows 0..6 at bit offsets 0, 5, 10, 15, 20, 25, 30).
+// Also includes solid centered 3x3 masked-passphrase bullet dot (ch == 7u8 or 149u8).
+func MicroGlyphBitsPunct0
+    ch : u8
+yields u64
+    if ch == 7u8 then ret 0x000E73800u64       // bullet '•'
+    elsif ch == 32u8 then ret 0x000000000u64   // ' '
+    elsif ch == 33u8 then ret 0x100421084u64   // '!'
+    elsif ch == 34u8 then ret 0x00000014Au64   // '"'
+    elsif ch == 35u8 then ret 0x295F57D4Au64   // '#'
+    elsif ch == 36u8 then ret 0x13C5751E4u64   // '$'
+    elsif ch == 37u8 then ret 0x007341359u64   // '%'
+    elsif ch == 38u8 then ret 0x3652AB24Cu64   // '&'
+    elsif ch == 39u8 then ret 0x000002084u64   // '''
+    elsif ch == 40u8 then ret 0x088842082u64   // '('
+    elsif ch == 41u8 then ret 0x208210888u64   // ')'
+    elsif ch == 42u8 then ret 0x009575480u64   // '*'
+    elsif ch == 43u8 then ret 0x0084F9080u64   // '+'
+    elsif ch == 44u8 then ret 0x208400000u64   // ','
+    elsif ch == 45u8 then ret 0x000070000u64   // '-'
+    elsif ch == 46u8 then ret 0x108000000u64   // '.'
+    elsif ch == 47u8 then ret 0x410820841u64   // '/'
+    else ret 0x3A318C62Eu64                    // fallback box/O
+    end
+end
+
+func MicroGlyphBitsDigitPunct
+    ch : u8
+yields u64
+    if ch == 48u8 then ret 0x3A39AD66Eu64      // '0'
+    elsif ch == 49u8 then ret 0x388421184u64   // '1'
+    elsif ch == 50u8 then ret 0x7E083062Eu64   // '2'
+    elsif ch == 51u8 then ret 0x3A213062Eu64   // '3'
+    elsif ch == 52u8 then ret 0x0421FC631u64   // '4'
+    elsif ch == 53u8 then ret 0x3A210FA1Fu64   // '5'
+    elsif ch == 54u8 then ret 0x3A318FA0Eu64   // '6'
+    elsif ch == 55u8 then ret 0x21082083Fu64   // '7'
+    elsif ch == 56u8 then ret 0x3A317462Eu64   // '8'
+    elsif ch == 57u8 then ret 0x30417C62Eu64   // '9'
+    elsif ch == 58u8 then ret 0x008001000u64   // ':'
+    elsif ch == 59u8 then ret 0x208401000u64   // ';'
+    elsif ch == 60u8 then ret 0x088882082u64   // '<'
+    elsif ch == 61u8 then ret 0x001F07C00u64   // '='
+    elsif ch == 62u8 then ret 0x208208888u64   // '>'
+    elsif ch == 63u8 then ret 0x10043062Eu64   // '?'
+    else ret 0x3A17ADE2Eu64                    // '@' (64)
+    end
+end
+
+func MicroGlyphBitsUpperAM
+    ch : u8
+yields u64
+    if ch == 65u8 then ret 0x4631FC62Eu64      // 'A'
+    elsif ch == 66u8 then ret 0x7A31F463Eu64   // 'B'
+    elsif ch == 67u8 then ret 0x3A308422Eu64   // 'C'
+    elsif ch == 68u8 then ret 0x7A318C63Eu64   // 'D'
+    elsif ch == 69u8 then ret 0x7E10F421Fu64   // 'E'
+    elsif ch == 70u8 then ret 0x4210F421Fu64   // 'F'
+    elsif ch == 71u8 then ret 0x3A31BC22Eu64   // 'G'
+    elsif ch == 72u8 then ret 0x4631FC631u64   // 'H'
+    elsif ch == 73u8 then ret 0x38842108Eu64   // 'I'
+    elsif ch == 74u8 then ret 0x325210847u64   // 'J'
+    elsif ch == 75u8 then ret 0x4654C5251u64   // 'K'
+    elsif ch == 76u8 then ret 0x7E1084210u64   // 'L'
+    else ret 0x4631AD771u64                    // 'M' (77)
+    end
+end
+
+func MicroGlyphBitsUpperNZ
+    ch : u8
+yields u64
+    if ch == 78u8 then ret 0x46319D731u64      // 'N'
+    elsif ch == 79u8 then ret 0x3A318C62Eu64   // 'O'
+    elsif ch == 80u8 then ret 0x4210F463Eu64   // 'P'
+    elsif ch == 81u8 then ret 0x36558C62Eu64   // 'Q'
+    elsif ch == 82u8 then ret 0x4654F463Eu64   // 'R'
+    elsif ch == 83u8 then ret 0x3A217422Eu64   // 'S'
+    elsif ch == 84u8 then ret 0x10842109Fu64   // 'T'
+    elsif ch == 85u8 then ret 0x3A318C631u64   // 'U'
+    elsif ch == 86u8 then ret 0x114A8C631u64   // 'V'
+    elsif ch == 87u8 then ret 0x4775AC631u64   // 'W'
+    elsif ch == 88u8 then ret 0x462A22A31u64   // 'X'
+    elsif ch == 89u8 then ret 0x108422A31u64   // 'Y'
+    else ret 0x7E082083Fu64                    // 'Z' (90)
+    end
+end
+
+func MicroGlyphBitsPunct1
+    ch : u8
+yields u64
+    if ch == 91u8 then ret 0x39084210Eu64      // '['
+    elsif ch == 92u8 then ret 0x044222110u64   // '\'
+    elsif ch == 93u8 then ret 0x38421084Eu64   // ']'
+    elsif ch == 94u8 then ret 0x000004544u64   // '^'
+    elsif ch == 95u8 then ret 0x7C0000000u64   // '_'
+    elsif ch == 96u8 then ret 0x000000888u64   // '`'
+    elsif ch == 123u8 then ret 0x190882106u64  // '{'
+    elsif ch == 124u8 then ret 0x108421084u64  // '|'
+    elsif ch == 125u8 then ret 0x30420884Cu64  // '}'
+    elsif ch == 126u8 then ret 0x0000A2800u64  // '~'
+    else ret 0x3A318C62Eu64                    // fallback
+    end
+end
+
+func MicroGlyphBits64
+    ch : u8
+yields u64
+    var c : u8 = ch
+    if c == 149u8 then
+        c = 7u8
+    elsif (c >= 97u8) and (c <= 122u8) then
+        c = c.SubWrap(other = 32u8)
+    end
+    if c < 48u8 then
+        ret MicroGlyphBitsPunct0(ch = c)
+    elsif c <= 64u8 then
+        ret MicroGlyphBitsDigitPunct(ch = c)
+    elsif c <= 77u8 then
+        ret MicroGlyphBitsUpperAM(ch = c)
+    elsif c <= 90u8 then
+        ret MicroGlyphBitsUpperNZ(ch = c)
+    end
+    ret MicroGlyphBitsPunct1(ch = c)
+end
+
+// Fast built-in analytical 6x8 SDF micro-glyph generator for all printable ASCII + bullet dot.
 func MicroGlyphRowBits
     ch : u8
     row : i32
 yields u8
-    // 5-bit rows (bit 4..0 left-to-right), rows 0..6.
     if (row < 0) or (row > 6) then
         ret 0u8
     end
-    if ch == 48u8 then // '0'
-        if (row == 0) or (row == 6) then ret 14u8 elsif row == 3 then ret 21u8 else ret 17u8 end
-    elsif ch == 49u8 then // '1'
-        if row == 0 then ret 4u8 elsif row == 1 then ret 12u8 elsif row == 6 then ret 14u8 else ret 4u8 end
-    elsif ch == 50u8 then // '2'
-        if row == 0 then ret 14u8 elsif row == 1 then ret 17u8 elsif row == 2 then ret 1u8 elsif row == 3 then ret 6u8 elsif row == 4 then ret 8u8 elsif row == 5 then ret 16u8 else ret 31u8 end
-    elsif ch == 51u8 then // '3'
-        if (row == 0) or (row == 6) then ret 14u8 elsif row == 3 then ret 6u8 elsif (row == 1) or (row == 5) then ret 17u8 else ret 1u8 end
-    elsif ch == 52u8 then // '4'
-        if row < 3 then ret 17u8 elsif row == 3 then ret 31u8 else ret 1u8 end
-    elsif ch == 53u8 then // '5'
-        if row == 0 then ret 31u8 elsif row < 3 then ret 16u8 elsif row == 3 then ret 30u8 elsif row == 6 then ret 30u8 else ret 1u8 end
-    elsif ch == 54u8 then // '6'
-        if row == 0 then ret 14u8 elsif row < 3 then ret 16u8 elsif row == 3 then ret 30u8 elsif row == 6 then ret 14u8 else ret 17u8 end
-    elsif ch == 55u8 then // '7'
-        if row == 0 then ret 31u8 elsif row == 1 then ret 1u8 elsif row == 2 then ret 2u8 elsif row == 3 then ret 4u8 else ret 8u8 end
-    elsif ch == 56u8 then // '8'
-        if ((row == 0) or (row == 3)) or (row == 6) then ret 14u8 else ret 17u8 end
-    elsif ch == 57u8 then // '9'
-        if (row == 0) or (row == 3) then ret 14u8 elsif row < 3 then ret 17u8 elsif row == 6 then ret 14u8 else ret 1u8 end
-    elsif ch == 45u8 then // '-'
-        if row == 3 then ret 14u8 else ret 0u8 end
-    elsif ch == 58u8 then // ':'
-        if (row == 2) or (row == 5) then ret 4u8 else ret 0u8 end
-    elsif ch == 46u8 then // '.'
-        if row == 6 then ret 4u8 else ret 0u8 end
-    elsif ch == 60u8 then // '<'
-        if row == 3 then ret 16u8 elsif (row == 2) or (row == 4) then ret 8u8 elsif (row == 1) or (row == 5) then ret 4u8 else ret 2u8 end
-    elsif ch == 62u8 then // '>'
-        if row == 3 then ret 1u8 elsif (row == 2) or (row == 4) then ret 2u8 elsif (row == 1) or (row == 5) then ret 4u8 else ret 8u8 end
-    elsif ch == 32u8 then // ' '
-        ret 0u8
-    elsif (ch == 85u8) or (ch == 117u8) then // 'U'
-        if row == 6 then ret 14u8 else ret 17u8 end
-    elsif (ch == 84u8) or (ch == 116u8) then // 'T'
-        if row == 0 then ret 31u8 else ret 4u8 end
-    elsif (ch == 67u8) or (ch == 99u8) then // 'C'
-        if (row == 0) or (row == 6) then ret 14u8 else ret 16u8 end
-    elsif (ch == 74u8) or (ch == 106u8) then // 'J'
-        if row == 0 then ret 7u8 elsif row == 6 then ret 14u8 elsif row == 5 then ret 17u8 else ret 2u8 end
-    elsif (ch == 68u8) or (ch == 100u8) then // 'D'
-        if (row == 0) or (row == 6) then ret 28u8 else ret 18u8 end
-    elsif (ch == 86u8) or (ch == 118u8) then // 'V'
-        if row < 4 then ret 17u8 elsif row < 6 then ret 10u8 else ret 4u8 end
-    elsif (ch == 76u8) or (ch == 108u8) then // 'L'
-        if row == 6 then ret 31u8 else ret 16u8 end
-    elsif (ch == 75u8) or (ch == 107u8) then // 'K'
-        if row == 3 then ret 24u8 elsif (row == 2) or (row == 4) then ret 20u8 else ret 18u8 end
-    else
-        // Crisp geometric glyph block for other printable characters.
-        if (row == 0) or (row == 6) then ret 14u8 else ret 17u8 end
-    end
+    let bits = MicroGlyphBits64(ch = ch)
+    ret bits.Shr(bits = (row * 5).ToU32()).BitAnd(other = 31u64).ToU8()
 end
 
 // Writes a compact 6x8 = 48-byte 8-bit SDF tile for an ASCII character into `dst_buf` at `dst_offset`.
@@ -1379,10 +1453,14 @@ func RasterizeAsciiMicroSdf
     dst_buf : hw.UxDmaBuf
     dst_offset : u32
 yields u32
+    let packed = MicroGlyphBits64(ch = ch)
     var bar : u64 = 0u64
     var row : i32 = 0
     while row < 8 do
-        let bits = MicroGlyphRowBits(ch = ch, row = row)
+        var bits : u8 = 0u8
+        if row < 7 then
+            bits = packed.Shr(bits = (row * 5).ToU32()).BitAnd(other = 31u64).ToU8()
+        end
         var col : i32 = 0
         while col < 6 do
             var v : u8 = 24u8

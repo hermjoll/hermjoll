@@ -684,6 +684,111 @@ public sealed class StorageEntropyCryptoAndH3dcTests
     }
 
     [Fact]
+    public void H3dcEdgeRasterizer_BeginEndCurvedSurface_TrueCylindricalPerspective_CurvedShadow_And_MalformedSafety()
+    {
+        const int vpW = 640;
+        const int vpH = 360;
+        var stride = (int)DisplayMode.ComputeAlignedStride(vpW, PixelFormat.Rgba8888Srgb);
+        var fb = new byte[stride * vpH];
+        var focalPx = (vpW * 0.5f) / MathF.Tan(24f * (MathF.PI / 180f));
+        var slotArcRad = 14f * (MathF.PI / 180f);
+        var sideYawRad = 18f * (MathF.PI / 180f);
+
+        // Background color: warm cream (236, 233, 226, 255) = 0xFFE2E9ECu LE.
+        const uint bgRgba = 0xFFE2E9ECu;
+        // Surface color: distinct bright blue (40, 120, 220, 255) = 0xFFDC7828u LE.
+        const uint surfRgba = 0xFFDC7828u;
+        const uint shadowRgba = 0x9014120Eu;
+
+        // 1. Render a center window (yaw = 0) and a right-side window (yaw = +18 deg) with curved shadows!
+        var builder = new H3dcCommandBufferBuilder(vpW, vpH, bgRgba);
+        builder.AddClear(bgRgba);
+
+        builder.AddBeginCurvedSurface(120, 160, surfRgba, cornerRadius: 8f);
+        builder.AddFillRect(8, 24, 104, 128, 0xFFFDFCF9u); // crisp white content well
+        builder.AddEndCurvedSurface(vpW, vpH, flags: 1, shadowRgba: shadowRgba, relYawRad: 0f, slotArcRad: slotArcRad, yCenterOffsetMeters: 0f, focalPx: focalPx);
+
+        builder.AddBeginCurvedSurface(120, 160, surfRgba, cornerRadius: 8f);
+        builder.AddFillRect(8, 24, 104, 128, 0xFFFDFCF9u);
+        builder.AddEndCurvedSurface(vpW, vpH, flags: 1, shadowRgba: shadowRgba, relYawRad: sideYawRad, slotArcRad: slotArcRad, yCenterOffsetMeters: 0f, focalPx: focalPx);
+
+        var cmdBytes = builder.Build();
+        Assert.True(H3dcEdgeRasterizer.TryExecute(cmdBytes, fb, out var w, out var h, out _, out var executed, out var err));
+        Assert.Equal(0, err);
+        Assert.Equal((uint)vpW, w);
+        Assert.Equal((uint)vpH, h);
+        Assert.Equal(7u, executed);
+
+        // Helper: measure vertical height of bright window interior (excluding dark shadow) at screen column px.
+        int MeasureWindowColumnHeight(int px, out int topY, out int botY)
+        {
+            topY = -1;
+            botY = -1;
+            for (var py = 0; py < vpH; py++)
+            {
+                var off = (py * stride) + (px * 4);
+                var r = fb[off];
+                var g = fb[off + 1];
+                var b = fb[off + 2];
+                // Window pixels are either blue frame (b > 200, r < 100) or white well (r > 245, g > 245, b > 245).
+                var isWindow = (b > 190 && r < 120) || (r > 245 && g > 245 && b > 245);
+                if (isWindow)
+                {
+                    if (topY < 0)
+                    {
+                        topY = py;
+                    }
+
+                    botY = py;
+                }
+            }
+
+            return topY >= 0 ? (botY - topY) + 1 : 0;
+        }
+
+        // Center column (px = 320) must hit the center window and have a darkened curved shadow right beneath botY!
+        var centerH = MeasureWindowColumnHeight(vpW / 2, out var centerTop, out var centerBot);
+        Assert.True(centerH > 120, $"Expected tall center window column, got {centerH}.");
+        Assert.True(centerBot + 5 < vpH);
+        var shadowOff = ((centerBot + 5) * stride) + ((vpW / 2) * 4);
+        Assert.True(
+            fb[shadowOff] < 230 && fb[shadowOff + 1] < 228 && fb[shadowOff + 2] < 220,
+            $"Expected curved shadow below center window to darken background, got RGB=({fb[shadowOff]},{fb[shadowOff + 1]},{fb[shadowOff + 2]}).");
+
+        // Side window at +18 deg (spanning +11 deg .. +25 deg):
+        // Measure near inner edge (+13 deg) vs near outer edge (+23 deg): concave cylinder MUST make outer edge taller!
+        var innerPx = (int)MathF.Round((vpW * 0.5f) + (MathF.Tan(13f * (MathF.PI / 180f)) * focalPx));
+        var outerPx = (int)MathF.Round((vpW * 0.5f) + (MathF.Tan(23f * (MathF.PI / 180f)) * focalPx));
+        var innerH = MeasureWindowColumnHeight(innerPx, out _, out _);
+        var outerH = MeasureWindowColumnHeight(outerPx, out _, out _);
+        Assert.True(innerH > 100 && outerH > 100, $"Expected side window hits at innerPx={innerPx} (h={innerH}) and outerPx={outerPx} (h={outerH}).");
+        Assert.True(outerH > innerH, $"Concave 3D cylinder outer edge ({outerH}px) must be taller than inner edge ({innerH}px).");
+
+        // 2. Malformed / unclosed / nested / out-of-range curved surface commands MUST no-op safely without crashing!
+        var malformed = new H3dcCommandBufferBuilder(vpW, vpH, bgRgba);
+        malformed.AddClear(bgRgba);
+        malformed.AddEndCurvedSurface(vpW, vpH, 1, shadowRgba, 0f, slotArcRad, 0f, focalPx); // unmatched End
+        malformed.AddBeginCurvedSurface(0, 100, surfRgba, 8f);                               // invalid W=0
+        malformed.AddBeginCurvedSurface(600, 100, surfRgba, 8f);                             // invalid W>512
+        malformed.AddBeginCurvedSurface(100, 700, surfRgba, 8f);                             // invalid H>640
+        malformed.AddBeginCurvedSurface(120, 160, surfRgba, 8f);                             // valid Begin
+        malformed.AddBeginCurvedSurface(80, 80, surfRgba, 4f);                               // nested Begin (no-op)
+        malformed.AddEndCurvedSurface(vpW, vpH, 1, shadowRgba, 0f, 0.001f, 0f, focalPx);     // invalid tiny arc
+        malformed.AddBeginCurvedSurface(120, 160, surfRgba, 8f);                             // unclosed Begin at end!
+        malformed.AddFillRect(0, 0, 10, 10, 0xFF00FF00u);
+
+        Assert.True(H3dcEdgeRasterizer.TryExecute(malformed.Build(), fb, out _, out _, out _, out _, out _));
+
+        // 3. Subsequent normal execution works cleanly with zero leaked curved-surface state!
+        var recovery = new H3dcCommandBufferBuilder(vpW, vpH, bgRgba);
+        recovery.AddClear(0xFF112233u);
+        Assert.True(H3dcEdgeRasterizer.TryExecute(recovery.Build(), fb, out _, out _, out _, out _, out _));
+        Assert.Equal((byte)0x33, fb[0]);
+        Assert.Equal((byte)0x22, fb[1]);
+        Assert.Equal((byte)0x11, fb[2]);
+    }
+
+    [Fact]
     public void CryptoEdgeActor_HardeningAndWireCodecExactLengths_Enforced()
     {
         // Regression for Audit Findings #11 and #14.

@@ -62,7 +62,7 @@ public sealed class NativeMachineHost : IDisposable
     private const uint SharedDmaOwnerActorId = 0;
     private const ulong SharedDmaQuotaBytes = 128UL * 1024 * 1024;
     private const uint OsRamBytes = 65_536;
-    private const uint H3dcCmdBytes = 131_072;
+    private const uint H3dcCmdBytes = 524_288;
     private const uint EventBufBytes = 16_384;
     private const int EventAuxBaseOffset = 4_096;
     private const int MaxAuxPayloadBytes = 4_096;
@@ -139,10 +139,8 @@ public sealed class NativeMachineHost : IDisposable
                 replayInput: Config.ReplayInput);
 
             Chip = new ChipSimulator(NativeTcbCatalog.CoreBundle.Container, simConfig);
-            if (Config.UtcClockSource is not null)
-            {
-                Chip.ClockActor.SetUtcSource(Config.UtcClockSource);
-            }
+            Chip.ClockActor.SetUtcSource(
+                Config.UtcClockSource ?? (static () => JulianDate.FromDateTimeOffset(DateTimeOffset.UtcNow)));
 
             // PeripheralBus host setup commands (ClaimDevice/Subscribe/AllocPacketBuffer) are always deterministic;
             // on-chip non-deterministic hardware I/O (Entropy/Disk/Crypto) is replayed directly by ChipSimulator's TileEngine.

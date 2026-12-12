@@ -366,13 +366,13 @@ yields RaycastHit
 
     // Strict Pre-3D Vault Lock isolation: ONLY the centered Vault Unlock card can be hit!
     if scene.vault_locked then
-        var card_w : f64 = fw * 0.6
-        if card_w > 360.0 then
-            card_w = 360.0
+        var card_w : f64 = fw * 0.85
+        if card_w > 420.0 then
+            card_w = 420.0
         end
-        var card_h : f64 = fh * 0.5
-        if card_h > 200.0 then
-            card_h = 200.0
+        var card_h : f64 = fh * 0.80
+        if card_h > 236.0 then
+            card_h = 236.0
         end
         let cx = (fw - card_w) * 0.5
         let cy = (fh - card_h) * 0.5

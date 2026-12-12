@@ -329,6 +329,11 @@ public sealed class NativeOsAcceptanceTests
         }
 
         // 8. Negative control (g) [H-5]: Double-boot on an already booted host MUST fail closed!
+        //    Also verify default NativeMachineConfig (UtcClockSource == null) wires live host UTC clock (>= 2025, not J2000!).
+        using var liveClockHost = new NativeMachineHost(new NativeMachineConfig(Profile: ChipProfileKind.CompactTest));
+        var liveUtc = liveClockHost.Chip.ClockActor.ReadUtcJulianDate().UtcJulianDate.ToDateTimeOffset();
+        Assert.True(liveUtc.Year >= 2025, $"Expected live host UTC year >= 2025 when UtcClockSource is null, got {liveUtc:O}.");
+
         using var doubleHost = new NativeMachineHost(new NativeMachineConfig(
             Profile: ChipProfileKind.CompactTest,
             DeterministicEntropySeed: 1234UL,
@@ -488,16 +493,31 @@ public sealed class NativeOsAcceptanceTests
                 Assert.All(ReadRamSlice(host1, 640, 256), static b => Assert.Equal(0, b));    // All 256 passphrase RAM bytes wiped!
                 Assert.All(ReadVaultDmaSlice(host1, 4096, 4096), static b => Assert.Equal(0, b)); // Entire 4 KiB Vault DMA wiped!
 
-                // Wrong passphrase MUST be rejected via live Argon2id + ChaCha20-Poly1305 and wipe ALL 256 passphrase bytes!
+                // Wrong passphrase MUST be rejected via live Argon2id + ChaCha20-Poly1305, set vault_auth_failed, and wipe ALL 256 passphrase bytes!
                 TypePassphraseAndSubmit(host1, "wrong-passphrase-999");
                 Assert.Equal(1u, ReadRamU32(host1, 8));
+                Assert.Equal(1u, ReadRamU32(host1, 284)); // vault_auth_failed == 1
                 Assert.True(ReadRamU32(host1, 12) >= 1u);
                 Assert.All(ReadRamSlice(host1, 640, 256), static b => Assert.Equal(0, b));
                 Assert.All(ReadVaultDmaSlice(host1, 4096, 256), static b => Assert.Equal(0, b));
 
-                // Re-unlock with the enrolled user passphrase succeeds!
-                TypePassphraseAndSubmit(host1, userChosenPassphrase);
+                // Typing + Backspace clears vault_auth_failed, deletes trailing byte, and clicking the amber Unlock button unlocks!
+                foreach (var ch in userChosenPassphrase + "X")
+                {
+                    host1.InjectKeyEvent((uint)char.ToUpperInvariant(ch), ch, isPressed: true);
+                }
+
+                host1.InjectKeyEvent(8u, 0u, isPressed: true); // Backspace removes trailing 'X'
+                _ = host1.StepFrameTick();
+                Assert.Equal(0u, ReadRamU32(host1, 284)); // vault_auth_failed cleared on typing/backspace
+                Assert.Equal((uint)userChosenPassphrase.Length, ReadRamU32(host1, 120));
+                Assert.Equal(0, ReadRamSlice(host1, 640 + userChosenPassphrase.Length, 1)[0]);
+
+                // Click inside the centered amber Unlock button on 800x450 viewport (card 420x236 at cx=190, cy=107 -> btn y=249..287).
+                host1.InjectPointerEvent(NativeMachineHost.EventPointerDown, 400, 265, buttons: 1u);
+                _ = host1.StepFrameTick();
                 Assert.Equal(0u, ReadRamU32(host1, 8));
+                Assert.Equal(0u, ReadRamU32(host1, 284));
             }
 
             // --- SESSION 2: BRAND-NEW SILICON COLD REBOOT AGAINST THE SAME .hdsk FILE ---

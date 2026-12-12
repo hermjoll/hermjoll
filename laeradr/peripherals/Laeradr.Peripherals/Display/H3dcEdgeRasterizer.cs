@@ -18,6 +18,8 @@ public enum H3dcEdgeOpcode
     BlitCurvedQuad = 0x05,
     DrawDropShadowQuad = 0x06,
     DrawRoundedRectQuad = 0x07,
+    BeginCurvedSurface = 0x08,
+    EndCurvedSurface = 0x09,
 }
 
 /// <summary>
@@ -173,6 +175,20 @@ public sealed class H3dcCommandBufferBuilder
             srcHeight);
     }
 
+    public void AddBeginCurvedSurface(int surfaceWidth, int surfaceHeight, uint clearRgba, float cornerRadius) =>
+        AddRawCommand(H3dcEdgeOpcode.BeginCurvedSurface, 0, surfaceWidth, surfaceHeight, 0, 0, clearRgba, cornerRadius, 0f, 0f, 0f);
+
+    public void AddEndCurvedSurface(
+        int vpWidth,
+        int vpHeight,
+        int flags,
+        uint shadowRgba,
+        float relYawRad,
+        float slotArcRad,
+        float yCenterOffsetMeters,
+        float focalPx) =>
+        AddRawCommand(H3dcEdgeOpcode.EndCurvedSurface, 0, vpWidth, vpHeight, flags, 0, shadowRgba, relYawRad, slotArcRad, yCenterOffsetMeters, focalPx);
+
     public byte[] Build()
     {
         var cmdBytes = _commands.Count * H3dcEdgeRasterizer.CommandByteSize;
@@ -269,6 +285,14 @@ public static class H3dcEdgeRasterizer
     public const uint SchemaVersion = 1;
     public const int HeaderByteSize = 32;
     public const int CommandByteSize = 40;
+    public const int MaxCurvedSurfaceWidth = 512;
+    public const int MaxCurvedSurfaceHeight = 640;
+
+    private const float CylinderRadiusMeters = 5.0f;
+    private const float SlotHalfHeightMeters = 0.81f;
+
+    [ThreadStatic]
+    private static byte[]? s_curvedSurfaceScratch;
 
     public static ReadOnlySpan<byte> MagicBytes => "H3DC"u8;
 
@@ -350,6 +374,8 @@ public static class H3dcEdgeRasterizer
                 case H3dcEdgeOpcode.FillRect:
                 case H3dcEdgeOpcode.DrawDropShadowQuad:
                 case H3dcEdgeOpcode.DrawRoundedRectQuad:
+                case H3dcEdgeOpcode.BeginCurvedSurface:
+                case H3dcEdgeOpcode.EndCurvedSurface:
                     break;
 
                 case H3dcEdgeOpcode.DrawSdfGlyph:
@@ -404,10 +430,24 @@ public static class H3dcEdgeRasterizer
         }
 
         // Second pass: deterministic zero-allocation execution into targetFramebuffer.
+        var activeFb = targetFramebuffer;
+        var activeW = width;
+        var activeH = height;
+        var activeStride = stride;
         var clipX0 = 0;
         var clipY0 = 0;
         var clipX1 = width;
         var clipY1 = height;
+
+        var inCurvedSurface = false;
+        var surfW = 0;
+        var surfH = 0;
+        var surfStride = 0;
+        var surfCornerRadius = 0f;
+        var savedClipX0 = 0;
+        var savedClipY0 = 0;
+        var savedClipX1 = width;
+        var savedClipY1 = height;
 
         for (uint i = 0; i < cmdCount; i++)
         {
@@ -426,24 +466,24 @@ public static class H3dcEdgeRasterizer
             switch (opcode)
             {
                 case H3dcEdgeOpcode.SetClipRect:
-                    clipX0 = Math.Clamp(arg0, 0, width);
-                    clipY0 = Math.Clamp(arg1, 0, height);
-                    clipX1 = (int)Math.Clamp((long)arg0 + arg2, clipX0, width);
-                    clipY1 = (int)Math.Clamp((long)arg1 + arg3, clipY0, height);
+                    clipX0 = Math.Clamp(arg0, 0, activeW);
+                    clipY0 = Math.Clamp(arg1, 0, activeH);
+                    clipX1 = (int)Math.Clamp((long)arg0 + arg2, clipX0, activeW);
+                    clipY1 = (int)Math.Clamp((long)arg1 + arg3, clipY0, activeH);
                     break;
 
                 case H3dcEdgeOpcode.Clear:
-                    ClearRegion(targetFramebuffer, stride, clipX0, clipY0, clipX1, clipY1, rgba);
+                    ClearRegion(activeFb, activeStride, clipX0, clipY0, clipX1, clipY1, rgba);
                     break;
 
                 case H3dcEdgeOpcode.FillRect:
-                    FillRect(targetFramebuffer, stride, clipX0, clipY0, clipX1, clipY1, arg0, arg1, arg2, arg3, rgba);
+                    FillRect(activeFb, activeStride, clipX0, clipY0, clipX1, clipY1, arg0, arg1, arg2, arg3, rgba);
                     break;
 
                 case H3dcEdgeOpcode.DrawSdfGlyph:
                     DrawSdfGlyph(
-                        targetFramebuffer,
-                        stride,
+                        activeFb,
+                        activeStride,
                         clipX0,
                         clipY0,
                         clipX1,
@@ -461,8 +501,8 @@ public static class H3dcEdgeRasterizer
 
                 case H3dcEdgeOpcode.BlitCurvedQuad:
                     BlitCurvedQuad(
-                        targetFramebuffer,
-                        stride,
+                        activeFb,
+                        activeStride,
                         clipX0,
                         clipY0,
                         clipX1,
@@ -480,8 +520,8 @@ public static class H3dcEdgeRasterizer
 
                 case H3dcEdgeOpcode.DrawDropShadowQuad:
                     DrawDropShadowQuad(
-                        targetFramebuffer,
-                        stride,
+                        activeFb,
+                        activeStride,
                         clipX0,
                         clipY0,
                         clipX1,
@@ -499,8 +539,8 @@ public static class H3dcEdgeRasterizer
 
                 case H3dcEdgeOpcode.DrawRoundedRectQuad:
                     DrawRoundedRectQuad(
-                        targetFramebuffer,
-                        stride,
+                        activeFb,
+                        activeStride,
                         clipX0,
                         clipY0,
                         clipX1,
@@ -512,6 +552,87 @@ public static class H3dcEdgeRasterizer
                         f0,
                         f1,
                         rgba);
+                    break;
+
+                case H3dcEdgeOpcode.BeginCurvedSurface:
+                    if (!inCurvedSurface
+                        && arg0 > 0
+                        && arg1 > 0
+                        && arg0 <= MaxCurvedSurfaceWidth
+                        && arg1 <= MaxCurvedSurfaceHeight)
+                    {
+                        var scratch = s_curvedSurfaceScratch;
+                        const int maxScratchBytes = MaxCurvedSurfaceWidth * MaxCurvedSurfaceHeight * 4;
+                        if (scratch is null || scratch.Length < maxScratchBytes)
+                        {
+                            scratch = new byte[maxScratchBytes];
+                            s_curvedSurfaceScratch = scratch;
+                        }
+
+                        surfW = arg0;
+                        surfH = arg1;
+                        surfStride = surfW * 4;
+                        surfCornerRadius = Math.Clamp(f0, 0f, MathF.Min(surfW, surfH) * 0.5f);
+
+                        savedClipX0 = clipX0;
+                        savedClipY0 = clipY0;
+                        savedClipX1 = clipX1;
+                        savedClipY1 = clipY1;
+
+                        activeFb = scratch.AsSpan(0, surfH * surfStride);
+                        activeW = surfW;
+                        activeH = surfH;
+                        activeStride = surfStride;
+                        clipX0 = 0;
+                        clipY0 = 0;
+                        clipX1 = surfW;
+                        clipY1 = surfH;
+
+                        ClearRegion(activeFb, surfStride, 0, 0, surfW, surfH, rgba);
+                        inCurvedSurface = true;
+                    }
+
+                    break;
+
+                case H3dcEdgeOpcode.EndCurvedSurface:
+                    if (inCurvedSurface)
+                    {
+                        var surfSpan = activeFb;
+                        inCurvedSurface = false;
+                        activeFb = targetFramebuffer;
+                        activeW = width;
+                        activeH = height;
+                        activeStride = stride;
+                        clipX0 = savedClipX0;
+                        clipY0 = savedClipY0;
+                        clipX1 = savedClipX1;
+                        clipY1 = savedClipY1;
+
+                        if (arg0 > 0 && arg1 > 0 && f1 > 0.005f && f3 > 10f)
+                        {
+                            ApplyRoundedCornerAlphaMask(surfSpan, surfW, surfH, surfStride, surfCornerRadius);
+                            ProjectCurvedSurfaceToFramebuffer(
+                                targetFramebuffer,
+                                stride,
+                                clipX0,
+                                clipY0,
+                                clipX1,
+                                clipY1,
+                                surfSpan,
+                                surfW,
+                                surfH,
+                                surfCornerRadius,
+                                arg0,
+                                arg1,
+                                arg2,
+                                rgba,
+                                f0,
+                                f1,
+                                f2,
+                                f3);
+                        }
+                    }
+
                     break;
             }
         }
@@ -895,6 +1016,265 @@ public static class H3dcEdgeRasterizer
                 if (alpha > 0)
                 {
                     BlendPixel(fb, row + (px * 4), r, g, b, alpha);
+                }
+            }
+        }
+    }
+
+    private static void ApplyRoundedCornerAlphaMask(
+        Span<byte> surf,
+        int surfW,
+        int surfH,
+        int surfStride,
+        float cornerRadius)
+    {
+        if (cornerRadius <= 0.5f)
+        {
+            return;
+        }
+
+        var rad = MathF.Min(cornerRadius, MathF.Min(surfW, surfH) * 0.5f);
+        var cx = surfW * 0.5f;
+        var cy = surfH * 0.5f;
+        var hx = cx - rad;
+        var hy = cy - rad;
+        var cornerBound = Math.Min((int)MathF.Ceiling(rad) + 1, Math.Min(surfW, surfH));
+
+        // Mask only the 4 corner regions (interior pixels strictly have 1.0 coverage).
+        MaskCornerBand(surf, surfW, surfStride, 0, cornerBound, cornerBound, cx, cy, hx, hy, rad);
+        var botY0 = Math.Max(cornerBound, surfH - cornerBound);
+        MaskCornerBand(surf, surfW, surfStride, botY0, surfH, cornerBound, cx, cy, hx, hy, rad);
+    }
+
+    private static void MaskCornerBand(
+        Span<byte> surf,
+        int surfW,
+        int surfStride,
+        int y0,
+        int y1,
+        int cornerBoundX,
+        float cx,
+        float cy,
+        float hx,
+        float hy,
+        float rad)
+    {
+        var rightX0 = Math.Max(cornerBoundX, surfW - cornerBoundX);
+        for (var py = y0; py < y1; py++)
+        {
+            var dy = MathF.Abs((py + 0.5f) - cy) - hy;
+            if (dy <= 0f)
+            {
+                continue;
+            }
+
+            var row = py * surfStride;
+            for (var px = 0; px < cornerBoundX; px++)
+            {
+                var dx = MathF.Abs((px + 0.5f) - cx) - hx;
+                if (dx > 0f)
+                {
+                    var dist = MathF.Sqrt((dx * dx) + (dy * dy)) - rad;
+                    var cov = Math.Clamp(0.5f - dist, 0f, 1f);
+                    var aOff = row + (px * 4) + 3;
+                    surf[aOff] = (byte)Math.Clamp((int)MathF.Round(surf[aOff] * cov), 0, 255);
+                }
+            }
+
+            for (var px = rightX0; px < surfW; px++)
+            {
+                var dx = MathF.Abs((px + 0.5f) - cx) - hx;
+                if (dx > 0f)
+                {
+                    var dist = MathF.Sqrt((dx * dx) + (dy * dy)) - rad;
+                    var cov = Math.Clamp(0.5f - dist, 0f, 1f);
+                    var aOff = row + (px * 4) + 3;
+                    surf[aOff] = (byte)Math.Clamp((int)MathF.Round(surf[aOff] * cov), 0, 255);
+                }
+            }
+        }
+    }
+
+    private static void ProjectCurvedSurfaceToFramebuffer(
+        Span<byte> fb,
+        int fbStride,
+        int clipX0,
+        int clipY0,
+        int clipX1,
+        int clipY1,
+        ReadOnlySpan<byte> surface,
+        int surfW,
+        int surfH,
+        float surfCornerRadius,
+        int vpW,
+        int vpH,
+        int flags,
+        uint shadowRgba,
+        float relYawRad,
+        float slotArcRad,
+        float yCenterOffsetMeters,
+        float focalPx)
+    {
+        if (clipX0 >= clipX1 || clipY0 >= clipY1)
+        {
+            return;
+        }
+
+        const float maxVisAngle = 1.490f; // cos(1.490) ~= 0.0807 > 0.08
+        const float shadowOffsetY = 6f;
+        const float shadowSpread = 14f;
+
+        var halfVpW = vpW * 0.5f;
+        var halfVpH = vpH * 0.5f;
+        var halfArc = slotArcRad * 0.5f;
+        var theta0 = relYawRad - halfArc;
+        var theta1 = relYawRad + halfArc;
+        var invSlotArc = 1f / slotArcRad;
+
+        var drawShadow = (flags & 1) != 0 && ((shadowRgba >> 24) & 0xFF) > 0;
+        if (drawShadow)
+        {
+            var shadowR = (byte)(shadowRgba & 0xFF);
+            var shadowG = (byte)((shadowRgba >> 8) & 0xFF);
+            var shadowB = (byte)((shadowRgba >> 16) & 0xFF);
+            var shadowA = (byte)((shadowRgba >> 24) & 0xFF);
+
+            var shadowMarginRad = MathF.Min((shadowSpread + 4f) / focalPx, 0.25f);
+            var sThetaMin = MathF.Max(theta0 - shadowMarginRad, -maxVisAngle);
+            var sThetaMax = MathF.Min(theta1 + shadowMarginRad, maxVisAngle);
+
+            if (sThetaMin < sThetaMax)
+            {
+                var sx0 = (int)Math.Clamp(Math.Floor((double)halfVpW + (MathF.Tan(sThetaMin) * focalPx) - shadowSpread - 2.0), clipX0, clipX1);
+                var sx1 = (int)Math.Clamp(Math.Ceiling((double)halfVpW + (MathF.Tan(sThetaMax) * focalPx) + shadowSpread + 2.0), clipX0, clipX1);
+
+                for (var px = sx0; px < sx1; px++)
+                {
+                    var dxCam = (px + 0.5f) - halfVpW;
+                    var cosTheta = focalPx / MathF.Sqrt((dxCam * dxCam) + (focalPx * focalPx));
+                    if (cosTheta <= 0.08f)
+                    {
+                        continue;
+                    }
+
+                    var thetaCam = MathF.Atan2(dxCam, focalPx);
+                    var u = ((thetaCam - relYawRad) * invSlotArc) + 0.5f;
+                    var pxPerU = (slotArcRad * focalPx) / (cosTheta * cosTheta);
+                    var marginU = (shadowSpread + 2f) / MathF.Max(pxPerU, 1f);
+                    if (u < -marginU || u > 1f + marginU)
+                    {
+                        continue;
+                    }
+
+                    var wz = CylinderRadiusMeters * cosTheta;
+                    var invWzFocal = focalPx / wz;
+                    var yTop = halfVpH - ((yCenterOffsetMeters + SlotHalfHeightMeters) * invWzFocal);
+                    var yBot = halfVpH - ((yCenterOffsetMeters - SlotHalfHeightMeters) * invWzFocal);
+                    var colH = yBot - yTop;
+                    if (colH <= 1f)
+                    {
+                        continue;
+                    }
+
+                    var sTop = yTop + shadowOffsetY;
+                    var sBot = yBot + shadowOffsetY;
+                    var screenRad = MathF.Min(surfCornerRadius * (colH / surfH), MathF.Min(pxPerU, colH) * 0.5f);
+                    var hx = (pxPerU * 0.5f) - screenRad;
+                    var hy = (colH * 0.5f) - screenRad;
+                    var dxBox = (MathF.Abs(u - 0.5f) * pxPerU) - hx;
+                    var qx = MathF.Max(dxBox, 0f);
+                    var cyShadow = (sTop + sBot) * 0.5f;
+
+                    var py0 = (int)Math.Clamp(Math.Floor((double)sTop - shadowSpread), clipY0, clipY1);
+                    var py1 = (int)Math.Clamp(Math.Ceiling((double)sBot + shadowSpread), clipY0, clipY1);
+
+                    for (var py = py0; py < py1; py++)
+                    {
+                        var dyBox = MathF.Abs((py + 0.5f) - cyShadow) - hy;
+                        var qy = MathF.Max(dyBox, 0f);
+                        var dist = MathF.Sqrt((qx * qx) + (qy * qy)) + MathF.Min(MathF.Max(dxBox, dyBox), 0f) - screenRad;
+                        if (dist >= shadowSpread)
+                        {
+                            continue;
+                        }
+
+                        var t = dist <= 0f ? 1f : 1f - (dist / shadowSpread);
+                        var alpha = (byte)Math.Clamp((int)MathF.Round(shadowA * t * t), 0, 255);
+                        if (alpha > 0)
+                        {
+                            BlendPixel(fb, (py * fbStride) + (px * 4), shadowR, shadowG, shadowB, alpha);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Second pass: exact analytical pinhole cylindrical surface projection with antialiased edges.
+        var bThetaMin = MathF.Max(theta0, -maxVisAngle);
+        var bThetaMax = MathF.Min(theta1, maxVisAngle);
+        if (bThetaMin >= bThetaMax)
+        {
+            return;
+        }
+
+        var rx0 = (int)Math.Clamp(Math.Floor((double)halfVpW + (MathF.Tan(bThetaMin) * focalPx)) - 2.0, clipX0, clipX1);
+        var rx1 = (int)Math.Clamp(Math.Ceiling((double)halfVpW + (MathF.Tan(bThetaMax) * focalPx)) + 2.0, clipX0, clipX1);
+
+        for (var px = rx0; px < rx1; px++)
+        {
+            var dxCam = (px + 0.5f) - halfVpW;
+            var cosTheta = focalPx / MathF.Sqrt((dxCam * dxCam) + (focalPx * focalPx));
+            if (cosTheta <= 0.08f)
+            {
+                continue;
+            }
+
+            var thetaCam = MathF.Atan2(dxCam, focalPx);
+            var u = ((thetaCam - relYawRad) * invSlotArc) + 0.5f;
+            var pxPerU = (slotArcRad * focalPx) / (cosTheta * cosTheta);
+            var uEdgePx = MathF.Min(u, 1f - u) * pxPerU;
+            var covX = Math.Clamp(uEdgePx + 0.5f, 0f, 1f);
+            if (covX <= 0f)
+            {
+                continue;
+            }
+
+            var wz = CylinderRadiusMeters * cosTheta;
+            var invWzFocal = focalPx / wz;
+            var yTop = halfVpH - ((yCenterOffsetMeters + SlotHalfHeightMeters) * invWzFocal);
+            var yBot = halfVpH - ((yCenterOffsetMeters - SlotHalfHeightMeters) * invWzFocal);
+            var colH = yBot - yTop;
+            if (colH <= 0.5f)
+            {
+                continue;
+            }
+
+            var invColH = 1f / colH;
+            var py0 = (int)Math.Clamp(Math.Floor((double)yTop) - 1.0, clipY0, clipY1);
+            var py1 = (int)Math.Clamp(Math.Ceiling((double)yBot) + 1.0, clipY0, clipY1);
+
+            for (var py = py0; py < py1; py++)
+            {
+                var pyCenter = py + 0.5f;
+                var vEdgePx = MathF.Min(pyCenter - yTop, yBot - pyCenter);
+                var covY = Math.Clamp(vEdgePx + 0.5f, 0f, 1f);
+                if (covY <= 0f)
+                {
+                    continue;
+                }
+
+                var v = (pyCenter - yTop) * invColH;
+                SampleBilinearRgba(surface, surfW, surfH, u, v, out var sr, out var sg, out var sb, out var sa);
+                if (sa == 0)
+                {
+                    continue;
+                }
+
+                var edgeCov = covX * covY;
+                var finalA = edgeCov >= 0.999f ? sa : (byte)Math.Clamp((int)MathF.Round(sa * edgeCov), 0, 255);
+                if (finalA > 0)
+                {
+                    BlendPixel(fb, (py * fbStride) + (px * 4), sr, sg, sb, finalA);
                 }
             }
         }
