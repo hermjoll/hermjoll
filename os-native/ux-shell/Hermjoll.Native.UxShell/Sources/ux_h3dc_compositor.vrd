@@ -35,6 +35,33 @@ func AppKindJournalMesh yields u8 ret 5u8 end
 func AppKindContactsIntro yields u8 ret 6u8 end
 func AppKindLiveVerdandiCode yields u8 ret 7u8 end
 
+// Shared Flow B Login/Lock Screen constants & os_ram offsets (synchronized with boot/os_runtime).
+func LoginModeUnlockLocal yields u32 ret 0u32 end
+func LoginModeEnrollRemote yields u32 ret 1u32 end
+func LoginModeCreateNew yields u32 ret 2u32 end
+
+func LoginFocusSearch yields u32 ret 0u32 end
+func LoginFocusUnlockPass yields u32 ret 1u32 end
+func LoginFocusCreateName yields u32 ret 2u32 end
+func LoginFocusCreateDomain yields u32 ret 3u32 end
+func LoginFocusCreatePass yields u32 ret 4u32 end
+func LoginFocusCreateConfirm yields u32 ret 5u32 end
+
+func AuthErrNone yields u32 ret 0u32 end
+func AuthErrInvalidPass yields u32 ret 1u32 end
+func AuthErrNameRequired yields u32 ret 2u32 end
+func AuthErrPassRequired yields u32 ret 3u32 end
+func AuthErrPassMismatch yields u32 ret 4u32 end
+func AuthErrRosterFull yields u32 ret 5u32 end
+func AuthErrRemoteUnverifiable yields u32 ret 6u32 end
+func AuthErrRosterCorrupt yields u32 ret 7u32 end
+
+func CompRamSearchOff yields u32 ret 9472u32 end
+func CompRamCreateNameOff yields u32 ret 9504u32 end
+func CompRamLocalRosterOff yields u32 ret 10240u32 end
+func CompRamRemoteRosterOff yields u32 ret 13312u32 end
+func CompRosterStride yields u32 ret 320u32 end
+
 // Live native OS UI state surfaced into the compositor from os_ram.
 struct ShellUiRenderState
 has
@@ -50,6 +77,19 @@ has
     live_code_runs : u32
     live_code_last_result : i64
     live_code_last_status : u32
+    local_persona_count : u32
+    active_slot_idx : u32
+    selected_slot_idx : u32
+    login_mode : u32
+    login_focus : u32
+    create_domain_mode : u32
+    active_is_machine_admin : bool
+    remote_hit_count : u32
+    search_len : u32
+    create_name_len : u32
+    confirm_pass_len : u32
+    auth_error_code : u32
+    selected_remote_has_blob : bool
 end
 
 func DefaultShellUiRenderState yields ShellUiRenderState
@@ -66,6 +106,19 @@ func DefaultShellUiRenderState yields ShellUiRenderState
         live_code_runs = 0u32
         live_code_last_result = 0i64
         live_code_last_status = 0u32
+        local_persona_count = 0u32
+        active_slot_idx = 0u32
+        selected_slot_idx = 0u32
+        login_mode = LoginModeCreateNew()
+        login_focus = LoginFocusCreateName()
+        create_domain_mode = 0u32
+        active_is_machine_admin = false
+        remote_hit_count = 0u32
+        search_len = 0u32
+        create_name_len = 0u32
+        confirm_pass_len = 0u32
+        auth_error_code = AuthErrNone()
+        selected_remote_has_blob = false
     end
 end
 
@@ -560,6 +613,176 @@ yields i32
     ret EmitMicro8(w = borrow! w, word = w3, x = x3, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
 end
 
+func EmitText5
+    w : borrow! H3dcWriter
+    w0 : u64
+    w1 : u64
+    w2 : u64
+    w3 : u64
+    w4 : u64
+    x : i32
+    y : i32
+    gw : i32
+    gh : i32
+    step : i32
+    rgba : u32
+yields i32
+    let x1 = EmitMicro8(w = borrow! w, word = w0, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    let x2 = EmitMicro8(w = borrow! w, word = w1, x = x1, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    let x3 = EmitMicro8(w = borrow! w, word = w2, x = x2, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    let x4 = EmitMicro8(w = borrow! w, word = w3, x = x3, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    ret EmitMicro8(w = borrow! w, word = w4, x = x4, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+end
+
+// Emits printable ASCII bytes directly from a DMA buffer (zero array allocations, strict SWI barrier!).
+func EmitDmaAscii
+    w : borrow! H3dcWriter
+    src : hw.UxDmaBuf
+    offset : u32
+    len : u32
+    max_chars : u32
+    x : i32
+    y : i32
+    gw : i32
+    gh : i32
+    step : i32
+    rgba : u32
+yields i32
+    var count : u32 = len
+    if count > max_chars then
+        count = max_chars
+    end
+    var cx : i32 = x
+    var i : u32 = 0u32
+    while i < count do
+        if (offset + i) < src.byte_length then
+            let ch = src.LoadU8(offset = offset + i)
+            if ch == 0u8 then
+                ret cx
+            end
+            if ch != 32u8 then
+                EmitMicroChar(w = borrow! w, ch = ch, x = cx, y = y, gw = gw, gh = gh, rgba = rgba)
+            end
+            cx = cx + step
+        end
+        if w.cmd_count == 0u32 then
+            i = i + 1u32
+        else
+            i = i + 1u32
+        end
+    end
+    ret cx
+end
+
+// Case-insensitive ASCII lowercase helper for roster search filtering.
+func ToLowerAsciiByte
+    b : u8
+yields u8
+    if (b >= 65u8) and (b <= 90u8) then
+        ret b.AddWrap(other = 32u8)
+    end
+    ret b
+end
+
+// Case-insensitive ASCII substring search directly over DMA memory (zero heap/SRAM allocs, eager-safe!).
+func DmaContainsAsciiIgnoreCase
+    buf : hw.UxDmaBuf
+    hay_off : u32
+    hay_len : u32
+    needle_off : u32
+    needle_len : u32
+yields bool
+    if needle_len == 0u32 then
+        ret true
+    end
+    if needle_len > hay_len then
+        ret false
+    end
+    let max_start = hay_len - needle_len
+    var s : u32 = 0u32
+    while s <= max_start do
+        var matched : bool = true
+        var j : u32 = 0u32
+        while j < needle_len do
+            if matched then
+                let hb = ToLowerAsciiByte(b = buf.LoadU8(offset = (hay_off + s) + j))
+                let nb = ToLowerAsciiByte(b = buf.LoadU8(offset = needle_off + j))
+                if hb != nb then
+                    matched = false
+                end
+            end
+            j = j + 1u32
+        end
+        if matched then
+            ret true
+        end
+        s = s + 1u32
+    end
+    ret false
+end
+
+// Checks whether a 32-byte persona_id's 8-hex-char prefix matches a query in DMA memory (case-insensitive).
+func DmaMatchesHexPrefix
+    buf : hw.UxDmaBuf
+    id_w0 : u64
+    needle_off : u32
+    needle_len : u32
+yields bool
+    if (needle_len == 0u32) or (needle_len > 8u32) then
+        ret false
+    end
+    let hi32 = id_w0.Shr(bits = 32u32).ToU32()
+    var i : u32 = 0u32
+    while i < needle_len do
+        let shift = (7u32 - i) * 4u32
+        let nib = hi32.Shr(bits = shift).BitAnd(other = 0xFu32).ToU8()
+        var hex_ch : u8 = 48u8.AddWrap(other = nib)
+        if nib >= 10u8 then
+            hex_ch = 87u8.AddWrap(other = nib)
+        end
+        let nb = ToLowerAsciiByte(b = buf.LoadU8(offset = needle_off + i))
+        if hex_ch != nb then
+            ret false
+        end
+        i = i + 1u32
+    end
+    ret true
+end
+
+// Shared roster filter (Petname, Domain name, or hex PrincipalId prefix) used identically by Compositor & os_runtime!
+func MatchRosterEntryFilter
+    ram : hw.UxDmaBuf
+    entry_off : u32
+    needle_off : u32
+    needle_len : u32
+yields bool
+    if needle_len == 0u32 then
+        ret true
+    end
+    let active = ram.LoadU32(offset = entry_off)
+    if active == 0u32 then
+        ret false
+    end
+    let pet_len = ram.LoadU32(offset = entry_off + 8u32)
+    if pet_len > 0u32 then
+        var eff_p : u32 = pet_len
+        if eff_p > 32u32 then eff_p = 32u32 end
+        if DmaContainsAsciiIgnoreCase(buf = ram, hay_off = entry_off + 136u32, hay_len = eff_p, needle_off = needle_off, needle_len = needle_len) then
+            ret true
+        end
+    end
+    let dom_len = ram.LoadU32(offset = entry_off + 12u32)
+    if dom_len > 0u32 then
+        var eff_d : u32 = dom_len
+        if eff_d > 32u32 then eff_d = 32u32 end
+        if DmaContainsAsciiIgnoreCase(buf = ram, hay_off = entry_off + 168u32, hay_len = eff_d, needle_off = needle_off, needle_len = needle_len) then
+            ret true
+        end
+    end
+    let id_w0 = ram.LoadU64(offset = entry_off + 40u32)
+    ret DmaMatchesHexPrefix(buf = ram, id_w0 = id_w0, needle_off = needle_off, needle_len = needle_len)
+end
+
 // Emits an unsigned decimal integer (u32) and returns the updated X cursor.
 func EmitU32Dec
     w : borrow! H3dcWriter
@@ -801,29 +1024,48 @@ func DrawAppSystemStatus
     pal : ThemePalette
     ui : ShellUiRenderState
     jd : math.JulianDate
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
 yields None
     let _ = EmitText3(w = borrow! w, w0 = 0x205244415245414Cu64, w1 = 0x2034362820385838u64, w2 = 0x00002953454C4954u64, x = 22, y = 62, gw = 7, gh = 11, step = 9, rgba = pal.accent)
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 22, a1 = 80, a2 = 346, a3 = 2, rgba = pal.chrome, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
-    let bx = EmitText1(w = borrow! w, w0 = 0x0023203A544F4F42u64, x = 22, y = 104, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-    let _ = EmitU32Dec(w = borrow! w, val = ui.boot_count, x = bx, y = 104, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+    let bx = EmitText1(w = borrow! w, w0 = 0x0023203A544F4F42u64, x = 22, y = 98, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    let _ = EmitU32Dec(w = borrow! w, val = ui.boot_count, x = bx, y = 98, gw = 7, gh = 11, step = 9, rgba = pal.accent)
 
-    let nx = EmitText1(w = borrow! w, w0 = 0x0000203A45444F4Eu64, x = 22, y = 144, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    let nx = EmitText1(w = borrow! w, w0 = 0x0000203A45444F4Eu64, x = 22, y = 132, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
     let node_prefix = ui.node_id_hi.Shr(bits = 32u32).ToU32()
-    let _ = EmitHex32(w = borrow! w, val = node_prefix, x = nx, y = 144, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+    let _ = EmitHex32(w = borrow! w, val = node_prefix, x = nx, y = 132, gw = 7, gh = 11, step = 9, rgba = pal.accent)
 
-    let fx = EmitText2(w = borrow! w, w0 = 0x4545502050494C46u64, w1 = 0x00000000203A5352u64, x = 22, y = 184, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-    let _ = EmitU32Dec(w = borrow! w, val = ui.flip_peers, x = fx, y = 184, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    let px0 = EmitText2(w = borrow! w, w0 = 0x3A414E4F53524550u64, w1 = 0x0000000000000020u64, x = 22, y = 166, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    if has_ram_buf and (ui.local_persona_count > 0u32) then
+        if ui.active_slot_idx < 8u32 then
+            let eoff = CompRamLocalRosterOff() + (ui.active_slot_idx * CompRosterStride())
+            let plen = ram_buf.LoadU32(offset = eoff + 8u32)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = 16u32, x = px0, y = 166, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+        end
+    end
 
-    let hx = EmitText2(w = borrow! w, w0 = 0x4F4C4220424F4A48u64, w1 = 0x203A585220534B43u64, x = 22, y = 224, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-    let _ = EmitU32Dec(w = borrow! w, val = ui.hjob_blocks_rx, x = hx, y = 224, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    let rx0 = EmitText1(w = borrow! w, w0 = 0x0000203A454C4F52u64, x = 22, y = 200, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    if ui.active_is_machine_admin then
+        let _ = EmitText1(w = borrow! w, w0 = 0x0000004E494D4441u64, x = rx0, y = 200, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+    else
+        let _ = EmitText1(w = borrow! w, w0 = 0x445241444E415453u64, x = rx0, y = 200, gw = 7, gh = 11, step = 9, rgba = pal.secondary_text)
+    end
 
-    let _ = EmitText4(w = borrow! w, w0 = 0x55203A544C554156u64, w1 = 0x2044454B434F4C4Eu64, w2 = 0x49324E4F47524128u64, w3 = 0x0000000000002944u64, x = 22, y = 264, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    let ex0 = EmitText2(w = borrow! w, w0 = 0x44454C4C4F524E45u64, w1 = 0x000000000000203Au64, x = 22, y = 234, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    let _ = EmitU32Dec(w = borrow! w, val = ui.local_persona_count, x = ex0, y = 234, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+
+    let fx = EmitText2(w = borrow! w, w0 = 0x4545502050494C46u64, w1 = 0x00000000203A5352u64, x = 22, y = 268, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    let _ = EmitU32Dec(w = borrow! w, val = ui.flip_peers, x = fx, y = 268, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+
+    let hx = EmitText2(w = borrow! w, w0 = 0x4F4C4220424F4A48u64, w1 = 0x203A585220534B43u64, x = 22, y = 302, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    let _ = EmitU32Dec(w = borrow! w, val = ui.hjob_blocks_rx, x = hx, y = 302, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
 
     let (utc_len, utc_bytes) = FormatGregorianUtcLabel(jd = jd)
     var ui_c : i32 = 0
     while ui_c < utc_len do
-        EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 22 + (ui_c * 9), y = 308, gw = 7, gh = 11, rgba = pal.secondary_text)
+        EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 22 + (ui_c * 9), y = 342, gw = 7, gh = 11, rgba = pal.secondary_text)
         if w.cmd_count == 0u32 then
             ui_c = ui_c + 1
         else
@@ -884,20 +1126,55 @@ end
 func DrawAppPersonaPicker
     w : borrow! H3dcWriter
     pal : ThemePalette
+    ui : ShellUiRenderState
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
 yields None
     let _ = EmitText3(w = borrow! w, w0 = 0x49542D4545524854u64, w1 = 0x544E454449205245u64, w2 = 0x0000000000595449u64, x = 22, y = 62, gw = 7, gh = 11, step = 9, rgba = pal.accent)
-    let _ = EmitText3(w = borrow! w, w0 = 0x20454E494843414Du64, w1 = 0x4F53524550203E2Du64, w2 = 0x00000000004C414Eu64, x = 22, y = 90, gw = 6, gh = 10, step = 8, rgba = pal.secondary_text)
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 22, a1 = 110, a2 = 346, a3 = 2, rgba = pal.chrome, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    let ex = EmitText2(w = borrow! w, w0 = 0x44454C4C4F524E45u64, w1 = 0x000000000000203Au64, x = 22, y = 88, gw = 6, gh = 10, step = 8, rgba = pal.secondary_text)
+    let _ = EmitU32Dec(w = borrow! w, val = ui.local_persona_count, x = ex, y = 88, gw = 6, gh = 10, step = 8, rgba = pal.accent)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 22, a1 = 108, a2 = 346, a3 = 2, rgba = pal.chrome, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 132, a2 = 346, a3 = 52, rgba = pal.code_bg, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 132, a2 = 346, a3 = 52, rgba = pal.accent, f0 = 8.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText3(w = borrow! w, w0 = 0x4C5541464544202Au64, w1 = 0x203035322B282054u64, w2 = 0x0000000000294A4Du64, x = 34, y = 152, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-    let _ = EmitText1(w = borrow! w, w0 = 0x000000005D4E4F5Bu64, x = 316, y = 152, gw = 7, gh = 11, step = 9, rgba = pal.accent)
-
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 198, a2 = 346, a3 = 52, rgba = pal.code_bg, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 198, a2 = 346, a3 = 52, rgba = pal.border, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText3(w = borrow! w, w0 = 0x20204B524F572020u64, w1 = 0x203030312B282020u64, w2 = 0x0000000000294A4Du64, x = 34, y = 218, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-    let _ = EmitText1(w = borrow! w, w0 = 0x000000005D4E4F5Bu64, x = 316, y = 218, gw = 7, gh = 11, step = 9, rgba = pal.secondary_text)
+    if has_ram_buf and (ui.local_persona_count > 0u32) then
+        var drawn : i32 = 0
+        var slot : u32 = 0u32
+        while (slot < 8u32) and (drawn < 4) do
+            let eoff = CompRamLocalRosterOff() + (slot * CompRosterStride())
+            let active = ram_buf.LoadU32(offset = eoff)
+            if active != 0u32 then
+                let ry = 124 + (drawn * 72)
+                let is_cur = slot == ui.active_slot_idx
+                let is_adm = ram_buf.LoadU32(offset = eoff + 4u32) != 0u32
+                let plen = ram_buf.LoadU32(offset = eoff + 8u32)
+                let dlen = ram_buf.LoadU32(offset = eoff + 12u32)
+                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = ry, a2 = 346, a3 = 60, rgba = pal.code_bg, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                if is_cur then
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = ry, a2 = 346, a3 = 60, rgba = pal.accent, f0 = 8.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+                else
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = ry, a2 = 346, a3 = 60, rgba = pal.border, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+                end
+                let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = 18u32, x = 34, y = ry + 12, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+                let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = 24u32, x = 34, y = ry + 34, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+                if is_adm then
+                    let _ = EmitText1(w = borrow! w, w0 = 0x0000004E494D4441u64, x = 252, y = ry + 13, gw = 6, gh = 9, step = 7, rgba = pal.accent)
+                end
+                if is_cur then
+                    let _ = EmitText1(w = borrow! w, w0 = 0x000000005D4E4F5Bu64, x = 316, y = ry + 12, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+                end
+                drawn = drawn + 1
+            end
+            if w.cmd_count == 0u32 then
+                slot = slot + 1u32
+            else
+                slot = slot + 1u32
+            end
+        end
+    else
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 132, a2 = 346, a3 = 52, rgba = pal.code_bg, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 132, a2 = 346, a3 = 52, rgba = pal.accent, f0 = 8.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+        let _ = EmitText3(w = borrow! w, w0 = 0x4C5541464544202Au64, w1 = 0x203035322B282054u64, w2 = 0x0000000000294A4Du64, x = 34, y = 152, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+        let _ = EmitText1(w = borrow! w, w0 = 0x000000005D4E4F5Bu64, x = 316, y = 152, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+    end
 
     DrawFooterBadge3(w = borrow! w, pill_col = pal.pill, border_col = pal.border, txt_col = pal.secondary_text, w0 = 0x4F4A2D4F5243494Du64, w1 = 0x4744454C20454C55u64, w2 = 0x0000000000005245u64)
     ret
@@ -941,6 +1218,8 @@ func DrawCompartmentSurfaceContent
     pal : ThemePalette
     ui : ShellUiRenderState
     jd : math.JulianDate
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
     app_kind : u8
     title_hash : u64
     is_focused : bool
@@ -952,13 +1231,13 @@ yields None
     if app_kind == AppKindGuide() then
         DrawAppGuide(w = borrow! w, pal = pal)
     elsif app_kind == AppKindSystemStatus() then
-        DrawAppSystemStatus(w = borrow! w, pal = pal, ui = ui, jd = jd)
+        DrawAppSystemStatus(w = borrow! w, pal = pal, ui = ui, jd = jd, ram_buf = ram_buf, has_ram_buf = has_ram_buf)
     elsif app_kind == AppKindJournalMesh() then
         DrawAppJournalMesh(w = borrow! w, pal = pal, ui = ui)
     elsif app_kind == AppKindContactsIntro() then
         DrawAppContacts(w = borrow! w, pal = pal, ui = ui)
     elsif app_kind == AppKindPersonaPicker() then
-        DrawAppPersonaPicker(w = borrow! w, pal = pal)
+        DrawAppPersonaPicker(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, has_ram_buf = has_ram_buf)
     else
         DrawAppLiveVerdandi(w = borrow! w, pal = pal, ui = ui)
     end
@@ -1017,7 +1296,79 @@ yields i32
     ret cx
 end
 
-// Pre-3D Vault Lock blank-space card (strict isolation: ZERO Layer 1/2/3 chrome!).
+// Helper drawing masked passphrase bullet dots + optional blinking caret inside an input well.
+func DrawMaskedInputWell
+    w : borrow! H3dcWriter
+    pal : ThemePalette
+    x : i32
+    y : i32
+    bw : i32
+    bh : i32
+    dot_count : u32
+    focused : bool
+    tick_seq : u32
+yields None
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = bw, a3 = bh, rgba = pal.content_well, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    if focused then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = bw, a3 = bh, rgba = pal.accent, f0 = 6.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+    else
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = bw, a3 = bh, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    end
+    var max_dots : i32 = (bw - 24) / 9
+    if max_dots > 32 then max_dots = 32 end
+    if max_dots < 0 then max_dots = 0 end
+    var shown : i32 = dot_count.ToI32()
+    if shown > max_dots then shown = max_dots end
+    if shown < 0 then shown = 0 end
+    let dot_y = y + ((bh - 10) / 2)
+    var d : i32 = 0
+    while d < shown do
+        EmitMicroChar(w = borrow! w, ch = 7u8, x = (x + 10) + (d * 9), y = dot_y, gw = 6, gh = 10, rgba = pal.primary_text)
+        if w.cmd_count == 0u32 then
+            d = d + 1
+        else
+            d = d + 1
+        end
+    end
+    if focused and ((tick_seq % 30u32) < 22u32) then
+        let caret_x = (x + 10) + (shown * 9) + 1
+        if caret_x < ((x + bw) - 8) then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = caret_x, a1 = y + 6, a2 = 2, a3 = bh - 12, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
+    end
+    ret
+end
+
+// Helper drawing Flow B inline red auth/validation error line.
+func DrawFlowBErrorLine
+    w : borrow! H3dcWriter
+    pal : ThemePalette
+    err_code : u32
+    x : i32
+    y : i32
+yields None
+    if err_code == AuthErrNone() then
+        ret
+    elsif err_code == AuthErrNameRequired() then
+        let _ = EmitText2(w = borrow! w, w0 = 0x51455220454D414Eu64, w1 = 0x0000004445524955u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+    elsif err_code == AuthErrPassRequired() then
+        let _ = EmitText3(w = borrow! w, w0 = 0x4152485053534150u64, w1 = 0x4955514552204553u64, w2 = 0x0000000000444552u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+    elsif err_code == AuthErrPassMismatch() then
+        let _ = EmitText3(w = borrow! w, w0 = 0x4152485053534150u64, w1 = 0x4E204F4420534553u64, w2 = 0x484354414D20544Fu64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+    elsif err_code == AuthErrRosterFull() then
+        let _ = EmitText3(w = borrow! w, w0 = 0x4620524554534F52u64, w1 = 0x58414D28204C4C55u64, w2 = 0x0000000000293820u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+    elsif err_code == AuthErrRemoteUnverifiable() then
+        let _ = EmitText5(w = borrow! w, w0 = 0x2044494C41564E49u64, w1 = 0x4152485053534150u64, w2 = 0x4E5520524F204553u64, w3 = 0x4241494649524556u64, w4 = 0x544C55415620454Cu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.error_text)
+    elsif err_code == AuthErrRosterCorrupt() then
+        let _ = EmitText3(w = borrow! w, w0 = 0x4320524554534F52u64, w1 = 0x2D2054505552524Fu64, w2 = 0x0044454B434F4C20u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+    else
+        let _ = EmitText4(w = borrow! w, w0 = 0x2044494C41564E49u64, w1 = 0x4152485053534150u64, w2 = 0x595254202D204553u64, w3 = 0x00004E4941474120u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+    end
+    ret
+end
+
+// Flow B Split Two-Pane Atelier Pre-3D Login & Lock Screen (SPEC-UX-LOGIN-LOCK-SCREEN).
+// Strict Blank-Space Zero-Disclosure Invariant: ZERO 3D Gallery geometry, ZERO balances, ZERO notifications!
 func DrawVaultLockCard
     w : borrow! H3dcWriter
     font_buf : hw.UxDmaBuf
@@ -1025,98 +1376,335 @@ func DrawVaultLockCard
     use_hvgf_font : bool
     pal : ThemePalette
     ui : ShellUiRenderState
+    jd : math.JulianDate
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
     vp_w : i32
     vp_h : i32
 yields None
-    var card_w : i32 = (vp_w * 85) / 100
-    if card_w > 420 then
-        card_w = 420
-    end
-    var card_h : i32 = (vp_h * 80) / 100
-    if card_h > 236 then
-        card_h = 236
-    end
-    let cx = (vp_w - card_w) / 2
-    let cy = (vp_h - card_h) / 2
+    let lay = ir.ComputeFlowBLayout(vp_w = vp_w, vp_h = vp_h)
 
+    // Subtle top-left monospace live UTC clock (starting at x=24 so (16,16) stays pure backdrop!)
+    let (utc_len, utc_bytes) = FormatGregorianUtcLabel(jd = jd)
+    var ui_c : i32 = 0
+    while (ui_c < utc_len) and ((24 + (ui_c * 7)) < (vp_w - 220)) do
+        EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 24 + (ui_c * 7), y = 10, gw = 5, gh = 8, rgba = pal.secondary_text)
+        if w.cmd_count == 0u32 then
+            ui_c = ui_c + 1
+        else
+            ui_c = ui_c + 1
+        end
+    end
+
+    // Subtle top-right hardware/mesh readiness badge ("LAERADR 8X8 - FLIP MESH READY")
+    if vp_w >= 640 then
+        let _ = EmitText4(w = borrow! w, w0 = 0x205244415245414Cu64, w1 = 0x4C46202D20385838u64, w2 = 0x204853454D205049u64, w3 = 0x0000005944414552u64, x = vp_w - 220, y = 10, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+    end
+
+    // Centered Flow B Split Two-Pane Atelier Card
     if not pal.is_high_contrast then
-        w.EmitRaw(opcode = OpDrawDropShadowQuad(), flags = 0u16, a0 = cx, a1 = cy, a2 = card_w, a3 = card_h, rgba = pal.shadow, f0 = 14.0, f1 = 16.0, f2 = 0.0, f3 = 6.0)
+        w.EmitRaw(opcode = OpDrawDropShadowQuad(), flags = 0u16, a0 = lay.cx, a1 = lay.cy, a2 = lay.card_w, a3 = lay.card_h, rgba = pal.shadow, f0 = 14.0, f1 = 18.0, f2 = 0.0, f3 = 6.0)
         w.shadow_cmds_emitted = w.shadow_cmds_emitted + 1u32
     end
 
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = cx, a1 = cy, a2 = card_w, a3 = card_h, rgba = pal.chrome, f0 = 14.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = cx, a1 = cy, a2 = card_w, a3 = card_h, rgba = pal.border, f0 = 14.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+    // Outer card shell (right pane crisp #FAF9F6 fill + recessed left rail #EFECE5 + divider + border)
+    var right_fill : u32 = pal.content_well
+    var rail_fill : u32 = pal.chrome
+    if not pal.is_high_contrast then
+        right_fill = PackRgba(r = 250u32, g = 249u32, b = 246u32, a = 255u32)
+        rail_fill = PackRgba(r = 239u32, g = 236u32, b = 229u32, a = 255u32)
+    end
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.cx, a1 = lay.cy, a2 = lay.card_w, a3 = lay.card_h, rgba = right_fill, f0 = 14.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.cx, a1 = lay.cy, a2 = lay.rail_w, a3 = lay.card_h, rgba = rail_fill, f0 = 14.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = lay.rx - 14, a1 = lay.cy + 1, a2 = 14, a3 = lay.card_h - 2, rgba = rail_fill, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = lay.rx, a1 = lay.cy + 1, a2 = 1, a3 = lay.card_h - 2, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.cx, a1 = lay.cy, a2 = lay.card_w, a3 = lay.card_h, rgba = pal.border, f0 = 14.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
 
-    let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x4C4C4F4A4D524548u64, x = cx + 28, y = cy + 22, gw = 8, gh = 12, step = 10, rgba = pal.primary_text)
-    let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x544C55415620534Fu64, x = tx0, y = cy + 22, gw = 8, gh = 12, step = 10, rgba = pal.primary_text)
-
-    if not ui.vault_enrolled then
-        let _ = EmitText3(w = borrow! w, w0 = 0x4E20455441455243u64, w1 = 0x5053534150205745u64, w2 = 0x0000004553415248u64, x = cx + 28, y = cy + 46, gw = 6, gh = 9, step = 8, rgba = pal.secondary_text)
+    // =========================================================================
+    // LEFT RAIL: Search Input -> LOCAL Roster -> NETWORK (FLIP MESH) -> + NEW PERSONA
+    // =========================================================================
+    let search_focused = ui.login_focus == LoginFocusSearch()
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.search_y, a2 = lay.lw, a3 = lay.search_h, rgba = pal.content_well, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    if search_focused then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.search_y, a2 = lay.lw, a3 = lay.search_h, rgba = pal.accent, f0 = 6.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
     else
-        let _ = EmitText4(w = borrow! w, w0 = 0x4150205245544E45u64, w1 = 0x4553415248505353u64, w2 = 0x4F4C4E55204F5420u64, w3 = 0x0000000000004B43u64, x = cx + 28, y = cy + 46, gw = 6, gh = 9, step = 8, rgba = pal.secondary_text)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.search_y, a2 = lay.lw, a3 = lay.search_h, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    end
+    let s_ty = lay.search_y + ((lay.search_h - 8) / 2)
+    if has_ram_buf and (ui.search_len > 0u32) then
+        let max_sc = ((lay.lw - 18) / 7).ToU32()
+        let end_sx = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = CompRamSearchOff(), len = ui.search_len, max_chars = max_sc, x = lay.lx + 8, y = s_ty, gw = 5, gh = 8, step = 7, rgba = pal.primary_text)
+        if search_focused and ((ui.tick_seq % 30u32) < 22u32) then
+            if end_sx < ((lay.lx + lay.lw) - 6) then
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = end_sx + 1, a1 = lay.search_y + 5, a2 = 2, a3 = lay.search_h - 10, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            end
+        end
+    else
+        let _ = EmitText3(w = borrow! w, w0 = 0x4C20484352414553u64, w1 = 0x20524F204C41434Fu64, w2 = 0x002E2E2E4853454Du64, x = lay.lx + 8, y = s_ty, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        if search_focused and ((ui.tick_seq % 30u32) < 22u32) then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = lay.lx + 6, a1 = lay.search_y + 5, a2 = 2, a3 = lay.search_h - 10, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
     end
 
-    let well_x = cx + 28
-    let well_y = cy + 70
-    let well_w = card_w - 56
-    let well_h = 38
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = well_x, a1 = well_y, a2 = well_w, a3 = well_h, rgba = pal.content_well, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = well_x, a1 = well_y, a2 = well_w, a3 = well_h, rgba = pal.accent, f0 = 6.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+    // LOCAL Section Header
+    let _ = EmitText1(w = borrow! w, w0 = 0x0000004C41434F4Cu64, x = lay.lx + 2, y = lay.list_y - 12, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
 
-    var max_dots : i32 = (well_w - 28) / 10
-    if max_dots > 28 then
-        max_dots = 28
+    var cur_y : i32 = lay.list_y
+    let list_bottom = lay.new_btn_y - 8
+    var local_drawn : i32 = 0
+
+    if has_ram_buf and (ui.local_persona_count > 0u32) then
+        var k : u32 = 0u32
+        while (k < 8u32) and ((cur_y + lay.row_h) <= list_bottom) do
+            let eoff = CompRamLocalRosterOff() + (k * CompRosterStride())
+            if ram_buf.LoadU32(offset = eoff) != 0u32 then
+                let matches = MatchRosterEntryFilter(ram = ram_buf, entry_off = eoff, needle_off = CompRamSearchOff(), needle_len = ui.search_len)
+                if matches then
+                    let is_sel = (ui.login_mode == LoginModeUnlockLocal()) and (k == ui.selected_slot_idx)
+                    if is_sel then
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = cur_y, a2 = lay.lw, a3 = lay.row_h, rgba = right_fill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = lay.lx, a1 = cur_y + 4, a2 = 3, a3 = lay.row_h - 8, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = cur_y, a2 = lay.lw, a3 = lay.row_h, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+                    else
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = cur_y, a2 = lay.lw, a3 = lay.row_h, rgba = pal.pill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    end
+                    let plen = ram_buf.LoadU32(offset = eoff + 8u32)
+                    let dlen = ram_buf.LoadU32(offset = eoff + 12u32)
+                    let max_rc = ((lay.lw - 20) / 7).ToU32()
+                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 6, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 19, gw = 5, gh = 7, step = 6, rgba = pal.secondary_text)
+                    cur_y = cur_y + lay.row_step
+                    local_drawn = local_drawn + 1
+                end
+            end
+            if w.cmd_count == 0u32 then
+                k = k + 1u32
+            else
+                k = k + 1u32
+            end
+        end
     end
-    if max_dots < 0 then
-        max_dots = 0
+
+    if local_drawn == 0 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x4C41434F4C204F4Eu64, w1 = 0x414E4F5352455020u64, w2 = 0x0000005445592053u64, x = lay.lx + 4, y = cur_y + 4, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        let _ = EmitText3(w = borrow! w, w0 = 0x4120484352414553u64, w1 = 0x20524F2045564F42u64, w2 = 0x0000455441455243u64, x = lay.lx + 4, y = cur_y + 18, gw = 5, gh = 7, step = 6, rgba = pal.secondary_text)
+        cur_y = cur_y + 36
     end
-    var shown_dots : i32 = ui.pass_len.ToI32()
-    if shown_dots > max_dots then
-        shown_dots = max_dots
+
+    // NETWORK (FLIP MESH) Section (rendered dynamically when remote search hits exist!)
+    if has_ram_buf and (ui.remote_hit_count > 0u32) then
+        if (cur_y + 16 + lay.row_h) <= list_bottom then
+            cur_y = cur_y + 4
+            let _ = EmitText3(w = borrow! w, w0 = 0x204B524F5754454Eu64, w1 = 0x454D2050494C4628u64, w2 = 0x0000000000294853u64, x = lay.lx + 2, y = cur_y, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+            cur_y = cur_y + 14
+            var r : u32 = 0u32
+            while (r < ui.remote_hit_count) and ((r < 4u32) and ((cur_y + lay.row_h) <= list_bottom)) do
+                let roff = CompRamRemoteRosterOff() + (r * CompRosterStride())
+                if ram_buf.LoadU32(offset = roff) != 0u32 then
+                    let is_rsel = (ui.login_mode == LoginModeEnrollRemote()) and (r == ui.selected_slot_idx)
+                    if is_rsel then
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = cur_y, a2 = lay.lw, a3 = lay.row_h, rgba = right_fill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = lay.lx, a1 = cur_y + 4, a2 = 3, a3 = lay.row_h - 8, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = cur_y, a2 = lay.lw, a3 = lay.row_h, rgba = pal.accent, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+                    else
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = cur_y, a2 = lay.lw, a3 = lay.row_h, rgba = pal.pill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    end
+                    let rplen = ram_buf.LoadU32(offset = roff + 8u32)
+                    let rdlen = ram_buf.LoadU32(offset = roff + 12u32)
+                    let max_rc = ((lay.lw - 64) / 7).ToU32()
+                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 136u32, len = rplen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 6, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 168u32, len = rdlen, max_chars = max_rc + 4u32, x = lay.lx + 10, y = cur_y + 19, gw = 5, gh = 7, step = 6, rgba = pal.secondary_text)
+                    // Subtle REMOTE pill
+                    let pill_x = (lay.lx + lay.lw) - 46
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = pill_x, a1 = cur_y + 5, a2 = 42, a3 = 14, rgba = pal.chrome, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    let _ = EmitText1(w = borrow! w, w0 = 0x000045544F4D4552u64, x = pill_x + 4, y = cur_y + 8, gw = 5, gh = 7, step = 6, rgba = pal.accent)
+                    cur_y = cur_y + lay.row_step
+                end
+                if w.cmd_count == 0u32 then
+                    r = r + 1u32
+                else
+                    r = r + 1u32
+                end
+            end
+        end
     end
-    if shown_dots < 0 then
-        shown_dots = 0
+
+    // Pinned Bottom "+ NEW PERSONA" Button
+    let create_active = ui.login_mode == LoginModeCreateNew()
+    if create_active then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.new_btn_y, a2 = lay.lw, a3 = lay.new_btn_h, rgba = right_fill, f0 = 7.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.new_btn_y, a2 = lay.lw, a3 = lay.new_btn_h, rgba = pal.accent, f0 = 7.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+    else
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.new_btn_y, a2 = lay.lw, a3 = lay.new_btn_h, rgba = pal.pill, f0 = 7.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.new_btn_y, a2 = lay.lw, a3 = lay.new_btn_h, rgba = pal.border, f0 = 7.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
     end
-    var d : i32 = 0
-    while d < shown_dots do
-        EmitMicroChar(w = borrow! w, ch = 7u8, x = (well_x + 12) + (d * 10), y = well_y + 13, gw = 7, gh = 11, rgba = pal.primary_text)
-        if w.cmd_count == 0u32 then
-            d = d + 1
+    let nb_ty = lay.new_btn_y + ((lay.new_btn_h - 9) / 2)
+    let _ = EmitText2(w = borrow! w, w0 = 0x45502057454E202Bu64, w1 = 0x000000414E4F5352u64, x = lay.lx + 14, y = nb_ty, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+
+    // =========================================================================
+    // RIGHT PANE: Mode 0 (Unlock Local) | Mode 1 (Enroll Remote) | Mode 2 (Create New Persona)
+    // =========================================================================
+    if ui.login_mode == LoginModeCreateNew() then
+        // Mode 3: CREATE NEW PERSONA
+        var title_y : i32 = lay.cy + 16
+        if lay.compact then title_y = lay.cy + 10 end
+        let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x4E20455441455243u64, x = lay.px, y = title_y, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+        let tx1 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x4F53524550205745u64, x = tx0, y = title_y, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+        let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x000000000000414Eu64, x = tx1, y = title_y, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+
+        if (not lay.compact) and (ui.local_persona_count == 0u32) then
+            let _ = EmitText5(w = borrow! w, w0 = 0x4550205453524946u64, w1 = 0x455220414E4F5352u64, w2 = 0x4D20534556494543u64, w3 = 0x4120454E49484341u64, w4 = 0x000000004E494D44u64, x = lay.px, y = lay.cy + 34, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        end
+
+        // 1. Persona Name Field
+        let _ = EmitText2(w = borrow! w, w0 = 0x20414E4F53524550u64, w1 = 0x00000000454D414Eu64, x = lay.px, y = lay.c_name_y - 11, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        let name_foc = ui.login_focus == LoginFocusCreateName()
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_name_y, a2 = lay.pw, a3 = lay.field_h, rgba = pal.content_well, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if name_foc then
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_name_y, a2 = lay.pw, a3 = lay.field_h, rgba = pal.accent, f0 = 6.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
         else
-            d = d + 1
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_name_y, a2 = lay.pw, a3 = lay.field_h, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
         end
-    end
-
-    if (ui.tick_seq % 30u32) < 22u32 then
-        let caret_x = (well_x + 12) + (shown_dots * 10) + 1
-        if caret_x < ((well_x + well_w) - 8) then
-            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = caret_x, a1 = well_y + 10, a2 = 2, a3 = 18, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let n_ty = lay.c_name_y + ((lay.field_h - 10) / 2)
+        var n_end_x : i32 = lay.px + 10
+        if has_ram_buf and (ui.create_name_len > 0u32) then
+            let max_nc = ((lay.pw - 24) / 8).ToU32()
+            n_end_x = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = CompRamCreateNameOff(), len = ui.create_name_len, max_chars = max_nc, x = lay.px + 10, y = n_ty, gw = 6, gh = 10, step = 8, rgba = pal.primary_text)
         end
-    end
+        if name_foc and ((ui.tick_seq % 30u32) < 22u32) then
+            if n_end_x < ((lay.px + lay.pw) - 8) then
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = n_end_x + 1, a1 = lay.c_name_y + 6, a2 = 2, a3 = lay.field_h - 12, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            end
+        end
 
-    if ui.vault_auth_failed then
-        let _ = EmitText4(w = borrow! w, w0 = 0x415020474E4F5257u64, w1 = 0x4553415248505353u64, w2 = 0x4120595254202D20u64, w3 = 0x000000004E494147u64, x = cx + 28, y = cy + 118, gw = 6, gh = 9, step = 8, rgba = pal.error_text)
-    end
+        // 2. Owning Domain Segmented Toggle (NEW PERSONAL vs JOIN DOMAIN)
+        let _ = EmitText2(w = borrow! w, w0 = 0x4420474E494E574Fu64, w1 = 0x0000004E49414D4Fu64, x = lay.px, y = lay.c_dom_y - 11, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        let dom_foc = ui.login_focus == LoginFocusCreateDomain()
+        let half_w = (lay.pw - 6) / 2
+        let is_pers = ui.create_domain_mode == 0u32
+        var bg_l : u32 = pal.pill
+        var fg_l : u32 = pal.secondary_text
+        var bg_r : u32 = pal.pill
+        var fg_r : u32 = pal.secondary_text
+        if is_pers then
+            bg_l = pal.accent
+            fg_l = pal.btn_text
+        else
+            bg_r = pal.accent
+            fg_r = pal.btn_text
+        end
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_dom_y, a2 = half_w, a3 = lay.field_h, rgba = bg_l, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = (lay.px + half_w) + 6, a1 = lay.c_dom_y, a2 = (lay.pw - half_w) - 6, a3 = lay.field_h, rgba = bg_r, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if dom_foc then
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px - 2, a1 = lay.c_dom_y - 2, a2 = lay.pw + 4, a3 = lay.field_h + 4, rgba = pal.accent, f0 = 7.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+        end
+        let d_ty = lay.c_dom_y + ((lay.field_h - 8) / 2)
+        let _ = EmitText2(w = borrow! w, w0 = 0x535245502057454Eu64, w1 = 0x000000004C414E4Fu64, x = lay.px + 12, y = d_ty, gw = 5, gh = 8, step = 7, rgba = fg_l)
+        let _ = EmitText2(w = borrow! w, w0 = 0x4D4F44204E494F4Au64, w1 = 0x00000000004E4941u64, x = (lay.px + half_w) + 18, y = d_ty, gw = 5, gh = 8, step = 7, rgba = fg_r)
 
-    let btn_x = cx + 28
-    var btn_y : i32 = cy + 142
-    let btn_w = card_w - 56
-    let btn_h = 38
-    if (btn_y + btn_h) > ((cy + card_h) - 10) then
-        btn_y = ((cy + card_h) - btn_h) - 10
-    end
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = btn_x, a1 = btn_y, a2 = btn_w, a3 = btn_h, rgba = pal.amber_btn, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = btn_x, a1 = btn_y, a2 = btn_w, a3 = btn_h, rgba = pal.border, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    if not ui.vault_enrolled then
-        let lbl_x = btn_x + ((btn_w - 184) / 2)
-        let _ = EmitText3(w = borrow! w, w0 = 0x2620455441455243u64, w1 = 0x204B434F4C4E5520u64, w2 = 0x005D5245544E455Bu64, x = lbl_x, y = btn_y + 14, gw = 6, gh = 10, step = 8, rgba = pal.btn_text)
+        // 3. Passphrase Field
+        let _ = EmitText2(w = borrow! w, w0 = 0x4152485053534150u64, w1 = 0x0000000000004553u64, x = lay.px, y = lay.c_pass_y - 11, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.c_pass_y, bw = lay.pw, bh = lay.field_h, dot_count = ui.pass_len, focused = ui.login_focus == LoginFocusCreatePass(), tick_seq = ui.tick_seq)
+
+        // 4. Confirm Passphrase Field
+        let _ = EmitText3(w = borrow! w, w0 = 0x204D5249464E4F43u64, w1 = 0x4152485053534150u64, w2 = 0x0000000000004553u64, x = lay.px, y = lay.c_conf_y - 11, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.c_conf_y, bw = lay.pw, bh = lay.field_h, dot_count = ui.confirm_pass_len, focused = ui.login_focus == LoginFocusCreateConfirm(), tick_seq = ui.tick_seq)
+
+        // Inline Red Validation Error
+        DrawFlowBErrorLine(w = borrow! w, pal = pal, err_code = ui.auth_error_code, x = lay.px, y = lay.c_err_y)
+
+        // Warm Bronze "CREATE PERSONA & UNLOCK" Button
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_btn_y, a2 = lay.pw, a3 = lay.c_btn_h, rgba = pal.amber_btn, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_btn_y, a2 = lay.pw, a3 = lay.c_btn_h, rgba = pal.border, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let cb_ty = lay.c_btn_y + ((lay.c_btn_h - 9) / 2)
+        let cb_lx = lay.px + ((lay.pw - 184) / 2)
+        let _ = EmitText3(w = borrow! w, w0 = 0x5020455441455243u64, w1 = 0x2620414E4F535245u64, w2 = 0x004B434F4C4E5520u64, x = cb_lx, y = cb_ty, gw = 6, gh = 9, step = 8, rgba = pal.btn_text)
+
+        if not lay.compact then
+            let _ = EmitText4(w = borrow! w, w0 = 0x58454E203A424154u64, w1 = 0x45544E4520202054u64, w2 = 0x494D425553203A52u64, w3 = 0x0000000000000054u64, x = lay.px, y = lay.c_btn_y + lay.c_btn_h + 14, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        end
     else
-        let lbl_x = btn_x + ((btn_w - 160) / 2)
-        let _ = EmitText3(w = borrow! w, w0 = 0x56204B434F4C4E55u64, w1 = 0x4E455B20544C5541u64, w2 = 0x000000005D524554u64, x = lbl_x, y = btn_y + 14, gw = 6, gh = 10, step = 8, rgba = pal.btn_text)
-    end
+        // Mode 1 (Unlock Local Persona) or Mode 2 (Remote Persona Enrollment — Always Enroll!)
+        let is_remote = ui.login_mode == LoginModeEnrollRemote()
+        var eoff : u32 = CompRamLocalRosterOff()
+        var valid_sel : bool = false
+        if has_ram_buf then
+            if is_remote and (ui.selected_slot_idx < 4u32) then
+                eoff = CompRamRemoteRosterOff() + (ui.selected_slot_idx * CompRosterStride())
+                valid_sel = ram_buf.LoadU32(offset = eoff) != 0u32
+            elsif (not is_remote) and (ui.selected_slot_idx < 8u32) then
+                eoff = CompRamLocalRosterOff() + (ui.selected_slot_idx * CompRosterStride())
+                valid_sel = ram_buf.LoadU32(offset = eoff) != 0u32
+            end
+        end
 
-    if (btn_y + btn_h + 24) <= (cy + card_h) then
-        let _ = EmitText4(w = borrow! w, w0 = 0x434150534B434142u64, w1 = 0x20204C4544203A45u64, w2 = 0x454C43203A435345u64, w3 = 0x0000000000005241u64, x = cx + 28, y = btn_y + btn_h + 14, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        var hdr_y : i32 = lay.cy + 26
+        if lay.compact then hdr_y = lay.cy + 14 end
+
+        // Circular monogram badge (38x38)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = hdr_y, a2 = 38, a3 = 38, rgba = pal.accent, f0 = 19.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        var mono_ch : u8 = 72u8 // 'H'
+        if valid_sel then
+            let first_b = ram_buf.LoadU8(offset = eoff + 136u32)
+            if (first_b >= 33u8) and (first_b <= 126u8) then
+                mono_ch = first_b
+            end
+        end
+        EmitMicroChar(w = borrow! w, ch = mono_ch, x = lay.px + 13, y = hdr_y + 11, gw = 11, gh = 15, rgba = pal.btn_text)
+
+        if valid_sel then
+            let plen = ram_buf.LoadU32(offset = eoff + 8u32)
+            let dlen = ram_buf.LoadU32(offset = eoff + 12u32)
+            let id_w0 = ram_buf.LoadU64(offset = eoff + 40u32)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = 22u32, x = lay.px + 48, y = hdr_y + 2, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = 28u32, x = lay.px + 48, y = hdr_y + 19, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+            let idx_x = EmitText1(w = borrow! w, w0 = 0x00000000203A4449u64, x = lay.px + 48, y = hdr_y + 32, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+            let _ = EmitHex32(w = borrow! w, val = id_w0.Shr(bits = 32u32).ToU32(), x = idx_x, y = hdr_y + 32, gw = 5, gh = 8, step = 7, rgba = pal.accent)
+        else
+            let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x4C4C4F4A4D524548u64, x = lay.px + 48, y = hdr_y + 8, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+            let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x544C55415620534Fu64, x = tx0, y = hdr_y + 8, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+        end
+
+        if is_remote then
+            let pill_y = hdr_y + 52
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = pill_y, a2 = 166, a3 = 18, rgba = pal.pill, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = pill_y, a2 = 166, a3 = 18, rgba = pal.accent, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+            let _ = EmitText3(w = borrow! w, w0 = 0x495645442057454Eu64, w1 = 0x4C4F524E45204543u64, w2 = 0x000000544E454D4Cu64, x = lay.px + 8, y = pill_y + 5, gw = 5, gh = 8, step = 7, rgba = pal.accent)
+            if not lay.compact then
+                let _ = EmitText5(w = borrow! w, w0 = 0x4150205245544E45u64, w1 = 0x4553415248505353u64, w2 = 0x43544546204F5420u64, w3 = 0x4F524E4520262048u64, w4 = 0x0000000000004C4Cu64, x = lay.px, y = pill_y + 26, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+            end
+        end
+
+        // Passphrase Label & Masked Input Field
+        let _ = EmitText2(w = borrow! w, w0 = 0x4152485053534150u64, w1 = 0x0000000000004553u64, x = lay.px, y = lay.unlock_pass_y - 12, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.unlock_pass_y, bw = lay.pw, bh = lay.unlock_pass_h, dot_count = ui.pass_len, focused = ui.login_focus == LoginFocusUnlockPass(), tick_seq = ui.tick_seq)
+
+        // Inline Red Error (or subtle vault-fetched status for remote enrollment)
+        if ui.auth_error_code != AuthErrNone() then
+            DrawFlowBErrorLine(w = borrow! w, pal = pal, err_code = ui.auth_error_code, x = lay.px, y = lay.unlock_err_y)
+        elsif is_remote then
+            if ui.selected_remote_has_blob then
+                let _ = EmitText3(w = borrow! w, w0 = 0x454620544C554156u64, w1 = 0x202D204445484354u64, w2 = 0x0000005944414552u64, x = lay.px, y = lay.unlock_err_y, gw = 5, gh = 8, step = 7, rgba = pal.accent)
+            else
+                let _ = EmitText4(w = borrow! w, w0 = 0x474E494843544546u64, w1 = 0x4620544C55415620u64, w2 = 0x4853454D204D4F52u64, w3 = 0x00000000002E2E2Eu64, x = lay.px, y = lay.unlock_err_y, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+            end
+        end
+
+        // Primary Bronze Submit Button ("UNLOCK VAULT" or "UNLOCK & ENROLL DEVICE")
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.unlock_btn_y, a2 = lay.pw, a3 = lay.unlock_btn_h, rgba = pal.amber_btn, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.unlock_btn_y, a2 = lay.pw, a3 = lay.unlock_btn_h, rgba = pal.border, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let ub_ty = lay.unlock_btn_y + ((lay.unlock_btn_h - 10) / 2)
+        if is_remote then
+            let lbl_x = lay.px + ((lay.pw - 176) / 2)
+            let _ = EmitText3(w = borrow! w, w0 = 0x26204B434F4C4E55u64, w1 = 0x204C4C4F524E4520u64, w2 = 0x0000454349564544u64, x = lbl_x, y = ub_ty, gw = 6, gh = 10, step = 8, rgba = pal.btn_text)
+        else
+            let lbl_x = lay.px + ((lay.pw - 96) / 2)
+            let _ = EmitText2(w = borrow! w, w0 = 0x56204B434F4C4E55u64, w1 = 0x00000000544C5541u64, x = lbl_x, y = ub_ty, gw = 6, gh = 10, step = 8, rgba = pal.btn_text)
+        end
+
+        if not lay.compact then
+            let _ = EmitText4(w = borrow! w, w0 = 0x3A4E574F442F5055u64, w1 = 0x205443454C455320u64, w2 = 0x3A5245544E452020u64, w3 = 0x004B434F4C4E5520u64, x = lay.px, y = lay.unlock_btn_y + lay.unlock_btn_h + 18, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        end
     end
     ret
 end
@@ -1251,12 +1839,14 @@ has
     vault_blank_mode : bool
 end
 
-// Full-featured native H3DC v1 compositor accepting live `ShellUiRenderState` from os_ram.
+// Full-featured native H3DC v1 compositor accepting live `ShellUiRenderState` + `ram_buf` from os_ram.
 func ComposeFrameToH3dcEx
     scene : sg.GalleryScene
     a11y : ir.AccessibilitySettings
     jd : math.JulianDate
     ui : ShellUiRenderState
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
     cmd_buf : hw.UxDmaBuf
     font_buf : hw.UxDmaBuf
     font : typo.HvgfFontView
@@ -1278,6 +1868,9 @@ yields FrameComposeSummary
             use_hvgf_font = use_hvgf_font,
             pal = pal,
             ui = ui,
+            jd = jd,
+            ram_buf = ram_buf,
+            has_ram_buf = has_ram_buf,
             vp_w = vp_w,
             vp_h = vp_h)
 
@@ -1330,6 +1923,8 @@ yields FrameComposeSummary
                             pal = pal,
                             ui = ui,
                             jd = jd,
+                            ram_buf = ram_buf,
+                            has_ram_buf = has_ram_buf,
                             app_kind = app_kind,
                             title_hash = title_hash,
                             is_focused = is_focused,
@@ -1421,6 +2016,8 @@ yields FrameComposeSummary
         a11y = a11y,
         jd = jd,
         ui = DefaultShellUiRenderState(),
+        ram_buf = cmd_buf,
+        has_ram_buf = false,
         cmd_buf = cmd_buf,
         font_buf = font_buf,
         font = font,
@@ -1436,6 +2033,8 @@ func ComposeAndPresentFrameEx
     a11y : ir.AccessibilitySettings
     jd : math.JulianDate
     ui : ShellUiRenderState
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
     cmd_buf : hw.UxDmaBuf
     fb_buf : hw.UxDmaBuf
     font_buf : hw.UxDmaBuf
@@ -1449,6 +2048,8 @@ yields FrameComposeSummary
         a11y = a11y,
         jd = jd,
         ui = ui,
+        ram_buf = ram_buf,
+        has_ram_buf = has_ram_buf,
         cmd_buf = cmd_buf,
         font_buf = font_buf,
         font = font,
@@ -1497,6 +2098,8 @@ yields FrameComposeSummary
         a11y = a11y,
         jd = jd,
         ui = DefaultShellUiRenderState(),
+        ram_buf = cmd_buf,
+        has_ram_buf = false,
         cmd_buf = cmd_buf,
         fb_buf = fb_buf,
         font_buf = font_buf,

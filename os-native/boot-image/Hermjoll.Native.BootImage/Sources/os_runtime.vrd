@@ -37,21 +37,46 @@ import boot/hw_bridge as bhw
 // ============================================================================
 func HjosMagic yields u32 ret 0x534F_4A48u32 end       // "HJOS"
 func HnbiMagic yields u32 ret 0x4942_4E48u32 end       // "HNBI"
+func HprsMagic yields u32 ret 0x5352_5048u32 end       // "HPRS"
+func HprsVersion yields u32 ret 1u32 end
+func Hpm1Magic yields u32 ret 0x314D_5048u32 end       // "HPM1" signed PersonaManifest prefix
+func Hpq1Magic yields u32 ret 0x3151_5048u32 end       // "HPQ1" FLIP mesh persona query
+func Hpa1Magic yields u32 ret 0x3141_5048u32 end       // "HPA1" FLIP mesh signed persona announce
+func Hvf1Magic yields u32 ret 0x3146_5648u32 end       // "HVF1" FLIP mesh encrypted vault blob fetch
+func Hvr1Magic yields u32 ret 0x3152_5648u32 end       // "HVR1" FLIP mesh encrypted vault blob resp
+
 func DiskBlockSuperA yields u64 ret 0u64 end
 func DiskBlockSuperB yields u64 ret 1u64 end
-func DiskBlockVault yields u64 ret 4u64 end
-func DiskBlockHgal yields u64 ret 5u64 end
+func DiskBlockHprsA yields u64 ret 2u64 end
+func DiskBlockHprsB yields u64 ret 3u64 end
+func PersonaVaultBlock
+    slot : u32
+yields u64
+    ret 16u64 + (slot.ToU64() * 4u64)
+end
+func PersonaHgalBlock
+    slot : u32
+yields u64
+    ret 17u64 + (slot.ToU64() * 4u64)
+end
 
 // os_ram section offsets (64 KiB persistent on-chip SRAM)
 func RamActiveEd25519Off yields u32 ret 288u32 end     // 64B (pub[32] || priv[32]), strictly zeroized while locked!
 func RamFontCacheOff yields u32 ret 512u32 end         // 80B cached HvgfFontView
 func RamPassInputOff yields u32 ret 640u32 end         // 256B volatile passphrase typing buffer
 func RamTransientUxOff yields u32 ret 960u32 end       // 64B transient UX state
-func RamHgalOff yields u32 ret 1024u32 end             // 2048B HGAL snapshot
+func RamHgalOff yields u32 ret 1024u32 end             // 2048B HGAL snapshot (active persona only, wiped on lock!)
 func RamLiveCodeSrcOff yields u32 ret 3072u32 end      // 512B Live Verdandi Code source
 func RamFlipPeersOff yields u32 ret 4096u32 end        // 4 peers * 320B = 1280B
 func FlipPeerSlotStride yields u32 ret 320u32 end
 func RamVaultStateOff yields u32 ret 8192u32 end       // 128B VaultGate state
+func RamConfirmPassOff yields u32 ret 9216u32 end      // 256B volatile confirm-passphrase buffer (zeroized everywhere!)
+func RamSearchInputOff yields u32 ret 9472u32 end      // 32B non-secret Flow B search text
+func RamCreateNameOff yields u32 ret 9504u32 end       // 32B non-secret Flow B create persona name
+func RamLocalRosterOff yields u32 ret 10240u32 end     // 8 * 320B = 2560B public local HPRS roster (zero secrets!)
+func RamRemoteRosterOff yields u32 ret 13312u32 end    // 4 * 320B = 1280B verified remote mesh hits (zero secrets!)
+func RamRemoteVaultBlobOff yields u32 ret 15360u32 end // 1024B hash-verified encrypted HVLT blob staged from mesh
+func RosterStride yields u32 ret 320u32 end
 
 // Hardware event codes (pure raw hardware signals from NativeMachineHost!)
 func EvKeyDown yields u8 ret 1u8 end
@@ -408,21 +433,59 @@ end
 
 func PopulateDefaultGalleryScene
     scene : borrow! sg.GalleryScene
+    owner_pid : u32
 yields None
-    let _ = scene.SetPersonaFilter(pid = 1u32, visible = true, audio_muted = false)
-    let _ = scene.PlaceCompartment(new_comp_id = 1u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = apps.AppSystemStatus(), col = -3, row = 1, title_hash = 0x5354_4154u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 2u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = apps.AppGuide(), col = -2, row = 1, title_hash = 0x4755_4944u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 3u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = apps.AppPersonaPicker(), col = -1, row = 1, title_hash = 0x5045_5253u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 4u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = apps.AppJournalMesh(), col = 0, row = 1, title_hash = 0x4A52_4E4Cu64)
-    let _ = scene.PlaceCompartment(new_comp_id = 5u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = apps.AppContactsIntro(), col = 1, row = 1, title_hash = 0x434F_4E54u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 6u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = apps.AppLiveVerdandiCode(), col = 2, row = 1, title_hash = 0x434F_4445u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 7u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = apps.AppSystemStatus(), col = 3, row = 1, title_hash = 0x534C_4F47u64)
+    let _ = scene.SetPersonaFilter(pid = owner_pid, visible = true, audio_muted = false)
+    let _ = scene.PlaceCompartment(new_comp_id = 1u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppSystemStatus(), col = -3, row = 1, title_hash = 0x5354_4154u64)
+    let _ = scene.PlaceCompartment(new_comp_id = 2u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppGuide(), col = -2, row = 1, title_hash = 0x4755_4944u64)
+    let _ = scene.PlaceCompartment(new_comp_id = 3u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppPersonaPicker(), col = -1, row = 1, title_hash = 0x5045_5253u64)
+    let _ = scene.PlaceCompartment(new_comp_id = 4u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppJournalMesh(), col = 0, row = 1, title_hash = 0x4A52_4E4Cu64)
+    let _ = scene.PlaceCompartment(new_comp_id = 5u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppContactsIntro(), col = 1, row = 1, title_hash = 0x434F_4E54u64)
+    let _ = scene.PlaceCompartment(new_comp_id = 6u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppLiveVerdandiCode(), col = 2, row = 1, title_hash = 0x434F_4445u64)
+    let _ = scene.PlaceCompartment(new_comp_id = 7u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppSystemStatus(), col = 3, row = 1, title_hash = 0x534C_4F47u64)
     scene.focused_comp_id = 4u64
     ret
 end
 
+// Unconditionally zeroizes ALL passphrase & confirm-passphrase RAM + DMA scratch buffers under SWI barrier!
+func ZeroizeAllPassphraseBuffers
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+yields u64
+    var w : u64 = 0u64
+    w = w.BitOr(other = ram.FillZero(offset = RamPassInputOff(), length = 256u32))
+    w = w.BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
+    w = w.BitOr(other = ram.FillZero(offset = RamConfirmPassOff(), length = 256u32))
+    w = w.BitOr(other = ram.StoreU32(offset = 392u32, value = 0u32))
+    w = w.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
+    if w == 0u64 then
+        ret 0u64
+    end
+    ret w
+end
+
+// Copies `qword_count` 64-bit words between two UxDmaBuf regions with strict leaf-forcing barrier.
+func CopyUxQwords
+    dst : uxhw.UxDmaBuf
+    dst_off : u32
+    src : uxhw.UxDmaBuf
+    src_off : u32
+    qword_count : u32
+yields u64
+    var w : u64 = 0u64
+    var i : u32 = 0u32
+    while i < qword_count do
+        let q = src.LoadU64(offset = src_off + (i * 8u32))
+        if ForceU64x4(a = q, b = 0u64, c = 0u64, d = 0u64) then
+            w = w.BitOr(other = dst.StoreU64(offset = dst_off + (i * 8u32), value = q))
+        end
+        i = i + 1u32
+    end
+    ret w
+end
+
 // ============================================================================
-// 3. Dual-Slot "HDSK" Superblock & "HGAL" Persistence on DiskEdgeActor
+// 3. Dual-Slot "HDSK" Superblock, "HPRS" Roster Directory & Per-Persona "HGAL"
 // ============================================================================
 func ComputeUxCrc32
     buf : uxhw.UxDmaBuf
@@ -448,7 +511,7 @@ yields u32
     ret crc.BitXor(other = 0xFFFF_FFFFu32)
 end
 
-// Writes dual-slot "HDSK" v1 superblock (96B + CRC32 at offset 96) to Disk Block 0 or 1 and flushes!
+// Writes dual-slot "HDSK" superblock (128B + CRC32 at offset 128) to Disk Block 0 or 1 and flushes!
 func WriteSuperblockToDisk
     disk_cap : u64
     dma_ux : uxhw.UxDmaBuf
@@ -458,19 +521,28 @@ func WriteSuperblockToDisk
     boot_count : u64
     hgal_len : u32
     hjob_count : u32
-    default_persona_id : u32
+    local_persona_count : u32
+    last_active_slot : u32
 yields u32
     let blk_off : u32 = 8192u32
     let z = dma_ux.FillZero(offset = blk_off, length = 4096u32)
     if z != 0u64 then
         ret 1u32
     end
-    let n0 = ram.LoadU64(offset = 32u32)
-    let n1 = ram.LoadU64(offset = 40u32)
-    let n2 = ram.LoadU64(offset = 48u32)
-    let n3 = ram.LoadU64(offset = 56u32)
-    if not ForceU64x4(a = n0, b = n1, c = n2, d = n3) then
+    let m0 = ram.LoadU64(offset = 444u32)
+    let m1 = ram.LoadU64(offset = 452u32)
+    let m2 = ram.LoadU64(offset = 460u32)
+    let m3 = ram.LoadU64(offset = 468u32)
+    let a0 = ram.LoadU64(offset = 412u32)
+    let a1 = ram.LoadU64(offset = 420u32)
+    let a2 = ram.LoadU64(offset = 428u32)
+    let a3 = ram.LoadU64(offset = 436u32)
+    if (not ForceU64x4(a = m0, b = m1, c = m2, d = m3)) or (not ForceU64x4(a = a0, b = a1, c = a2, d = a3)) then
         ret 1u32
+    end
+    var adm_slot : u32 = 0xFFFF_FFFFu32
+    if local_persona_count > 0u32 then
+        adm_slot = 0u32
     end
     var w : u64 = 0u64
     w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 0u32, value = hjob.HdskMagic()))
@@ -479,17 +551,22 @@ yields u32
     w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 16u32, value = boot_count))
     w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 24u32, value = hgal_len))
     w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 28u32, value = hjob_count))
-    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 32u32, value = default_persona_id))
-    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 36u32, value = 0u32))
-    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 40u32, value = n0))
-    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 48u32, value = n1))
-    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 56u32, value = n2))
-    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 64u32, value = n3))
+    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 32u32, value = local_persona_count))
+    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 36u32, value = last_active_slot))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 40u32, value = m0))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 48u32, value = m1))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 56u32, value = m2))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 64u32, value = m3))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 72u32, value = a0))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 80u32, value = a1))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 88u32, value = a2))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 96u32, value = a3))
+    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 104u32, value = adm_slot))
     if w != 0u64 then
         ret 1u32
     end
-    let crc = ComputeUxCrc32(buf = dma_ux, offset = blk_off, length = 96u32)
-    let wc = dma_ux.StoreU32(offset = blk_off + 96u32, value = crc)
+    let crc = ComputeUxCrc32(buf = dma_ux, offset = blk_off, length = 128u32)
+    let wc = dma_ux.StoreU32(offset = blk_off + 128u32, value = crc)
     if wc != 0u64 then
         ret 1u32
     end
@@ -511,14 +588,15 @@ yields u32
     ret fl_st
 end
 
-// Checks one superblock disk sector (0 or 1); rejects malformed epochs, zero boot_count/persona_id, or oversized hgal_len!
+// Checks one superblock disk sector (0 or 1).
+// Returns (ok, epoch, boot_count, hgal_len, hjob_count, local_persona_count, last_active_slot).
 func ReadSuperblockSlot
     disk_cap : u64
     dma_ux : uxhw.UxDmaBuf
     dma_id : idhw.DmaBuf
     block_idx : u64
     stage_off : u32
-yields (bool, u64, u64, u32, u32, u32)
+yields (bool, u64, u64, u32, u32, u32, u32)
     let (rd_st, _) = idhw.DiskReadBlocksDma(
         disk_cap = disk_cap,
         dst_buf = dma_id,
@@ -526,39 +604,234 @@ yields (bool, u64, u64, u32, u32, u32)
         block_count = 1u32,
         buf_offset = stage_off)
     if rd_st != 0u32 then
-        ret (false, 0u64, 0u64, 0u32, 0u32, 0u32)
+        ret (false, 0u64, 0u64, 0u32, 0u32, 0u32, 0u32)
     end
     let magic = dma_ux.LoadU32(offset = stage_off + 0u32)
     let ver = dma_ux.LoadU32(offset = stage_off + 4u32)
     if (magic != hjob.HdskMagic()) or (ver != hjob.HdskVersion()) then
-        ret (false, 0u64, 0u64, 0u32, 0u32, 0u32)
+        ret (false, 0u64, 0u64, 0u32, 0u32, 0u32, 0u32)
     end
-    let stored_crc = dma_ux.LoadU32(offset = stage_off + 96u32)
-    let calc_crc = ComputeUxCrc32(buf = dma_ux, offset = stage_off, length = 96u32)
+    let stored_crc = dma_ux.LoadU32(offset = stage_off + 128u32)
+    let calc_crc = ComputeUxCrc32(buf = dma_ux, offset = stage_off, length = 128u32)
     if stored_crc != calc_crc then
-        ret (false, 0u64, 0u64, 0u32, 0u32, 0u32)
+        ret (false, 0u64, 0u64, 0u32, 0u32, 0u32, 0u32)
     end
     let ep = dma_ux.LoadU64(offset = stage_off + 8u32)
     let bc = dma_ux.LoadU64(offset = stage_off + 16u32)
     let hl = dma_ux.LoadU32(offset = stage_off + 24u32)
     let hc = dma_ux.LoadU32(offset = stage_off + 28u32)
-    let pid = dma_ux.LoadU32(offset = stage_off + 32u32)
-    if ((ep == 0u64) or (bc == 0u64)) or ((pid == 0u32) or (hl > 2048u32)) then
-        ret (false, 0u64, 0u64, 0u32, 0u32, 0u32)
+    let lpc = dma_ux.LoadU32(offset = stage_off + 32u32)
+    let las = dma_ux.LoadU32(offset = stage_off + 36u32)
+    if ((ep == 0u64) or (bc == 0u64)) or ((lpc > 8u32) or (hl > 2048u32)) then
+        ret (false, 0u64, 0u64, 0u32, 0u32, 0u32, 0u32)
     end
-    ret (true, ep, bc, hl, hc, pid)
+    ret (true, ep, bc, hl, hc, lpc, las)
 end
 
-// Persists "HGAL" snapshot from os_ram[RamHgalOff..] to Disk Block 5 + CRC32 + Superblock bump!
-func PersistHgalAndSuperblockToDisk
+// Persists dual-slot crash-safe "HPRS" (Blocks 2/3, 32B header with epoch + lpc*320B + CRC32)!
+func WriteHprsToDisk
     disk_cap : u64
     dma_ux : uxhw.UxDmaBuf
     dma_id : idhw.DmaBuf
     ram : uxhw.UxDmaBuf
+    epoch : u64
+yields u32
+    let blk_off : u32 = 8192u32
+    let z = dma_ux.FillZero(offset = blk_off, length = 4096u32)
+    if z != 0u64 then
+        ret 1u32
+    end
+    var lpc : u32 = ram.LoadU32(offset = 352u32)
+    if lpc > 8u32 then lpc = 8u32 end
+    let las = ram.LoadU32(offset = 408u32)
+    let active_qwords = lpc * 40u32
+    let crc_len = 32u32 + (lpc * RosterStride())
+    var w : u64 = 0u64
+    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 0u32, value = HprsMagic()))
+    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 4u32, value = HprsVersion()))
+    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 8u32, value = lpc))
+    w = w.BitOr(other = dma_ux.StoreU32(offset = blk_off + 12u32, value = las))
+    w = w.BitOr(other = dma_ux.StoreU64(offset = blk_off + 16u32, value = epoch))
+    if active_qwords > 0u32 then
+        w = w.BitOr(other = CopyUxQwords(dst = dma_ux, dst_off = blk_off + 32u32, src = ram, src_off = RamLocalRosterOff(), qword_count = active_qwords))
+    end
+    if w != 0u64 then
+        ret 1u32
+    end
+    let crc = ComputeUxCrc32(buf = dma_ux, offset = blk_off, length = crc_len)
+    let wc = dma_ux.StoreU32(offset = blk_off + 2592u32, value = crc)
+    if wc != 0u64 then
+        ret 1u32
+    end
+    var target_blk : u64 = DiskBlockHprsA()
+    if (epoch % 2u64) == 0u64 then
+        target_blk = DiskBlockHprsB()
+    end
+    let (wr_st, _) = idhw.DiskWriteBlocksDma(
+        disk_cap = disk_cap,
+        src_buf = dma_id,
+        start_block = target_blk,
+        block_count = 1u32,
+        buf_offset = blk_off)
+    if wr_st != 0u32 then
+        ret wr_st
+    end
+    let (fl_st, _) = idhw.DiskFlushBarrierStatus(disk_cap = disk_cap)
+    ret fl_st
+end
+
+// Validates a single "HPRS" disk block (Block 2 or 3), including full per-entry invariant checks,
+// non-zero & duplicate persona_id rejection, and slot-0 admin_persona_id binding to HDSK superblock!
+func ReadHprsSlot
+    disk_cap : u64
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    ram : uxhw.UxDmaBuf
+    block_idx : u64
+    expected_lpc : u32
+    exp_ap0 : u64
+    exp_ap1 : u64
+    exp_ap2 : u64
+    exp_ap3 : u64
+yields (bool, u64, u32, u32)
+    let blk_off : u32 = 8192u32
+    let (rd_st, _) = idhw.DiskReadBlocksDma(
+        disk_cap = disk_cap,
+        dst_buf = dma_id,
+        start_block = block_idx,
+        block_count = 1u32,
+        buf_offset = blk_off)
+    if rd_st != 0u32 then
+        ret (false, 0u64, 0u32, 0u32)
+    end
+    let magic = dma_ux.LoadU32(offset = blk_off + 0u32)
+    let ver = dma_ux.LoadU32(offset = blk_off + 4u32)
+    let lpc = dma_ux.LoadU32(offset = blk_off + 8u32)
+    let las = dma_ux.LoadU32(offset = blk_off + 12u32)
+    let ep = dma_ux.LoadU64(offset = blk_off + 16u32)
+    if (magic != HprsMagic()) or (ver != HprsVersion()) then
+        ret (false, 0u64, 0u32, 0u32)
+    end
+    if ((lpc == 0u32) or (lpc > 8u32)) or (lpc != expected_lpc) then
+        ret (false, 0u64, 0u32, 0u32)
+    end
+    let crc_len = 32u32 + (lpc * RosterStride())
+    let stored_crc = dma_ux.LoadU32(offset = blk_off + 2592u32)
+    let calc_crc = ComputeUxCrc32(buf = dma_ux, offset = blk_off, length = crc_len)
+    if stored_crc != calc_crc then
+        ret (false, 0u64, 0u32, 0u32)
+    end
+
+    // Strict per-entry validation of EVERY slot k in 0..lpc-1 BEFORE copying into os_ram!
+    let exp_admin = hjob.MakeHash256(w0 = exp_ap0, w1 = exp_ap1, w2 = exp_ap2, w3 = exp_ap3)
+    if exp_admin.IsZero() then
+        ret (false, 0u64, 0u32, 0u32)
+    end
+    var k : u32 = 0u32
+    while k < lpc do
+        let eoff = (blk_off + 32u32) + (k * RosterStride())
+        let slot_act = dma_ux.LoadU32(offset = eoff + 0u32)
+        let is_adm = dma_ux.LoadU32(offset = eoff + 4u32)
+        let pet_len = dma_ux.LoadU32(offset = eoff + 8u32)
+        let dom_len = dma_ux.LoadU32(offset = eoff + 12u32)
+        let blob_len = dma_ux.LoadU32(offset = eoff + 20u32)
+        let v_lba = dma_ux.LoadU64(offset = eoff + 24u32)
+        let g_lba = dma_ux.LoadU64(offset = eoff + 32u32)
+        var exp_adm : u32 = 0u32
+        if k == 0u32 then exp_adm = 1u32 end
+        let basic_ok = (slot_act == 1u32) and (is_adm == exp_adm)
+        let lens_ok = ((pet_len >= 1u32) and (pet_len <= 32u32)) and (((dom_len >= 1u32) and (dom_len <= 32u32)) and ((blob_len >= 80u32) and (blob_len <= 768u32)))
+        let lbas_ok = (v_lba == PersonaVaultBlock(slot = k)) and (g_lba == PersonaHgalBlock(slot = k))
+        if (not basic_ok) or ((not lens_ok) or (not lbas_ok)) then
+            ret (false, 0u64, 0u32, 0u32)
+        end
+        let pid = hjob.MakeHash256(
+            w0 = dma_ux.LoadU64(offset = eoff + 40u32),
+            w1 = dma_ux.LoadU64(offset = eoff + 48u32),
+            w2 = dma_ux.LoadU64(offset = eoff + 56u32),
+            w3 = dma_ux.LoadU64(offset = eoff + 64u32))
+        if pid.IsZero() then
+            ret (false, 0u64, 0u32, 0u32)
+        end
+        if k == 0u32 then
+            if not pid.Equals(other = exp_admin) then
+                ret (false, 0u64, 0u32, 0u32)
+            end
+        end
+        var pk : u32 = 0u32
+        while pk < k do
+            let peoff = (blk_off + 32u32) + (pk * RosterStride())
+            let ppid = hjob.MakeHash256(
+                w0 = dma_ux.LoadU64(offset = peoff + 40u32),
+                w1 = dma_ux.LoadU64(offset = peoff + 48u32),
+                w2 = dma_ux.LoadU64(offset = peoff + 56u32),
+                w3 = dma_ux.LoadU64(offset = peoff + 64u32))
+            if ppid.Equals(other = pid) then
+                ret (false, 0u64, 0u32, 0u32)
+            end
+            pk = pk + 1u32
+        end
+        k = k + 1u32
+    end
+
+    let z = ram.FillZero(offset = RamLocalRosterOff(), length = 2560u32)
+    if z != 0u64 then
+        ret (false, 0u64, 0u32, 0u32)
+    end
+    let w = CopyUxQwords(dst = ram, dst_off = RamLocalRosterOff(), src = dma_ux, src_off = blk_off + 32u32, qword_count = lpc * 40u32)
+    if w != 0u64 then
+        ret (false, 0u64, 0u32, 0u32)
+    end
+    ret (true, ep, lpc, las)
+end
+
+// Reads & validates dual-slot "HPRS" (Blocks 2 & 3) matching the chosen HDSK superblock!
+func ReadHprsFromDisk
+    disk_cap : u64
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    ram : uxhw.UxDmaBuf
+    chosen_ep : u64
+    expected_lpc : u32
+    exp_ap0 : u64
+    exp_ap1 : u64
+    exp_ap2 : u64
+    exp_ap3 : u64
+yields (bool, u32, u32)
+    var prim_blk : u64 = DiskBlockHprsA()
+    var sec_blk : u64 = DiskBlockHprsB()
+    if (chosen_ep % 2u64) == 0u64 then
+        prim_blk = DiskBlockHprsB()
+        sec_blk = DiskBlockHprsA()
+    end
+    let (ok1, _, lpc1, las1) = ReadHprsSlot(
+        disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram,
+        block_idx = prim_blk, expected_lpc = expected_lpc,
+        exp_ap0 = exp_ap0, exp_ap1 = exp_ap1, exp_ap2 = exp_ap2, exp_ap3 = exp_ap3)
+    if ok1 then
+        ret (true, lpc1, las1)
+    end
+    let (ok2, _, lpc2, las2) = ReadHprsSlot(
+        disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram,
+        block_idx = sec_blk, expected_lpc = expected_lpc,
+        exp_ap0 = exp_ap0, exp_ap1 = exp_ap1, exp_ap2 = exp_ap2, exp_ap3 = exp_ap3)
+    if ok2 then
+        ret (true, lpc2, las2)
+    end
+    ret (false, 0u32, 0u32)
+end
+
+// Persists Persona `slot`'s isolated "HGAL" snapshot from os_ram[RamHgalOff..] to `17 + slot*4` + "HPRS" + Superblock!
+func PersistPersonaHgalAndSuperblock
+    disk_cap : u64
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    ram : uxhw.UxDmaBuf
+    slot : u32
     hgal_len : u32
 yields u32
     let blk_off : u32 = 8192u32
-    if (hgal_len < 48u32) or (hgal_len > 2048u32) then
+    if (slot >= 8u32) or ((hgal_len < 48u32) or (hgal_len > 2048u32)) then
         ret 1u32
     end
     let z = dma_ux.FillZero(offset = blk_off, length = 4096u32)
@@ -586,16 +859,21 @@ yields u32
     let (wr_st, _) = idhw.DiskWriteBlocksDma(
         disk_cap = disk_cap,
         src_buf = dma_id,
-        start_block = DiskBlockHgal(),
+        start_block = PersonaHgalBlock(slot = slot),
         block_count = 1u32,
         buf_offset = blk_off)
     if wr_st != 0u32 then
         ret wr_st
     end
+    let eoff = RamLocalRosterOff() + (slot * RosterStride())
     let next_ep = ram.LoadU64(offset = 24u32) + 1u64
-    let w3 = ram.StoreU64(offset = 24u32, value = next_ep).BitOr(other = ram.StoreU32(offset = 76u32, value = hgal_len))
+    let w3 = ram.StoreU64(offset = 24u32, value = next_ep).BitOr(other = ram.StoreU32(offset = 76u32, value = hgal_len)).BitOr(other = ram.StoreU32(offset = eoff + 232u32, value = hgal_len))
     if w3 != 0u64 then
         ret 1u32
+    end
+    let hprs_st = WriteHprsToDisk(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram, epoch = next_ep)
+    if hprs_st != 0u32 then
+        ret hprs_st
     end
     ret WriteSuperblockToDisk(
         disk_cap = disk_cap,
@@ -606,7 +884,45 @@ yields u32
         boot_count = ram.LoadU64(offset = 16u32),
         hgal_len = hgal_len,
         hjob_count = ram.LoadU32(offset = 72u32),
-        default_persona_id = ram.LoadU32(offset = 64u32))
+        local_persona_count = ram.LoadU32(offset = 352u32),
+        last_active_slot = ram.LoadU32(offset = 408u32))
+end
+
+// Loads Persona `slot`'s isolated "HGAL" Gallery from `17 + slot*4` on disk; falls back to fresh 7-compartment Gallery if blank/corrupt!
+func LoadPersonaHgalFromDisk
+    disk_cap : u64
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    slot : u32
+yields mut sg.GalleryScene
+    var out_scene = sg.NewGalleryScene()
+    var restored : bool = false
+    if slot < 8u32 then
+        let (rd_gal, _) = idhw.DiskReadBlocksDma(
+            disk_cap = disk_cap,
+            dst_buf = dma_id,
+            start_block = PersonaHgalBlock(slot = slot),
+            block_count = 1u32,
+            buf_offset = 8192u32)
+        if rd_gal == 0u32 then
+            let stored_len = dma_ux.LoadU32(offset = 8192u32 + 2048u32)
+            let stored_crc = dma_ux.LoadU32(offset = 8192u32 + 2052u32)
+            if (stored_len >= 48u32) and (stored_len <= 2048u32) then
+                let calc_crc = ComputeUxCrc32(buf = dma_ux, offset = 8192u32, length = stored_len)
+                if calc_crc == stored_crc then
+                    let (dec_st, loaded_scene) = sg.DecodeHgalSnapshot(buf = dma_ux, offset = 8192u32, byte_len = stored_len)
+                    if dec_st == sg.UxOk() then
+                        out_scene = loaded_scene
+                        restored = true
+                    end
+                end
+            end
+        end
+    end
+    if not restored then
+        PopulateDefaultGalleryScene(scene = borrow! out_scene, owner_pid = slot + 1u32)
+    end
+    ret out_scene
 end
 
 // Writes default Live Verdandi Code snippet into os_ram[3072..]:
@@ -1334,12 +1650,630 @@ yields u32
     ret tx_st
 end
 
+// ============================================================================
+// 4b. Live FLIP Mesh Persona Discovery (HPQ1/HPA1) & Encrypted Vault Fetch (HVF1/HVR1)
+// ============================================================================
+// Broadcasts a lightweight public FLIP mesh Persona query ("HPQ1", 48B) over NicEdgeActor (0x88F1).
+func SendPersonaQuery
+    nic_cap : u64
+    ram : uxhw.UxDmaBuf
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    tick_seq : u32
+yields u32
+    let qlen = ram.LoadU32(offset = 384u32)
+    if (qlen < 2u32) or (qlen > 32u32) then
+        ret 0u32
+    end
+    var w : u64 = ZeroIoBufQwords(buf = borrow! net_tx_io, offset = 0u32, qword_count = 6u32)
+    if w != 0u64 then
+        ret 1u32
+    end
+    w = w.BitOr(other = net_tx_io.StoreU32(offset = 0u32, value = Hpq1Magic()))
+    w = w.BitOr(other = net_tx_io.StoreU32(offset = 4u32, value = qlen))
+    var i : u32 = 0u32
+    while i < qlen do
+        let ch = ram.LoadU8(offset = RamSearchInputOff() + i)
+        if ForceU8(b = ch) then
+            w = w.BitOr(other = net_tx_io.StoreU8(offset = 8u32 + i, value = ch))
+        end
+        i = i + 1u32
+    end
+    w = w.BitOr(other = net_tx_io.StoreU64(offset = 40u32, value = tick_seq.ToU64()))
+    if w != 0u64 then
+        ret 1u32
+    end
+    let (tx_st, _) = bhw.NicTransmitBuffer(
+        nic_cap = nic_cap,
+        buf_id = net_tx_id,
+        buf_gen = net_tx_gen,
+        buf_len = net_tx_len,
+        dst_addr = 0xFFFF_FFFF_FFFF_FFFFu64,
+        protocol_tag = fcodec.NicProtoLinkDiscovery(),
+        payload_offset = 0u16,
+        payload_length = 48u16,
+        flags = 1u16)
+    if tx_st == 0u32 then
+        let wq = ram.StoreU32(offset = 476u32, value = ram.LoadU32(offset = 476u32) + 1u32)
+        if wq != 0u64 then
+            ret 1u32
+        end
+    end
+    ret tx_st
+end
+
+// Requests the encrypted "HVLT" blob ("HVF1", 40B) for remote hit `ridx` from its advertising peer!
+func SendVaultBlobFetch
+    nic_cap : u64
+    ram : uxhw.UxDmaBuf
+    ridx : u32
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u32
+    if ridx >= 4u32 then
+        ret 1u32
+    end
+    let roff = RamRemoteRosterOff() + (ridx * RosterStride())
+    if ram.LoadU32(offset = roff) == 0u32 then
+        ret 1u32
+    end
+    let peer_hw = ram.LoadU64(offset = roff + 240u32)
+    let p0 = ram.LoadU64(offset = roff + 40u32)
+    let p1 = ram.LoadU64(offset = roff + 48u32)
+    let p2 = ram.LoadU64(offset = roff + 56u32)
+    let p3 = ram.LoadU64(offset = roff + 64u32)
+    if not ForceU64x4(a = p0, b = p1, c = p2, d = p3) then
+        ret 1u32
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = net_tx_io.StoreU32(offset = 0u32, value = Hvf1Magic()))
+    w = w.BitOr(other = net_tx_io.StoreU32(offset = 4u32, value = 0u32))
+    w = w.BitOr(other = net_tx_io.StoreU64(offset = 8u32, value = p0))
+    w = w.BitOr(other = net_tx_io.StoreU64(offset = 16u32, value = p1))
+    w = w.BitOr(other = net_tx_io.StoreU64(offset = 24u32, value = p2))
+    w = w.BitOr(other = net_tx_io.StoreU64(offset = 32u32, value = p3))
+    if w != 0u64 then
+        ret 1u32
+    end
+    let (tx_st, _) = bhw.NicTransmitBuffer(
+        nic_cap = nic_cap,
+        buf_id = net_tx_id,
+        buf_gen = net_tx_gen,
+        buf_len = net_tx_len,
+        dst_addr = peer_hw,
+        protocol_tag = fcodec.NicProtoLinkDiscovery(),
+        payload_offset = 0u16,
+        payload_length = 40u16,
+        flags = 0u16)
+    if tx_st == 0u32 then
+        let wf = ram.StoreU32(offset = 484u32, value = ram.LoadU32(offset = 484u32) + 1u32).BitOr(other = ram.StoreU32(offset = 504u32, value = 1u32))
+        if wf != 0u64 then
+            ret 1u32
+        end
+    end
+    ret tx_st
+end
+
+// Answers an incoming "HPQ1" query by sending signed public "HPA1" records for matching local Personas!
+func HandleIncomingPersonaQuery
+    nic_cap : u64
+    ram : uxhw.UxDmaBuf
+    src_hw : u64
+    net_rx_io : borrow! io.BufferCap
+    pay_off : u32
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u64
+    if (src_hw == 0u64) or (src_hw == 0xFFFF_FFFF_FFFF_FFFFu64) then
+        ret 0u64
+    end
+    let qlen = net_rx_io.LoadU32(offset = pay_off + 4u32)
+    if (qlen < 2u32) or (qlen > 32u32) then
+        ret 0u64
+    end
+    // Temporarily stage query bytes at ram[9536..9568] (scratch outside search/create buffers) for MatchRosterEntryFilter!
+    let q_scratch : u32 = 9536u32
+    let zq = ram.FillZero(offset = q_scratch, length = 32u32)
+    if zq != 0u64 then
+        ret zq
+    end
+    var wq : u64 = 0u64
+    var qi : u32 = 0u32
+    while qi < qlen do
+        let ch = net_rx_io.LoadU8(offset = (pay_off + 8u32) + qi)
+        if ForceU8(b = ch) then
+            wq = wq.BitOr(other = ram.StoreU8(offset = q_scratch + qi, value = ch))
+        end
+        qi = qi + 1u32
+    end
+    if wq != 0u64 then
+        ret wq
+    end
+
+    var out_w : u64 = 0u64
+    var sent : u32 = 0u32
+    var k : u32 = 0u32
+    while (k < 8u32) and (sent < 4u32) do
+        let eoff = RamLocalRosterOff() + (k * RosterStride())
+        if ram.LoadU32(offset = eoff) != 0u32 then
+            if comp.MatchRosterEntryFilter(ram = ram, entry_off = eoff, needle_off = q_scratch, needle_len = qlen) then
+                let pet_len = ram.LoadU32(offset = eoff + 8u32)
+                let dom_len = ram.LoadU32(offset = eoff + 12u32)
+                let accent = ram.LoadU32(offset = eoff + 16u32)
+                let blob_len = ram.LoadU32(offset = eoff + 20u32)
+                var wt : u64 = 0u64
+                wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 0u32, value = Hpa1Magic()))
+                wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 4u32, value = pet_len))
+                wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 8u32, value = dom_len))
+                wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 12u32, value = blob_len))
+                // Copy ed25519_pub(32) + petname(32) + domain(32) + vault_sha256(32) = 16 qwords from eoff+104 -> tx+16!
+                var q : u32 = 0u32
+                while q < 16u32 do
+                    let v = ram.LoadU64(offset = (eoff + 104u32) + (q * 8u32))
+                    if ForceU64x4(a = v, b = 0u64, c = 0u64, d = 0u64) then
+                        wt = wt.BitOr(other = net_tx_io.StoreU64(offset = 16u32 + (q * 8u32), value = v))
+                    end
+                    q = q + 1u32
+                end
+                // Copy manifest_sig(64) = 8 qwords from eoff+256 -> tx+144!
+                var sq : u32 = 0u32
+                while sq < 8u32 do
+                    let v = ram.LoadU64(offset = (eoff + 256u32) + (sq * 8u32))
+                    if ForceU64x4(a = v, b = 0u64, c = 0u64, d = 0u64) then
+                        wt = wt.BitOr(other = net_tx_io.StoreU64(offset = 144u32 + (sq * 8u32), value = v))
+                    end
+                    sq = sq + 1u32
+                end
+                // Copy domain_id(32) = 4 qwords from eoff+72 -> tx+208!
+                var dq : u32 = 0u32
+                while dq < 4u32 do
+                    let v = ram.LoadU64(offset = (eoff + 72u32) + (dq * 8u32))
+                    if ForceU64x4(a = v, b = 0u64, c = 0u64, d = 0u64) then
+                        wt = wt.BitOr(other = net_tx_io.StoreU64(offset = 208u32 + (dq * 8u32), value = v))
+                    end
+                    dq = dq + 1u32
+                end
+                wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 240u32, value = accent))
+                if wt == 0u64 then
+                    let (tx_st, _) = bhw.NicTransmitBuffer(
+                        nic_cap = nic_cap,
+                        buf_id = net_tx_id,
+                        buf_gen = net_tx_gen,
+                        buf_len = net_tx_len,
+                        dst_addr = src_hw,
+                        protocol_tag = fcodec.NicProtoLinkDiscovery(),
+                        payload_offset = 0u16,
+                        payload_length = 244u16,
+                        flags = 0u16)
+                    out_w = out_w.BitOr(other = tx_st.ToU64())
+                    sent = sent + 1u32
+                end
+            end
+        end
+        if out_w == 0u64 then
+            k = k + 1u32
+        else
+            k = k + 1u32
+        end
+    end
+    if out_w == 0u64 then
+        out_w = ram.FillZero(offset = q_scratch, length = 32u32)
+    else
+        out_w = out_w.BitOr(other = ram.FillZero(offset = q_scratch, length = 32u32))
+    end
+    ret out_w
+end
+
+// Verifies an incoming signed "HPA1" remote Persona announcement (SHA-256(pub) + Ed25519Verify over full 180B HPM1 manifest!),
+// gates strictly on locked state + active search query (>= 2 chars) + filter match, deduplicates against local roster,
+// and inserts into RamRemoteRosterOff (up to 4 hits).
+func HandleIncomingPersonaAnnounce
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    src_hw : u64
+    net_rx_io : borrow! io.BufferCap
+    pay_off : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    let is_locked = ram.LoadU32(offset = 8u32) != 0u32
+    let slen = ram.LoadU32(offset = 384u32)
+    if (not is_locked) or ((slen < 2u32) or (slen > 32u32)) then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    if (src_hw == 0u64) or (src_hw == 0xFFFF_FFFF_FFFF_FFFFu64) then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    let pet_len = net_rx_io.LoadU32(offset = pay_off + 4u32)
+    let dom_len = net_rx_io.LoadU32(offset = pay_off + 8u32)
+    let blob_len = net_rx_io.LoadU32(offset = pay_off + 12u32)
+    let lens_ok = ((pet_len >= 1u32) and (pet_len <= 32u32)) and (((dom_len >= 1u32) and (dom_len <= 32u32)) and ((blob_len >= 80u32) and (blob_len <= 768u32)))
+    if not lens_ok then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+
+    // 1. Copy ed25519_pub(32) -> net_crypto_io[512..544] and compute derived_persona_id = SHA-256(ed25519_pub)!
+    var wp : u64 = 0u64
+    var pi : u32 = 0u32
+    while pi < 4u32 do
+        let pv = net_rx_io.LoadU64(offset = (pay_off + 16u32) + (pi * 8u32))
+        if ForceU64x4(a = pv, b = 0u64, c = 0u64, d = 0u64) then
+            wp = wp.BitOr(other = net_crypto_io.StoreU64(offset = 512u32 + (pi * 8u32), value = pv))
+        end
+        pi = pi + 1u32
+    end
+    if wp != 0u64 then
+        ret 1u64
+    end
+    let (h_st, _) = idhw.CryptoSha256Dma(
+        crypto_cap = crypto_cap,
+        buf = net_crypto_id,
+        in_offset = 512u32,
+        in_length = 32u32,
+        out_offset = 864u32)
+    if h_st != 0u32 then
+        ret 1u64
+    end
+    let derived_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = 864u32)
+    if derived_pid.IsZero() then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+
+    // 2. Stage Ed25519Verify input at net_crypto_io[512..788]: pub[32] || sig[64] || ManifestMsg[180] = 276B!
+    //    ManifestMsg[180] binds Hpm1Magic || pet_len || dom_len || blob_len || pub[32] || pet[32] || dom[32] || vault_sha256[32] || domain_id[32] || accent[4]!
+    var wv : u64 = 0u64
+    var si : u32 = 0u32
+    while si < 8u32 do
+        let sv = net_rx_io.LoadU64(offset = (pay_off + 144u32) + (si * 8u32))
+        if ForceU64x4(a = sv, b = 0u64, c = 0u64, d = 0u64) then
+            wv = wv.BitOr(other = net_crypto_io.StoreU64(offset = 544u32 + (si * 8u32), value = sv))
+        end
+        si = si + 1u32
+    end
+    let accent = net_rx_io.LoadU32(offset = pay_off + 240u32)
+    wv = wv.BitOr(other = net_crypto_io.StoreU32(offset = 608u32, value = Hpm1Magic()))
+    wv = wv.BitOr(other = net_crypto_io.StoreU32(offset = 612u32, value = pet_len))
+    wv = wv.BitOr(other = net_crypto_io.StoreU32(offset = 616u32, value = dom_len))
+    wv = wv.BitOr(other = net_crypto_io.StoreU32(offset = 620u32, value = blob_len))
+    var mi : u32 = 0u32
+    while mi < 16u32 do
+        let mv = net_rx_io.LoadU64(offset = (pay_off + 16u32) + (mi * 8u32))
+        if ForceU64x4(a = mv, b = 0u64, c = 0u64, d = 0u64) then
+            wv = wv.BitOr(other = net_crypto_io.StoreU64(offset = 624u32 + (mi * 8u32), value = mv))
+        end
+        mi = mi + 1u32
+    end
+    var mdi : u32 = 0u32
+    while mdi < 4u32 do
+        let dv = net_rx_io.LoadU64(offset = (pay_off + 208u32) + (mdi * 8u32))
+        if ForceU64x4(a = dv, b = 0u64, c = 0u64, d = 0u64) then
+            wv = wv.BitOr(other = net_crypto_io.StoreU64(offset = 752u32 + (mdi * 8u32), value = dv))
+        end
+        mdi = mdi + 1u32
+    end
+    wv = wv.BitOr(other = net_crypto_io.StoreU32(offset = 784u32, value = accent))
+    if wv != 0u64 then
+        ret 1u64
+    end
+    let (v_st, _) = idhw.CryptoEd25519VerifyDma(
+        crypto_cap = crypto_cap,
+        buf = net_crypto_id,
+        in_offset = 512u32,
+        in_length = 276u32,
+        out_offset = 832u32)
+    var sig_ok : bool = false
+    if v_st == 0u32 then
+        let vb = net_crypto_io.LoadU8(offset = 832u32)
+        if ForceU8(b = vb) then
+            sig_ok = vb == 1u8
+        end
+    end
+    // Strictly order crypto scratch zeroization AFTER reading vb & derived_pid via SWI barrier!
+    var wz : u64 = 0u64
+    if sig_ok and ForceU64x4(a = derived_pid.w0, b = derived_pid.w1, c = derived_pid.w2, d = derived_pid.w3) then
+        wz = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 512u32, qword_count = 48u32)
+    else
+        wz = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 512u32, qword_count = 48u32)
+        if wz == 0u64 then
+            ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+        end
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    if wz != 0u64 then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+
+    // 3. Stage candidate into scratch slot ram[14592..14912] and verify it matches active search query!
+    let cand_off : u32 = 14592u32
+    var wcand : u64 = ram.FillZero(offset = cand_off, length = RosterStride())
+    if wcand != 0u64 then
+        ret wcand
+    end
+    wcand = wcand.BitOr(other = ram.StoreU32(offset = cand_off + 0u32, value = 1u32))
+    wcand = wcand.BitOr(other = ram.StoreU32(offset = cand_off + 4u32, value = 0u32))
+    wcand = wcand.BitOr(other = ram.StoreU32(offset = cand_off + 8u32, value = pet_len))
+    wcand = wcand.BitOr(other = ram.StoreU32(offset = cand_off + 12u32, value = dom_len))
+    wcand = wcand.BitOr(other = ram.StoreU32(offset = cand_off + 16u32, value = accent))
+    wcand = wcand.BitOr(other = ram.StoreU32(offset = cand_off + 20u32, value = blob_len))
+    wcand = wcand.BitOr(other = ram.StoreU64(offset = cand_off + 40u32, value = derived_pid.w0))
+    wcand = wcand.BitOr(other = ram.StoreU64(offset = cand_off + 48u32, value = derived_pid.w1))
+    wcand = wcand.BitOr(other = ram.StoreU64(offset = cand_off + 56u32, value = derived_pid.w2))
+    wcand = wcand.BitOr(other = ram.StoreU64(offset = cand_off + 64u32, value = derived_pid.w3))
+    var di : u32 = 0u32
+    while di < 4u32 do
+        let dv = net_rx_io.LoadU64(offset = (pay_off + 208u32) + (di * 8u32))
+        if ForceU64x4(a = dv, b = 0u64, c = 0u64, d = 0u64) then
+            wcand = wcand.BitOr(other = ram.StoreU64(offset = (cand_off + 72u32) + (di * 8u32), value = dv))
+        end
+        di = di + 1u32
+    end
+    var qi : u32 = 0u32
+    while qi < 16u32 do
+        let qv = net_rx_io.LoadU64(offset = (pay_off + 16u32) + (qi * 8u32))
+        if ForceU64x4(a = qv, b = 0u64, c = 0u64, d = 0u64) then
+            wcand = wcand.BitOr(other = ram.StoreU64(offset = (cand_off + 104u32) + (qi * 8u32), value = qv))
+        end
+        qi = qi + 1u32
+    end
+    var sq : u32 = 0u32
+    while sq < 8u32 do
+        let sv = net_rx_io.LoadU64(offset = (pay_off + 144u32) + (sq * 8u32))
+        if ForceU64x4(a = sv, b = 0u64, c = 0u64, d = 0u64) then
+            wcand = wcand.BitOr(other = ram.StoreU64(offset = (cand_off + 256u32) + (sq * 8u32), value = sv))
+        end
+        sq = sq + 1u32
+    end
+    wcand = wcand.BitOr(other = ram.StoreU64(offset = cand_off + 240u32, value = src_hw))
+    if wcand != 0u64 then
+        ret wcand.BitOr(other = ram.FillZero(offset = cand_off, length = RosterStride()))
+    end
+    if not comp.MatchRosterEntryFilter(ram = ram, entry_off = cand_off, needle_off = RamSearchInputOff(), needle_len = slen) then
+        let zc = ram.FillZero(offset = cand_off, length = RosterStride())
+        ret zc.BitOr(other = ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32))
+    end
+
+    // 4. Deduplicate against LOCAL enrolled Personas by persona_id!
+    var lk : u32 = 0u32
+    while lk < 8u32 do
+        let loff = RamLocalRosterOff() + (lk * RosterStride())
+        if ram.LoadU32(offset = loff) != 0u32 then
+            let lpid = hjob.MakeHash256(
+                w0 = ram.LoadU64(offset = loff + 40u32),
+                w1 = ram.LoadU64(offset = loff + 48u32),
+                w2 = ram.LoadU64(offset = loff + 56u32),
+                w3 = ram.LoadU64(offset = loff + 64u32))
+            if lpid.Equals(other = derived_pid) then
+                ret ram.FillZero(offset = cand_off, length = RosterStride())
+            end
+        end
+        lk = lk + 1u32
+    end
+
+    // 5. Find existing remote slot for this persona_id or allocate a fresh slot in 0..3!
+    let rcnt = ram.LoadU32(offset = 380u32)
+    var target_r : u32 = rcnt
+    var rk : u32 = 0u32
+    while (rk < rcnt) and (rk < 4u32) do
+        let roff = RamRemoteRosterOff() + (rk * RosterStride())
+        let rpid = hjob.MakeHash256(
+            w0 = ram.LoadU64(offset = roff + 40u32),
+            w1 = ram.LoadU64(offset = roff + 48u32),
+            w2 = ram.LoadU64(offset = roff + 56u32),
+            w3 = ram.LoadU64(offset = roff + 64u32))
+        if rpid.Equals(other = derived_pid) then
+            target_r = rk
+        end
+        rk = rk + 1u32
+    end
+    if target_r >= 4u32 then
+        ret ram.FillZero(offset = cand_off, length = RosterStride())
+    end
+
+    let dst = RamRemoteRosterOff() + (target_r * RosterStride())
+    var wr : u64 = CopyUxQwords(dst = ram, dst_off = dst, src = ram, src_off = cand_off, qword_count = 40u32)
+    if wr == 0u64 then
+        wr = wr.BitOr(other = ram.FillZero(offset = cand_off, length = RosterStride()))
+    else
+        wr = wr.BitOr(other = ram.FillZero(offset = cand_off, length = RosterStride()))
+    end
+    if target_r == rcnt then
+        wr = wr.BitOr(other = ram.StoreU32(offset = 380u32, value = rcnt + 1u32))
+    end
+    wr = wr.BitOr(other = ram.StoreU32(offset = 480u32, value = ram.LoadU32(offset = 480u32) + 1u32))
+    ret wr
+end
+
+// Answers an incoming "HVF1" request by reading ONLY the already-encrypted "HVLT" block for `persona_id` from disk
+// and unicasting "HVR1" back to `src_hw` (zero private keys or plaintext ever touched!).
+func HandleIncomingVaultBlobFetch
+    nic_cap : u64
+    disk_cap : u64
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    ram : uxhw.UxDmaBuf
+    src_hw : u64
+    net_rx_io : borrow! io.BufferCap
+    pay_off : u32
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u64
+    if (src_hw == 0u64) or (src_hw == 0xFFFF_FFFF_FFFF_FFFFu64) then
+        ret 0u64
+    end
+    let req_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_rx_io, offset = pay_off + 8u32)
+    if req_pid.IsZero() then
+        ret 0u64
+    end
+    var k : u32 = 0u32
+    while k < 8u32 do
+        let eoff = RamLocalRosterOff() + (k * RosterStride())
+        if ram.LoadU32(offset = eoff) != 0u32 then
+            let lpid = hjob.MakeHash256(
+                w0 = ram.LoadU64(offset = eoff + 40u32),
+                w1 = ram.LoadU64(offset = eoff + 48u32),
+                w2 = ram.LoadU64(offset = eoff + 56u32),
+                w3 = ram.LoadU64(offset = eoff + 64u32))
+            if lpid.Equals(other = req_pid) then
+                let blob_len = ram.LoadU32(offset = eoff + 20u32)
+                if (blob_len >= 80u32) and (blob_len <= 768u32) then
+                    let stage_off : u32 = 8192u32
+                    let (rd_st, _) = idhw.DiskReadBlocksDma(
+                        disk_cap = disk_cap,
+                        dst_buf = dma_id,
+                        start_block = PersonaVaultBlock(slot = k),
+                        block_count = 1u32,
+                        buf_offset = stage_off)
+                    if rd_st == 0u32 then
+                        var wt : u64 = 0u64
+                        wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 0u32, value = Hvr1Magic()))
+                        wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 4u32, value = blob_len))
+                        wt = wt.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! net_tx_io, offset = 8u32, h = req_pid))
+                        var bi : u32 = 0u32
+                        while bi < blob_len do
+                            let b = dma_ux.LoadU8(offset = stage_off + bi)
+                            if ForceU8(b = b) then
+                                wt = wt.BitOr(other = net_tx_io.StoreU8(offset = 40u32 + bi, value = b))
+                            end
+                            bi = bi + 1u32
+                        end
+                        if wt == 0u64 then
+                            let total_len = 40u32 + blob_len
+                            let (tx_st, _) = bhw.NicTransmitBuffer(
+                                nic_cap = nic_cap,
+                                buf_id = net_tx_id,
+                                buf_gen = net_tx_gen,
+                                buf_len = net_tx_len,
+                                dst_addr = src_hw,
+                                protocol_tag = fcodec.NicProtoLinkDiscovery(),
+                                payload_offset = 0u16,
+                                payload_length = total_len.ToU16(),
+                                flags = 0u16)
+                            ret tx_st.ToU64()
+                        end
+                    end
+                end
+                ret 0u64
+            end
+        end
+        k = k + 1u32
+    end
+    ret 0u64
+end
+
+// Receives an incoming encrypted "HVR1" vault blob, gated on locked EnrollRemote mode + pending HVF1 fetch,
+// validates eager-safe length bounds + manifest blob_len + SHA-256(blob) == Ed25519-signed vault_sha256,
+// and stages the verified encrypted ciphertext in RamRemoteVaultBlobOff (zero disk writes until Argon2id unseal!).
+func HandleIncomingVaultBlobResp
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    net_rx_io : borrow! io.BufferCap
+    pay_off : u32
+    plen : u16
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    let is_locked = ram.LoadU32(offset = 8u32) != 0u32
+    let mode = ram.LoadU32(offset = 364u32)
+    let pending = ram.LoadU32(offset = 504u32)
+    if (not is_locked) or ((mode != comp.LoginModeEnrollRemote()) or (pending == 0u32)) then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    let blob_len = net_rx_io.LoadU32(offset = pay_off + 4u32)
+    if (blob_len < 80u32) or (blob_len > 768u32) then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    if plen.ToU32() != (40u32 + blob_len) then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    let resp_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_rx_io, offset = pay_off + 8u32)
+    let ridx = ram.LoadU32(offset = 360u32)
+    let rcnt = ram.LoadU32(offset = 380u32)
+    if (ridx >= rcnt) or (ridx >= 4u32) then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    let roff = RamRemoteRosterOff() + (ridx * RosterStride())
+    let manifest_blob_len = ram.LoadU32(offset = roff + 20u32)
+    if blob_len != manifest_blob_len then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    let sel_pid = hjob.MakeHash256(
+        w0 = ram.LoadU64(offset = roff + 40u32),
+        w1 = ram.LoadU64(offset = roff + 48u32),
+        w2 = ram.LoadU64(offset = roff + 56u32),
+        w3 = ram.LoadU64(offset = roff + 64u32))
+    if not sel_pid.Equals(other = resp_pid) then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    let exp_sha = hjob.MakeHash256(
+        w0 = ram.LoadU64(offset = roff + 200u32),
+        w1 = ram.LoadU64(offset = roff + 208u32),
+        w2 = ram.LoadU64(offset = roff + 216u32),
+        w3 = ram.LoadU64(offset = roff + 224u32))
+
+    // Copy blob into net_crypto_io[1024..+blob_len] and verify SHA-256 via live CryptoEdgeActor!
+    var wc : u64 = 0u64
+    var bi : u32 = 0u32
+    while bi < blob_len do
+        let b = net_rx_io.LoadU8(offset = (pay_off + 40u32) + bi)
+        if ForceU8(b = b) then
+            wc = wc.BitOr(other = net_crypto_io.StoreU8(offset = 1024u32 + bi, value = b))
+        end
+        bi = bi + 1u32
+    end
+    if wc != 0u64 then
+        ret 1u64
+    end
+    let (h_st, _) = idhw.CryptoSha256Dma(
+        crypto_cap = crypto_cap,
+        buf = net_crypto_id,
+        in_offset = 1024u32,
+        in_length = blob_len,
+        out_offset = 2048u32)
+    if h_st != 0u32 then
+        ret 1u64
+    end
+    let got_sha = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = 2048u32)
+    if not got_sha.Equals(other = exp_sha) then
+        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+
+    // Hash-verified encrypted HVLT blob! Stage into RamRemoteVaultBlobOff and consume pending_vault_fetch.
+    var wr : u64 = ram.FillZero(offset = RamRemoteVaultBlobOff(), length = 1024u32)
+    if wr != 0u64 then
+        ret wr
+    end
+    var si : u32 = 0u32
+    while si < blob_len do
+        let b = net_crypto_io.LoadU8(offset = 1024u32 + si)
+        if ForceU8(b = b) then
+            wr = wr.BitOr(other = ram.StoreU8(offset = RamRemoteVaultBlobOff() + si, value = b))
+        end
+        si = si + 1u32
+    end
+    wr = wr.BitOr(other = ram.StoreU32(offset = 492u32, value = 1u32))
+    wr = wr.BitOr(other = ram.StoreU32(offset = 496u32, value = blob_len))
+    wr = wr.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+    wr = wr.BitOr(other = ram.StoreU32(offset = 488u32, value = ram.LoadU32(offset = 488u32) + 1u32))
+    ret wr
+end
+
 // Processes all staged raw L2 RX frames in net_rx_io (up to 4 frames * 1024 B slots) with strict per-frame SWI barrier!
 func ProcessNicRxFrames
     nic_cap : u64
+    disk_cap : u64
     crypto_cap : u64
     entropy_cap : u64
     clock_cap : u64
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
     ram : uxhw.UxDmaBuf
     pt : borrow! frouter.FlipPeerTable
     rx_count : u32
@@ -1362,7 +2296,62 @@ yields u64
         let plen = net_rx_io.LoadU32(offset = slot_off + 8u32).Shr(bits = 16u32).ToU16()
         let pay_off = slot_off + 16u32
 
-        if (not is_locked) and (not local_node.IsZero()) then
+        // Public FLIP Mesh Persona Discovery (HPQ1/HPA1) & Encrypted Vault Fetch (HVF1/HVR1) run even while locked!
+        // Zero secrets or private keys are ever accessed or disclosed.
+        var handled_mesh_login : bool = false
+        if (proto == fcodec.NicProtoLinkDiscovery()) and (plen >= 40u16) then
+            let m0 = net_rx_io.LoadU32(offset = pay_off)
+            if (m0 == Hpq1Magic()) and (plen >= 48u16) then
+                handled_mesh_login = true
+                rx_w = rx_w.BitOr(other = HandleIncomingPersonaQuery(
+                    nic_cap = nic_cap,
+                    ram = ram,
+                    src_hw = src_hw,
+                    net_rx_io = borrow! net_rx_io,
+                    pay_off = pay_off,
+                    net_tx_io = borrow! net_tx_io,
+                    net_tx_id = net_tx_id,
+                    net_tx_gen = net_tx_gen,
+                    net_tx_len = net_tx_len))
+            elsif (m0 == Hpa1Magic()) and (plen >= 244u16) then
+                handled_mesh_login = true
+                rx_w = rx_w.BitOr(other = HandleIncomingPersonaAnnounce(
+                    crypto_cap = crypto_cap,
+                    ram = ram,
+                    src_hw = src_hw,
+                    net_rx_io = borrow! net_rx_io,
+                    pay_off = pay_off,
+                    net_crypto_io = borrow! net_crypto_io,
+                    net_crypto_id = net_crypto_id))
+            elsif (m0 == Hvf1Magic()) and (plen >= 40u16) then
+                handled_mesh_login = true
+                rx_w = rx_w.BitOr(other = HandleIncomingVaultBlobFetch(
+                    nic_cap = nic_cap,
+                    disk_cap = disk_cap,
+                    dma_ux = dma_ux,
+                    dma_id = dma_id,
+                    ram = ram,
+                    src_hw = src_hw,
+                    net_rx_io = borrow! net_rx_io,
+                    pay_off = pay_off,
+                    net_tx_io = borrow! net_tx_io,
+                    net_tx_id = net_tx_id,
+                    net_tx_gen = net_tx_gen,
+                    net_tx_len = net_tx_len))
+            elsif (m0 == Hvr1Magic()) and (plen >= 120u16) then
+                handled_mesh_login = true
+                rx_w = rx_w.BitOr(other = HandleIncomingVaultBlobResp(
+                    crypto_cap = crypto_cap,
+                    ram = ram,
+                    net_rx_io = borrow! net_rx_io,
+                    pay_off = pay_off,
+                    plen = plen,
+                    net_crypto_io = borrow! net_crypto_io,
+                    net_crypto_id = net_crypto_id))
+            end
+        end
+
+        if ((not handled_mesh_login) and (not is_locked)) and (not local_node.IsZero()) then
             if proto == fcodec.NicProtoLinkDiscovery() then
                 if plen >= 64u16 then
                     let (bst, beacon) = fcodec.DecodeHdp2BeaconFromBuffer(buf = borrow! net_rx_io, offset = pay_off)
@@ -1793,9 +2782,12 @@ end
 
 func HandleNicRxIfAny
     nic_cap : u64
+    disk_cap : u64
     crypto_cap : u64
     entropy_cap : u64
     clock_cap : u64
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
     ram : uxhw.UxDmaBuf
     rx_count : u32
     net_tx_io : borrow! io.BufferCap
@@ -1809,9 +2801,12 @@ yields u64
     var pt = LoadFlipTableFromRam(ram = ram)
     let rx_w = ProcessNicRxFrames(
         nic_cap = nic_cap,
+        disk_cap = disk_cap,
         crypto_cap = crypto_cap,
         entropy_cap = entropy_cap,
         clock_cap = clock_cap,
+        dma_ux = dma_ux,
+        dma_id = dma_id,
         ram = ram,
         pt = borrow! pt,
         rx_count = rx_count,
@@ -2011,10 +3006,11 @@ func BuildShellUiRenderState
     lbc_buf : uxhw.UxDmaBuf
     tick_seq : u32
 yields comp.ShellUiRenderState
+    let err_code = ram.LoadU32(offset = 284u32)
     ret comp.ShellUiRenderState with
         pass_len = ram.LoadU32(offset = 120u32)
         vault_enrolled = ram.LoadU32(offset = 272u32) != 0u32
-        vault_auth_failed = ram.LoadU32(offset = 284u32) != 0u32
+        vault_auth_failed = err_code != 0u32
         tick_seq = tick_seq
         boot_count = ram.LoadU64(offset = 16u32).ToU32()
         node_id_hi = ram.LoadU64(offset = 32u32)
@@ -2024,6 +3020,19 @@ yields comp.ShellUiRenderState
         live_code_runs = ram.LoadU32(offset = 200u32)
         live_code_last_result = lbc_buf.LoadU64(offset = 16u32).ToI64()
         live_code_last_status = ram.LoadU32(offset = 192u32)
+        local_persona_count = ram.LoadU32(offset = 352u32)
+        active_slot_idx = ram.LoadU32(offset = 356u32)
+        selected_slot_idx = ram.LoadU32(offset = 360u32)
+        login_mode = ram.LoadU32(offset = 364u32)
+        login_focus = ram.LoadU32(offset = 368u32)
+        create_domain_mode = ram.LoadU32(offset = 372u32)
+        active_is_machine_admin = ram.LoadU32(offset = 376u32) != 0u32
+        remote_hit_count = ram.LoadU32(offset = 380u32)
+        search_len = ram.LoadU32(offset = 384u32)
+        create_name_len = ram.LoadU32(offset = 388u32)
+        confirm_pass_len = ram.LoadU32(offset = 392u32)
+        auth_error_code = err_code
+        selected_remote_has_blob = ram.LoadU32(offset = 492u32) != 0u32
     end
 end
 
@@ -2066,8 +3075,124 @@ yields u64
     ret wl
 end
 
-// Shared Argon2id Vault Enrollment / Unlock submission path invoked by BOTH Enter key AND clicking the amber Unlock button!
-func SubmitVaultPassphrase
+// ============================================================================
+// 4c. Flow B Multi-Persona Creation, Local Vault Unlock & Remote Mesh Enrollment
+// ============================================================================
+// Finds the first inactive local roster slot in 0..7 (or 8 if full).
+func FindFirstFreeLocalSlot
+    ram : uxhw.UxDmaBuf
+yields u32
+    var k : u32 = 0u32
+    while k < 8u32 do
+        let eoff = RamLocalRosterOff() + (k * RosterStride())
+        if ram.LoadU32(offset = eoff) == 0u32 then
+            ret k
+        end
+        k = k + 1u32
+    end
+    ret 8u32
+end
+
+// Derives Petname + Domain UTF-8 slices directly into the local roster entry at `eoff`:
+//   - If input contains "name@domain", splits petname = "name", domain = "domain".
+//   - Otherwise petname = input, domain = lowercase(petname) + ".personal" (dom_mode=0) or ".domain" (dom_mode=1).
+func PopulatePetnameAndDomain
+    ram : uxhw.UxDmaBuf
+    eoff : u32
+    name_len : u32
+    dom_mode : u32
+yields (u64, u32, u32)
+    var w : u64 = ram.FillZero(offset = eoff + 136u32, length = 64u32)
+    if w != 0u64 then
+        ret (w, 0u32, 0u32)
+    end
+    var at_pos : u32 = 999u32
+    var i : u32 = 0u32
+    while i < name_len do
+        if ram.LoadU8(offset = RamCreateNameOff() + i) == 64u8 then
+            if at_pos == 999u32 then
+                at_pos = i
+            end
+        end
+        i = i + 1u32
+    end
+
+    if (at_pos > 0u32) and ((at_pos + 1u32) < name_len) then
+        var pi : u32 = 0u32
+        while (pi < at_pos) and (pi < 32u32) do
+            let ch = ram.LoadU8(offset = RamCreateNameOff() + pi)
+            if ForceU8(b = ch) then
+                w = w.BitOr(other = ram.StoreU8(offset = (eoff + 136u32) + pi, value = ch))
+            end
+            pi = pi + 1u32
+        end
+        let dlen_raw = name_len - (at_pos + 1u32)
+        var dlen : u32 = dlen_raw
+        if dlen > 32u32 then dlen = 32u32 end
+        var di : u32 = 0u32
+        while di < dlen do
+            let ch = comp.ToLowerAsciiByte(b = ram.LoadU8(offset = (RamCreateNameOff() + at_pos + 1u32) + di))
+            if ForceU8(b = ch) then
+                w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + di, value = ch))
+            end
+            di = di + 1u32
+        end
+        ret (w, pi, dlen)
+    end
+
+    // No '@' separator: petname = full name, domain = lowercase(petname) + ".personal" or ".domain"
+    var plen : u32 = name_len
+    if plen > 32u32 then plen = 32u32 end
+    var k : u32 = 0u32
+    while k < plen do
+        let ch = ram.LoadU8(offset = RamCreateNameOff() + k)
+        if ForceU8(b = ch) then
+            w = w.BitOr(other = ram.StoreU8(offset = (eoff + 136u32) + k, value = ch))
+        end
+        k = k + 1u32
+    end
+    var max_prefix : u32 = 23u32
+    if dom_mode != 0u32 then
+        max_prefix = 25u32
+    end
+    var dpos : u32 = 0u32
+    var pk : u32 = 0u32
+    while (pk < plen) and (dpos < max_prefix) do
+        let lo = comp.ToLowerAsciiByte(b = ram.LoadU8(offset = RamCreateNameOff() + pk))
+        if ForceU8(b = lo) then
+            var dc : u8 = lo
+            if dc == 32u8 then dc = 45u8 end
+            w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos, value = dc))
+            dpos = dpos + 1u32
+        end
+        pk = pk + 1u32
+    end
+    // Append ".personal" (9B) or ".domain" (7B)
+    w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 0u32, value = 46u8)) // '.'
+    if dom_mode == 0u32 then
+        w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 1u32, value = 112u8)) // 'p'
+        w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 2u32, value = 101u8)) // 'e'
+        w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 3u32, value = 114u8)) // 'r'
+        w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 4u32, value = 115u8)) // 's'
+        w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 5u32, value = 111u8)) // 'o'
+        w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 6u32, value = 110u8)) // 'n'
+        w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 7u32, value = 97u8))  // 'a'
+        w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 8u32, value = 108u8)) // 'l'
+        ret (w, plen, dpos + 9u32)
+    end
+    w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 1u32, value = 100u8)) // 'd'
+    w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 2u32, value = 111u8)) // 'o'
+    w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 3u32, value = 109u8)) // 'm'
+    w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 4u32, value = 97u8))  // 'a'
+    w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 5u32, value = 105u8)) // 'i'
+    w = w.BitOr(other = ram.StoreU8(offset = (eoff + 168u32) + dpos + 6u32, value = 110u8)) // 'n'
+    ret (w, plen, dpos + 7u32)
+end
+
+// Mode 3: Create New Persona with form validation, real hardware Ed25519 keygen, first-Persona MachineAdminCapSet,
+// independent Argon2id+ChaCha20-Poly1305 "HVLT" vault at `16 + slot*4`, signed public "HPM1" manifest in "HPRS",
+// isolated "HGAL" at `17 + slot*4`, and unconditional passphrase + confirm-passphrase zeroization!
+func SubmitCreateNewPersona
     ram : uxhw.UxDmaBuf
     dma_ux : uxhw.UxDmaBuf
     dma_id : idhw.DmaBuf
@@ -2078,12 +3203,327 @@ func SubmitVaultPassphrase
     disk_cap : u64
     clock_cap : u64
 yields u64
-    var w_res : u64 = 0u64
+    if ram.LoadU32(offset = 508u32) != 0u32 then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterCorrupt()))
+    end
+    let local_cnt = ram.LoadU32(offset = 352u32)
+    let name_len = ram.LoadU32(offset = 388u32)
+    let pass_len = ram.LoadU32(offset = 120u32)
+    let conf_len = ram.LoadU32(offset = 392u32)
+    let dom_mode = ram.LoadU32(offset = 372u32)
+
+    if local_cnt >= 8u32 then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterFull()))
+    end
+    if (name_len == 0u32) or (name_len > 32u32) then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNameRequired()))
+    end
+    if (pass_len == 0u32) or (pass_len > 200u32) then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrPassRequired()))
+    end
+
+    // Strict byte-for-byte Confirm Passphrase match check!
+    var pass_match : bool = pass_len == conf_len
+    if pass_match then
+        var ci : u32 = 0u32
+        while ci < pass_len do
+            if ram.LoadU8(offset = RamPassInputOff() + ci) != ram.LoadU8(offset = RamConfirmPassOff() + ci) then
+                pass_match = false
+            end
+            ci = ci + 1u32
+        end
+    end
+    if not pass_match then
+        vg.failed_attempts = vg.failed_attempts + 1u32
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts())).BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrPassMismatch()))
+    end
+
+    let new_slot = FindFirstFreeLocalSlot(ram = ram)
+    if new_slot >= 8u32 then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterFull()))
+    end
+
+    // Stage passphrase into Vault DMA and IMMEDIATELY zeroize both RAM passphrase & confirm buffers under SWI barrier!
+    var wp : u64 = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32)
+    if wp == 0u64 then
+        var pi : u32 = 0u32
+        while pi < pass_len do
+            let ch = ram.LoadU8(offset = RamPassInputOff() + pi)
+            if ForceU8(b = ch) then
+                wp = wp.BitOr(other = dma_ux.StoreU8(offset = vault.OffsetPassphrase() + pi, value = ch))
+            end
+            pi = pi + 1u32
+        end
+    end
+    var z_ram_p : u64 = 0u64
+    if wp == 0u64 then
+        z_ram_p = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32)).BitOr(other = ram.FillZero(offset = RamConfirmPassOff(), length = 256u32)).BitOr(other = ram.StoreU32(offset = 392u32, value = 0u32))
+    else
+        z_ram_p = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32)).BitOr(other = ram.FillZero(offset = RamConfirmPassOff(), length = 256u32)).BitOr(other = ram.StoreU32(offset = 392u32, value = 0u32))
+    end
+    var w_res : u64 = z_ram_p
+    var created_ok : bool = false
+    let eoff = RamLocalRosterOff() + (new_slot * RosterStride())
+
+    if wp == 0u64 then
+        // 1. Draw 64B hardware entropy (32B Ed25519 seed + 32B Domain ID seed) & generate real Ed25519 keypair!
+        let (ent_st, _) = idhw.EntropyFillDma(entropy_cap = entropy_cap, dst_buf = dma_id, dst_offset = 7680u32, byte_count = 64u32)
+        if ent_st == 0u32 then
+            let (kg_st, _) = idhw.CryptoEd25519KeygenDma(
+                crypto_cap = crypto_cap,
+                buf = dma_id,
+                seed_offset = 7680u32,
+                seed_length = 32u32,
+                out_offset = vault.OffsetActiveKeySlot())
+            if kg_st == 0u32 then
+                let (nh_st, _) = idhw.CryptoSha256Dma(
+                    crypto_cap = crypto_cap,
+                    buf = dma_id,
+                    in_offset = vault.OffsetActiveKeySlot(),
+                    in_length = 32u32,
+                    out_offset = 7744u32)
+                let (dh_st, _) = idhw.CryptoSha256Dma(
+                    crypto_cap = crypto_cap,
+                    buf = dma_id,
+                    in_offset = 7712u32,
+                    in_length = 32u32,
+                    out_offset = 7776u32)
+                if (nh_st == 0u32) and (dh_st == 0u32) then
+                    let p0 = dma_ux.LoadU64(offset = 7744u32)
+                    let p1 = dma_ux.LoadU64(offset = 7752u32)
+                    let p2 = dma_ux.LoadU64(offset = 7760u32)
+                    let p3 = dma_ux.LoadU64(offset = 7768u32)
+                    let d0 = dma_ux.LoadU64(offset = 7776u32)
+                    let d1 = dma_ux.LoadU64(offset = 7784u32)
+                    let d2 = dma_ux.LoadU64(offset = 7792u32)
+                    let d3 = dma_ux.LoadU64(offset = 7800u32)
+                    let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
+                    if ((w_k == 0u64) and ForceU64x4(a = p0, b = p1, c = p2, d = p3)) and ForceU64x4(a = d0, b = d1, c = d2, d = d3) then
+                        // 2. Seal independent "HVLT" v1 vault into Persona slot's own disk block `16 + new_slot*4`!
+                        let vault_lba = PersonaVaultBlock(slot = new_slot)
+                        let hgal_lba = PersonaHgalBlock(slot = new_slot)
+                        vg.vault_disk_block = vault_lba
+                        let seal_st = vg.SealVaultToDisk(
+                            entropy_cap = entropy_cap,
+                            crypto_cap = crypto_cap,
+                            disk_cap = disk_cap,
+                            dma_buf = dma_id,
+                            pass_len = pass_len,
+                            payload_len = 64u32,
+                            argon2_mem_kib = 1024u32,
+                            argon2_iters = 1u32,
+                            argon2_parallelism = 1u32)
+                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = seal_st.ToU32()))
+                        if seal_st == idh.IdOk() then
+                            // 3. Compute SHA-256 of compact 144B sealed "HVLT" blob (64B hdr + 64B ct + 16B tag)!
+                            let blob_len : u32 = 144u32
+                            let (vh_st, _) = idhw.CryptoSha256Dma(
+                                crypto_cap = crypto_cap,
+                                buf = dma_id,
+                                in_offset = 0u32,
+                                in_length = blob_len,
+                                out_offset = 8000u32)
+                            if vh_st == 0u32 then
+                                // Populate public HPRS roster record in os_ram[eoff..+320] with strict SWI barrier after FillZero!
+                                var is_adm : u32 = 0u32
+                                if local_cnt == 0u32 then
+                                    is_adm = 1u32
+                                end
+                                let z_eoff = ram.FillZero(offset = eoff, length = RosterStride())
+                                if z_eoff == 0u64 then
+                                    var wr : u64 = 0u64
+                                    let (w_nm, pet_len, dom_len) = PopulatePetnameAndDomain(ram = ram, eoff = eoff, name_len = name_len, dom_mode = dom_mode)
+                                    wr = wr.BitOr(other = w_nm)
+                                    wr = wr.BitOr(other = ram.StoreU32(offset = eoff + 0u32, value = 1u32))
+                                    wr = wr.BitOr(other = ram.StoreU32(offset = eoff + 4u32, value = is_adm))
+                                    wr = wr.BitOr(other = ram.StoreU32(offset = eoff + 8u32, value = pet_len))
+                                    wr = wr.BitOr(other = ram.StoreU32(offset = eoff + 12u32, value = dom_len))
+                                    wr = wr.BitOr(other = ram.StoreU32(offset = eoff + 16u32, value = (p0.BitAnd(other = 255u64)).ToU32()))
+                                    wr = wr.BitOr(other = ram.StoreU32(offset = eoff + 20u32, value = blob_len))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 24u32, value = vault_lba))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 32u32, value = hgal_lba))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 40u32, value = p0))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 48u32, value = p1))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 56u32, value = p2))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 64u32, value = p3))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 72u32, value = d0))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 80u32, value = d1))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 88u32, value = d2))
+                                    wr = wr.BitOr(other = ram.StoreU64(offset = eoff + 96u32, value = d3))
+                                    // Copy public ed25519_pub(32B) from RamActiveEd25519Off -> eoff+104
+                                    wr = wr.BitOr(other = CopyUxQwords(dst = ram, dst_off = eoff + 104u32, src = ram, src_off = RamActiveEd25519Off(), qword_count = 4u32))
+                                    // Copy vault_sha256(32B) from dma_ux[8000..] -> eoff+200
+                                    wr = wr.BitOr(other = CopyUxQwords(dst = ram, dst_off = eoff + 200u32, src = dma_ux, src_off = 8000u32, qword_count = 4u32))
+                                    wr = wr.BitOr(other = ram.StoreU32(offset = eoff + 236u32, value = dom_mode))
+
+                                    // 4. Sign 180B public PersonaManifest ("HPM1" || lens || pub || pet || dom || vault_sha256 || domain_id || accent) with Persona's Ed25519 privkey!
+                                    if wr == 0u64 then
+                                        let accent_u32 = (p0.BitAnd(other = 255u64)).ToU32()
+                                        var ws : u64 = CopyUxQwords(dst = dma_ux, dst_off = 7680u32, src = ram, src_off = RamActiveEd25519Off() + 32u32, qword_count = 4u32)
+                                        ws = ws.BitOr(other = dma_ux.StoreU32(offset = 7712u32, value = Hpm1Magic()))
+                                        ws = ws.BitOr(other = dma_ux.StoreU32(offset = 7716u32, value = pet_len))
+                                        ws = ws.BitOr(other = dma_ux.StoreU32(offset = 7720u32, value = dom_len))
+                                        ws = ws.BitOr(other = dma_ux.StoreU32(offset = 7724u32, value = blob_len))
+                                        ws = ws.BitOr(other = CopyUxQwords(dst = dma_ux, dst_off = 7728u32, src = ram, src_off = eoff + 104u32, qword_count = 16u32))
+                                        ws = ws.BitOr(other = CopyUxQwords(dst = dma_ux, dst_off = 7856u32, src = ram, src_off = eoff + 72u32, qword_count = 4u32))
+                                        ws = ws.BitOr(other = dma_ux.StoreU32(offset = 7888u32, value = accent_u32))
+                                        if ws == 0u64 then
+                                            let (sg_st, _) = idhw.CryptoEd25519SignDma(
+                                                crypto_cap = crypto_cap,
+                                                buf = dma_id,
+                                                in_offset = 7680u32,
+                                                in_length = 212u32,
+                                                out_offset = 7904u32)
+                                            if sg_st == 0u32 then
+                                                let wsig = CopyUxQwords(dst = ram, dst_off = eoff + 256u32, src = dma_ux, src_off = 7904u32, qword_count = 8u32)
+                                                // Strict SWI barrier on wsig BEFORE zeroizing dma_ux[7680..+384]!
+                                                if wsig == 0u64 then
+                                                    let zw_s = dma_ux.FillZero(offset = 7680u32, length = 384u32)
+                                                    if zw_s == 0u64 then
+                                                        // Update machine_node_id & admin_persona_id ONLY on very first Persona!
+                                                        var wm : u64 = 0u64
+                                                        if local_cnt == 0u32 then
+                                                            wm = wm.BitOr(other = ram.StoreU64(offset = 444u32, value = p0))
+                                                            wm = wm.BitOr(other = ram.StoreU64(offset = 452u32, value = p1))
+                                                            wm = wm.BitOr(other = ram.StoreU64(offset = 460u32, value = p2))
+                                                            wm = wm.BitOr(other = ram.StoreU64(offset = 468u32, value = p3))
+                                                            wm = wm.BitOr(other = ram.StoreU64(offset = 412u32, value = p0))
+                                                            wm = wm.BitOr(other = ram.StoreU64(offset = 420u32, value = p1))
+                                                            wm = wm.BitOr(other = ram.StoreU64(offset = 428u32, value = p2))
+                                                            wm = wm.BitOr(other = ram.StoreU64(offset = 436u32, value = p3))
+                                                        end
+                                                        // Active Persona self-certifying NodeId at ram[32..64]
+                                                        wm = wm.BitOr(other = ram.StoreU64(offset = 32u32, value = p0))
+                                                        wm = wm.BitOr(other = ram.StoreU64(offset = 40u32, value = p1))
+                                                        wm = wm.BitOr(other = ram.StoreU64(offset = 48u32, value = p2))
+                                                        wm = wm.BitOr(other = ram.StoreU64(offset = 56u32, value = p3))
+                                                        wm = wm.BitOr(other = ram.StoreU32(offset = 352u32, value = local_cnt + 1u32))
+                                                        wm = wm.BitOr(other = ram.StoreU32(offset = 356u32, value = new_slot))
+                                                        wm = wm.BitOr(other = ram.StoreU32(offset = 360u32, value = new_slot))
+                                                        wm = wm.BitOr(other = ram.StoreU32(offset = 408u32, value = new_slot))
+                                                        wm = wm.BitOr(other = ram.StoreU32(offset = 376u32, value = is_adm))
+                                                        wm = wm.BitOr(other = ram.StoreU32(offset = 64u32, value = new_slot + 1u32))
+                                                        wm = wm.BitOr(other = ram.StoreU32(offset = 68u32, value = new_slot + 1u32))
+                                                        if wm == 0u64 then
+                                                            // Initialize fresh isolated default 3D Gallery for this Persona!
+                                                            var fresh = sg.NewGalleryScene()
+                                                            PopulateDefaultGalleryScene(scene = borrow! fresh, owner_pid = new_slot + 1u32)
+                                                            fresh.SetVaultLocked(locked = false)
+                                                            let (e_st, h_len) = fresh.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
+                                                            if e_st == sg.UxOk() then
+                                                                let pers_st = PersistPersonaHgalAndSuperblock(
+                                                                    disk_cap = disk_cap,
+                                                                    dma_ux = dma_ux,
+                                                                    dma_id = dma_id,
+                                                                    ram = ram,
+                                                                    slot = new_slot,
+                                                                    hgal_len = h_len)
+                                                                if pers_st == 0u32 then
+                                                                    // Restore unlocked 64B Ed25519 keypair into VaultGate OffsetActiveKeySlot after SealVaultToDisk wiped dma_buf[4096..8192]!
+                                                                    let w_kslot = CopyUxQwords(dst = dma_ux, dst_off = vault.OffsetActiveKeySlot(), src = ram, src_off = RamActiveEd25519Off(), qword_count = 8u32)
+                                                                    if w_kslot == 0u64 then
+                                                                        created_ok = true
+                                                                        scene.SetVaultLocked(locked = false)
+                                                                        vg.state = vault.VaultStateUnlocked()
+                                                                        vg.active_persona_id = new_slot + 1u32
+                                                                        vg.key_slot_loaded = true
+                                                                        vg.unlocked_payload_len = 64u32
+                                                                        vg.failed_attempts = 0u32
+                                                                        vg.has_lockout = false
+                                                                        vg.lockout_until_ticks = 0u64
+                                                                        vg.last_activity_ticks = idhw.ClockNow(clock_cap = clock_cap)
+                                                                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = 0u32))
+                                                                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 272u32, value = 1u32))
+                                                                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
+                                                                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+                                                                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+                                                                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
+                                                                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                                                                        w_res = w_res.BitOr(other = ram.FillZero(offset = RamCreateNameOff(), length = 32u32))
+                                                                        w_res = w_res.BitOr(other = ram.StoreU32(offset = 388u32, value = 0u32))
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                else
+                                                    w_res = w_res.BitOr(other = dma_ux.FillZero(offset = 7680u32, length = 384u32))
+                                                end
+                                            else
+                                                w_res = w_res.BitOr(other = dma_ux.FillZero(offset = 7680u32, length = 384u32))
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not created_ok then
+        let lk_e = vg.LockVault(dma_buf = dma_id)
+        w_res = w_res.BitOr(other = lk_e.ToU64())
+        w_res = w_res.BitOr(other = ram.FillZero(offset = eoff, length = RosterStride()))
+        w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+        w_res = w_res.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
+        if local_cnt == 0u32 then
+            w_res = w_res.BitOr(other = ram.FillZero(offset = 412u32, length = 64u32))
+        end
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 352u32, value = local_cnt))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 356u32, value = 0xFFFF_FFFFu32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 376u32, value = 0u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 64u32, value = 0u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 68u32, value = 0u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+        scene.SetVaultLocked(locked = true)
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrInvalidPass()))
+    end
+    // Unconditional DMA passphrase wipe under SWI barrier!
+    if w_res == 0u64 then
+        w_res = w_res.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
+    else
+        w_res = w_res.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
+    end
+    ret w_res
+end
+
+// Mode 1: Unlock Selected Local Persona from its isolated "HVLT" slot `16 + slot*4` and load its own "HGAL" `17 + slot*4`!
+func SubmitUnlockLocalPersona
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    scene : borrow! sg.GalleryScene
+    vg : borrow! vault.VaultGate
+    crypto_cap : u64
+    disk_cap : u64
+    clock_cap : u64
+yields u64
+    if ram.LoadU32(offset = 508u32) != 0u32 then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterCorrupt()))
+    end
+    let slot = ram.LoadU32(offset = 360u32)
     let plen = ram.LoadU32(offset = 120u32)
-    let z_p = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32)
-    var wp : u64 = z_p
     let plen_valid = (plen > 0u32) and (plen <= 200u32)
-    if (z_p == 0u64) and plen_valid then
+    var slot_valid : bool = false
+    var eoff : u32 = RamLocalRosterOff()
+    if slot < 8u32 then
+        eoff = RamLocalRosterOff() + (slot * RosterStride())
+        slot_valid = ram.LoadU32(offset = eoff) != 0u32
+    end
+
+    var wp : u64 = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32)
+    if ((wp == 0u64) and plen_valid) and slot_valid then
         var pi : u32 = 0u32
         while pi < plen do
             let ch = ram.LoadU8(offset = RamPassInputOff() + pi)
@@ -2093,86 +3533,346 @@ yields u64
             pi = pi + 1u32
         end
     end
-    // Strictly ordered SWI barrier on wp BEFORE zeroizing volatile typing buffer in os_ram [P2-1]!
-    var z_r : u64 = 0u64
+    var z_ram : u64 = 0u64
     if wp == 0u64 then
-        z_r = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
+        z_ram = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32)).BitOr(other = ram.FillZero(offset = RamConfirmPassOff(), length = 256u32)).BitOr(other = ram.StoreU32(offset = 392u32, value = 0u32))
     else
-        z_r = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
+        z_ram = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32)).BitOr(other = ram.FillZero(offset = RamConfirmPassOff(), length = 256u32)).BitOr(other = ram.StoreU32(offset = 392u32, value = 0u32))
     end
-    w_res = w_res.BitOr(other = z_r)
+    var w_res : u64 = z_ram
 
-    if (wp == 0u64) and plen_valid then
-        let is_enrolled = ram.LoadU32(offset = 272u32) != 0u32
-        let def_pid = ram.LoadU32(offset = 64u32)
-        if not is_enrolled then
-            // FIRST-BOOT INTERACTIVE ENROLLMENT [H-3]: provision real hardware Ed25519 identity
-            // and seal "HVLT" with user's chosen passphrase via Argon2id + ChaCha20-Poly1305!
-            var enrolled_ok : bool = false
-            let (ent_st, _) = idhw.EntropyFillDma(entropy_cap = entropy_cap, dst_buf = dma_id, dst_offset = 7680u32, byte_count = 32u32)
-            if ent_st == 0u32 then
-                let (kg_st, _) = idhw.CryptoEd25519KeygenDma(
-                    crypto_cap = crypto_cap,
-                    buf = dma_id,
-                    seed_offset = 7680u32,
-                    seed_length = 32u32,
-                    out_offset = vault.OffsetActiveKeySlot())
-                if kg_st == 0u32 then
-                    let (nh_st, _) = idhw.CryptoSha256Dma(
+    if ((wp == 0u64) and plen_valid) and slot_valid then
+        vg.vault_disk_block = PersonaVaultBlock(slot = slot)
+        let u_st = vg.UnlockVaultFromDisk(
+            crypto_cap = crypto_cap,
+            disk_cap = disk_cap,
+            clock_cap = clock_cap,
+            dma_buf = dma_id,
+            auth_factor = vault.AuthFactorPassphrase(),
+            pass_len = plen,
+            default_persona_id = slot + 1u32)
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = u_st.ToU32()))
+        if u_st == idh.IdOk() then
+            // Verify unsealed Ed25519 pubkey matches the HPRS slot's ed25519_pub before accepting unlock!
+            let upub = hjob.MakeHash256(
+                w0 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 0u32),
+                w1 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 8u32),
+                w2 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 16u32),
+                w3 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 24u32))
+            let epub = hjob.MakeHash256(
+                w0 = ram.LoadU64(offset = eoff + 104u32),
+                w1 = ram.LoadU64(offset = eoff + 112u32),
+                w2 = ram.LoadU64(offset = eoff + 120u32),
+                w3 = ram.LoadU64(offset = eoff + 128u32))
+            var unlocked_ok : bool = false
+            if (vg.unlocked_payload_len >= 64u32) and upub.Equals(other = epub) then
+                let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
+                if w_k == 0u64 then
+                    // Load Persona's isolated "HGAL" Gallery from `17 + slot*4`!
+                    var loaded_scene = LoadPersonaHgalFromDisk(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, slot = slot)
+                    loaded_scene.SetVaultLocked(locked = false)
+                    let (es, hl) = loaded_scene.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
+                    var eff_hl : u32 = 0u32
+                    var w_pre : u64 = 0u64
+                    if es == sg.UxOk() then
+                        eff_hl = hl
+                        w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 76u32, value = hl))
+                    end
+                    let is_adm = ram.LoadU32(offset = eoff + 4u32)
+                    let next_ep = ram.LoadU64(offset = 24u32) + 1u64
+                    let cur_bc = ram.LoadU64(offset = 16u32)
+                    let cur_hc = ram.LoadU32(offset = 72u32)
+                    let cur_lpc = ram.LoadU32(offset = 352u32)
+                    w_pre = w_pre.BitOr(other = CopyUxQwords(dst = ram, dst_off = 32u32, src = ram, src_off = eoff + 40u32, qword_count = 4u32))
+                    w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
+                    w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 64u32, value = slot + 1u32))
+                    w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 68u32, value = slot + 1u32))
+                    w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 356u32, value = slot))
+                    w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 408u32, value = slot))
+                    w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 376u32, value = is_adm))
+                    w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+                    w_pre = w_pre.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                    w_pre = w_pre.BitOr(other = ram.StoreU64(offset = 24u32, value = next_ep))
+                    w_res = w_res.BitOr(other = w_pre)
+                    // Strict SWI barrier on w_pre BEFORE WriteHprsToDisk, and on hprs_st BEFORE WriteSuperblockToDisk!
+                    if w_pre == 0u64 then
+                        let hprs_st = WriteHprsToDisk(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram, epoch = next_ep)
+                        if hprs_st == 0u32 then
+                            let sb_st = WriteSuperblockToDisk(
+                                disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram,
+                                epoch = next_ep, boot_count = cur_bc,
+                                hgal_len = eff_hl, hjob_count = cur_hc,
+                                local_persona_count = cur_lpc, last_active_slot = slot)
+                            w_res = w_res.BitOr(other = sb_st.ToU64())
+                        else
+                            w_res = w_res.BitOr(other = hprs_st.ToU64())
+                        end
+                    end
+                    scene.SetVaultLocked(locked = false)
+                    unlocked_ok = true
+                end
+            end
+            if not unlocked_ok then
+                let lk_u = vg.LockVault(dma_buf = dma_id)
+                vg.failed_attempts = vg.failed_attempts.AddSat(other = 1u32)
+                w_res = w_res.BitOr(other = lk_u.ToU64())
+                w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+                w_res = w_res.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
+                scene.SetVaultLocked(locked = true)
+                w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+                w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = idh.ErrVaultLocked().ToU32()))
+                w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrInvalidPass()))
+            end
+        else
+            w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+            scene.SetVaultLocked(locked = true)
+            w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+            w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrInvalidPass()))
+        end
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
+    else
+        vg.failed_attempts = vg.failed_attempts + 1u32
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = idh.ErrVaultLocked().ToU32()))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrInvalidPass()))
+    end
+
+    if w_res == 0u64 then
+        w_res = w_res.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
+    else
+        w_res = w_res.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
+    end
+    ret w_res
+end
+
+// Mode 2: Remote Persona Sign-In & Permanent Enrollment ("Always Enroll" — SPEC-UX-LOGIN-LOCK-SCREEN Decisions 2a & 2b).
+// Fail-closed: verifies SHA-256 of fetched encrypted "HVLT" blob, unseals via live Argon2id+ChaCha20-Poly1305
+// in VaultGate.UnsealVaultFromBuffer BEFORE writing a single byte to local .hdsk, and checks Ed25519 pubkey match!
+func SubmitEnrollRemotePersona
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    scene : borrow! sg.GalleryScene
+    vg : borrow! vault.VaultGate
+    nic_cap : u64
+    crypto_cap : u64
+    disk_cap : u64
+    clock_cap : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u64
+    if ram.LoadU32(offset = 508u32) != 0u32 then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterCorrupt()))
+    end
+    let ridx = ram.LoadU32(offset = 360u32)
+    let rcnt = ram.LoadU32(offset = 380u32)
+    let local_cnt = ram.LoadU32(offset = 352u32)
+    let plen = ram.LoadU32(offset = 120u32)
+    let has_blob = ram.LoadU32(offset = 492u32) != 0u32
+    let blob_len = ram.LoadU32(offset = 496u32)
+
+    if local_cnt >= 8u32 then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterFull()))
+    end
+    if ((ridx >= rcnt) or (ridx >= 4u32)) or ((plen == 0u32) or (plen > 200u32)) then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRemoteUnverifiable()))
+    end
+    if (not has_blob) or ((blob_len < 80u32) or (blob_len > 768u32)) then
+        let fst = SendVaultBlobFetch(nic_cap = nic_cap, ram = ram, ridx = ridx, net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = fst.ToU64()).BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRemoteUnverifiable()))
+    end
+
+    let roff = RamRemoteRosterOff() + (ridx * RosterStride())
+    // Reject if this remote persona_id is already enrolled in local HPRS roster!
+    let r_pid = hjob.MakeHash256(
+        w0 = ram.LoadU64(offset = roff + 40u32),
+        w1 = ram.LoadU64(offset = roff + 48u32),
+        w2 = ram.LoadU64(offset = roff + 56u32),
+        w3 = ram.LoadU64(offset = roff + 64u32))
+    var dk : u32 = 0u32
+    while dk < 8u32 do
+        let chk_off = RamLocalRosterOff() + (dk * RosterStride())
+        if ram.LoadU32(offset = chk_off) != 0u32 then
+            let l_pid = hjob.MakeHash256(
+                w0 = ram.LoadU64(offset = chk_off + 40u32),
+                w1 = ram.LoadU64(offset = chk_off + 48u32),
+                w2 = ram.LoadU64(offset = chk_off + 56u32),
+                w3 = ram.LoadU64(offset = chk_off + 64u32))
+            if l_pid.Equals(other = r_pid) then
+                let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+                ret zw.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32)).BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRemoteUnverifiable()))
+            end
+        end
+        dk = dk + 1u32
+    end
+
+    let new_slot = FindFirstFreeLocalSlot(ram = ram)
+    if new_slot >= 8u32 then
+        let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterFull()))
+    end
+
+    // Stage passphrase in Vault DMA and zeroize RAM passphrase buffers under SWI barrier!
+    var wp : u64 = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32)
+    if wp == 0u64 then
+        var pi : u32 = 0u32
+        while pi < plen do
+            let ch = ram.LoadU8(offset = RamPassInputOff() + pi)
+            if ForceU8(b = ch) then
+                wp = wp.BitOr(other = dma_ux.StoreU8(offset = vault.OffsetPassphrase() + pi, value = ch))
+            end
+            pi = pi + 1u32
+        end
+    end
+    var z_ram : u64 = 0u64
+    if wp == 0u64 then
+        z_ram = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32)).BitOr(other = ram.FillZero(offset = RamConfirmPassOff(), length = 256u32)).BitOr(other = ram.StoreU32(offset = 392u32, value = 0u32))
+    else
+        z_ram = ram.FillZero(offset = RamPassInputOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32)).BitOr(other = ram.FillZero(offset = RamConfirmPassOff(), length = 256u32)).BitOr(other = ram.StoreU32(offset = 392u32, value = 0u32))
+    end
+    var w_res : u64 = z_ram
+    var enrolled_ok : bool = false
+    let loff = RamLocalRosterOff() + (new_slot * RosterStride())
+
+    if wp == 0u64 then
+        // 1. Stage zero-padded 4 KiB "HVLT" block at dma_ux[0..4096] from RamRemoteVaultBlobOff (strict SWI barrier after FillZero)!
+        let zb = dma_ux.FillZero(offset = vault.OffsetHvltBlock(), length = 4096u32)
+        var wb : u64 = zb
+        if zb == 0u64 then
+            var bi : u32 = 0u32
+            while bi < blob_len do
+                let b = ram.LoadU8(offset = RamRemoteVaultBlobOff() + bi)
+                if ForceU8(b = b) then
+                    wb = wb.BitOr(other = dma_ux.StoreU8(offset = vault.OffsetHvltBlock() + bi, value = b))
+                end
+                bi = bi + 1u32
+            end
+        end
+        if wb == 0u64 then
+            // 2. Re-verify SHA-256(staged_blob) == Ed25519-signed remote.vault_sha256 (defense in depth)!
+            let (vh_st, _) = idhw.CryptoSha256Dma(
+                crypto_cap = crypto_cap,
+                buf = dma_id,
+                in_offset = 0u32,
+                in_length = blob_len,
+                out_offset = 8000u32)
+            if vh_st == 0u32 then
+                let got_sha = hjob.MakeHash256(
+                    w0 = dma_ux.LoadU64(offset = 8000u32),
+                    w1 = dma_ux.LoadU64(offset = 8008u32),
+                    w2 = dma_ux.LoadU64(offset = 8016u32),
+                    w3 = dma_ux.LoadU64(offset = 8024u32))
+                let exp_sha = hjob.MakeHash256(
+                    w0 = ram.LoadU64(offset = roff + 200u32),
+                    w1 = ram.LoadU64(offset = roff + 208u32),
+                    w2 = ram.LoadU64(offset = roff + 216u32),
+                    w3 = ram.LoadU64(offset = roff + 224u32))
+                if got_sha.Equals(other = exp_sha) then
+                    // 3. Fail-closed Argon2id + ChaCha20-Poly1305 unseal BEFORE writing anything to .hdsk!
+                    let (u_st, u_len) = vg.UnsealVaultFromBuffer(
                         crypto_cap = crypto_cap,
-                        buf = dma_id,
-                        in_offset = vault.OffsetActiveKeySlot(),
-                        in_length = 32u32,
-                        out_offset = 7744u32)
-                    if nh_st == 0u32 then
-                        let fn0 = dma_ux.LoadU64(offset = 7744u32)
-                        let fn1 = dma_ux.LoadU64(offset = 7752u32)
-                        let fn2 = dma_ux.LoadU64(offset = 7760u32)
-                        let fn3 = dma_ux.LoadU64(offset = 7768u32)
-                        let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
-                        if (w_k == 0u64) and ForceU64x4(a = fn0, b = fn1, c = fn2, d = fn3) then
-                            var w_nid : u64 = 0u64
-                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 32u32, value = fn0))
-                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 40u32, value = fn1))
-                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 48u32, value = fn2))
-                            w_nid = w_nid.BitOr(other = ram.StoreU64(offset = 56u32, value = fn3))
-                            if w_nid == 0u64 then
-                                var id_reg = idh.NewIdentityRegistry()
-                                let (_, m_dom) = id_reg.CreateDomain(parent_domain_id = 0u32, tier = idh.DomainTierMachine(), root_key_hash = fn0, auto_intro = idh.AutoIntroDisabled(), peering = idh.PeeringStandard())
-                                let (_, p_dom) = id_reg.CreateDomain(parent_domain_id = m_dom, tier = idh.DomainTierPersonal(), root_key_hash = fn1, auto_intro = idh.AutoIntroAllowMembers(), peering = idh.PeeringFreeWithinDomain())
-                                let (_, _) = id_reg.CreatePersona(owner_domain_id = p_dom, root_key_hash = fn2, sig_alg = idh.SigAlgHybridDefault())
-
-                                let seal_st = vg.SealVaultToDisk(
-                                    entropy_cap = entropy_cap,
-                                    crypto_cap = crypto_cap,
-                                    disk_cap = disk_cap,
-                                    dma_buf = dma_id,
-                                    pass_len = plen,
-                                    payload_len = 64u32,
-                                    argon2_mem_kib = 1024u32,
-                                    argon2_iters = 1u32,
-                                    argon2_parallelism = 1u32)
-                                w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = seal_st.ToU32()))
-                                if seal_st == idh.IdOk() then
-                                    let (e_st, h_len) = scene.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
-                                    if e_st == sg.UxOk() then
-                                        let pers_st = PersistHgalAndSuperblockToDisk(
-                                            disk_cap = disk_cap,
-                                            dma_ux = dma_ux,
-                                            dma_id = dma_id,
-                                            ram = ram,
-                                            hgal_len = h_len)
-                                        if pers_st == 0u32 then
-                                            enrolled_ok = true
-                                            vg.state = vault.VaultStateUnlocked()
-                                            vg.active_persona_id = def_pid
-                                            vg.key_slot_loaded = true
-                                            vg.unlocked_payload_len = 64u32
-                                            scene.SetVaultLocked(locked = false)
-                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 272u32, value = 1u32))
-                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
-                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 68u32, value = def_pid))
-                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
+                        clock_cap = clock_cap,
+                        dma_buf = dma_id,
+                        auth_factor = vault.AuthFactorPassphrase(),
+                        pass_len = plen,
+                        target_persona_id = new_slot + 1u32)
+                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = u_st.ToU32()))
+                    if (u_st == idh.IdOk()) and ((u_len >= 64u32) and (u_len <= 1024u32)) then
+                        if (80u32 + u_len) == blob_len then
+                            // 4. Verify unsealed Ed25519 public key matches the remote Persona's verified Ed25519 pubkey!
+                            let upub = hjob.MakeHash256(
+                                w0 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 0u32),
+                                w1 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 8u32),
+                                w2 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 16u32),
+                                w3 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 24u32))
+                            let rpub = hjob.MakeHash256(
+                                w0 = ram.LoadU64(offset = roff + 104u32),
+                                w1 = ram.LoadU64(offset = roff + 112u32),
+                                w2 = ram.LoadU64(offset = roff + 120u32),
+                                w3 = ram.LoadU64(offset = roff + 128u32))
+                            if upub.Equals(other = rpub) then
+                                let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
+                                if w_k == 0u64 then
+                                    // 5. Authenticated! Permanently enroll remote Persona onto local .hdsk (`Always Enroll`)!
+                                    let vault_lba = PersonaVaultBlock(slot = new_slot)
+                                    let hgal_lba = PersonaHgalBlock(slot = new_slot)
+                                    vg.vault_disk_block = vault_lba
+                                    let (wr_st, _) = idhw.DiskWriteBlocksDma(
+                                        disk_cap = disk_cap,
+                                        src_buf = dma_id,
+                                        start_block = vault_lba,
+                                        block_count = 1u32,
+                                        buf_offset = vault.OffsetHvltBlock())
+                                    // Strict SWI barrier on wr_st BEFORE DiskFlushBarrierStatus!
+                                    var fl_st : u32 = 1u32
+                                    if wr_st == 0u32 then
+                                        let (fst_d, _) = idhw.DiskFlushBarrierStatus(disk_cap = disk_cap)
+                                        fl_st = fst_d
+                                    end
+                                    if (wr_st == 0u32) and (fl_st == 0u32) then
+                                        var is_adm : u32 = 0u32
+                                        if local_cnt == 0u32 then
+                                            is_adm = 1u32
+                                        end
+                                        let wcp = CopyUxQwords(dst = ram, dst_off = loff, src = ram, src_off = roff, qword_count = 40u32)
+                                        var wr : u64 = wcp
+                                        if wcp == 0u64 then
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = loff + 0u32, value = 1u32))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = loff + 4u32, value = is_adm))
+                                            wr = wr.BitOr(other = ram.StoreU64(offset = loff + 24u32, value = vault_lba))
+                                            wr = wr.BitOr(other = ram.StoreU64(offset = loff + 32u32, value = hgal_lba))
+                                            wr = wr.BitOr(other = ram.StoreU64(offset = loff + 240u32, value = 0u64))
+                                            if local_cnt == 0u32 then
+                                                wr = wr.BitOr(other = CopyUxQwords(dst = ram, dst_off = 444u32, src = ram, src_off = loff + 40u32, qword_count = 4u32))
+                                                wr = wr.BitOr(other = CopyUxQwords(dst = ram, dst_off = 412u32, src = ram, src_off = loff + 40u32, qword_count = 4u32))
+                                            end
+                                            wr = wr.BitOr(other = CopyUxQwords(dst = ram, dst_off = 32u32, src = ram, src_off = loff + 40u32, qword_count = 4u32))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = 352u32, value = local_cnt + 1u32))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = 356u32, value = new_slot))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = 360u32, value = new_slot))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = 408u32, value = new_slot))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = 376u32, value = is_adm))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = 64u32, value = new_slot + 1u32))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = 68u32, value = new_slot + 1u32))
+                                        end
+                                        if wr == 0u64 then
+                                            var fresh = sg.NewGalleryScene()
+                                            PopulateDefaultGalleryScene(scene = borrow! fresh, owner_pid = new_slot + 1u32)
+                                            fresh.SetVaultLocked(locked = false)
+                                            let (e_st, h_len) = fresh.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
+                                            if e_st == sg.UxOk() then
+                                                let pers_st = PersistPersonaHgalAndSuperblock(
+                                                    disk_cap = disk_cap,
+                                                    dma_ux = dma_ux,
+                                                    dma_id = dma_id,
+                                                    ram = ram,
+                                                    slot = new_slot,
+                                                    hgal_len = h_len)
+                                                if pers_st == 0u32 then
+                                                    enrolled_ok = true
+                                                    scene.SetVaultLocked(locked = false)
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = 0u32))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 272u32, value = 1u32))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 380u32, value = 0u32))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 384u32, value = 0u32))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 492u32, value = 0u32))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
+                                                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                                                    w_res = w_res.BitOr(other = ram.FillZero(offset = RamSearchInputOff(), length = 32u32))
+                                                    w_res = w_res.BitOr(other = ram.FillZero(offset = RamRemoteRosterOff(), length = 1280u32))
+                                                    w_res = w_res.BitOr(other = ram.FillZero(offset = RamRemoteVaultBlobOff(), length = 1024u32))
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -2181,64 +3881,469 @@ yields u64
                     end
                 end
             end
-            if not enrolled_ok then
-                let lk_e = vg.LockVault(dma_buf = dma_id)
-                w_res = w_res.BitOr(other = lk_e.ToU64())
-                w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
-                w_res = w_res.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
-                scene.SetVaultLocked(locked = true)
-                w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
-                w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 1u32))
-            end
-        else
-            // ENROLLED VAULT UNLOCK: live Argon2id + ChaCha20-Poly1305 verification against Disk Block 4!
-            let u_st = vg.UnlockVaultFromDisk(
-                crypto_cap = crypto_cap,
-                disk_cap = disk_cap,
-                clock_cap = clock_cap,
-                dma_buf = dma_id,
-                auth_factor = vault.AuthFactorPassphrase(),
-                pass_len = plen,
-                default_persona_id = def_pid)
-            w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = u_st.ToU32()))
-            if u_st == idh.IdOk() then
-                let w_k = CopyUnlockedEd25519ToRam(ram = ram, dma_ux = dma_ux, src_off = vault.OffsetActiveKeySlot())
-                if w_k == 0u64 then
-                    scene.SetVaultLocked(locked = false)
-                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 0u32))
-                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 68u32, value = def_pid))
-                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
-                else
-                    let lk_u = vg.LockVault(dma_buf = dma_id)
-                    w_res = w_res.BitOr(other = lk_u.ToU64())
-                    w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
-                    scene.SetVaultLocked(locked = true)
-                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
-                    w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 1u32))
-                end
-            else
-                w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
-                scene.SetVaultLocked(locked = true)
-                w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
-                w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 1u32))
-            end
-            w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
         end
-    else
-        // Empty/oversized passphrase or DMA error: reject cleanly & increment failed_attempts!
-        vg.failed_attempts = vg.failed_attempts + 1u32
-        w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
-        w_res = w_res.BitOr(other = ram.StoreU32(offset = 252u32, value = idh.ErrVaultLocked().ToU32()))
-        w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = 1u32))
     end
 
-    // UNCONDITIONALLY zeroize DMA passphrase slot on EVERY path AFTER vault op completes [H-2]!
+    if not enrolled_ok then
+        let lk_e = vg.LockVault(dma_buf = dma_id)
+        w_res = w_res.BitOr(other = lk_e.ToU64())
+        w_res = w_res.BitOr(other = ram.FillZero(offset = loff, length = RosterStride()))
+        w_res = w_res.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+        w_res = w_res.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
+        if local_cnt == 0u32 then
+            w_res = w_res.BitOr(other = ram.FillZero(offset = 412u32, length = 64u32))
+        end
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 352u32, value = local_cnt))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 356u32, value = 0xFFFF_FFFFu32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 376u32, value = 0u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 64u32, value = 0u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 68u32, value = 0u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+        scene.SetVaultLocked(locked = true)
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRemoteUnverifiable()))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = 12u32, value = vg.FailedAttempts()))
+    end
     if w_res == 0u64 then
         w_res = w_res.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
     else
         w_res = w_res.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
     end
     ret w_res
+end
+
+// Dispatches Flow B submit according to active right-pane login_mode (Unlock Local / Enroll Remote / Create New).
+func SubmitActiveLoginMode
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    scene : borrow! sg.GalleryScene
+    vg : borrow! vault.VaultGate
+    nic_cap : u64
+    entropy_cap : u64
+    crypto_cap : u64
+    disk_cap : u64
+    clock_cap : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u64
+    let mode = ram.LoadU32(offset = 364u32)
+    if mode == comp.LoginModeCreateNew() then
+        ret SubmitCreateNewPersona(
+            ram = ram,
+            dma_ux = dma_ux,
+            dma_id = dma_id,
+            scene = borrow! scene,
+            vg = borrow! vg,
+            entropy_cap = entropy_cap,
+            crypto_cap = crypto_cap,
+            disk_cap = disk_cap,
+            clock_cap = clock_cap)
+    elsif mode == comp.LoginModeEnrollRemote() then
+        ret SubmitEnrollRemotePersona(
+            ram = ram,
+            dma_ux = dma_ux,
+            dma_id = dma_id,
+            scene = borrow! scene,
+            vg = borrow! vg,
+            nic_cap = nic_cap,
+            crypto_cap = crypto_cap,
+            disk_cap = disk_cap,
+            clock_cap = clock_cap,
+            net_tx_io = borrow! net_tx_io,
+            net_tx_id = net_tx_id,
+            net_tx_gen = net_tx_gen,
+            net_tx_len = net_tx_len)
+    end
+    ret SubmitUnlockLocalPersona(
+        ram = ram,
+        dma_ux = dma_ux,
+        dma_id = dma_id,
+        scene = borrow! scene,
+        vg = borrow! vg,
+        crypto_cap = crypto_cap,
+        disk_cap = disk_cap,
+        clock_cap = clock_cap)
+end
+
+// Handles keyboard input while strictly trapped on the Flow B Pre-3D Login/Lock Screen!
+func HandleFlowBKeyEvent
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    scene : borrow! sg.GalleryScene
+    vg : borrow! vault.VaultGate
+    key_code : u16
+    codepoint : u32
+    mods : u8
+    tick_seq : u32
+    nic_cap : u64
+    entropy_cap : u64
+    crypto_cap : u64
+    disk_cap : u64
+    clock_cap : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u64
+    let mode = ram.LoadU32(offset = 364u32)
+    let focus = ram.LoadU32(offset = 368u32)
+    let no_cp = codepoint == 0u32
+    let is_tab = ((key_code == ir.KeyTab()) and (no_cp or (codepoint == 9u32))) or ((key_code == ir.KeyAvaloniaTab()) and no_cp)
+    let is_up = ((key_code == ir.KeyUp()) or (key_code == ir.KeyAvaloniaUp())) and no_cp
+    let is_down = ((key_code == ir.KeyDown()) or (key_code == ir.KeyAvaloniaDown())) and no_cp
+    let is_left = ((key_code == ir.KeyLeft()) or (key_code == ir.KeyAvaloniaLeft())) and no_cp
+    let is_right = ((key_code == ir.KeyRight()) or (key_code == ir.KeyAvaloniaRight())) and no_cp
+    let is_enter = (key_code == ir.KeyEnter()) and (no_cp or (codepoint == 13u32))
+    let is_esc = (key_code == ir.KeyEscape()) and (no_cp or (codepoint == 27u32))
+    let is_back = (key_code == ir.KeyBackspace()) and (no_cp or (codepoint == 8u32))
+    let has_shift = mods.BitAnd(other = ir.ModShift()) != 0u8
+
+    if is_enter then
+        ret SubmitActiveLoginMode(
+            ram = ram, dma_ux = dma_ux, dma_id = dma_id,
+            scene = borrow! scene, vg = borrow! vg,
+            nic_cap = nic_cap, entropy_cap = entropy_cap,
+            crypto_cap = crypto_cap, disk_cap = disk_cap, clock_cap = clock_cap,
+            net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+    elsif is_tab then
+        var next_f : u32 = focus
+        if mode == comp.LoginModeCreateNew() then
+            if has_shift then
+                if focus == comp.LoginFocusCreateName() then next_f = comp.LoginFocusCreateConfirm()
+                elsif focus == comp.LoginFocusCreateDomain() then next_f = comp.LoginFocusCreateName()
+                elsif focus == comp.LoginFocusCreatePass() then next_f = comp.LoginFocusCreateDomain()
+                elsif focus == comp.LoginFocusCreateConfirm() then next_f = comp.LoginFocusCreatePass()
+                else next_f = comp.LoginFocusCreateName()
+                end
+            else
+                if focus == comp.LoginFocusSearch() then next_f = comp.LoginFocusCreateName()
+                elsif focus == comp.LoginFocusCreateName() then next_f = comp.LoginFocusCreateDomain()
+                elsif focus == comp.LoginFocusCreateDomain() then next_f = comp.LoginFocusCreatePass()
+                elsif focus == comp.LoginFocusCreatePass() then next_f = comp.LoginFocusCreateConfirm()
+                else next_f = comp.LoginFocusCreateName()
+                end
+            end
+        else
+            if focus == comp.LoginFocusSearch() then
+                next_f = comp.LoginFocusUnlockPass()
+            else
+                next_f = comp.LoginFocusSearch()
+            end
+        end
+        ret ram.StoreU32(offset = 368u32, value = next_f)
+    elsif (focus == comp.LoginFocusCreateDomain()) and (((key_code == ir.KeySpace()) or (codepoint == 32u32)) or (is_left or is_right)) then
+        let cur_dm = ram.LoadU32(offset = 372u32)
+        var next_dm : u32 = 1u32
+        if cur_dm != 0u32 then next_dm = 0u32 end
+        ret ram.StoreU32(offset = 372u32, value = next_dm)
+    elsif (is_up or is_down) and ((mode != comp.LoginModeCreateNew()) or (focus == comp.LoginFocusSearch())) then
+        // Navigate across LOCAL & NETWORK (FLIP MESH) rows (including from Search on a blank machine!), zeroizing passphrase on switch!
+        let local_cnt = ram.LoadU32(offset = 352u32)
+        let rem_cnt = ram.LoadU32(offset = 380u32)
+        let total = local_cnt + rem_cnt
+        if total == 0u32 then
+            ret 0u64
+        end
+        var next_pos : u32 = 0u32
+        if mode == comp.LoginModeCreateNew() then
+            if is_down then
+                next_pos = 0u32
+            else
+                next_pos = total - 1u32
+            end
+        else
+            var cur_pos : u32 = ram.LoadU32(offset = 360u32)
+            if mode == comp.LoginModeEnrollRemote() then
+                cur_pos = local_cnt + cur_pos
+            end
+            if is_down then
+                next_pos = (cur_pos + 1u32) % total
+            else
+                if cur_pos == 0u32 then next_pos = total - 1u32 else next_pos = cur_pos - 1u32 end
+            end
+        end
+        var w_sw : u64 = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+        w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
+        if next_pos < local_cnt then
+            w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+            w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 360u32, value = next_pos))
+            w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+        else
+            let ridx = next_pos - local_cnt
+            w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeEnrollRemote()))
+            w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 360u32, value = ridx))
+            w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 492u32, value = 0u32))
+            w_sw = w_sw.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
+            let fst = SendVaultBlobFetch(nic_cap = nic_cap, ram = ram, ridx = ridx, net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+            w_sw = w_sw.BitOr(other = fst.ToU64())
+        end
+        ret w_sw
+    elsif is_esc then
+        var w_e : u64 = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+        ret w_e.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+    elsif is_back then
+        var w_b : u64 = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone())
+        if focus == comp.LoginFocusSearch() then
+            let slen = ram.LoadU32(offset = 384u32)
+            if slen > 0u32 then
+                let ns = slen - 1u32
+                w_b = w_b.BitOr(other = ram.StoreU8(offset = RamSearchInputOff() + ns, value = 0u8))
+                w_b = w_b.BitOr(other = ram.StoreU32(offset = 384u32, value = ns))
+                // Unconditionally clear stale remote hits & pending fetch whenever search text changes!
+                w_b = w_b.BitOr(other = ram.FillZero(offset = RamRemoteRosterOff(), length = 1280u32))
+                w_b = w_b.BitOr(other = ram.FillZero(offset = RamRemoteVaultBlobOff(), length = 1024u32))
+                w_b = w_b.BitOr(other = ram.StoreU32(offset = 380u32, value = 0u32))
+                w_b = w_b.BitOr(other = ram.StoreU32(offset = 492u32, value = 0u32))
+                w_b = w_b.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
+                w_b = w_b.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                if mode == comp.LoginModeEnrollRemote() then
+                    let lcnt = ram.LoadU32(offset = 352u32)
+                    w_b = w_b.BitOr(other = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux))
+                    if lcnt > 0u32 then
+                        w_b = w_b.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+                        w_b = w_b.BitOr(other = ram.StoreU32(offset = 360u32, value = 0u32))
+                    else
+                        w_b = w_b.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeCreateNew()))
+                        w_b = w_b.BitOr(other = ram.StoreU32(offset = 360u32, value = 0u32))
+                    end
+                end
+                if ns < 2u32 then
+                    w_b = w_b.BitOr(other = ram.StoreU32(offset = 500u32, value = 0u32))
+                else
+                    w_b = w_b.BitOr(other = ram.StoreU32(offset = 500u32, value = 1u32))
+                end
+            end
+        elsif focus == comp.LoginFocusCreateName() then
+            let nlen = ram.LoadU32(offset = 388u32)
+            if nlen > 0u32 then
+                let nn = nlen - 1u32
+                w_b = w_b.BitOr(other = ram.StoreU8(offset = RamCreateNameOff() + nn, value = 0u8))
+                w_b = w_b.BitOr(other = ram.StoreU32(offset = 388u32, value = nn))
+            end
+        elsif focus == comp.LoginFocusCreateConfirm() then
+            let clen = ram.LoadU32(offset = 392u32)
+            if clen > 0u32 then
+                let nc = clen - 1u32
+                w_b = w_b.BitOr(other = ram.StoreU8(offset = RamConfirmPassOff() + nc, value = 0u8))
+                w_b = w_b.BitOr(other = ram.StoreU32(offset = 392u32, value = nc))
+            end
+        elsif (focus == comp.LoginFocusUnlockPass()) or (focus == comp.LoginFocusCreatePass()) then
+            let plen = ram.LoadU32(offset = 120u32)
+            if plen > 0u32 then
+                let np = plen - 1u32
+                w_b = w_b.BitOr(other = ram.StoreU8(offset = RamPassInputOff() + np, value = 0u8))
+                w_b = w_b.BitOr(other = ram.StoreU32(offset = 120u32, value = np))
+            end
+        end
+        ret w_b
+    else
+        // Printable ASCII (including Avalonia OemMinus=143 -> '-' and OemPeriod=144 -> '.' fallback)
+        var eff_cp : u32 = codepoint
+        if eff_cp == 0u32 then
+            if key_code == 143u16 then eff_cp = 45u32
+            elsif key_code == 144u16 then eff_cp = 46u32
+            end
+        end
+        if (eff_cp >= 32u32) and (eff_cp <= 126u32) then
+            var w_c : u64 = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone())
+            if focus == comp.LoginFocusSearch() then
+                let slen = ram.LoadU32(offset = 384u32)
+                if slen < 32u32 then
+                    let ns = slen + 1u32
+                    let wrs = ram.StoreU8(offset = RamSearchInputOff() + slen, value = eff_cp.ToU8()).BitOr(other = ram.StoreU32(offset = 384u32, value = ns))
+                    w_c = w_c.BitOr(other = wrs)
+                    // Clear prior remote mesh hits & pending fetch whenever search query changes!
+                    w_c = w_c.BitOr(other = ram.FillZero(offset = RamRemoteRosterOff(), length = 1280u32))
+                    w_c = w_c.BitOr(other = ram.FillZero(offset = RamRemoteVaultBlobOff(), length = 1024u32))
+                    w_c = w_c.BitOr(other = ram.StoreU32(offset = 380u32, value = 0u32))
+                    w_c = w_c.BitOr(other = ram.StoreU32(offset = 492u32, value = 0u32))
+                    w_c = w_c.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
+                    w_c = w_c.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                    if mode == comp.LoginModeEnrollRemote() then
+                        let lcnt = ram.LoadU32(offset = 352u32)
+                        w_c = w_c.BitOr(other = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux))
+                        if lcnt > 0u32 then
+                            w_c = w_c.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+                            w_c = w_c.BitOr(other = ram.StoreU32(offset = 360u32, value = 0u32))
+                        else
+                            w_c = w_c.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeCreateNew()))
+                            w_c = w_c.BitOr(other = ram.StoreU32(offset = 360u32, value = 0u32))
+                        end
+                    end
+                    if (wrs == 0u64) and (ns >= 2u32) then
+                        w_c = w_c.BitOr(other = ram.StoreU32(offset = 500u32, value = 1u32))
+                    end
+                end
+            elsif focus == comp.LoginFocusCreateName() then
+                let nlen = ram.LoadU32(offset = 388u32)
+                if nlen < 32u32 then
+                    w_c = w_c.BitOr(other = ram.StoreU8(offset = RamCreateNameOff() + nlen, value = eff_cp.ToU8()))
+                    w_c = w_c.BitOr(other = ram.StoreU32(offset = 388u32, value = nlen + 1u32))
+                end
+            elsif focus == comp.LoginFocusCreateConfirm() then
+                let clen = ram.LoadU32(offset = 392u32)
+                if clen < 200u32 then
+                    w_c = w_c.BitOr(other = ram.StoreU8(offset = RamConfirmPassOff() + clen, value = eff_cp.ToU8()))
+                    w_c = w_c.BitOr(other = ram.StoreU32(offset = 392u32, value = clen + 1u32))
+                end
+            elsif (focus == comp.LoginFocusUnlockPass()) or (focus == comp.LoginFocusCreatePass()) then
+                let plen = ram.LoadU32(offset = 120u32)
+                if plen < 200u32 then
+                    w_c = w_c.BitOr(other = ram.StoreU8(offset = RamPassInputOff() + plen, value = eff_cp.ToU8()))
+                    w_c = w_c.BitOr(other = ram.StoreU32(offset = 120u32, value = plen + 1u32))
+                end
+            end
+            ret w_c
+        end
+    end
+    ret 0u64
+end
+
+// Handles left-click pointer hits anywhere on the Flow B Split Two-Pane Atelier Login/Lock Screen!
+func HandleFlowBPointerClick
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    scene : borrow! sg.GalleryScene
+    vg : borrow! vault.VaultGate
+    x : i32
+    y : i32
+    vp_w : i32
+    vp_h : i32
+    nic_cap : u64
+    entropy_cap : u64
+    crypto_cap : u64
+    disk_cap : u64
+    clock_cap : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u64
+    let lay = ir.ComputeFlowBLayout(vp_w = vp_w, vp_h = vp_h)
+
+    // 1. LEFT RAIL clicks
+    if (x >= lay.lx) and (x <= (lay.lx + lay.lw)) then
+        // Search box
+        if (y >= lay.search_y) and (y <= (lay.search_y + lay.search_h)) then
+            ret ram.StoreU32(offset = 368u32, value = comp.LoginFocusSearch())
+        end
+        // Pinned "+ NEW PERSONA" button -> switch to Create mode & zeroize passphrases (blocked if roster_corrupt)!
+        if (y >= lay.new_btn_y) and (y <= (lay.new_btn_y + lay.new_btn_h)) then
+            if ram.LoadU32(offset = 508u32) != 0u32 then
+                let zw = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+                ret zw.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterCorrupt()))
+            end
+            var wn : u64 = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+            wn = wn.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeCreateNew()))
+            wn = wn.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusCreateName()))
+            wn = wn.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+            wn = wn.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+            ret wn
+        end
+
+        // LOCAL & NETWORK (FLIP MESH) rows (mirrors exact Y layout of DrawVaultLockCard!)
+        let slen = ram.LoadU32(offset = 384u32)
+        let local_cnt = ram.LoadU32(offset = 352u32)
+        let rem_cnt = ram.LoadU32(offset = 380u32)
+        let list_bottom = lay.new_btn_y - 8
+        var cur_y : i32 = lay.list_y
+        var local_drawn : i32 = 0
+
+        if local_cnt > 0u32 then
+            var k : u32 = 0u32
+            while (k < 8u32) and ((cur_y + lay.row_h) <= list_bottom) do
+                let eoff = RamLocalRosterOff() + (k * RosterStride())
+                if ram.LoadU32(offset = eoff) != 0u32 then
+                    if comp.MatchRosterEntryFilter(ram = ram, entry_off = eoff, needle_off = RamSearchInputOff(), needle_len = slen) then
+                        if (y >= cur_y) and (y <= (cur_y + lay.row_h)) then
+                            var wl : u64 = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+                            wl = wl.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+                            wl = wl.BitOr(other = ram.StoreU32(offset = 360u32, value = k))
+                            wl = wl.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
+                            wl = wl.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                            wl = wl.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+                            ret wl
+                        end
+                        cur_y = cur_y + lay.row_step
+                        local_drawn = local_drawn + 1
+                    end
+                end
+                k = k + 1u32
+            end
+        end
+        if local_drawn == 0 then
+            cur_y = cur_y + 36
+        end
+        if rem_cnt > 0u32 then
+            if (cur_y + 16 + lay.row_h) <= list_bottom then
+                cur_y = cur_y + 18
+                var r : u32 = 0u32
+                while (r < rem_cnt) and ((r < 4u32) and ((cur_y + lay.row_h) <= list_bottom)) do
+                    let roff = RamRemoteRosterOff() + (r * RosterStride())
+                    if ram.LoadU32(offset = roff) != 0u32 then
+                        if (y >= cur_y) and (y <= (cur_y + lay.row_h)) then
+                            var wr : u64 = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux)
+                            wr = wr.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeEnrollRemote()))
+                            wr = wr.BitOr(other = ram.StoreU32(offset = 360u32, value = r))
+                            wr = wr.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
+                            wr = wr.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+                            wr = wr.BitOr(other = ram.StoreU32(offset = 492u32, value = 0u32))
+                            wr = wr.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
+                            let fst = SendVaultBlobFetch(nic_cap = nic_cap, ram = ram, ridx = r, net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                            ret wr.BitOr(other = fst.ToU64())
+                        end
+                        cur_y = cur_y + lay.row_step
+                    end
+                    r = r + 1u32
+                end
+            end
+        end
+        ret 0u64
+    end
+
+    // 2. RIGHT PANE clicks
+    if (x >= lay.px) and (x <= (lay.px + lay.pw)) then
+        let mode = ram.LoadU32(offset = 364u32)
+        if mode == comp.LoginModeCreateNew() then
+            if (y >= lay.c_name_y) and (y <= (lay.c_name_y + lay.field_h)) then
+                ret ram.StoreU32(offset = 368u32, value = comp.LoginFocusCreateName())
+            elsif (y >= lay.c_dom_y) and (y <= (lay.c_dom_y + lay.field_h)) then
+                let half_w = (lay.pw - 6) / 2
+                var dm : u32 = 0u32
+                if x >= ((lay.px + half_w) + 3) then
+                    dm = 1u32
+                end
+                ret ram.StoreU32(offset = 372u32, value = dm).BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusCreateDomain()))
+            elsif (y >= lay.c_pass_y) and (y <= (lay.c_pass_y + lay.field_h)) then
+                ret ram.StoreU32(offset = 368u32, value = comp.LoginFocusCreatePass())
+            elsif (y >= lay.c_conf_y) and (y <= (lay.c_conf_y + lay.field_h)) then
+                ret ram.StoreU32(offset = 368u32, value = comp.LoginFocusCreateConfirm())
+            elsif (y >= lay.c_btn_y) and (y <= (lay.c_btn_y + lay.c_btn_h)) then
+                ret SubmitCreateNewPersona(
+                    ram = ram, dma_ux = dma_ux, dma_id = dma_id,
+                    scene = borrow! scene, vg = borrow! vg,
+                    entropy_cap = entropy_cap, crypto_cap = crypto_cap, disk_cap = disk_cap, clock_cap = clock_cap)
+            end
+        else
+            if (y >= lay.unlock_pass_y) and (y <= (lay.unlock_pass_y + lay.unlock_pass_h)) then
+                ret ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass())
+            elsif (y >= lay.unlock_btn_y) and (y <= (lay.unlock_btn_y + lay.unlock_btn_h)) then
+                ret SubmitActiveLoginMode(
+                    ram = ram, dma_ux = dma_ux, dma_id = dma_id,
+                    scene = borrow! scene, vg = borrow! vg,
+                    nic_cap = nic_cap, entropy_cap = entropy_cap,
+                    crypto_cap = crypto_cap, disk_cap = disk_cap, clock_cap = clock_cap,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+            end
+        end
+    end
+    ret 0u64
 end
 
 // ============================================================================
@@ -2323,8 +4428,8 @@ yields u64
     boot_w = boot_w.BitOr(other = StoreFontViewToRam(ram = ram, fv = font))
 
     // 3. Probe dual-slot "HDSK" Superblocks A (Block 0) and B (Block 1) on live DiskEdgeActor!
-    let (ok_a, ep_a, bc_a, hl_a, hc_a, pid_a) = ReadSuperblockSlot(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, block_idx = DiskBlockSuperA(), stage_off = 8192u32)
-    let (ok_b, ep_b, bc_b, hl_b, hc_b, pid_b) = ReadSuperblockSlot(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, block_idx = DiskBlockSuperB(), stage_off = 12288u32)
+    let (ok_a, ep_a, bc_a, hl_a, hc_a, lpc_a, las_a) = ReadSuperblockSlot(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, block_idx = DiskBlockSuperA(), stage_off = 8192u32)
+    let (ok_b, ep_b, bc_b, hl_b, hc_b, lpc_b, las_b) = ReadSuperblockSlot(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, block_idx = DiskBlockSuperB(), stage_off = 12288u32)
 
     var use_existing : bool = false
     var chosen_stage : u32 = 8192u32
@@ -2332,7 +4437,8 @@ yields u64
     var chosen_bc : u64 = 1u64
     var chosen_hl : u32 = 0u32
     var chosen_hc : u32 = 0u32
-    var chosen_pid : u32 = 1u32
+    var chosen_lpc : u32 = 0u32
+    var chosen_las : u32 = 0u32
 
     if ok_a and ok_b then
         use_existing = true
@@ -2342,14 +4448,16 @@ yields u64
             chosen_bc = bc_b
             chosen_hl = hl_b
             chosen_hc = hc_b
-            chosen_pid = pid_b
+            chosen_lpc = lpc_b
+            chosen_las = las_b
         else
             chosen_stage = 8192u32
             chosen_ep = ep_a
             chosen_bc = bc_a
             chosen_hl = hl_a
             chosen_hc = hc_a
-            chosen_pid = pid_a
+            chosen_lpc = lpc_a
+            chosen_las = las_a
         end
     elsif ok_a then
         use_existing = true
@@ -2358,7 +4466,8 @@ yields u64
         chosen_bc = bc_a
         chosen_hl = hl_a
         chosen_hc = hc_a
-        chosen_pid = pid_a
+        chosen_lpc = lpc_a
+        chosen_las = las_a
     elsif ok_b then
         use_existing = true
         chosen_stage = 12288u32
@@ -2366,114 +4475,143 @@ yields u64
         chosen_bc = bc_b
         chosen_hl = hl_b
         chosen_hc = hc_b
-        chosen_pid = pid_b
+        chosen_lpc = lpc_b
+        chosen_las = las_b
     end
 
     var scene = sg.NewGalleryScene()
     var vg = vault.NewVaultGate(
-        vault_disk_block = DiskBlockVault(),
+        vault_disk_block = PersonaVaultBlock(slot = 0u32),
         max_attempts_before_lockout = 5u32,
         base_backoff_ticks = 10u64,
         idle_lock_timeout_ticks = 0u64)
 
-    if use_existing then
-        // COLD REBOOT RECOVERY FROM .hdsk (Vault already enrolled; starts strictly Locked!)
-        let next_bc = chosen_bc + 1u64
-        let next_ep = chosen_ep + 1u64
-        var w_rec : u64 = 0u64
-        w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 4u32, value = 2u32))   // boot_mode = ColdReboot
-        w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 272u32, value = 1u32)) // vault_enrolled = 1
-        w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 16u32, value = next_bc))
-        w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 24u32, value = next_ep))
-        let rn0 = dma_ux.LoadU64(offset = chosen_stage + 40u32)
-        let rn1 = dma_ux.LoadU64(offset = chosen_stage + 48u32)
-        let rn2 = dma_ux.LoadU64(offset = chosen_stage + 56u32)
-        let rn3 = dma_ux.LoadU64(offset = chosen_stage + 64u32)
-        if ForceU64x4(a = rn0, b = rn1, c = rn2, d = rn3) then
-            w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 32u32, value = rn0))
-            w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 40u32, value = rn1))
-            w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 48u32, value = rn2))
-            w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 56u32, value = rn3))
-        end
-        w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 64u32, value = chosen_pid))
-        w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 72u32, value = chosen_hc))
-        boot_w = boot_w.BitOr(other = w_rec)
-
-        if w_rec == 0u64 then
-            var hgal_restored : bool = false
-            var actual_hl : u32 = chosen_hl
-            let (rd_gal, _) = idhw.DiskReadBlocksDma(
-                disk_cap = disk_cap,
-                dst_buf = dma_id,
-                start_block = DiskBlockHgal(),
-                block_count = 1u32,
-                buf_offset = 8192u32)
-            if rd_gal == 0u32 then
-                let stored_len = dma_ux.LoadU32(offset = 8192u32 + 2048u32)
-                let stored_crc = dma_ux.LoadU32(offset = 8192u32 + 2052u32)
-                if (stored_len >= 48u32) and (stored_len <= 2048u32) then
-                    let calc_crc = ComputeUxCrc32(buf = dma_ux, offset = 8192u32, length = stored_len)
-                    if calc_crc == stored_crc then
-                        let (dec_st, loaded_scene) = sg.DecodeHgalSnapshot(buf = dma_ux, offset = 8192u32, byte_len = stored_len)
-                        if dec_st == sg.UxOk() then
-                            scene = loaded_scene
-                            actual_hl = stored_len
-                            hgal_restored = true
-                        end
+    var recovered_multi : bool = false
+    var roster_corrupt : bool = false
+    if use_existing and (chosen_lpc > 0u32) then
+        // Copy machine_node_id[32] & admin_persona_id[32] from chosen superblock BEFORE ReadHprsFromDisk reuses dma_ux[8192..]!
+        let mn0 = dma_ux.LoadU64(offset = chosen_stage + 40u32)
+        let mn1 = dma_ux.LoadU64(offset = chosen_stage + 48u32)
+        let mn2 = dma_ux.LoadU64(offset = chosen_stage + 56u32)
+        let mn3 = dma_ux.LoadU64(offset = chosen_stage + 64u32)
+        let ap0 = dma_ux.LoadU64(offset = chosen_stage + 72u32)
+        let ap1 = dma_ux.LoadU64(offset = chosen_stage + 80u32)
+        let ap2 = dma_ux.LoadU64(offset = chosen_stage + 88u32)
+        let ap3 = dma_ux.LoadU64(offset = chosen_stage + 96u32)
+        if ForceU64x4(a = mn0, b = mn1, c = mn2, d = mn3) and ForceU64x4(a = ap0, b = ap1, c = ap2, d = ap3) then
+            let (hprs_ok, hprs_cnt, hprs_las) = ReadHprsFromDisk(
+                disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram,
+                chosen_ep = chosen_ep, expected_lpc = chosen_lpc,
+                exp_ap0 = ap0, exp_ap1 = ap1, exp_ap2 = ap2, exp_ap3 = ap3)
+            if hprs_ok and (hprs_cnt > 0u32) then
+                recovered_multi = true
+                let next_bc = chosen_bc + 1u64
+                let next_ep = chosen_ep + 1u64
+                var sel_slot : u32 = hprs_las
+                if sel_slot >= hprs_cnt then
+                    sel_slot = 0u32
+                end
+                if ram.LoadU32(offset = RamLocalRosterOff() + (sel_slot * RosterStride())) == 0u32 then
+                    sel_slot = 0u32
+                end
+                var w_rec : u64 = 0u64
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 4u32, value = 2u32))    // boot_mode = ColdReboot
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 272u32, value = 1u32))  // vault_enrolled = 1
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 16u32, value = next_bc))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 24u32, value = next_ep))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 32u32, value = mn0))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 40u32, value = mn1))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 48u32, value = mn2))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 56u32, value = mn3))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 444u32, value = mn0))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 452u32, value = mn1))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 460u32, value = mn2))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 468u32, value = mn3))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 412u32, value = ap0))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 420u32, value = ap1))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 428u32, value = ap2))
+                w_rec = w_rec.BitOr(other = ram.StoreU64(offset = 436u32, value = ap3))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 64u32, value = sel_slot + 1u32))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 72u32, value = chosen_hc))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 352u32, value = hprs_cnt))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 356u32, value = 0xFFFF_FFFFu32))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 360u32, value = sel_slot))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 408u32, value = sel_slot))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
+                w_rec = w_rec.BitOr(other = ram.StoreU32(offset = 508u32, value = 0u32))
+                boot_w = boot_w.BitOr(other = w_rec)
+                if w_rec == 0u64 then
+                    // Keep dual-slot HPRS (Blocks 2/3) & HDSK (Blocks 0/1) in lockstep with strict SWI barrier!
+                    let hprs_st = WriteHprsToDisk(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram, epoch = next_ep)
+                    if hprs_st == 0u32 then
+                        let sb_st = WriteSuperblockToDisk(
+                            disk_cap = disk_cap,
+                            dma_ux = dma_ux,
+                            dma_id = dma_id,
+                            ram = ram,
+                            epoch = next_ep,
+                            boot_count = next_bc,
+                            hgal_len = chosen_hl,
+                            hjob_count = chosen_hc,
+                            local_persona_count = hprs_cnt,
+                            last_active_slot = sel_slot)
+                        boot_w = boot_w.BitOr(other = sb_st.ToU64())
+                    else
+                        boot_w = boot_w.BitOr(other = hprs_st.ToU64())
                     end
                 end
+            else
+                // FAIL CLOSED: valid HDSK reports enrolled Personas (chosen_lpc > 0), but BOTH HPRS slots failed!
+                // NEVER fall back to Fresh Boot (which would allow slot-0 overwrite & MachineAdminCapSet hijack)!
+                roster_corrupt = true
+                var w_cor : u64 = 0u64
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 4u32, value = 2u32))
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 272u32, value = 1u32))
+                w_cor = w_cor.BitOr(other = ram.StoreU64(offset = 16u32, value = chosen_bc))
+                w_cor = w_cor.BitOr(other = ram.StoreU64(offset = 24u32, value = chosen_ep))
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 352u32, value = chosen_lpc))
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 356u32, value = 0xFFFF_FFFFu32))
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 360u32, value = 0u32))
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrRosterCorrupt()))
+                w_cor = w_cor.BitOr(other = ram.StoreU32(offset = 508u32, value = 1u32))
+                boot_w = boot_w.BitOr(other = w_cor)
             end
-
-            // Fallback to canonical 7-compartment Gallery if Block 5 CRC failed, and persist actual hgal_len [L-1]!
-            if not hgal_restored then
-                PopulateDefaultGalleryScene(scene = borrow! scene)
-                let (fb_st, fb_len) = scene.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
-                if fb_st == sg.UxOk() then
-                    actual_hl = fb_len
-                end
-            end
-
-            // Persist bumped boot_count into alternate "HDSK" superblock slot and capture status into boot_w [C-4]!
-            let sb_st = WriteSuperblockToDisk(
-                disk_cap = disk_cap,
-                dma_ux = dma_ux,
-                dma_id = dma_id,
-                ram = ram,
-                epoch = next_ep,
-                boot_count = next_bc,
-                hgal_len = actual_hl,
-                hjob_count = chosen_hc,
-                default_persona_id = chosen_pid)
-            boot_w = boot_w.BitOr(other = sb_st.ToU64())
         end
-    else
-        // BLANK DISK FIRST BOOT [H-3]: ZERO hardcoded passphrase, ZERO keys written to disk yet!
-        // Waits in Pre-3D Vault Lock / First-Boot Enrollment for the user's chosen passphrase!
-        var w_fb : u64 = 0u64
-        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 4u32, value = 1u32))   // boot_mode = FirstBoot
-        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 272u32, value = 0u32)) // vault_enrolled = 0 (awaiting enrollment)
-        w_fb = w_fb.BitOr(other = ram.StoreU64(offset = 16u32, value = 1u64))
-        w_fb = w_fb.BitOr(other = ram.StoreU64(offset = 24u32, value = 0u64))
-        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 64u32, value = 1u32))
-        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 72u32, value = 0u32))
-        boot_w = boot_w.BitOr(other = w_fb)
-        PopulateDefaultGalleryScene(scene = borrow! scene)
     end
 
-    // ALWAYS start strictly in VaultStateLocked with ZERO plaintext keys in SRAM or DMA!
+    if (not recovered_multi) and (not roster_corrupt) then
+        // ZERO-DEFAULT-USER FRESH BOOT (SPEC-UX-LOGIN-LOCK-SCREEN Section 1 Decision 4 & Section 5):
+        // Creates NO default user, writes ZERO "HVLT"/"HPRS"/"HDSK" blocks, opens Flow B in Create New Persona mode!
+        var w_fb : u64 = 0u64
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 4u32, value = 1u32))    // boot_mode = FirstBoot
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 272u32, value = 0u32))  // vault_enrolled = 0
+        w_fb = w_fb.BitOr(other = ram.StoreU64(offset = 16u32, value = 1u64))
+        w_fb = w_fb.BitOr(other = ram.StoreU64(offset = 24u32, value = 0u64))
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 64u32, value = 0u32))
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 72u32, value = 0u32))
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 352u32, value = 0u32))  // local_persona_count = 0
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 356u32, value = 0xFFFF_FFFFu32))
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 360u32, value = 0u32))
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeCreateNew()))
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusCreateName()))
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 372u32, value = 0u32))
+        w_fb = w_fb.BitOr(other = ram.StoreU32(offset = 376u32, value = 0u32))
+        boot_w = boot_w.BitOr(other = w_fb)
+    end
+
+    // ALWAYS start strictly in VaultStateLocked with ZERO plaintext keys and ZERO HGAL in SRAM or DMA!
     let lk_st = vg.LockVault(dma_buf = dma_id)
     boot_w = boot_w.BitOr(other = lk_st.ToU64())
     boot_w = boot_w.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+    boot_w = boot_w.BitOr(other = ram.FillZero(offset = RamHgalOff(), length = 2048u32))
     scene.SetVaultLocked(locked = true)
     boot_w = boot_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+    boot_w = boot_w.BitOr(other = ram.StoreU32(offset = 76u32, value = 0u32))
     boot_w = boot_w.BitOr(other = ram.StoreU32(offset = 256u32, value = 1u32))
     boot_w = boot_w.BitOr(other = StoreVaultGateToRam(ram = ram, vg = vg))
-
-    // Save "HGAL" + transient UX state + default Live Verdandi Code snippet into os_ram!
-    let (s_st, s_len) = scene.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
-    if s_st == sg.UxOk() then
-        boot_w = boot_w.BitOr(other = ram.StoreU32(offset = 76u32, value = s_len))
-    end
     boot_w = boot_w.BitOr(other = StoreTransientUxToRam(ram = ram, scene = scene))
     boot_w = boot_w.BitOr(other = WriteDefaultLiveCodeSource(ram = ram))
 
@@ -2482,7 +4620,7 @@ yields u64
     boot_w = boot_w.BitOr(other = ram.StoreU64(offset = 232u32, value = live_jd.jdn.ToU64()))
     boot_w = boot_w.BitOr(other = ram.StoreU64(offset = 240u32, value = live_jd.day_fraction_ns))
 
-    // Present initial Pre-3D Vault Lock blank-space screen via H3DC -> DisplayEdgeActor
+    // Present initial Pre-3D Flow B Login/Lock screen via H3DC -> DisplayEdgeActor
     // using real NotoSans-Hermjoll.hvgf Bezier SDF glyphs directly from BootRomBufferCap!
     let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
     var ui_boot = comp.DefaultShellUiRenderState()
@@ -2497,6 +4635,8 @@ yields u64
         a11y = a11y,
         jd = live_jd,
         ui = ui_boot,
+        ram_buf = ram,
+        has_ram_buf = true,
         cmd_buf = h3dc_buf,
         fb_buf = fb_buf,
         font_buf = rom_buf,
@@ -2586,14 +4726,18 @@ yields u64
     end
     RestoreTransientUxFromRam(ram = ram, scene = borrow! scene)
 
-    // 1. Drain any incoming raw L2 NIC RX frames through authenticated native PQ-FLIP router!
+    // 1. Drain any incoming raw L2 NIC RX frames through authenticated native PQ-FLIP router & Mesh Persona Discovery!
     var tick_w : u64 = 0u64
+    let tick_seq = ev_buf.LoadU32(offset = DescTickSeq())
     if nic_rx_count > 0u32 then
         let rx_w = HandleNicRxIfAny(
             nic_cap = nic_cap,
+            disk_cap = disk_cap,
             crypto_cap = crypto_cap,
             entropy_cap = entropy_cap,
             clock_cap = clock_cap,
+            dma_ux = dma_ux,
+            dma_id = dma_id,
             ram = ram,
             rx_count = nic_rx_count,
             net_tx_io = borrow! net_tx_io,
@@ -2633,80 +4777,94 @@ yields u64
             tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 248u32, value = k_res.action.ToU32()))
 
             if k_res.action == ir.KeyActionVaultKey() then
-                // Strictly trapped by Pre-3D Vault Lock / First-Boot Enrollment!
-                if key_code == ir.KeyEnter() then
-                    let sub_w = SubmitVaultPassphrase(
-                        ram = ram,
-                        dma_ux = dma_ux,
-                        dma_id = dma_id,
-                        scene = borrow! scene,
-                        vg = borrow! vg,
-                        entropy_cap = entropy_cap,
-                        crypto_cap = crypto_cap,
-                        disk_cap = disk_cap,
-                        clock_cap = clock_cap)
-                    tick_w = tick_w.BitOr(other = sub_w)
-                elsif key_code == 8u16 then
-                    let plen = ram.LoadU32(offset = 120u32)
-                    if plen > 0u32 then
-                        let np = plen - 1u32
-                        tick_w = tick_w.BitOr(other = ram.StoreU8(offset = RamPassInputOff() + np, value = 0u8))
-                        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 120u32, value = np))
+                let kw = HandleFlowBKeyEvent(
+                    ram = ram, dma_ux = dma_ux, dma_id = dma_id,
+                    scene = borrow! scene, vg = borrow! vg,
+                    key_code = key_code, codepoint = codepoint, mods = mods, tick_seq = tick_seq,
+                    nic_cap = nic_cap, entropy_cap = entropy_cap,
+                    crypto_cap = crypto_cap, disk_cap = disk_cap, clock_cap = clock_cap,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                tick_w = tick_w.BitOr(other = kw)
+                if (kw == 0u64) or (kw != 0u64) then
+                    if not scene.vault_locked then
+                        let new_hl = ram.LoadU32(offset = 76u32)
+                        if (new_hl >= 48u32) and (new_hl <= 2048u32) then
+                            let (ds, loaded) = sg.DecodeHgalSnapshot(buf = ram, offset = RamHgalOff(), byte_len = new_hl)
+                            if ds == sg.UxOk() then
+                                scene = loaded
+                                scene.SetVaultLocked(locked = false)
+                            end
+                        end
                     end
-                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
-                elsif key_code == ir.KeyEscape() then
-                    tick_w = tick_w.BitOr(other = ram.FillZero(offset = RamPassInputOff(), length = 256u32))
-                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
-                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
-                elsif (codepoint >= 32u32) and (codepoint <= 126u32) then
-                    let plen = ram.LoadU32(offset = 120u32)
-                    if plen < 200u32 then
-                        let wc = ram.StoreU8(offset = RamPassInputOff() + plen, value = codepoint.ToU8()).BitOr(other = ram.StoreU32(offset = 120u32, value = plen + 1u32))
-                        tick_w = tick_w.BitOr(other = wc)
-                    end
-                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
                 end
             elsif k_res.action == ir.KeyActionLockVault() then
-                // Super+L immediate Vault relock: zeroize ALL keys & passphrase buffers and return to Pre-3D blank space!
-                let lk_st = vg.LockVault(dma_buf = dma_id)
-                tick_w = tick_w.BitOr(other = lk_st.ToU64())
-                tick_w = tick_w.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
-                tick_w = tick_w.BitOr(other = ram.FillZero(offset = RamPassInputOff(), length = 256u32))
-                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
-                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
-                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 68u32, value = 0u32))
-                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 284u32, value = 0u32))
+                // Super+L immediate Vault relock: force prev_active BEFORE overwriting ram[356], then unconditionally wipe
+                // ALL volatile secrets, PQ-FLIP peer session keys, active NodeId, HGAL, and Live Verdandi Code state!
+                let prev_active = ram.LoadU32(offset = 356u32)
+                var pre_w : u64 = 0u64
+                if prev_active < 8u32 then
+                    pre_w = pre_w.BitOr(other = ram.StoreU32(offset = 360u32, value = prev_active))
+                    pre_w = pre_w.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
+                    pre_w = pre_w.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
+                end
+                // Strict SWI barrier forcing prev_active load/branch BEFORE overwriting ram[356] and zeroing volatile session RAM!
+                var wipe_w : u64 = pre_w
+                if pre_w != 0xDEAD_BEEFu64 then
+                    let lk_st = vg.LockVault(dma_buf = dma_id)
+                    wipe_w = wipe_w.BitOr(other = lk_st.ToU64())
+                    wipe_w = wipe_w.BitOr(other = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux))
+                    wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+                    wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamHgalOff(), length = 2048u32))
+                    wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamFlipPeersOff(), length = 1280u32))
+                    wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = 136u32, length = 72u32))
+                    wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
+                    wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamRemoteRosterOff(), length = 1280u32))
+                    wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamRemoteVaultBlobOff(), length = 1024u32))
+                    wipe_w = wipe_w.BitOr(other = lbc_buf.FillZero(offset = 0u32, length = 8192u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 76u32, value = 0u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 68u32, value = 0u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 356u32, value = 0xFFFF_FFFFu32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 376u32, value = 0u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 380u32, value = 0u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 492u32, value = 0u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 500u32, value = 0u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                    wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 284u32, value = comp.AuthErrNone()))
+                end
+                // Strict SWI barrier AFTER ram.FillZero(136, 72) BEFORE WriteDefaultLiveCodeSource restores ram[204] = 49!
+                if wipe_w != 0xDEAD_BEEFu64 then
+                    wipe_w = wipe_w.BitOr(other = WriteDefaultLiveCodeSource(ram = ram))
+                end
+                tick_w = tick_w.BitOr(other = wipe_w)
+                var empty_locked = sg.NewGalleryScene()
+                empty_locked.SetVaultLocked(locked = true)
+                scene = empty_locked
             end
         elsif ekind == EvPointerDown() then
             let buttons = a2.ToU32()
             if scene.vault_locked then
-                // Clicking inside the amber Unlock button on the Vault Lock card triggers passphrase submission!
                 if buttons.BitAnd(other = 1u32) != 0u32 then
-                    var card_w : i32 = (vp_w * 85) / 100
-                    if card_w > 420 then card_w = 420 end
-                    var card_h : i32 = (vp_h * 80) / 100
-                    if card_h > 236 then card_h = 236 end
-                    let cx = (vp_w - card_w) / 2
-                    let cy = (vp_h - card_h) / 2
-                    let btn_x = cx + 28
-                    var btn_y : i32 = cy + 142
-                    let btn_w = card_w - 56
-                    let btn_h = 38
-                    if (btn_y + btn_h) > ((cy + card_h) - 10) then
-                        btn_y = ((cy + card_h) - btn_h) - 10
-                    end
-                    if ((a0 >= btn_x) and (a0 <= (btn_x + btn_w))) and ((a1 >= btn_y) and (a1 <= (btn_y + btn_h))) then
-                        let sub_w = SubmitVaultPassphrase(
-                            ram = ram,
-                            dma_ux = dma_ux,
-                            dma_id = dma_id,
-                            scene = borrow! scene,
-                            vg = borrow! vg,
-                            entropy_cap = entropy_cap,
-                            crypto_cap = crypto_cap,
-                            disk_cap = disk_cap,
-                            clock_cap = clock_cap)
-                        tick_w = tick_w.BitOr(other = sub_w)
+                    let pw = HandleFlowBPointerClick(
+                        ram = ram, dma_ux = dma_ux, dma_id = dma_id,
+                        scene = borrow! scene, vg = borrow! vg,
+                        x = a0, y = a1, vp_w = vp_w, vp_h = vp_h,
+                        nic_cap = nic_cap, entropy_cap = entropy_cap,
+                        crypto_cap = crypto_cap, disk_cap = disk_cap, clock_cap = clock_cap,
+                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                    tick_w = tick_w.BitOr(other = pw)
+                    if (pw == 0u64) or (pw != 0u64) then
+                        if not scene.vault_locked then
+                            let new_hl = ram.LoadU32(offset = 76u32)
+                            if (new_hl >= 48u32) and (new_hl <= 2048u32) then
+                                let (ds, loaded) = sg.DecodeHgalSnapshot(buf = ram, offset = RamHgalOff(), byte_len = new_hl)
+                                if ds == sg.UxOk() then
+                                    scene = loaded
+                                    scene.SetVaultLocked(locked = false)
+                                end
+                            end
+                        end
                     end
                 end
             else
@@ -2857,21 +5015,45 @@ yields u64
         end
     end
 
-    // 3. Persist updated VaultGate, Transient UX, and "HGAL" back to os_ram!
+    // Debounced per-tick FLIP Mesh Persona Discovery Query (sends at most 1 HPQ1 per tick when search input changed!)
+    if scene.vault_locked then
+        if ram.LoadU32(offset = 500u32) != 0u32 then
+            let cl_q = ram.StoreU32(offset = 500u32, value = 0u32)
+            if cl_q == 0u64 then
+                let q_st = SendPersonaQuery(
+                    nic_cap = nic_cap,
+                    ram = ram,
+                    net_tx_io = borrow! net_tx_io,
+                    net_tx_id = net_tx_id,
+                    net_tx_gen = net_tx_gen,
+                    net_tx_len = net_tx_len,
+                    tick_seq = tick_seq)
+                tick_w = tick_w.BitOr(other = q_st.ToU64())
+            end
+        end
+    end
+
+    // 3. Persist updated VaultGate, Transient UX, and active Persona's isolated "HGAL" back to os_ram (and disk on sync)!
     tick_w = tick_w.BitOr(other = StoreVaultGateToRam(ram = ram, vg = vg))
     tick_w = tick_w.BitOr(other = StoreTransientUxToRam(ram = ram, scene = scene))
 
-    let (enc_st, new_hgal_len) = scene.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
-    if enc_st == sg.UxOk() then
-        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 76u32, value = new_hgal_len))
-        if need_disk_flush and (not scene.vault_locked) then
-            let fl_st = PersistHgalAndSuperblockToDisk(
-                disk_cap = disk_cap,
-                dma_ux = dma_ux,
-                dma_id = dma_id,
-                ram = ram,
-                hgal_len = new_hgal_len)
-            tick_w = tick_w.BitOr(other = fl_st.ToU64())
+    if not scene.vault_locked then
+        let (enc_st, new_hgal_len) = scene.EncodeHgalSnapshot(buf = ram, offset = RamHgalOff())
+        if enc_st == sg.UxOk() then
+            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 76u32, value = new_hgal_len))
+            if need_disk_flush then
+                let act_slot = ram.LoadU32(offset = 356u32)
+                if act_slot < 8u32 then
+                    let fl_st = PersistPersonaHgalAndSuperblock(
+                        disk_cap = disk_cap,
+                        dma_ux = dma_ux,
+                        dma_id = dma_id,
+                        ram = ram,
+                        slot = act_slot,
+                        hgal_len = new_hgal_len)
+                    tick_w = tick_w.BitOr(other = fl_st.ToU64())
+                end
+            end
         end
     end
 
@@ -2894,7 +5076,6 @@ yields u64
     tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 256u32, value = cur_locked_u32))
 
     let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
-    let tick_seq = ev_buf.LoadU32(offset = DescTickSeq())
     var ui_state = comp.DefaultShellUiRenderState()
     if tick_w == 0u64 then
         ui_state = BuildShellUiRenderState(ram = ram, lbc_buf = lbc_buf, tick_seq = tick_seq)
@@ -2907,6 +5088,8 @@ yields u64
         a11y = a11y,
         jd = live_jd,
         ui = ui_state,
+        ram_buf = ram,
+        has_ram_buf = true,
         cmd_buf = h3dc_buf,
         fb_buf = fb_buf,
         font_buf = rom_buf,

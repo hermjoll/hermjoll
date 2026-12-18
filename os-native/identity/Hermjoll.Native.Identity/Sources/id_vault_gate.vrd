@@ -436,7 +436,9 @@ has
         let par = dma_buf.LoadU32(offset = 16u32)
         let payload_len = dma_buf.LoadU32(offset = 20u32)
 
-        if ((magic != HvltMagic()) or (ver_flags != HvltVersion().ToU32())) or ((payload_len < 16u32) or (payload_len > 1024u32)) then
+        let hdr_ok = ((magic == HvltMagic()) and (ver_flags == HvltVersion().ToU32())) and ((payload_len >= 16u32) and (payload_len <= 1024u32))
+        let kdf_ok = ((mem_kib >= 8u32) and (mem_kib <= 65536u32)) and (((iters >= 1u32) and (iters <= 16u32)) and ((par >= 1u32) and (par <= 4u32)))
+        if (not hdr_ok) or (not kdf_ok) then
             failed_attempts = failed_attempts.AddSat(other = 1u32)
             let (hl, dl) = ComputeLockoutDeadline(new_failed_attempts = failed_attempts, max_attempts_before_lockout = max_attempts_before_lockout, base_backoff_ticks = base_backoff_ticks, now_ticks = now)
             has_lockout = hl
@@ -541,6 +543,180 @@ has
         lockout_until_ticks = 0u64
         last_activity_ticks = now
         ret idh.IdOk()
+    end
+
+    // Validates and unseals an "HVLT" v1 blob ALREADY staged at dma_buf[OffsetHvltBlock..4096]
+    // using the passphrase at dma_buf[OffsetPassphrase..+pass_len] via live RFC 9106 Argon2id +
+    // ChaCha20-Poly1305 (52-byte header AAD). Used for fail-closed verification of remote SyncedVault
+    // blobs BEFORE persisting anything to local .hdsk!
+    // Unconditionally wipes ALL 4096 secret DMA bytes on any failure, and returns (IdOk(), payload_len)
+    // with the unlocked payload staged in dma_buf[OffsetActiveKeySlot..+payload_len] on success.
+    mut func UnsealVaultFromBuffer
+        crypto_cap : u64
+        clock_cap : u64
+        dma_buf : hw.DmaBuf
+        auth_factor : u8
+        pass_len : u32
+        target_persona_id : u32
+    yields (u16, u32)
+        // Force strict interaction-net ordering on incoming self.state BEFORE touching dma_buf!
+        let prev_state = state
+        if prev_state == 255u8 then
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+        state = VaultStateLocked()
+        active_persona_id = 0u32
+        key_slot_loaded = false
+        unlocked_payload_len = 0u32
+
+        let now = hw.ClockNow(clock_cap = clock_cap)
+        if dma_buf.byte_length < 8192u32 then
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+        if (auth_factor != AuthFactorPassphrase()) or (target_persona_id == 0u32) then
+            let z0 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z0 == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+        if now < last_activity_ticks then
+            let zreg = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zreg == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+        if has_lockout and (now <= lockout_until_ticks) then
+            let z1 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z1 == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+        if (pass_len == 0u32) or (pass_len > 200u32) then
+            let z2 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if z2 == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+
+        // 1. Validate "HVLT" magic, version, Argon2id DoS bounds, and payload bounds.
+        let magic = dma_buf.LoadU32(offset = 0u32)
+        let ver_flags = dma_buf.LoadU32(offset = 4u32)
+        let mem_kib = dma_buf.LoadU32(offset = 8u32)
+        let iters = dma_buf.LoadU32(offset = 12u32)
+        let par = dma_buf.LoadU32(offset = 16u32)
+        let payload_len = dma_buf.LoadU32(offset = 20u32)
+
+        let hdr_ok = ((magic == HvltMagic()) and (ver_flags == HvltVersion().ToU32())) and ((payload_len >= 16u32) and (payload_len <= 1024u32))
+        let kdf_ok = ((mem_kib >= 8u32) and (mem_kib <= 65536u32)) and (((iters >= 1u32) and (iters <= 16u32)) and ((par >= 1u32) and (par <= 4u32)))
+        if (not hdr_ok) or (not kdf_ok) then
+            failed_attempts = failed_attempts.AddSat(other = 1u32)
+            let (hl, dl) = ComputeLockoutDeadline(new_failed_attempts = failed_attempts, max_attempts_before_lockout = max_attempts_before_lockout, base_backoff_ticks = base_backoff_ticks, now_ticks = now)
+            has_lockout = hl
+            lockout_until_ticks = dl
+            let zm = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zm == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+
+        // 2. Stage RFC 9106 Argon2id request and barrier BEFORE CryptoArgon2idDma!
+        let a0 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 0u32, value = mem_kib)
+        let a1 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 4u32, value = iters)
+        let a2 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 8u32, value = par)
+        let a3 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 12u32, value = 32u32)
+        let a4 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 16u32, value = 16u32)
+        let a5 = dma_buf.StoreU32(offset = OffsetArgon2Req() + 20u32, value = pass_len)
+        let a6 = dma_buf.CopyRange(dst_offset = OffsetArgon2Req() + 24u32, src_offset = OffsetHvltHeaderSalt(), length = 16u32)
+        let a7 = dma_buf.CopyRange(dst_offset = OffsetArgon2Req() + 40u32, src_offset = OffsetPassphrase(), length = pass_len)
+        if ((((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))) != 0u64) then
+            let za = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if za == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+
+        let (kdf_st, _) = hw.CryptoArgon2idDma(
+            crypto_cap = crypto_cap,
+            buf = dma_buf,
+            in_offset = OffsetArgon2Req(),
+            in_length = 40u32 + pass_len,
+            out_offset = OffsetWrappingKey(),
+            out_len = 32u32)
+        if kdf_st != 0u32 then
+            failed_attempts = failed_attempts.AddSat(other = 1u32)
+            let (hl, dl) = ComputeLockoutDeadline(new_failed_attempts = failed_attempts, max_attempts_before_lockout = max_attempts_before_lockout, base_backoff_ticks = base_backoff_ticks, now_ticks = now)
+            has_lockout = hl
+            lockout_until_ticks = dl
+            let zk = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zk == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+
+        // 3. Stage ChaCha20-Poly1305 Open request (52-byte header AAD) + zero active key slot and barrier!
+        let c0 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 0u32, src_offset = OffsetWrappingKey(), length = 32u32)
+        let c1 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 32u32, src_offset = OffsetHvltHeaderNonce(), length = 12u32)
+        let c2 = dma_buf.StoreU32(offset = OffsetAeadReq() + 44u32, value = 52u32)
+        let c3 = dma_buf.StoreU32(offset = OffsetAeadReq() + 48u32, value = payload_len)
+        let c4 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 52u32, src_offset = OffsetHvltBlock(), length = 52u32)
+        let c5 = dma_buf.CopyRange(dst_offset = OffsetAeadReq() + 104u32, src_offset = OffsetHvltCiphertext(), length = payload_len + 16u32)
+        let c6 = dma_buf.FillZero(offset = OffsetActiveKeySlot(), length = 1024u32)
+        if ((((c0 + c1) + (c2 + c3)) + ((c4 + c5) + c6)) != 0u64) then
+            let zc = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zc == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+
+        let open_in_len = 120u32 + payload_len
+        let (open_st, _) = hw.CryptoChaChaOpenDma(
+            crypto_cap = crypto_cap,
+            buf = dma_buf,
+            in_offset = OffsetAeadReq(),
+            in_length = open_in_len,
+            out_offset = OffsetActiveKeySlot(),
+            out_capacity = payload_len)
+
+        if open_st != 0u32 then
+            failed_attempts = failed_attempts.AddSat(other = 1u32)
+            let (hl, dl) = ComputeLockoutDeadline(new_failed_attempts = failed_attempts, max_attempts_before_lockout = max_attempts_before_lockout, base_backoff_ticks = base_backoff_ticks, now_ticks = now)
+            has_lockout = hl
+            lockout_until_ticks = dl
+            let zo = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zo == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+
+        // Authenticated unseal succeeded! Wipe passphrase, Argon2id request, wrapping key, and AEAD staging!
+        let w1 = dma_buf.FillZero(offset = OffsetPassphrase(), length = 1024u32)
+        let w2 = dma_buf.FillZero(offset = OffsetAeadReq(), length = 1536u32)
+        if (w1 + w2) != 0u64 then
+            let zw = dma_buf.FillZero(offset = OffsetPassphrase(), length = 4096u32)
+            if zw == 0u64 then
+                ret (idh.ErrVaultLocked(), 0u32)
+            end
+            ret (idh.ErrVaultLocked(), 0u32)
+        end
+
+        state = VaultStateUnlocked()
+        active_persona_id = target_persona_id
+        key_slot_loaded = true
+        unlocked_payload_len = payload_len
+        failed_attempts = 0u32
+        has_lockout = false
+        lockout_until_ticks = 0u64
+        last_activity_ticks = now
+        ret (idh.IdOk(), payload_len)
     end
 
     // Signs a message placed at dma_buf[7712..7712+msg_len] using the unlocked Ed25519 private key.

@@ -92,15 +92,67 @@ public sealed class NativeOsAcceptanceTests
         return buf;
     }
 
-    private static void TypePassphraseAndSubmit(NativeMachineHost host, string passphrase)
+    private static void TypeAscii(NativeMachineHost host, string text)
     {
-        foreach (var ch in passphrase)
+        foreach (var ch in text)
         {
             host.InjectKeyEvent((uint)char.ToUpperInvariant(ch), ch, isPressed: true);
         }
+    }
 
+    private static void TypePassphraseAndSubmit(NativeMachineHost host, string passphrase)
+    {
+        TypeAscii(host, passphrase);
         host.InjectKeyEvent(13u, 0u, isPressed: true); // Enter
         _ = host.StepFrameTick();
+    }
+
+    private static void CreatePersonaViaFlowB(
+        NativeMachineHost host,
+        string name,
+        string passphrase,
+        string? confirmPassphrase = null,
+        bool joinDomain = false)
+    {
+        var confirm = confirmPassphrase ?? passphrase;
+        var totalEvents = name.Length + passphrase.Length + confirm.Length + (joinDomain ? 5 : 4);
+        // Flow B CreateNew starts with focus in Persona Name (2).
+        // Batch into a single hardware tick whenever <= 60 events!
+        TypeAscii(host, name);
+        host.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Domain toggle
+        if (joinDomain)
+        {
+            host.InjectKeyEvent(32u, 32u, isPressed: true); // Space -> Join Domain
+        }
+
+        host.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Passphrase
+        if (totalEvents > 60)
+        {
+            _ = host.StepFrameTick();
+        }
+
+        TypeAscii(host, passphrase);
+        host.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Confirm Passphrase
+        if (totalEvents > 60)
+        {
+            _ = host.StepFrameTick();
+        }
+
+        TypeAscii(host, confirm);
+        host.InjectKeyEvent(13u, 0u, isPressed: true); // Enter -> Create Persona & Unlock
+        _ = host.StepFrameTick();
+    }
+
+    private static string ReadRosterString(NativeMachineHost host, int rosterBaseOffset, int slot, int strOffset, int lenOffset)
+    {
+        var entryOff = rosterBaseOffset + (slot * 320);
+        var len = (int)Math.Min(ReadRamU32(host, entryOff + lenOffset), 32u);
+        if (len <= 0)
+        {
+            return string.Empty;
+        }
+
+        return Encoding.ASCII.GetString(ReadRamSlice(host, entryOff + strOffset, len));
     }
 
     // =========================================================================
@@ -345,22 +397,27 @@ public sealed class NativeOsAcceptanceTests
     }
 
     // =========================================================================
-    // GATE 3: Full 8x8 Cold Boot -> Interactive First-Boot Enrollment ->
-    //         3D Gallery -> Super+L Relock & Zeroization -> Cold Reboot
+    // GATE 3: Zero-Default-User Fresh Boot -> Flow B Create Validation ->
+    //         Multi-Persona Isolation (Admin vs Standard) -> Super+L Zeroization ->
+    //         Cold Reboot Persistence & Cross-Persona Rejection on 8x8 Chip
     // =========================================================================
     [Fact]
     public void ColdBoot_VaultLock_Argon2idUnlock_Interactive3DGallery_And_ColdRebootPersistence_On_8x8_Chip()
     {
-        const string userChosenPassphrase = "atelier-secret-2026";
-        var diskPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r708-{Guid.NewGuid():N}.hdsk");
+        const string alphaPass = "alpha-secret-2026";
+        const string betaPass = "beta-secret-2026";
+        var diskPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r802-{Guid.NewGuid():N}.hdsk");
         try
         {
-            byte[] initialNodeId;
-            float persistedYaw;
-            float persistedY;
-            float persistedFov;
+            byte[] gordonNodeId;
+            float gordonYaw;
+            float gordonY;
+            float gordonFov;
+            float workYaw;
+            float workY;
+            float workFov;
 
-            // --- SESSION 1: FIRST BOOT ON BLANK .hdsk DISK (INTERACTIVE ENROLLMENT, ZERO HARDCODED SECRET!) ---
+            // --- SESSION 1: FRESH BOOT ON BLANK .hdsk DISK (ZERO DEFAULT USER!) ---
             using (var host1 = new NativeMachineHost(new NativeMachineConfig(
                 Profile: ChipProfileKind.DesktopNative,
                 DiskImagePath: diskPath,
@@ -375,29 +432,36 @@ public sealed class NativeOsAcceptanceTests
                 Assert.True(boot.Succeeded, boot.ErrorReason);
                 Assert.Equal(1UL, host1.Display.FrameSequence);
 
-                // Verify blank-disk first boot starts strictly Locked & un-enrolled with real NotoSans-Hermjoll.hvgf!
+                // SPEC-UX-LOGIN-LOCK-SCREEN Section 6.1: Zero Default User on Fresh Boot!
                 Assert.Equal(0x534F_4A48u, ReadRamU32(host1, 0));   // "HJOS"
                 Assert.Equal(1u, ReadRamU32(host1, 4));             // FirstBoot
-                Assert.Equal(0u, ReadRamU32(host1, 272));           // vault_enrolled == 0 (no hardcoded secret!)
+                Assert.Equal(0u, ReadRamU32(host1, 272));           // vault_enrolled == 0
+                Assert.Equal(0u, ReadRamU32(host1, 352));           // local_persona_count == 0
+                Assert.Equal(2u, ReadRamU32(host1, 364));           // login_mode == CreateNew (2)
+                Assert.Equal(2u, ReadRamU32(host1, 368));           // login_focus == CreateName (2)
                 Assert.Equal(1u, ReadRamU32(host1, 8));             // vault_locked == 1
                 Assert.Equal(1u, ReadRamU32(host1, 92));            // vault_blank_mode == 1
                 Assert.Equal(0u, ReadRamU32(host1, 88));            // 0 compartment cards while locked
                 Assert.Equal(1u, ReadRamU32(host1, 220));           // NotoSans-Hermjoll.hvgf parsed from BootRomBufferCap!
                 Assert.True(ReadRamU32(host1, 84) > 0u);            // Real HVGF glyph commands emitted!
-                Assert.All(ReadRamSlice(host1, 32, 32), static b => Assert.Equal(0, b)); // Zero identity until enrolled!
+                Assert.All(ReadRamSlice(host1, 32, 32), static b => Assert.Equal(0, b));   // Zero NodeId until created!
+                Assert.All(ReadRamSlice(host1, 412, 32), static b => Assert.Equal(0, b));  // Zero admin_persona_id!
+
+                // Verify ZERO "HVLT" / "HDSK" / "HPRS" blocks written to blank .hdsk disk!
+                Assert.Equal(0UL, host1.Disk.TotalBlocksWritten);
 
                 var lockedHash = host1.Display.ComputeFrontBufferSha256();
                 Assert.NotEqual(ContentHash.Zero, lockedHash);
 
-                // Top-left corner (16, 16) in locked Pre-3D mode MUST be pure LightAtelier backdrop (236, 233, 226, 255)!
+                // Pixel (16, 16) in locked Pre-3D mode MUST be pure LightAtelier backdrop (236, 233, 226, 255)!
                 host1.Display.CopyFrontBufferSnapshot(out var lockedMode, out var lockedPixels);
                 var tlOff = (16 * (int)lockedMode.StrideBytes) + (16 * 4);
                 Assert.Equal(236, lockedPixels[tlOff + 0]);
                 Assert.Equal(233, lockedPixels[tlOff + 1]);
                 Assert.Equal(226, lockedPixels[tlOff + 2]);
 
-                // [H-2 & M-6] While locked, Layer 1 shortcuts, pointer drag/wheel, TrigSetLiveCodeSrc, TrigRunLiveCode,
-                // and empty Enter MUST all be blocked!
+                // While locked, Layer 1 shortcuts, pointer drag/wheel, TrigSetLiveCodeSrc, TrigRunLiveCode,
+                // and empty Create submit MUST all be blocked!
                 var lockedYaw = ReadRamF32(host1, 104);
                 var lockedY = ReadRamF32(host1, 108);
                 var lockedFov = ReadRamF32(host1, 112);
@@ -409,10 +473,11 @@ public sealed class NativeOsAcceptanceTests
                 host1.InjectPointerEvent(NativeMachineHost.EventPointerWheel, 480, 270, wheelDeltaY: 120);
                 host1.InjectHardwareSignal(TrigSetLiveCodeSrc, auxPayload: Encoding.UTF8.GetBytes("func Main yields i32 ret 1 end"));
                 host1.InjectHardwareSignal(TrigRunLiveCode);
-                host1.InjectKeyEvent(13u, 0u, isPressed: true); // Empty Enter
+                host1.InjectKeyEvent(13u, 0u, isPressed: true); // Empty Enter -> Name Required (2)
                 _ = host1.StepFrameTick();
                 Assert.Equal(1u, ReadRamU32(host1, 8));
-                Assert.Equal(0u, ReadRamU32(host1, 272)); // still un-enrolled
+                Assert.Equal(0u, ReadRamU32(host1, 352)); // still 0 local personas
+                Assert.Equal(2u, ReadRamU32(host1, 284)); // AuthErrNameRequired
                 Assert.Equal(0u, ReadRamU32(host1, 96));
                 Assert.Equal(0u, ReadRamU32(host1, 100));
                 Assert.Equal(lockedYaw, ReadRamF32(host1, 104));
@@ -421,20 +486,66 @@ public sealed class NativeOsAcceptanceTests
                 Assert.Equal(49u, ReadRamU32(host1, 204)); // default live code source untouched!
                 Assert.Equal(0u, ReadRamU32(host1, 200));  // run_count == 0
 
-                // [H-3] Interactive First-Boot Enrollment with user-chosen passphrase -> generates real Ed25519 identity,
-                // seals "HVLT" to Disk Block 4 with RFC 9106 Argon2id + ChaCha20-Poly1305, persists "HDSK"+"HGAL", unlocks!
-                TypePassphraseAndSubmit(host1, userChosenPassphrase);
+                // Create Persona Form Negative Control (a): Name filled, empty Passphrase -> AuthErrPassRequired (3)!
+                TypeAscii(host1, "Gordon");
+                host1.InjectKeyEvent(13u, 0u, isPressed: true);
+                _ = host1.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(host1, 8));
+                Assert.Equal(0u, ReadRamU32(host1, 352));
+                Assert.Equal(3u, ReadRamU32(host1, 284)); // AuthErrPassRequired
+
+                // Create Persona Form Negative Control (b): Confirm Passphrase Mismatch -> AuthErrPassMismatch (4) + FULL zeroization!
+                host1.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Domain
+                host1.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Passphrase
+                TypeAscii(host1, alphaPass);
+                host1.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Confirm
+                _ = host1.StepFrameTick();
+                TypeAscii(host1, "mismatched-confirm");
+                host1.InjectKeyEvent(13u, 0u, isPressed: true); // Enter
+                _ = host1.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(host1, 8));
+                Assert.Equal(0u, ReadRamU32(host1, 352));
+                Assert.Equal(4u, ReadRamU32(host1, 284)); // AuthErrPassMismatch
+                Assert.All(ReadRamSlice(host1, 640, 256), static b => Assert.Equal(0, b));  // Passphrase wiped!
+                Assert.All(ReadRamSlice(host1, 9216, 256), static b => Assert.Equal(0, b)); // Confirm passphrase wiped!
+                Assert.All(ReadVaultDmaSlice(host1, 4096, 256), static b => Assert.Equal(0, b));
+                Assert.Equal(0UL, host1.Disk.TotalBlocksWritten); // STILL zero disk writes!
+
+                // Create Persona 1 ("Gordon", Personal Domain -> "gordon.personal", alphaPass):
+                // Name "Gordon" is still in CreateName box; click Passphrase box or Tab from Confirm -> Name -> Domain -> Pass -> Confirm!
+                // On 960x540 Flow B card (cx=120, cy=65, rail_w=273, rx=393, px=415, c_pass_y=247, c_conf_y=305):
+                host1.InjectPointerEvent(NativeMachineHost.EventPointerDown, 460, 260, buttons: 1u); // Focus Passphrase
+                _ = host1.StepFrameTick();
+                TypeAscii(host1, alphaPass);
+                host1.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Confirm
+                _ = host1.StepFrameTick();
+                TypeAscii(host1, alphaPass);
+                host1.InjectKeyEvent(13u, 0u, isPressed: true); // Enter -> Create Persona & Unlock!
+                _ = host1.StepFrameTick();
+
                 Assert.Equal(1u, ReadRamU32(host1, 272)); // vault_enrolled == 1
+                Assert.Equal(1u, ReadRamU32(host1, 352)); // local_persona_count == 1
+                Assert.Equal(0u, ReadRamU32(host1, 356)); // active_slot_idx == 0
+                Assert.Equal(1u, ReadRamU32(host1, 376)); // First Persona receives MachineAdminCapSet (is_machine_admin == 1)!
+                Assert.Equal(1u, ReadRamU32(host1, 10240 + 4)); // HPRS slot 0 is_machine_admin == 1
+                Assert.Equal("Gordon", ReadRosterString(host1, 10240, 0, 136, 8));
+                Assert.Equal("gordon.personal", ReadRosterString(host1, 10240, 0, 168, 12));
                 Assert.Equal(0u, ReadRamU32(host1, 8));   // vault_locked == 0
                 Assert.Equal(0u, ReadRamU32(host1, 92));  // vault_blank_mode == 0
                 Assert.True(ReadRamU32(host1, 88) >= 3u); // Visible 3:4 curved portrait compartments rendered!
                 Assert.True(ReadRamU32(host1, 84) >= 20u);// Live UTC Clock HUD + NotoSans HVGF glyphs rendered!
 
-                initialNodeId = ReadRamSlice(host1, 32, 32);
-                Assert.Contains(initialNodeId, static b => b != 0);
+                gordonNodeId = ReadRamSlice(host1, 32, 32);
+                Assert.Contains(gordonNodeId, static b => b != 0);
 
-                // ALL 256 passphrase RAM bytes + DMA passphrase slot MUST be strictly zeroized!
+                // [MEDIUM-1] Verify SubmitCreateNewPersona restored unlocked 64B Ed25519 keypair into VaultGate OffsetActiveKeySlot (5120..5184)!
+                var activeKeySlotAfterCreate = ReadVaultDmaSlice(host1, 5120, 64);
+                Assert.Contains(activeKeySlotAfterCreate, static b => b != 0);
+                Assert.Equal(ReadRamSlice(host1, 288, 64), activeKeySlotAfterCreate);
+
+                // ALL 256 passphrase RAM + 256 confirm RAM + 256 DMA passphrase bytes MUST be zeroized!
                 Assert.All(ReadRamSlice(host1, 640, 256), static b => Assert.Equal(0, b));
+                Assert.All(ReadRamSlice(host1, 9216, 256), static b => Assert.Equal(0, b));
                 Assert.All(ReadVaultDmaSlice(host1, 4096, 256), static b => Assert.Equal(0, b));
 
                 var unlockedHash = host1.Display.ComputeFrontBufferSha256();
@@ -446,24 +557,23 @@ public sealed class NativeOsAcceptanceTests
                 Assert.Equal(800u, host1.Display.ActiveMode.Width);
                 Assert.Equal(450u, host1.Display.ActiveMode.Height);
 
-                // Middle-mouse drag yaw orbit + Y-pan!
+                // Middle-mouse drag yaw orbit + Y-pan + wheel FOV zoom for Gordon!
                 var yawBefore = ReadRamF32(host1, 104);
                 var yBefore = ReadRamF32(host1, 108);
                 host1.InjectPointerEvent(NativeMachineHost.EventPointerDown, 400, 225, buttons: 4u);
                 host1.InjectPointerEvent(NativeMachineHost.EventPointerMove, 460, 265, buttons: 4u, dx: 60, dy: 40);
                 host1.InjectPointerEvent(NativeMachineHost.EventPointerUp, 460, 265, buttons: 0u);
                 _ = host1.StepFrameTick();
-                persistedYaw = ReadRamF32(host1, 104);
-                persistedY = ReadRamF32(host1, 108);
-                Assert.NotEqual(yawBefore, persistedYaw);
-                Assert.NotEqual(yBefore, persistedY);
+                gordonYaw = ReadRamF32(host1, 104);
+                gordonY = ReadRamF32(host1, 108);
+                Assert.NotEqual(yawBefore, gordonYaw);
+                Assert.NotEqual(yBefore, gordonY);
 
-                // Mouse-wheel FOV zoom!
                 var fovBefore = ReadRamF32(host1, 112);
                 host1.InjectPointerEvent(NativeMachineHost.EventPointerWheel, 400, 225, wheelDeltaY: 120);
                 _ = host1.StepFrameTick();
-                persistedFov = ReadRamF32(host1, 112);
-                Assert.True(persistedFov < fovBefore, $"Expected FOV zoom-in ({persistedFov} < {fovBefore}).");
+                gordonFov = ReadRamF32(host1, 112);
+                Assert.True(gordonFov < fovBefore, $"Expected FOV zoom-in ({gordonFov} < {fovBefore}).");
 
                 // Alt Semantic Overlay + Ctrl+N Companion Sheet + Esc dismiss!
                 host1.InjectKeyEvent(18u, 0u, isPressed: true);
@@ -479,45 +589,81 @@ public sealed class NativeOsAcceptanceTests
                 Assert.Equal(0u, ReadRamU32(host1, 96));
                 Assert.Equal(0u, ReadRamU32(host1, 100));
 
-                // Persist updated "HGAL" + "HDSK" checkpoint to .hdsk disk!
+                // Persist Gordon's isolated "HGAL" + "HPRS" + "HDSK" checkpoint!
                 host1.InjectHardwareSignal(TrigCheckpointSync);
                 _ = host1.StepFrameTick();
 
-                // Super+L immediate Vault Relock -> returns to Pre-3D blank space & zeroizes ALL secrets!
+                // Super+L immediate Vault Relock -> returns to Flow B blank space & zeroizes ALL secrets + HGAL!
                 host1.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u);
                 _ = host1.StepFrameTick();
                 Assert.Equal(1u, ReadRamU32(host1, 8));
                 Assert.Equal(1u, ReadRamU32(host1, 92));
                 Assert.Equal(0u, ReadRamU32(host1, 88));
-                Assert.All(ReadRamSlice(host1, 288, 64), static b => Assert.Equal(0, b));     // Active Ed25519 keypair wiped!
-                Assert.All(ReadRamSlice(host1, 640, 256), static b => Assert.Equal(0, b));    // All 256 passphrase RAM bytes wiped!
-                Assert.All(ReadVaultDmaSlice(host1, 4096, 4096), static b => Assert.Equal(0, b)); // Entire 4 KiB Vault DMA wiped!
+                Assert.Equal(0u, ReadRamU32(host1, 364)); // LoginModeUnlockLocal pre-selecting Gordon!
+                Assert.All(ReadRamSlice(host1, 288, 64), static b => Assert.Equal(0, b));      // Active Ed25519 keypair wiped!
+                Assert.All(ReadRamSlice(host1, 640, 256), static b => Assert.Equal(0, b));     // Passphrase RAM wiped!
+                Assert.All(ReadRamSlice(host1, 9216, 256), static b => Assert.Equal(0, b));    // Confirm RAM wiped!
+                Assert.All(ReadRamSlice(host1, 1024, 2048), static b => Assert.Equal(0, b));   // Active HGAL wiped on lock!
+                Assert.All(ReadVaultDmaSlice(host1, 4096, 4096), static b => Assert.Equal(0, b));
 
-                // Wrong passphrase MUST be rejected via live Argon2id + ChaCha20-Poly1305, set vault_auth_failed, and wipe ALL 256 passphrase bytes!
+                // Wrong passphrase MUST be rejected via live Argon2id + ChaCha20-Poly1305 and wipe passphrase!
                 TypePassphraseAndSubmit(host1, "wrong-passphrase-999");
                 Assert.Equal(1u, ReadRamU32(host1, 8));
-                Assert.Equal(1u, ReadRamU32(host1, 284)); // vault_auth_failed == 1
+                Assert.Equal(1u, ReadRamU32(host1, 284)); // AuthErrInvalidPass
                 Assert.True(ReadRamU32(host1, 12) >= 1u);
                 Assert.All(ReadRamSlice(host1, 640, 256), static b => Assert.Equal(0, b));
                 Assert.All(ReadVaultDmaSlice(host1, 4096, 256), static b => Assert.Equal(0, b));
 
-                // Typing + Backspace clears vault_auth_failed, deletes trailing byte, and clicking the amber Unlock button unlocks!
-                foreach (var ch in userChosenPassphrase + "X")
-                {
-                    host1.InjectKeyEvent((uint)char.ToUpperInvariant(ch), ch, isPressed: true);
-                }
-
+                // Typing + Backspace + clicking the Flow B bronze "UNLOCK VAULT" button on 800x450 viewport unlocks!
+                // Flow B on 800x450: card_w=704, card_h=369, cx=48, cy=40, rail_w=267, rx=315, px=337, unlock_btn_y=cy+234=274..312.
+                TypeAscii(host1, alphaPass + "X");
                 host1.InjectKeyEvent(8u, 0u, isPressed: true); // Backspace removes trailing 'X'
                 _ = host1.StepFrameTick();
-                Assert.Equal(0u, ReadRamU32(host1, 284)); // vault_auth_failed cleared on typing/backspace
-                Assert.Equal((uint)userChosenPassphrase.Length, ReadRamU32(host1, 120));
-                Assert.Equal(0, ReadRamSlice(host1, 640 + userChosenPassphrase.Length, 1)[0]);
+                Assert.Equal(0u, ReadRamU32(host1, 284));
+                Assert.Equal((uint)alphaPass.Length, ReadRamU32(host1, 120));
+                Assert.Equal(0, ReadRamSlice(host1, 640 + alphaPass.Length, 1)[0]);
 
-                // Click inside the centered amber Unlock button on 800x450 viewport (card 420x236 at cx=190, cy=107 -> btn y=249..287).
-                host1.InjectPointerEvent(NativeMachineHost.EventPointerDown, 400, 265, buttons: 1u);
+                host1.InjectPointerEvent(NativeMachineHost.EventPointerDown, 450, 290, buttons: 1u);
                 _ = host1.StepFrameTick();
                 Assert.Equal(0u, ReadRamU32(host1, 8));
                 Assert.Equal(0u, ReadRamU32(host1, 284));
+
+                // Super+L lock, type a partial passphrase, then click "+ NEW PERSONA" in left rail:
+                // MUST zeroize the partial passphrase AND switch to Create New Persona mode!
+                host1.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u);
+                _ = host1.StepFrameTick();
+                TypeAscii(host1, "partial-secret");
+                _ = host1.StepFrameTick();
+                Assert.Equal(14u, ReadRamU32(host1, 120));
+                // "+ NEW PERSONA" button on 800x450: lx=60..303, new_btn_y=40+369-44=365..397
+                host1.InjectPointerEvent(NativeMachineHost.EventPointerDown, 140, 380, buttons: 1u);
+                _ = host1.StepFrameTick();
+                Assert.Equal(2u, ReadRamU32(host1, 364)); // LoginModeCreateNew
+                Assert.All(ReadRamSlice(host1, 640, 256), static b => Assert.Equal(0, b)); // Partial passphrase wiped!
+
+                // Create Persona 2 ("Work@acme.corp", betaPass) -> MUST receive is_machine_admin == 0!
+                CreatePersonaViaFlowB(host1, "Work@acme.corp", betaPass, joinDomain: true);
+                Assert.Equal(0u, ReadRamU32(host1, 8));
+                Assert.Equal(2u, ReadRamU32(host1, 352)); // local_persona_count == 2
+                Assert.Equal(1u, ReadRamU32(host1, 356)); // active_slot_idx == 1
+                Assert.Equal(0u, ReadRamU32(host1, 376)); // Subsequent Persona MUST NOT receive MachineAdminCapSet!
+                Assert.Equal(0u, ReadRamU32(host1, 10240 + 320 + 4)); // HPRS slot 1 is_machine_admin == 0
+                Assert.Equal("Work", ReadRosterString(host1, 10240, 1, 136, 8));
+                Assert.Equal("acme.corp", ReadRosterString(host1, 10240, 1, 168, 12));
+
+                // Verify Work has its OWN fresh default Gallery pose (NOT Gordon's modified pose!), then move Work's camera!
+                Assert.NotEqual(gordonYaw, ReadRamF32(host1, 104));
+                host1.InjectPointerEvent(NativeMachineHost.EventPointerDown, 400, 225, buttons: 4u);
+                host1.InjectPointerEvent(NativeMachineHost.EventPointerMove, 330, 195, buttons: 4u, dx: -70, dy: -30);
+                host1.InjectPointerEvent(NativeMachineHost.EventPointerUp, 330, 195, buttons: 0u);
+                host1.InjectPointerEvent(NativeMachineHost.EventPointerWheel, 400, 225, wheelDeltaY: -120);
+                host1.InjectHardwareSignal(TrigCheckpointSync);
+                _ = host1.StepFrameTick();
+                workYaw = ReadRamF32(host1, 104);
+                workY = ReadRamF32(host1, 108);
+                workFov = ReadRamF32(host1, 112);
+                Assert.NotEqual(gordonYaw, workYaw);
+                Assert.NotEqual(gordonFov, workFov);
             }
 
             // --- SESSION 2: BRAND-NEW SILICON COLD REBOOT AGAINST THE SAME .hdsk FILE ---
@@ -525,7 +671,7 @@ public sealed class NativeOsAcceptanceTests
                 Profile: ChipProfileKind.DesktopNative,
                 DiskImagePath: diskPath,
                 DiskBlockCount: 256,
-                DeterministicEntropySeed: 0x9999_8888_7777_6666UL, // DIFFERENT entropy seed proves NodeId came from .hdsk!
+                DeterministicEntropySeed: 0x9999_8888_7777_6666UL, // DIFFERENT entropy seed proves identities came from .hdsk!
                 UtcClockSource: FixedClockSource,
                 InitialWidth: 800,
                 InitialHeight: 450));
@@ -536,19 +682,56 @@ public sealed class NativeOsAcceptanceTests
 
             Assert.Equal(2u, ReadRamU32(host2, 4));    // boot_mode == ColdReboot
             Assert.Equal(1u, ReadRamU32(host2, 272));  // vault_enrolled == 1
+            Assert.Equal(2u, ReadRamU32(host2, 352));  // local_persona_count == 2!
             Assert.Equal(2UL, ReadRamU64(host2, 16));  // boot_count == 2
             Assert.Equal(1u, ReadRamU32(host2, 8));    // strictly Locked on cold reboot!
             Assert.Equal(1u, ReadRamU32(host2, 92));   // Pre-3D blank space!
-            Assert.Equal(initialNodeId, ReadRamSlice(host2, 32, 32));
+            Assert.Equal(0u, ReadRamU32(host2, 364));  // LoginModeUnlockLocal
+            Assert.Equal(1u, ReadRamU32(host2, 360));  // last_active_slot == 1 ("Work") pre-selected!
+            Assert.Equal("Gordon", ReadRosterString(host2, 10240, 0, 136, 8));
+            Assert.Equal("Work", ReadRosterString(host2, 10240, 1, 136, 8));
+            Assert.Equal(1u, ReadRamU32(host2, 10240 + 4));       // Gordon is_machine_admin == 1
+            Assert.Equal(0u, ReadRamU32(host2, 10240 + 320 + 4)); // Work is_machine_admin == 0
+            Assert.Equal(gordonNodeId, ReadRamSlice(host2, 32, 32));
             Assert.All(ReadRamSlice(host2, 288, 64), static b => Assert.Equal(0, b));
+            Assert.All(ReadRamSlice(host2, 1024, 2048), static b => Assert.Equal(0, b));
 
-            // Unlock with the enrolled passphrase -> verify persisted 3D Gallery camera pose survived cold reboot!
-            TypePassphraseAndSubmit(host2, userChosenPassphrase);
+            // Per-Persona Vault Isolation Negative Control (a): Work (slot 1) MUST reject Gordon's alphaPass!
+            TypePassphraseAndSubmit(host2, alphaPass);
+            Assert.Equal(1u, ReadRamU32(host2, 8));
+            Assert.Equal(1u, ReadRamU32(host2, 284));
+
+            // Select Gordon (slot 0) via Up arrow -> Gordon MUST reject Work's betaPass!
+            host2.InjectKeyEvent(38u, 0u, isPressed: true); // Up -> slot 0 (Gordon)
+            _ = host2.StepFrameTick();
+            Assert.Equal(0u, ReadRamU32(host2, 360));
+            TypePassphraseAndSubmit(host2, betaPass);
+            Assert.Equal(1u, ReadRamU32(host2, 8));
+            Assert.Equal(1u, ReadRamU32(host2, 284));
+
+            // Unlock Gordon with alphaPass -> restores Gordon's EXACT persisted pose & MachineAdminCapSet!
+            TypePassphraseAndSubmit(host2, alphaPass);
             Assert.Equal(0u, ReadRamU32(host2, 8));
-            Assert.Equal(0u, ReadRamU32(host2, 92));
-            Assert.Equal(persistedYaw, ReadRamF32(host2, 104), precision: 3);
-            Assert.Equal(persistedY, ReadRamF32(host2, 108), precision: 3);
-            Assert.Equal(persistedFov, ReadRamF32(host2, 112), precision: 3);
+            Assert.Equal(0u, ReadRamU32(host2, 356)); // active_slot_idx == 0
+            Assert.Equal(1u, ReadRamU32(host2, 376)); // is_machine_admin == 1
+            Assert.Equal(gordonYaw, ReadRamF32(host2, 104), precision: 3);
+            Assert.Equal(gordonY, ReadRamF32(host2, 108), precision: 3);
+            Assert.Equal(gordonFov, ReadRamF32(host2, 112), precision: 3);
+
+            // Lock via Super+L, click Work (slot 1) in left rail, unlock with betaPass -> restores Work's INDEPENDENT pose!
+            host2.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u);
+            _ = host2.StepFrameTick();
+            // On 800x450: lx=60..303, list_y=40+66=106, row 0 = 106..144, row 1 = 148..186
+            host2.InjectPointerEvent(NativeMachineHost.EventPointerDown, 140, 165, buttons: 1u);
+            _ = host2.StepFrameTick();
+            Assert.Equal(1u, ReadRamU32(host2, 360));
+            TypePassphraseAndSubmit(host2, betaPass);
+            Assert.Equal(0u, ReadRamU32(host2, 8));
+            Assert.Equal(1u, ReadRamU32(host2, 356)); // active_slot_idx == 1
+            Assert.Equal(0u, ReadRamU32(host2, 376)); // is_machine_admin == 0
+            Assert.Equal(workYaw, ReadRamF32(host2, 104), precision: 3);
+            Assert.Equal(workY, ReadRamF32(host2, 108), precision: 3);
+            Assert.Equal(workFov, ReadRamF32(host2, 112), precision: 3);
         }
         finally
         {
@@ -590,9 +773,9 @@ public sealed class NativeOsAcceptanceTests
         Assert.True(alice.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
         Assert.True(bob.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
 
-        // Interactively enroll both nodes so each has a real hardware Ed25519 identity keypair!
-        TypePassphraseAndSubmit(alice, "alice-pass-r708");
-        TypePassphraseAndSubmit(bob, "bob-pass-r708");
+        // Interactively create Personas on both nodes via Flow B so each has a real hardware Ed25519 identity keypair!
+        CreatePersonaViaFlowB(alice, "Alice", "alice-pass-r802");
+        CreatePersonaViaFlowB(bob, "Bob", "bob-pass-r802");
         Assert.Equal(0u, ReadRamU32(alice, 8));
         Assert.Equal(0u, ReadRamU32(bob, 8));
 
@@ -698,6 +881,20 @@ public sealed class NativeOsAcceptanceTests
         _ = bob.StepFrameTick();
         Assert.Equal(133u, ReadRamU32(bob, 144));
         Assert.True(ReadRamU32(bob, 280) > rejectsBefore);
+
+        // 7. [HIGH-2] Super+L relock MUST wipe ALL volatile PQ-FLIP peer session keys (RamFlipPeersOff 4096..5376),
+        //    FLIP telemetry (136..204), active NodeId (32..64), and lbc_buf (0..8192)!
+        Assert.Contains(ReadRamSlice(bob, 4096, 1280), static b => b != 0);
+        bob.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+        _ = bob.StepFrameTick();
+        Assert.Equal(1u, ReadRamU32(bob, 8)); // locked
+        Assert.All(ReadRamSlice(bob, 4096, 1280), static b => Assert.Equal(0, b)); // RamFlipPeersOff wiped!
+        Assert.All(ReadRamSlice(bob, 136, 68), static b => Assert.Equal(0, b));    // FLIP & live-code telemetry wiped!
+        Assert.Equal(49u, ReadRamU32(bob, 204));                                   // Default live code source restored!
+        Assert.All(ReadRamSlice(bob, 32, 32), static b => Assert.Equal(0, b));     // Active NodeId wiped!
+        var lbcAfterLock = new byte[8192];
+        bob.ReadLbcCoprocessorBytes(0, lbcAfterLock);
+        Assert.All(lbcAfterLock, static b => Assert.Equal(0, b));                  // Live-code buffer wiped!
     }
 
     // =========================================================================
@@ -723,8 +920,8 @@ public sealed class NativeOsAcceptanceTests
         Assert.Equal(49u, ReadRamU32(host, 204)); // untouched
         Assert.Equal(0u, ReadRamU32(host, 200));  // never ran!
 
-        // Enroll & unlock vault!
-        TypePassphraseAndSubmit(host, "live-code-pass");
+        // Create Persona & unlock vault via Flow B!
+        CreatePersonaViaFlowB(host, "Dev", "live-code-pass");
         Assert.Equal(0u, ReadRamU32(host, 8));
 
         // 1. Trigger Run on preloaded Verdandi snippet -> compiles on-chip, validates on-chip, executes in ISOLATED sandbox -> 100!
@@ -798,6 +995,16 @@ public sealed class NativeOsAcceptanceTests
         StageRawCoprocessorRequest(host, capEncoded.Value!);
         _ = host.StepFrameTick();
         Assert.False(host.LastLbcExecutionSucceeded);
+
+        // 5. [HIGH-2] Super+L relock wipes Live Verdandi Code buffer & resets run_count and source back to default!
+        host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+        _ = host.StepFrameTick();
+        Assert.Equal(1u, ReadRamU32(host, 8));
+        Assert.Equal(0u, ReadRamU32(host, 200)); // run_count wiped!
+        Assert.Equal(49u, ReadRamU32(host, 204)); // default live code length restored!
+        var wipedLbc = new byte[8192];
+        host.ReadLbcCoprocessorBytes(0, wipedLbc);
+        Assert.All(wipedLbc, static b => Assert.Equal(0, b));
     }
 
     // =========================================================================
@@ -821,7 +1028,7 @@ public sealed class NativeOsAcceptanceTests
                 EnableReplayRecording: true)))
             {
                 Assert.True(hostA.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
-                TypePassphraseAndSubmit(hostA, "replay-pass-r708");
+                CreatePersonaViaFlowB(hostA, "ReplayUser", "replay-pass-r802");
                 Assert.Equal(0u, ReadRamU32(hostA, 8));
                 hostA.InjectPointerEvent(NativeMachineHost.EventPointerDown, 320, 180, buttons: 4u);
                 hostA.InjectPointerEvent(NativeMachineHost.EventPointerMove, 360, 200, buttons: 4u, dx: 40, dy: 20);
@@ -871,7 +1078,7 @@ public sealed class NativeOsAcceptanceTests
                 ReplayInput: loadedReplay)))
             {
                 Assert.True(hostB.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
-                TypePassphraseAndSubmit(hostB, "replay-pass-r708");
+                CreatePersonaViaFlowB(hostB, "ReplayUser", "replay-pass-r802");
                 Assert.Equal(0u, ReadRamU32(hostB, 8));
                 hostB.InjectPointerEvent(NativeMachineHost.EventPointerDown, 320, 180, buttons: 4u);
                 hostB.InjectPointerEvent(NativeMachineHost.EventPointerMove, 360, 200, buttons: 4u, dx: 40, dy: 20);
@@ -906,6 +1113,443 @@ public sealed class NativeOsAcceptanceTests
         finally
         {
             bench.Dispose();
+        }
+    }
+
+    // =========================================================================
+    // GATE 7: Live 2-Node PQ-FLIP Mesh Persona Search & Permanent Remote Enrollment
+    //         ("Always Enroll" + Fail-Closed Bad Passphrase/Sig + Offline Cold Reboot)
+    // =========================================================================
+    [Fact]
+    public void LiveTwoNode_FlipMeshPersonaSearch_FailClosedBadPassphrase_And_PermanentRemoteEnrollment_On_8x8_Chip()
+    {
+        const string alicePass = "mesh-alice-key";
+        var diskAPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r802-alice-{Guid.NewGuid():N}.hdsk");
+        var diskBPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r802-bob-{Guid.NewGuid():N}.hdsk");
+        try
+        {
+            var switchBackend = new CapturingSwitchBackend();
+            const ulong aliceHw = 0x0248_4A00_0000_0011UL;
+            const ulong bobHw = 0x0248_4A00_0000_0022UL;
+            byte[] alicePersonaId;
+
+            using (var machineA = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.DesktopNative,
+                DiskImagePath: diskAPath,
+                DiskBlockCount: 256,
+                NicBackend: switchBackend,
+                NicHwAddr: aliceHw,
+                DeterministicEntropySeed: 0x0A11_CE00_0000_0001UL,
+                UtcClockSource: FixedClockSource,
+                InitialWidth: 960,
+                InitialHeight: 540)))
+            using (var machineB = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.DesktopNative,
+                DiskImagePath: diskBPath,
+                DiskBlockCount: 256,
+                NicBackend: switchBackend,
+                NicHwAddr: bobHw,
+                DeterministicEntropySeed: 0x0B0B_0000_0000_0002UL,
+                UtcClockSource: FixedClockSource,
+                InitialWidth: 960,
+                InitialHeight: 540)))
+            {
+                Assert.True(machineA.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
+                Assert.True(machineB.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
+
+                // 1. Machine A creates Persona "Alice" ("alice.personal", passphrase "mesh-alice-key").
+                CreatePersonaViaFlowB(machineA, "Alice", alicePass);
+                Assert.Equal(0u, ReadRamU32(machineA, 8));
+                Assert.Equal(1u, ReadRamU32(machineA, 352));
+                Assert.Equal("Alice", ReadRosterString(machineA, 10240, 0, 136, 8));
+                Assert.Equal("alice.personal", ReadRosterString(machineA, 10240, 0, 168, 12));
+                alicePersonaId = ReadRamSlice(machineA, 32, 32);
+
+                // Verify Machine B booted on brand-new blank Disk B with 0 local Personas & 0 disk writes!
+                Assert.Equal(1u, ReadRamU32(machineB, 8));
+                Assert.Equal(0u, ReadRamU32(machineB, 352));
+                Assert.Equal(0UL, machineB.Disk.TotalBlocksWritten);
+
+                // 2. Machine B clicks Flow B left-rail Search box (960x540: cx=120, cy=65 -> lx=132..381, search_y=79..107)
+                //    and types "alice" -> broadcasts HPQ1 query over VirtualSwitchBackend!
+                machineB.InjectPointerEvent(NativeMachineHost.EventPointerDown, 200, 92, buttons: 1u);
+                _ = machineB.StepFrameTick();
+                Assert.Equal(0u, ReadRamU32(machineB, 368)); // LoginFocusSearch
+
+                TypeAscii(machineB, "alice");
+                _ = machineB.StepFrameTick();
+                Assert.True(ReadRamU32(machineB, 476) >= 1u, "Expected Machine B to broadcast HPQ1 persona query.");
+
+                // Machine A responds with Ed25519-signed HPA1; Machine B verifies SHA-256(pub) + Ed25519Verify!
+                _ = machineA.StepFrameTick();
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 380)); // remote_hit_count == 1!
+                Assert.Equal("Alice", ReadRosterString(machineB, 13312, 0, 136, 8));
+                Assert.Equal("alice.personal", ReadRosterString(machineB, 13312, 0, 168, 12));
+
+                // 3. Negative Control (a): Forged HPA1 with corrupted Ed25519 signature MUST fail closed!
+                var rejectsBefore = ReadRamU32(machineB, 276);
+                var forgedHpa1 = new byte[244];
+                BinaryPrimitives.WriteUInt32LittleEndian(forgedHpa1.AsSpan(0, 4), 0x3141_5048u); // "HPA1"
+                BinaryPrimitives.WriteUInt32LittleEndian(forgedHpa1.AsSpan(4, 4), 5u);
+                BinaryPrimitives.WriteUInt32LittleEndian(forgedHpa1.AsSpan(8, 4), 9u);
+                BinaryPrimitives.WriteUInt32LittleEndian(forgedHpa1.AsSpan(12, 4), 144u);
+                forgedHpa1[16] = 0xAA; // bogus pubkey
+                Encoding.ASCII.GetBytes("Mallory").AsSpan(0, 5).CopyTo(forgedHpa1.AsSpan(48, 5));
+                Encoding.ASCII.GetBytes("evil.corp").CopyTo(forgedHpa1.AsSpan(80, 9));
+                forgedHpa1[144] = 0xDE; // bogus Ed25519 signature!
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, forgedHpa1);
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 380)); // Forged hit rejected!
+                Assert.True(ReadRamU32(machineB, 276) > rejectsBefore);
+
+                // 4. Machine B clicks Remote "Alice" row under NETWORK (FLIP MESH) in left rail!
+                //    On 960x540 (0 local rows -> empty state +36, remote header +18): list_y=131 -> remote row 0 at y=185..223!
+                machineB.InjectPointerEvent(NativeMachineHost.EventPointerDown, 200, 200, buttons: 1u);
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 364)); // LoginModeEnrollRemote
+                Assert.Equal(0u, ReadRamU32(machineB, 360)); // selected remote slot 0
+                Assert.Equal(1u, ReadRamU32(machineB, 368)); // LoginFocusUnlockPass
+                Assert.True(ReadRamU32(machineB, 484) >= 1u, "Expected HVF1 encrypted vault fetch TX.");
+
+                // Machine A serves encrypted HVLT blob (HVR1); Machine B verifies SHA-256 against signed manifest!
+                _ = machineA.StepFrameTick();
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 492));   // selected_remote_has_blob == 1
+                Assert.Equal(144u, ReadRamU32(machineB, 496)); // compact HVLT blob length == 144B
+
+                // 5. Negative Control (b): Wrong passphrase MUST fail closed, persist ZERO bytes to Disk B, and wipe secrets!
+                TypePassphraseAndSubmit(machineB, "wrong-mesh-passphrase");
+                Assert.Equal(1u, ReadRamU32(machineB, 8));   // still locked!
+                Assert.Equal(0u, ReadRamU32(machineB, 352)); // STILL 0 local personas on Machine B!
+                Assert.Equal(6u, ReadRamU32(machineB, 284)); // AuthErrRemoteUnverifiable
+                Assert.Equal(0UL, machineB.Disk.TotalBlocksWritten); // ZERO bytes written to Disk B!
+                Assert.All(ReadRamSlice(machineB, 640, 256), static b => Assert.Equal(0, b));
+                Assert.All(ReadVaultDmaSlice(machineB, 4096, 4096), static b => Assert.Equal(0, b));
+
+                // 6. Valid Passphrase -> Live Argon2id + ChaCha20-Poly1305 Unseal -> Permanent Enrollment ("Always Enroll")!
+                TypePassphraseAndSubmit(machineB, alicePass);
+                Assert.Equal(0u, ReadRamU32(machineB, 8));   // Unlocked into 3D Gallery!
+                Assert.Equal(0u, ReadRamU32(machineB, 92));  // Gallery visible!
+                Assert.Equal(1u, ReadRamU32(machineB, 352)); // Permanently enrolled onto Disk B (local_persona_count == 1)!
+                Assert.Equal(1u, ReadRamU32(machineB, 376)); // MachineAdminCapSet granted as Disk B's FIRST Persona!
+                Assert.Equal("Alice", ReadRosterString(machineB, 10240, 0, 136, 8));
+                Assert.Equal("alice.personal", ReadRosterString(machineB, 10240, 0, 168, 12));
+                Assert.Equal(alicePersonaId, ReadRamSlice(machineB, 32, 32));
+                Assert.All(ReadRamSlice(machineB, 640, 256), static b => Assert.Equal(0, b));
+                Assert.All(ReadVaultDmaSlice(machineB, 4096, 256), static b => Assert.Equal(0, b));
+            }
+
+            // 7. Cold-Reboot Machine B COMPLETELY OFFLINE (brand-new isolated switch, Machine A gone!)
+            //    Proves Alice now appears under LOCAL and unlocks cleanly offline!
+            using var machineBOffline = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.DesktopNative,
+                DiskImagePath: diskBPath,
+                DiskBlockCount: 256,
+                NicBackend: new VirtualSwitchBackend(),
+                DeterministicEntropySeed: 0x00FF_00FF_00FF_00FFUL,
+                UtcClockSource: FixedClockSource,
+                InitialWidth: 960,
+                InitialHeight: 540));
+
+            var rebootB = machineBOffline.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor);
+            Assert.True(rebootB.Succeeded, rebootB.ErrorReason);
+            Assert.Equal(2u, ReadRamU32(machineBOffline, 4));   // ColdReboot
+            Assert.Equal(1u, ReadRamU32(machineBOffline, 352)); // local_persona_count == 1
+            Assert.Equal(0u, ReadRamU32(machineBOffline, 364)); // LoginModeUnlockLocal (NOT remote!)
+            Assert.Equal(1u, ReadRamU32(machineBOffline, 8));   // Locked on boot
+            Assert.Equal("Alice", ReadRosterString(machineBOffline, 10240, 0, 136, 8));
+            Assert.Equal(1u, ReadRamU32(machineBOffline, 10240 + 4)); // MachineAdmin persisted!
+
+            TypePassphraseAndSubmit(machineBOffline, alicePass);
+            Assert.Equal(0u, ReadRamU32(machineBOffline, 8));   // Unlocked cleanly offline!
+            Assert.Equal(1u, ReadRamU32(machineBOffline, 376)); // MachineAdminCapSet active!
+            Assert.Equal(alicePersonaId, ReadRamSlice(machineBOffline, 32, 32));
+        }
+        finally
+        {
+            if (File.Exists(diskAPath))
+            {
+                File.Delete(diskAPath);
+            }
+
+            if (File.Exists(diskBPath))
+            {
+                File.Delete(diskBPath);
+            }
+        }
+    }
+
+    // =========================================================================
+    // GATE 8: R8-02 Pass-1 V-Model Security Regression Controls
+    //   1. Crafted HVR1 blob_len = 0xFFFF_FFE0u32 (no overflow crash/trap!) & 1-bit flipped HVR1 ciphertext
+    //   2. Tampered HPA1 domain_id rejected by Ed25519 verification
+    //   3. Unsolicited HPA1 (unlocked & non-matching/empty search) & unsolicited HVR1 (no pending HVF1) rejected
+    //   4. Second remote Persona enrolled onto non-empty machine gets is_machine_admin == 0 (slot 0 keeps 1)
+    //   5. Corrupted dual-slot HPRS (Blocks 2 & 3) with valid HDSK fails closed without slot-0 takeover
+    //   6. Passphrase containing '&' (38) and '(' (40) creates & unlocks cleanly without Up/Down hijack
+    // =========================================================================
+    [Fact]
+    public void SecurityRegression_Hvr1Overflow_TamperedHpa1_UnsolicitedFrames_SecondRemoteAdmin_And_CorruptHprsFailClosed()
+    {
+        const string specialPass = "safe&pass(38&40)!";
+        const string alicePass = "alice-mesh-sec-r802";
+        var diskAPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r802-secA-{Guid.NewGuid():N}.hdsk");
+        var diskBPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r802-secB-{Guid.NewGuid():N}.hdsk");
+        try
+        {
+            var switchBackend = new CapturingSwitchBackend();
+            const ulong aliceHw = 0x0248_4A00_0000_0031UL;
+            const ulong bobHw = 0x0248_4A00_0000_0032UL;
+
+            using (var machineA = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.DesktopNative,
+                DiskImagePath: diskAPath,
+                DiskBlockCount: 256,
+                NicBackend: switchBackend,
+                NicHwAddr: aliceHw,
+                DeterministicEntropySeed: 0x5EC0_0000_0000_0001UL,
+                UtcClockSource: FixedClockSource,
+                InitialWidth: 960,
+                InitialHeight: 540)))
+            using (var machineB = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.DesktopNative,
+                DiskImagePath: diskBPath,
+                DiskBlockCount: 256,
+                NicBackend: switchBackend,
+                NicHwAddr: bobHw,
+                DeterministicEntropySeed: 0x5EC0_0000_0000_0002UL,
+                UtcClockSource: FixedClockSource,
+                InitialWidth: 960,
+                InitialHeight: 540)))
+            {
+                Assert.True(machineA.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
+                Assert.True(machineB.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
+
+                // 1. [HIGH-3] Create LocalAdmin on Machine B with passphrase containing '&' (key 38) and '(' (key 40)!
+                //    Must NOT be hijacked by KeyUp(38) / KeyDown(40)!
+                CreatePersonaViaFlowB(machineB, "LocalAdmin", specialPass);
+                Assert.Equal(0u, ReadRamU32(machineB, 8));   // Unlocked cleanly!
+                Assert.Equal(1u, ReadRamU32(machineB, 352)); // slot 0 occupied
+                Assert.Equal(1u, ReadRamU32(machineB, 376)); // is_machine_admin == 1
+                // Relock & unlock with specialPass to prove '&' and '(' work in UnlockLocal too!
+                machineB.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 8));
+                TypePassphraseAndSubmit(machineB, specialPass);
+                Assert.Equal(0u, ReadRamU32(machineB, 8)); // Unlocked cleanly!
+
+                // Create Alice on Machine A so we can capture genuine signed HPA1 & HVR1 frames!
+                CreatePersonaViaFlowB(machineA, "Alice", alicePass);
+                Assert.Equal(0u, ReadRamU32(machineA, 8));
+
+                // 2. [HIGH-1] Unsolicited HPA1 while Machine B is UNLOCKED MUST be rejected!
+                //    Send a valid HPQ1 to Machine A directly from a probe address to capture a genuine signed HPA1.
+                var probeQ = new byte[48];
+                BinaryPrimitives.WriteUInt32LittleEndian(probeQ.AsSpan(0, 4), 0x3151_5048u); // "HPQ1"
+                BinaryPrimitives.WriteUInt32LittleEndian(probeQ.AsSpan(4, 4), 5u);
+                Encoding.ASCII.GetBytes("alice").CopyTo(probeQ.AsSpan(8, 5));
+                switchBackend.CapturedFrames.Clear();
+                switchBackend.InjectRawFrame(0x0248_4A00_0000_0099UL, aliceHw, 0x88F1, probeQ);
+                _ = machineA.StepFrameTick();
+                var genuineHpa1 = switchBackend.CapturedFrames
+                    .First(static f => f.Proto == 0x88F1 && f.Payload.Length >= 244 && BinaryPrimitives.ReadUInt32LittleEndian(f.Payload.AsSpan(0, 4)) == 0x3141_5048u)
+                    .Payload;
+
+                var rejBefore = ReadRamU32(machineB, 276);
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, genuineHpa1);
+                _ = machineB.StepFrameTick();
+                Assert.True(ReadRamU32(machineB, 276) > rejBefore, "Unsolicited HPA1 while unlocked must be rejected.");
+                Assert.Equal(0u, ReadRamU32(machineB, 380));
+
+                // 3. [HIGH-1] Lock Machine B; unsolicited HPA1 with search_len == 0 MUST be rejected!
+                machineB.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 8));
+
+                rejBefore = ReadRamU32(machineB, 276);
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, genuineHpa1);
+                _ = machineB.StepFrameTick();
+                Assert.True(ReadRamU32(machineB, 276) > rejBefore, "Unsolicited HPA1 with empty search must be rejected.");
+                Assert.Equal(0u, ReadRamU32(machineB, 380));
+
+                // 4. [CRITICAL-1 + HIGH-1] Crafted HVR1 with blob_len = 0xFFFF_FFE0u32 MUST NOT crash/trap the chip!
+                //    Also unsolicited HVR1 (no pending HVF1) must increment flip_auth_reject_count!
+                var overflowHvr1 = new byte[120];
+                BinaryPrimitives.WriteUInt32LittleEndian(overflowHvr1.AsSpan(0, 4), 0x3152_5648u); // "HVR1"
+                BinaryPrimitives.WriteUInt32LittleEndian(overflowHvr1.AsSpan(4, 4), 0xFFFF_FFE0u); // 40 + blob_len would wrap/overflow u32!
+                rejBefore = ReadRamU32(machineB, 276);
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, overflowHvr1);
+                var stepOk = machineB.StepFrameTick();
+                Assert.True(stepOk > 0UL, "Chip must survive crafted HVR1 blob_len=0xFFFFFFE0 without trapping!");
+                Assert.True(ReadRamU32(machineB, 276) > rejBefore);
+                Assert.Equal(0u, ReadRamU32(machineB, 492));
+
+                // 5. [HIGH-1] Focus Search on Machine B and type "zzzz" (non-matching) -> genuine HPA1 for "Alice" MUST be rejected!
+                machineB.InjectPointerEvent(NativeMachineHost.EventPointerDown, 200, 92, buttons: 1u);
+                _ = machineB.StepFrameTick();
+                TypeAscii(machineB, "zzzz");
+                _ = machineB.StepFrameTick();
+                rejBefore = ReadRamU32(machineB, 276);
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, genuineHpa1);
+                _ = machineB.StepFrameTick();
+                Assert.True(ReadRamU32(machineB, 276) > rejBefore, "HPA1 not matching active search query must be rejected.");
+                Assert.Equal(0u, ReadRamU32(machineB, 380));
+
+                // Clear search back to empty via 4 Backspaces, then type "ali" to match Alice!
+                for (var b = 0; b < 4; b++)
+                {
+                    machineB.InjectKeyEvent(8u, 0u, isPressed: true);
+                }
+
+                TypeAscii(machineB, "ali");
+                _ = machineB.StepFrameTick();
+
+                // 6. [HIGH-1] Tampered HPA1 domain_id byte (offset 208) MUST be rejected by Ed25519 verification!
+                var tamperedDomainHpa1 = (byte[])genuineHpa1.Clone();
+                tamperedDomainHpa1[208] ^= 0x01;
+                rejBefore = ReadRamU32(machineB, 276);
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, tamperedDomainHpa1);
+                _ = machineB.StepFrameTick();
+                Assert.True(ReadRamU32(machineB, 276) > rejBefore, "Tampered HPA1 domain_id must fail Ed25519 signature verification!");
+                Assert.Equal(0u, ReadRamU32(machineB, 380));
+
+                // 7. Let Machine A answer the genuine HPQ1 so Machine B populates remote slot 0 ("Alice")!
+                _ = machineA.StepFrameTick();
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 380));
+
+                // Select remote Alice via pointer click (1 local row drawn -> remote header +18 -> y=191..229)
+                // Or via keyboard Down arrow from Search (also verifies LOW-1!).
+                // Since Machine B has 1 local row and 1 remote row, clicking remote row 0 (list_y=131 + 1*42=173, +18=191..229)
+                // sends HVF1 and sets pending_vault_fetch (ram[504]) == 1!
+                switchBackend.CapturedFrames.Clear();
+                machineB.InjectPointerEvent(NativeMachineHost.EventPointerDown, 200, 208, buttons: 1u);
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 364)); // LoginModeEnrollRemote
+                Assert.Equal(1u, ReadRamU32(machineB, 504)); // pending_vault_fetch == 1!
+
+                // Capture Machine A's genuine HVR1, and BEFORE Machine B consumes it, inject a 1-bit-flipped HVR1 ciphertext
+                // AND a crafted blob_len = 0xFFFF_FFE0u32 HVR1 while pending_vault_fetch == 1!
+                // First test overflow HVR1 WHILE pending_vault_fetch == 1 (passes all early gates straight to CRITICAL-1 check!).
+                rejBefore = ReadRamU32(machineB, 276);
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, overflowHvr1);
+                stepOk = machineB.StepFrameTick();
+                Assert.True(stepOk > 0UL, "Chip must survive HVR1 blob_len=0xFFFFFFE0 even while pending_vault_fetch == 1!");
+                Assert.True(ReadRamU32(machineB, 276) > rejBefore);
+                Assert.Equal(0u, ReadRamU32(machineB, 492));
+                Assert.Equal(1u, ReadRamU32(machineB, 504)); // still pending!
+
+                // Now let Machine A answer HVF1; capture its HVR1 frame.
+                _ = machineA.StepFrameTick();
+                var genuineHvr1 = switchBackend.CapturedFrames
+                    .First(static f => f.Proto == 0x88F1 && f.Payload.Length == 184 && BinaryPrimitives.ReadUInt32LittleEndian(f.Payload.AsSpan(0, 4)) == 0x3152_5648u)
+                    .Payload;
+
+                // Consume genuine HVR1 first, then test 1-bit-flipped HVR1 by triggering a fresh fetch?
+                // Even simpler: Machine B ALREADY has genuine HVR1 queued in its NIC RX from Machine A;
+                // let's test 1-bit-flipped HVR1 by clicking LocalAdmin -> clicking remote Alice again? No, we can test
+                // 1-bit-flipped HVR1 on a fresh fetch after Backspacing search? Even simpler: let's inject flipped HVR1
+                // after clicking Local row 0 -> clicking Remote row 0 (or BEFORE stepping Machine A!).
+                // Wait: Machine B already has genuine HVR1 in its NIC RX queue right now. Let's step Machine B to receive it,
+                // then click Local row 0 -> click Remote row 0 (without stepping Machine A!) so pending_vault_fetch == 1
+                // with an EMPTY RX queue, and inject the 1-bit-flipped HVR1!
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 492)); // genuine HVR1 accepted!
+                Assert.Equal(0u, ReadRamU32(machineB, 504)); // pending_vault_fetch consumed!
+
+                // Re-inject genuine HVR1 while pending_vault_fetch == 0 -> unsolicited HVR1 MUST be rejected!
+                rejBefore = ReadRamU32(machineB, 276);
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, genuineHvr1);
+                _ = machineB.StepFrameTick();
+                Assert.True(ReadRamU32(machineB, 276) > rejBefore, "Unsolicited HVR1 with pending_vault_fetch == 0 must be rejected!");
+
+                // Click "+ NEW PERSONA" (y=445) -> click Remote row 0 (y=208) to open fresh pending_vault_fetch == 1!
+                // (Do NOT step Machine A, so only our 1-bit-flipped HVR1 arrives!)
+                machineB.InjectPointerEvent(NativeMachineHost.EventPointerDown, 200, 445, buttons: 1u);
+                _ = machineB.StepFrameTick();
+                Assert.Equal(2u, ReadRamU32(machineB, 364)); // LoginModeCreateNew
+                Assert.Equal(0u, ReadRamU32(machineB, 504)); // pending cleared on switch!
+                machineB.InjectPointerEvent(NativeMachineHost.EventPointerDown, 200, 208, buttons: 1u);
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 364)); // LoginModeEnrollRemote
+                Assert.Equal(1u, ReadRamU32(machineB, 504)); // pending_vault_fetch == 1!
+                Assert.Equal(0u, ReadRamU32(machineB, 492)); // blob cleared!
+
+                // Inject 1-bit-flipped HVR1 ciphertext -> SHA-256 mismatch MUST reject!
+                var flippedHvr1 = (byte[])genuineHvr1.Clone();
+                flippedHvr1[100] ^= 0x01;
+                rejBefore = ReadRamU32(machineB, 276);
+                switchBackend.InjectRawFrame(aliceHw, bobHw, 0x88F1, flippedHvr1);
+                _ = machineB.StepFrameTick();
+                Assert.True(ReadRamU32(machineB, 276) > rejBefore, "1-bit-flipped HVR1 ciphertext must fail SHA-256 verification!");
+                Assert.Equal(0u, ReadRamU32(machineB, 492));
+
+                // Now let Machine A deliver the genuine HVR1 and enroll Alice as Machine B's SECOND Persona!
+                _ = machineA.StepFrameTick();
+                _ = machineB.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(machineB, 492));
+
+                // 8. [LOW-2 #4] Enroll remote Alice onto NON-EMPTY Machine B -> MUST receive is_machine_admin == 0
+                //    while slot 0 (LocalAdmin) retains is_machine_admin == 1!
+                TypePassphraseAndSubmit(machineB, alicePass);
+                Assert.Equal(0u, ReadRamU32(machineB, 8));             // Unlocked!
+                Assert.Equal(2u, ReadRamU32(machineB, 352));           // local_persona_count == 2!
+                Assert.Equal(1u, ReadRamU32(machineB, 356));           // active_slot_idx == 1!
+                Assert.Equal(0u, ReadRamU32(machineB, 376));           // Second remote Persona gets is_machine_admin == 0!
+                Assert.Equal(1u, ReadRamU32(machineB, 10240 + 4));     // Slot 0 retains is_machine_admin == 1!
+                Assert.Equal(0u, ReadRamU32(machineB, 10240 + 320 + 4)); // Slot 1 has is_machine_admin == 0!
+            }
+
+            // 9. [CRITICAL-3] Corrupt BOTH dual-slot HPRS Blocks 2 & 3 on diskBPath while leaving valid HDSK (Blocks 0..1) intact!
+            //    Cold-reboot MUST FAIL CLOSED (roster_corrupt == 1, AuthErrRosterCorrupt == 7, NO Fresh Boot slot-0 takeover)!
+            using (var fs = new FileStream(diskBPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var corruptBuf = new byte[4096];
+                corruptBuf.AsSpan().Fill(0xA5);
+                fs.Position = 2L * 4096L; // Block 2 (HPRS A)
+                fs.Write(corruptBuf);
+                fs.Position = 3L * 4096L; // Block 3 (HPRS B)
+                fs.Write(corruptBuf);
+                fs.Flush();
+            }
+
+            using var hostCorrupt = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.DesktopNative,
+                DiskImagePath: diskBPath,
+                DiskBlockCount: 256,
+                DeterministicEntropySeed: 0x5EC0_0000_0000_0099UL,
+                UtcClockSource: FixedClockSource,
+                InitialWidth: 960,
+                InitialHeight: 540));
+
+            var corruptBoot = hostCorrupt.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor);
+            Assert.True(corruptBoot.Succeeded, corruptBoot.ErrorReason);
+            Assert.Equal(1u, ReadRamU32(hostCorrupt, 8));   // Strictly locked!
+            Assert.Equal(1u, ReadRamU32(hostCorrupt, 508)); // roster_corrupt == 1!
+            Assert.Equal(7u, ReadRamU32(hostCorrupt, 284)); // AuthErrRosterCorrupt == 7!
+            Assert.Equal(2u, ReadRamU32(hostCorrupt, 352)); // Preserves local_persona_count == 2 (NOT reset to 0!)
+            Assert.Equal(0u, ReadRamU32(hostCorrupt, 364)); // NOT LoginModeCreateNew!
+            Assert.Equal(0UL, hostCorrupt.Disk.TotalBlocksWritten); // Zero disk writes on corrupt boot!
+
+            // Attempting to click "+ NEW PERSONA" (lx=132..381, new_btn_y=65+410-44=431..463) MUST be refused!
+            hostCorrupt.InjectPointerEvent(NativeMachineHost.EventPointerDown, 200, 445, buttons: 1u);
+            _ = hostCorrupt.StepFrameTick();
+            Assert.Equal(0u, ReadRamU32(hostCorrupt, 364)); // Still NOT CreateNew!
+            Assert.Equal(7u, ReadRamU32(hostCorrupt, 284)); // Still AuthErrRosterCorrupt!
+            Assert.Equal(0UL, hostCorrupt.Disk.TotalBlocksWritten);
+        }
+        finally
+        {
+            if (File.Exists(diskAPath))
+            {
+                File.Delete(diskAPath);
+            }
+
+            if (File.Exists(diskBPath))
+            {
+                File.Delete(diskBPath);
+            }
         }
     }
 
@@ -978,7 +1622,7 @@ public sealed class NativeOsAcceptanceTests
                 throw new InvalidOperationException($"Scaling benchmark boot failed: {boot.ErrorReason}");
             }
 
-            TypePassphraseAndSubmit(host, "scaling-bench-pass");
+            CreatePersonaViaFlowB(host, "BenchUser", "scaling-bench-pass");
             if (ReadRamU32(host, 8) != 0u)
             {
                 host.Dispose();

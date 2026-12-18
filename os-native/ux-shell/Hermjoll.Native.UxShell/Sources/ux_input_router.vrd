@@ -42,13 +42,169 @@ func ModAlt yields u8 ret 4u8 end
 func ModSuper yields u8 ret 8u8 end
 
 // Canonical key codes.
+func KeyTab yields u16 ret 9u16 end
+func KeyAvaloniaTab yields u16 ret 3u16 end
+func KeyBackspace yields u16 ret 8u16 end
 func KeyEscape yields u16 ret 27u16 end
 func KeyEnter yields u16 ret 13u16 end
+func KeySpace yields u16 ret 32u16 end
 func KeyAlt yields u16 ret 18u16 end
+func KeyLeft yields u16 ret 37u16 end
+func KeyUp yields u16 ret 38u16 end
+func KeyRight yields u16 ret 39u16 end
+func KeyDown yields u16 ret 40u16 end
+func KeyAvaloniaLeft yields u16 ret 23u16 end
+func KeyAvaloniaUp yields u16 ret 24u16 end
+func KeyAvaloniaRight yields u16 ret 25u16 end
+func KeyAvaloniaDown yields u16 ret 26u16 end
 func KeyN yields u16 ret 78u16 end
 func KeyL yields u16 ret 76u16 end
 func KeyK yields u16 ret 75u16 end
 func KeyH yields u16 ret 72u16 end
+
+// Shared Flow B Split Two-Pane Atelier Login/Lock Screen layout geometry (SPEC-UX-LOGIN-LOCK-SCREEN).
+// Used identically by InputRouter, H3dcCompositor, and os_runtime so pointer hit-testing and drawing never drift!
+struct FlowBLayout
+has
+    cx : i32
+    cy : i32
+    card_w : i32
+    card_h : i32
+    rail_w : i32
+    rx : i32
+    rw : i32
+    lx : i32
+    lw : i32
+    search_y : i32
+    search_h : i32
+    list_y : i32
+    row_h : i32
+    row_step : i32
+    new_btn_y : i32
+    new_btn_h : i32
+    px : i32
+    pw : i32
+    unlock_pass_y : i32
+    unlock_pass_h : i32
+    unlock_err_y : i32
+    unlock_btn_y : i32
+    unlock_btn_h : i32
+    field_h : i32
+    c_name_y : i32
+    c_dom_y : i32
+    c_pass_y : i32
+    c_conf_y : i32
+    c_err_y : i32
+    c_btn_y : i32
+    c_btn_h : i32
+    compact : bool
+end
+
+func ComputeFlowBLayout
+    vp_w : i32
+    vp_h : i32
+yields FlowBLayout
+    var cw : i32 = (vp_w * 88) / 100
+    if cw > 720 then
+        cw = 720
+    end
+    if cw < 320 then
+        cw = 320
+    end
+    var ch : i32 = (vp_h * 82) / 100
+    if ch > 410 then
+        ch = 410
+    end
+    if ch < 240 then
+        ch = 240
+    end
+    let cx = (vp_w - cw) / 2
+    let cy = (vp_h - ch) / 2
+    let rail_w = (cw * 38) / 100
+    let rx = cx + rail_w
+    let rw = cw - rail_w
+    let lx = cx + 12
+    let lw = rail_w - 24
+    let px = rx + 22
+    let pw = rw - 44
+    let compact = ch < 350
+
+    if compact then
+        let new_h = 28
+        let new_y = (cy + ch) - (new_h + 10)
+        ret FlowBLayout with
+            cx = cx
+            cy = cy
+            card_w = cw
+            card_h = ch
+            rail_w = rail_w
+            rx = rx
+            rw = rw
+            lx = lx
+            lw = lw
+            search_y = cy + 12
+            search_h = 26
+            list_y = cy + 56
+            row_h = 30
+            row_step = 34
+            new_btn_y = new_y
+            new_btn_h = new_h
+            px = px
+            pw = pw
+            unlock_pass_y = cy + 122
+            unlock_pass_h = 30
+            unlock_err_y = cy + 160
+            unlock_btn_y = cy + 186
+            unlock_btn_h = 34
+            field_h = 26
+            c_name_y = cy + 38
+            c_dom_y = cy + 80
+            c_pass_y = cy + 122
+            c_conf_y = cy + 164
+            c_err_y = cy + 196
+            c_btn_y = cy + 216
+            c_btn_h = 32
+            compact = true
+        end
+    end
+
+    let new_h = 32
+    let new_y = (cy + ch) - (new_h + 12)
+    ret FlowBLayout with
+        cx = cx
+        cy = cy
+        card_w = cw
+        card_h = ch
+        rail_w = rail_w
+        rx = rx
+        rw = rw
+        lx = lx
+        lw = lw
+        search_y = cy + 14
+        search_h = 28
+        list_y = cy + 66
+        row_h = 38
+        row_step = 42
+        new_btn_y = new_y
+        new_btn_h = new_h
+        px = px
+        pw = pw
+        unlock_pass_y = cy + 158
+        unlock_pass_h = 34
+        unlock_err_y = cy + 202
+        unlock_btn_y = cy + 234
+        unlock_btn_h = 38
+        field_h = 32
+        c_name_y = cy + 66
+        c_dom_y = cy + 124
+        c_pass_y = cy + 182
+        c_conf_y = cy + 240
+        c_err_y = cy + 284
+        c_btn_y = cy + 306
+        c_btn_h = 38
+        compact = false
+    end
+end
 
 // Routed keyboard actions.
 func KeyActionNone yields u8 ret 0u8 end
@@ -364,18 +520,13 @@ yields RaycastHit
     let fw = vp_w.ToF64()
     let fh = vp_h.ToF64()
 
-    // Strict Pre-3D Vault Lock isolation: ONLY the centered Vault Unlock card can be hit!
+    // Strict Pre-3D Vault Lock isolation: ONLY the centered Flow B Atelier card can be hit!
     if scene.vault_locked then
-        var card_w : f64 = fw * 0.85
-        if card_w > 420.0 then
-            card_w = 420.0
-        end
-        var card_h : f64 = fh * 0.80
-        if card_h > 236.0 then
-            card_h = 236.0
-        end
-        let cx = (fw - card_w) * 0.5
-        let cy = (fh - card_h) * 0.5
+        let lay = ComputeFlowBLayout(vp_w = vp_w, vp_h = vp_h)
+        let cx = lay.cx.ToF64()
+        let cy = lay.cy.ToF64()
+        let card_w = lay.card_w.ToF64()
+        let card_h = lay.card_h.ToF64()
         if RectContains(x = screen_x, y = screen_y, rx = cx, ry = cy, rw = card_w, rh = card_h) then
             ret RaycastHit with
                 hit = true
