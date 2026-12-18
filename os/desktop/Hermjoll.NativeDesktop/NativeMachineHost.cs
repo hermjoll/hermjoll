@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using Hermjoll.Native.Tcb;
 using Laeradr.Isa.Codec;
 using Laeradr.Isa.Model;
@@ -28,18 +30,20 @@ namespace Hermjoll.NativeDesktop;
 /// Strictly hardware silicon &amp; edge-tile parameters — zero OS policy!
 /// </summary>
 public sealed record NativeMachineConfig(
-    ChipProfileKind Profile = ChipProfileKind.DesktopNative,
+    ChipProfileKind Profile = ChipProfileKind.HighScale,
     string? DiskImagePath = null,
     ulong DiskBlockCount = 1024,
     INicLinkBackend? NicBackend = null,
     int UdpPort = 0,
-    ulong NicHwAddr = 0x0248_4A00_0000_0001UL,
+    ulong NicHwAddr = NativeMachineHost.DefaultNicHwAddr,
     ulong? DeterministicEntropySeed = null,
     Func<JulianDate>? UtcClockSource = null,
-    uint InitialWidth = 960,
-    uint InitialHeight = 540,
+    uint InitialWidth = 1920,
+    uint InitialHeight = 1080,
     bool EnableReplayRecording = false,
-    ReplayLog? ReplayInput = null);
+    ReplayLog? ReplayInput = null,
+    bool EnableAutoUdpDiscovery = false,
+    IReadOnlyList<string>? BootstrapPeers = null);
 
 /// <summary>
 /// Pure hardware silicon &amp; edge-tile machine host (ADR-002 Section 3.1/3.2, SPEC-OS-NATIVE-BOOT Section 3.1).
@@ -58,6 +62,10 @@ public sealed class NativeMachineHost : IDisposable
     public const byte EventPointerWheel = 6;
     public const byte EventViewportResize = 7;
     public const byte EventHardwareTrigger = 8;
+
+    public const int DefaultLocalDiscoveryPortStart = 4318;
+    public const int DefaultLocalDiscoveryPortEnd = 4325;
+    public const ulong DefaultNicHwAddr = 0x0248_4A00_0000_0001UL;
 
     private const uint SharedDmaOwnerActorId = 0;
     private const ulong SharedDmaQuotaBytes = 128UL * 1024 * 1024;
@@ -186,14 +194,90 @@ public sealed class NativeMachineHost : IDisposable
             _ = Bus.Send(Bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, imuDesc.DeviceId);
 
             // [0x0004] Network Interface (VirtualSwitchBackend or real UDP UdpEncapBackend)
+            ArgumentOutOfRangeException.ThrowIfNegative(Config.UdpPort);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(Config.UdpPort, 65535);
+            if (Config.NicHwAddr == 0
+                || Config.NicHwAddr == NicConstants.BroadcastAddress
+                || (Config.NicHwAddr & NicConstants.MulticastBitMask) != 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(config),
+                    $"Config.NicHwAddr (0x{Config.NicHwAddr:X16}) must be a non-zero unicast hardware address.");
+            }
+
             INicLinkBackend nicBackend;
+            var effectiveNicHwAddr = Config.NicHwAddr;
             if (Config.NicBackend is not null)
             {
                 nicBackend = Config.NicBackend;
             }
-            else if (Config.UdpPort > 0)
+            else if (Config.UdpPort > 0 || Config.EnableAutoUdpDiscovery || Config.BootstrapPeers is { Count: > 0 })
             {
-                _ownedUdpBackend = new UdpEncapBackend(new IPEndPoint(IPAddress.Loopback, Config.UdpPort));
+                List<IReadOnlyList<IPEndPoint>>? resolvedPeerGroups = null;
+                var requiresNonLoopbackOrIpv6 = Config.UdpPort > 0;
+                if (Config.BootstrapPeers is { Count: > 0 })
+                {
+                    resolvedPeerGroups = new List<IReadOnlyList<IPEndPoint>>(Config.BootstrapPeers.Count);
+                    foreach (var rawPeer in Config.BootstrapPeers)
+                    {
+                        var group = NativeDesktopOptions.ResolvePeerEndPoints(rawPeer, preferredFamily: null);
+                        resolvedPeerGroups.Add(group);
+                        foreach (var peerEp in group)
+                        {
+                            if (peerEp.AddressFamily == AddressFamily.InterNetworkV6 || !IsLoopbackAddress(peerEp.Address))
+                            {
+                                requiresNonLoopbackOrIpv6 = true;
+                            }
+                        }
+                    }
+                }
+
+                _ownedUdpBackend = BindOwnedUdpBackend(Config.UdpPort, requiresNonLoopbackOrIpv6);
+                if (Config.EnableAutoUdpDiscovery)
+                {
+                    for (var port = DefaultLocalDiscoveryPortStart; port <= DefaultLocalDiscoveryPortEnd; port++)
+                    {
+                        _ownedUdpBackend.AddBootstrapEndPoint(new IPEndPoint(IPAddress.Loopback, port));
+                    }
+                }
+
+                if (resolvedPeerGroups is not null)
+                {
+                    foreach (var group in resolvedPeerGroups)
+                    {
+                        if (_ownedUdpBackend.IsDualMode)
+                        {
+                            foreach (var peerEp in group)
+                            {
+                                _ownedUdpBackend.AddBootstrapEndPoint(peerEp);
+                            }
+                        }
+                        else
+                        {
+                            var added = false;
+                            foreach (var peerEp in group)
+                            {
+                                if (peerEp.AddressFamily == _ownedUdpBackend.LocalEndPoint.AddressFamily)
+                                {
+                                    _ownedUdpBackend.AddBootstrapEndPoint(peerEp);
+                                    added = true;
+                                }
+                            }
+
+                            if (!added && group.Count > 0)
+                            {
+                                // Fail closed with ArgumentException when a peer only resolves to an incompatible family.
+                                _ownedUdpBackend.AddBootstrapEndPoint(group[0]);
+                            }
+                        }
+                    }
+                }
+
+                if (effectiveNicHwAddr == DefaultNicHwAddr)
+                {
+                    effectiveNicHwAddr = DeriveUniqueUdpNicHwAddr(_ownedUdpBackend.LocalEndPoint.Port, Config.DeterministicEntropySeed);
+                }
+
                 nicBackend = _ownedUdpBackend;
             }
             else
@@ -201,9 +285,11 @@ public sealed class NativeMachineHost : IDisposable
                 nicBackend = new VirtualSwitchBackend();
             }
 
+            EffectiveNicHwAddr = effectiveNicHwAddr;
+
             Nic = new NicEdgeActor(
                 Bus.Directory.AllocatePeripheralActorId(),
-                Config.NicHwAddr,
+                effectiveNicHwAddr,
                 Bus.Buffers,
                 Chip.ClockActor,
                 nicBackend,
@@ -216,7 +302,7 @@ public sealed class NativeMachineHost : IDisposable
             }
 
             // Subscribe raw hardware L2 RX ring sink and pre-post 8 hardware RX buffers.
-            _nicSinkActorId = 70_000u + (uint)(Config.NicHwAddr & 0xFFFFu);
+            _nicSinkActorId = 70_000u + (uint)(effectiveNicHwAddr & 0xFFFFu);
             var sinkCap = Bus.RegisterSink(_nicSinkActorId, onEvent: OnNicHardwareEvent);
             _ = Bus.Send(_nicCap, PeripheralCommandIds.Subscribe, PeripheralBus.PackSubscribeArg(NicStreamMask.RxFrames, 256), sinkCap.ToBytes());
             for (var i = 0; i < 8; i++)
@@ -303,6 +389,10 @@ public sealed class NativeMachineHost : IDisposable
     public ImuEdgeActor Imu { get; }
 
     public NicEdgeActor Nic { get; }
+
+    public int BoundUdpPort => _ownedUdpBackend?.LocalEndPoint.Port ?? 0;
+
+    public ulong EffectiveNicHwAddr { get; }
 
     public EntropyEdgeActor Entropy { get; }
 
@@ -1069,6 +1159,87 @@ public sealed class NativeMachineHost : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(desc.Slice(offset, 4), cap.BufferId);
         BinaryPrimitives.WriteUInt32LittleEndian(desc.Slice(offset + 4, 4), cap.Generation);
         BinaryPrimitives.WriteUInt32LittleEndian(desc.Slice(offset + 8, 4), (uint)cap.ByteLength);
+    }
+
+    private static UdpEncapBackend BindOwnedUdpBackend(int requestedPort, bool allowNonLoopbackOrIpv6)
+    {
+        if (requestedPort > 0)
+        {
+            return BindSingleUdpPort(requestedPort, allowNonLoopbackOrIpv6);
+        }
+
+        for (var port = DefaultLocalDiscoveryPortStart; port <= DefaultLocalDiscoveryPortEnd; port++)
+        {
+            try
+            {
+                return BindSingleUdpPort(port, allowNonLoopbackOrIpv6);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+            {
+                // Port already bound by another local Hermjoll.NativeDesktop instance; try next discovery port.
+            }
+        }
+
+        return BindSingleUdpPort(0, allowNonLoopbackOrIpv6);
+    }
+
+    private static UdpEncapBackend BindSingleUdpPort(int port, bool allowNonLoopbackOrIpv6)
+    {
+        if (!allowNonLoopbackOrIpv6)
+        {
+            return new UdpEncapBackend(new IPEndPoint(IPAddress.Loopback, port));
+        }
+
+        if (Socket.OSSupportsIPv6)
+        {
+            try
+            {
+                return new UdpEncapBackend(new IPEndPoint(IPAddress.IPv6Any, port), dualMode: true);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.AddressFamilyNotSupported or SocketError.ProtocolNotSupported or SocketError.OperationNotSupported)
+            {
+                // Fall back to IPv4 Any when IPv6 dual-mode is unavailable on this host.
+            }
+        }
+
+        return new UdpEncapBackend(new IPEndPoint(IPAddress.Any, port));
+    }
+
+    private static bool IsLoopbackAddress(IPAddress address)
+    {
+        var normalized = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        return IPAddress.IsLoopback(normalized);
+    }
+
+    private static ulong DeriveUniqueUdpNicHwAddr(int boundPort, ulong? deterministicSeed)
+    {
+        ulong entropy;
+        if (deterministicSeed is ulong seed)
+        {
+            // SplitMix64 mixing of seed and boundPort for deterministic replay/tests.
+            var z = seed ^ ((ulong)(uint)boundPort * 0x9E37_79B9_7F4A_7C15UL) ^ 0xBF58_476D_1CE4_E5B9UL;
+            z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9UL;
+            z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBUL;
+            entropy = z ^ (z >> 31);
+        }
+        else
+        {
+            Span<byte> randomBytes = stackalloc byte[8];
+            RandomNumberGenerator.Fill(randomBytes);
+            entropy = BinaryPrimitives.ReadUInt64LittleEndian(randomBytes);
+        }
+
+        // Preserve locally-administered prefix (0x02) + EUI-48 locally-administered bit 41, keep
+        // multicast bit 40 clear, mix 38 bits of per-instance entropy for cross-LAN uniqueness,
+        // and place boundPort in bits 0..15 so local _nicSinkActorId stays collision-free.
+        var lowEntropy24 = (entropy & 0x00FF_FFFFUL) << 16;
+        var highEntropy8 = ((entropy >> 24) & 0xFFUL) << 48;
+        var midByte = (((entropy >> 32) & 0x3FUL) << 2) | 0x02UL;
+        return 0x0200_0000_0000_0000UL
+            | highEntropy8
+            | (midByte << 40)
+            | lowEntropy24
+            | ((ulong)(uint)boundPort & 0xFFFFUL);
     }
 
     private static uint ClampViewportDimension(uint value, uint min, uint max)

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -104,7 +105,14 @@ public sealed class NativeOsAcceptanceTests
     {
         TypeAscii(host, passphrase);
         host.InjectKeyEvent(13u, 0u, isPressed: true); // Enter
-        _ = host.StepFrameTick();
+        _ = host.StepFrameTick(); // U3 Phase 1 (Tick N): validate & render busy-disabled frame
+        if (!string.IsNullOrEmpty(passphrase))
+        {
+            Assert.NotEqual(0u, ReadRamU32(host, 396));
+            Assert.Equal(1u, ReadRamU32(host, 8));
+            _ = host.StepFrameTick(); // U3 Phase 2 (Tick N+1): execute Argon2id/AEAD/disk & clear busy op
+            Assert.Equal(0u, ReadRamU32(host, 396));
+        }
     }
 
     private static void CreatePersonaViaFlowB(
@@ -140,7 +148,128 @@ public sealed class NativeOsAcceptanceTests
 
         TypeAscii(host, confirm);
         host.InjectKeyEvent(13u, 0u, isPressed: true); // Enter -> Create Persona & Unlock
-        _ = host.StepFrameTick();
+        _ = host.StepFrameTick(); // U3 Phase 1 (Tick N): validate & render busy-disabled frame
+        if (!string.IsNullOrEmpty(name)
+            && !string.IsNullOrEmpty(passphrase)
+            && string.Equals(passphrase, confirm, StringComparison.Ordinal))
+        {
+            Assert.Equal(3u, ReadRamU32(host, 396)); // PendingSubmitCreateNew
+            Assert.Equal(1u, ReadRamU32(host, 8));   // Still locked while busy
+            _ = host.StepFrameTick(); // U3 Phase 2 (Tick N+1): execute Argon2id/AEAD/disk & clear busy op
+            Assert.Equal(0u, ReadRamU32(host, 396));
+        }
+    }
+
+    private readonly record struct FlowBButtonGeometry(
+        int SearchCenterX,
+        int SearchCenterY,
+        int Row0CenterX,
+        int Row0CenterY,
+        int NewPersonaBtnCenterX,
+        int NewPersonaBtnCenterY,
+        int UnlockBtnCenterX,
+        int UnlockBtnCenterY,
+        int CreateBtnCenterX,
+        int CreateBtnCenterY);
+
+    private static FlowBButtonGeometry ComputeFlowBGeometry(int vpW, int vpH)
+    {
+        var cw = Math.Clamp((vpW * 88) / 100, 320, 720);
+        var ch = Math.Clamp((vpH * 82) / 100, 240, 410);
+        var cx = (vpW - cw) / 2;
+        var cy = (vpH - ch) / 2;
+        var railW = (cw * 38) / 100;
+        var rx = cx + railW;
+        var rw = cw - railW;
+        var lx = cx + 12;
+        var lw = railW - 24;
+        var px = rx + 22;
+        var pw = rw - 44;
+        var compact = ch < 350;
+
+        var searchY = compact ? cy + 12 : cy + 14;
+        var searchH = compact ? 26 : 28;
+        var listY = compact ? cy + 56 : cy + 66;
+        var rowH = compact ? 30 : 38;
+        var newH = compact ? 28 : 32;
+        var newY = (cy + ch) - (newH + (compact ? 10 : 12));
+        var unlockBtnY = compact ? cy + 186 : cy + 234;
+        var unlockBtnH = compact ? 34 : 38;
+        var createBtnY = compact ? cy + 216 : cy + 306;
+        var createBtnH = compact ? 32 : 38;
+
+        return new FlowBButtonGeometry(
+            SearchCenterX: lx + (lw / 2),
+            SearchCenterY: searchY + (searchH / 2),
+            Row0CenterX: lx + (lw / 2),
+            Row0CenterY: listY + (rowH / 2),
+            NewPersonaBtnCenterX: lx + (lw / 2),
+            NewPersonaBtnCenterY: newY + (newH / 2),
+            UnlockBtnCenterX: px + (pw / 2),
+            UnlockBtnCenterY: unlockBtnY + (unlockBtnH / 2),
+            CreateBtnCenterX: px + (pw / 2),
+            CreateBtnCenterY: createBtnY + (createBtnH / 2));
+    }
+
+    private static (int LabelCenterX, int LabelCenterY, int LockBtnCenterX, int LockBtnCenterY) ComputeGalleryHudPillCenters(int vpW, int vpH)
+    {
+        var pw = vpW < 600 ? 216 : 224;
+        if (vpW >= 64 && pw > vpW - 16)
+        {
+            pw = vpW - 16;
+        }
+
+        var px = (vpW - pw) / 2;
+        const int py = 8;
+        const int ph = 26;
+        var divX = (px + pw) - 64;
+        if (divX < px + 80)
+        {
+            divX = px + (pw / 2);
+        }
+
+        var lbX = divX + 4;
+        var lbY = py + 3;
+        var lbW = ((px + pw) - lbX) - 3;
+        var lbH = ph - 6;
+        return (
+            LabelCenterX: px + ((divX - px) / 2),
+            LabelCenterY: py + (ph / 2),
+            LockBtnCenterX: lbX + (lbW / 2),
+            LockBtnCenterY: lbY + (lbH / 2));
+    }
+
+    private static int CompareNodeId(NativeMachineHost a, NativeMachineHost b)
+    {
+        for (var i = 0; i < 4; i++)
+        {
+            var wa = ReadRamU64(a, 32 + (i * 8));
+            var wb = ReadRamU64(b, 32 + (i * 8));
+            if (wa != wb)
+            {
+                return wa < wb ? -1 : 1;
+            }
+        }
+
+        return 0;
+    }
+
+    private static bool TryGetEstablishedPeerSession(NativeMachineHost host, out ulong localSessionId, out ulong remoteSessionId)
+    {
+        for (var slot = 0; slot < 4; slot++)
+        {
+            var off = 4096 + (slot * 320);
+            if (ReadRamU32(host, off) == 1u && ReadRamU32(host, off + 4) == 2u)
+            {
+                localSessionId = ReadRamU64(host, off + 24);
+                remoteSessionId = ReadRamU64(host, off + 32);
+                return true;
+            }
+        }
+
+        localSessionId = 0;
+        remoteSessionId = 0;
+        return false;
     }
 
     private static string ReadRosterString(NativeMachineHost host, int rosterBaseOffset, int slot, int strOffset, int lenOffset)
@@ -475,6 +604,7 @@ public sealed class NativeOsAcceptanceTests
                 host1.InjectHardwareSignal(TrigRunLiveCode);
                 host1.InjectKeyEvent(13u, 0u, isPressed: true); // Empty Enter -> Name Required (2)
                 _ = host1.StepFrameTick();
+                Assert.Equal(0u, ReadRamU32(host1, 396)); // Instant client-side validation error (never enters busy!)
                 Assert.Equal(1u, ReadRamU32(host1, 8));
                 Assert.Equal(0u, ReadRamU32(host1, 352)); // still 0 local personas
                 Assert.Equal(2u, ReadRamU32(host1, 284)); // AuthErrNameRequired
@@ -490,6 +620,7 @@ public sealed class NativeOsAcceptanceTests
                 TypeAscii(host1, "Gordon");
                 host1.InjectKeyEvent(13u, 0u, isPressed: true);
                 _ = host1.StepFrameTick();
+                Assert.Equal(0u, ReadRamU32(host1, 396)); // Instant validation error
                 Assert.Equal(1u, ReadRamU32(host1, 8));
                 Assert.Equal(0u, ReadRamU32(host1, 352));
                 Assert.Equal(3u, ReadRamU32(host1, 284)); // AuthErrPassRequired
@@ -503,6 +634,7 @@ public sealed class NativeOsAcceptanceTests
                 TypeAscii(host1, "mismatched-confirm");
                 host1.InjectKeyEvent(13u, 0u, isPressed: true); // Enter
                 _ = host1.StepFrameTick();
+                Assert.Equal(0u, ReadRamU32(host1, 396)); // Instant validation error
                 Assert.Equal(1u, ReadRamU32(host1, 8));
                 Assert.Equal(0u, ReadRamU32(host1, 352));
                 Assert.Equal(4u, ReadRamU32(host1, 284)); // AuthErrPassMismatch
@@ -521,7 +653,11 @@ public sealed class NativeOsAcceptanceTests
                 _ = host1.StepFrameTick();
                 TypeAscii(host1, alphaPass);
                 host1.InjectKeyEvent(13u, 0u, isPressed: true); // Enter -> Create Persona & Unlock!
-                _ = host1.StepFrameTick();
+                _ = host1.StepFrameTick(); // U3 Phase 1 (Tick N): busy-disabled frame
+                Assert.Equal(3u, ReadRamU32(host1, 396)); // PendingSubmitCreateNew
+                Assert.Equal(1u, ReadRamU32(host1, 8));   // Still locked while busy
+                _ = host1.StepFrameTick(); // U3 Phase 2 (Tick N+1): Argon2id + AEAD + disk
+                Assert.Equal(0u, ReadRamU32(host1, 396));
 
                 Assert.Equal(1u, ReadRamU32(host1, 272)); // vault_enrolled == 1
                 Assert.Equal(1u, ReadRamU32(host1, 352)); // local_persona_count == 1
@@ -624,7 +760,11 @@ public sealed class NativeOsAcceptanceTests
                 Assert.Equal(0, ReadRamSlice(host1, 640 + alphaPass.Length, 1)[0]);
 
                 host1.InjectPointerEvent(NativeMachineHost.EventPointerDown, 450, 290, buttons: 1u);
-                _ = host1.StepFrameTick();
+                _ = host1.StepFrameTick(); // U3 Phase 1 (Tick N): busy-disabled frame
+                Assert.Equal(1u, ReadRamU32(host1, 396)); // PendingSubmitUnlockLocal
+                Assert.Equal(1u, ReadRamU32(host1, 8));   // Still locked while busy
+                _ = host1.StepFrameTick(); // U3 Phase 2 (Tick N+1): Argon2id + AEAD unlock
+                Assert.Equal(0u, ReadRamU32(host1, 396));
                 Assert.Equal(0u, ReadRamU32(host1, 8));
                 Assert.Equal(0u, ReadRamU32(host1, 284));
 
@@ -870,6 +1010,10 @@ public sealed class NativeOsAcceptanceTests
             _ = alice.StepFrameTick();
             _ = bob.StepFrameTick();
         }
+
+        // Autonomous periodic HDP2 beacon at unlocked tick 30 adds 1 extra L2 frame alongside the 4 batched
+        // ActorSend frames (5 frames vs MaxNicRxFramesPerTick = 4), so drain one extra tick on Bob!
+        _ = bob.StepFrameTick();
 
         Assert.Equal(133u, ReadRamU32(bob, 144));
         // replay_w2 (offset 4096 + 248) MUST be non-zero, proving bits 128..191 persisted across ticks!
@@ -1551,6 +1695,378 @@ public sealed class NativeOsAcceptanceTests
                 File.Delete(diskBPath);
             }
         }
+    }
+
+    // =========================================================================
+    // GATE 9: R8-06 UX Polish — Mixed-Case Glyphs, U3 Busy-Disabled Controls,
+    //         Primary Gallery Lock Button & 16x16 / 1920x1080 Defaults
+    // =========================================================================
+    [Fact]
+    public void UxPolish_MixedCaseGlyphs_U3BusyDisabledControls_GalleryLockButton_And_16x16_1920x1080_Defaults()
+    {
+        // 1. Verify R8-04 defaults & --peer CLI validation!
+        var defaultOpts = new NativeDesktopOptions();
+        Assert.Equal(ChipProfileKind.HighScale, defaultOpts.MeshProfile);
+
+        var defaultCfg = new NativeMachineConfig();
+        Assert.Equal(ChipProfileKind.HighScale, defaultCfg.Profile);
+        Assert.Equal(1920u, defaultCfg.InitialWidth);
+        Assert.Equal(1080u, defaultCfg.InitialHeight);
+        Assert.False(defaultCfg.EnableAutoUdpDiscovery);
+        Assert.Null(defaultCfg.BootstrapPeers);
+
+        var parsedOpts = NativeDesktopOptions.Parse(["--peer", "127.0.0.1:4319", "--peer", "localhost:4320"]);
+        Assert.Equal(ChipProfileKind.HighScale, parsedOpts.MeshProfile);
+        Assert.Equal(["127.0.0.1:4319", "localhost:4320"], parsedOpts.PeerEndPoints);
+        Assert.Throws<ArgumentException>(() => NativeDesktopOptions.Parse(["--peer", "0.0.0.0:4318"]));
+        Assert.Throws<ArgumentException>(() => NativeDesktopOptions.Parse(["--peer", "[::]:4318"]));
+
+        // 2. Boot on real 16x16 (256 tiles) at 1920x1080!
+        const int vpW = 1920;
+        const int vpH = 1080;
+        const string alicePass = "PolishPass!9";
+        using var host = new NativeMachineHost(new NativeMachineConfig(
+            Profile: ChipProfileKind.HighScale,
+            DeterministicEntropySeed: 0x0086_0009_1616_1080UL,
+            UtcClockSource: FixedClockSource,
+            InitialWidth: vpW,
+            InitialHeight: vpH));
+
+        Assert.Equal(256, host.Chip.TileCount);
+        Assert.Equal((uint)vpW, host.Display.ActiveMode.Width);
+        Assert.Equal((uint)vpH, host.Display.ActiveMode.Height);
+
+        var boot = host.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor);
+        Assert.True(boot.Succeeded, boot.ErrorReason);
+        Assert.Equal(256u, ReadRamU32(host, 404)); // RamTileCountOff == 256
+        Assert.NotEqual(ContentHash.Zero, host.Display.ComputeFrontBufferSha256());
+
+        var flowB = ComputeFlowBGeometry(vpW, vpH);
+
+        // 3. Mixed-case glyph distinction (non-vacuous RGBA8888 framebuffer SHA-256 check)!
+        //    Fresh boot starts locked in CreateNew mode with focus in Persona Name.
+        TypeAscii(host, "Alice");
+        _ = host.StepFrameTick();
+        var hashMixedCase = host.Display.ComputeFrontBufferSha256();
+        Assert.NotEqual(ContentHash.Zero, hashMixedCase);
+
+        for (var i = 0; i < 5; i++)
+        {
+            host.InjectKeyEvent(8u, 0u, isPressed: true); // Backspace
+        }
+
+        TypeAscii(host, "ALICE");
+        _ = host.StepFrameTick();
+        var hashUpperCase = host.Display.ComputeFrontBufferSha256();
+        Assert.NotEqual(ContentHash.Zero, hashUpperCase);
+        Assert.NotEqual(hashMixedCase, hashUpperCase);
+
+        // Restore "Alice" for creation.
+        for (var i = 0; i < 5; i++)
+        {
+            host.InjectKeyEvent(8u, 0u, isPressed: true);
+        }
+
+        TypeAscii(host, "Alice");
+        host.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Domain
+        host.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Passphrase
+        TypeAscii(host, alicePass);
+        host.InjectKeyEvent(9u, 0u, isPressed: true); // Tab -> Confirm Passphrase
+        TypeAscii(host, alicePass);
+        _ = host.StepFrameTick();
+        var preCreateClickHash = host.Display.ComputeFrontBufferSha256();
+
+        // 4. U3 Busy-Disabled Controls on CreateNew (positive visual transition + stale HID suppression)!
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.CreateBtnCenterX, flowB.CreateBtnCenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.CreateBtnCenterX, flowB.CreateBtnCenterY, buttons: 0u);
+        _ = host.StepFrameTick(); // Tick N: busy-disabled frame presented
+        Assert.Equal(3u, ReadRamU32(host, 396)); // PendingSubmitCreateNew
+        Assert.Equal(1u, ReadRamU32(host, 8));   // Still locked while busy
+        var busyCreateHash = host.Display.ComputeFrontBufferSha256();
+        Assert.NotEqual(preCreateClickHash, busyCreateHash);
+
+        // Inject stale clicks (+ New Persona & Submit again) + extra keystrokes ('X','Y','Z') while busy!
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.NewPersonaBtnCenterX, flowB.NewPersonaBtnCenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.NewPersonaBtnCenterX, flowB.NewPersonaBtnCenterY, buttons: 0u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.CreateBtnCenterX, flowB.CreateBtnCenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.CreateBtnCenterX, flowB.CreateBtnCenterY, buttons: 0u);
+        TypeAscii(host, "XYZ");
+        _ = host.StepFrameTick(); // Tick N+1: executes Argon2id/AEAD/disk & discards stale busy HID events!
+
+        Assert.Equal(0u, ReadRamU32(host, 396));
+        Assert.Equal(0u, ReadRamU32(host, 8));   // Unlocked!
+        Assert.Equal(1u, ReadRamU32(host, 352)); // NOT double-created!
+        Assert.Equal("Alice", ReadRosterString(host, 10240, 0, 136, 8)); // NOT mutated by stale XYZ!
+        Assert.Contains(ReadRamSlice(host, 32, 32), static b => b != 0);
+        Assert.Contains(ReadRamSlice(host, 288, 64), static b => b != 0);
+
+        // 5. Integrated "Primary Gallery" HUD "Lock" Button (negative control on label half + positive click on Lock button)!
+        var (labelX, labelY, lockX, lockY) = ComputeGalleryHudPillCenters(vpW, vpH);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, labelX, labelY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, labelX, labelY, buttons: 0u);
+        _ = host.StepFrameTick();
+        Assert.Equal(0u, ReadRamU32(host, 8)); // Clicking "Primary Gallery" label half MUST NOT lock the vault!
+
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, lockX, lockY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, lockX, lockY, buttons: 0u);
+        _ = host.StepFrameTick();
+
+        Assert.Equal(1u, ReadRamU32(host, 8));   // Locked!
+        Assert.Equal(0u, ReadRamU32(host, 364)); // LoginModeUnlockLocal
+        Assert.Equal(0u, ReadRamU32(host, 360)); // Slot 0 pre-selected
+        Assert.All(ReadRamSlice(host, 4096, 1280), static b => Assert.Equal(0, b)); // RamFlipPeersOff zeroized!
+        Assert.All(ReadRamSlice(host, 288, 64), static b => Assert.Equal(0, b));    // RamActiveEd25519Off zeroized!
+        Assert.All(ReadRamSlice(host, 32, 32), static b => Assert.Equal(0, b));     // Active NodeId zeroized!
+        var lbcAfterLock = new byte[8192];
+        host.ReadLbcCoprocessorBytes(0, lbcAfterLock);
+        Assert.All(lbcAfterLock, static b => Assert.Equal(0, b));                   // lbc_buf zeroized!
+
+        // 6. Verify case-insensitive Search ("alice" matches mixed-case "Alice", "zzz" filters it out)!
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.NewPersonaBtnCenterX, flowB.NewPersonaBtnCenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.NewPersonaBtnCenterX, flowB.NewPersonaBtnCenterY, buttons: 0u);
+        _ = host.StepFrameTick();
+        Assert.Equal(2u, ReadRamU32(host, 364)); // CreateNew
+
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.SearchCenterX, flowB.SearchCenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.SearchCenterX, flowB.SearchCenterY, buttons: 0u);
+        TypeAscii(host, "zzz");
+        _ = host.StepFrameTick();
+        // Clicking row 0 while "zzz" filters out "Alice" MUST NOT switch to UnlockLocal!
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.Row0CenterX, flowB.Row0CenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.Row0CenterX, flowB.Row0CenterY, buttons: 0u);
+        _ = host.StepFrameTick();
+        Assert.Equal(2u, ReadRamU32(host, 364));
+
+        // Clear "zzz" and search lowercase "alice" -> clicking row 0 selects mixed-case "Alice" (slot 0)!
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.SearchCenterX, flowB.SearchCenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.SearchCenterX, flowB.SearchCenterY, buttons: 0u);
+        for (var i = 0; i < 3; i++)
+        {
+            host.InjectKeyEvent(8u, 0u, isPressed: true);
+        }
+
+        TypeAscii(host, "alice");
+        _ = host.StepFrameTick();
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.Row0CenterX, flowB.Row0CenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.Row0CenterX, flowB.Row0CenterY, buttons: 0u);
+        _ = host.StepFrameTick();
+        Assert.Equal(0u, ReadRamU32(host, 364)); // LoginModeUnlockLocal
+        Assert.Equal(0u, ReadRamU32(host, 360)); // Slot 0 ("Alice") matched case-insensitively!
+
+        // 7. U3 Busy-Disabled Frame for UnlockLocal (RamPendingSubmitOpOff == 1u)!
+        TypeAscii(host, alicePass);
+        _ = host.StepFrameTick();
+        var preUnlockClickHash = host.Display.ComputeFrontBufferSha256();
+
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.UnlockBtnCenterX, flowB.UnlockBtnCenterY, buttons: 1u);
+        host.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.UnlockBtnCenterX, flowB.UnlockBtnCenterY, buttons: 0u);
+        _ = host.StepFrameTick(); // Tick N: busy-disabled frame
+        Assert.Equal(1u, ReadRamU32(host, 396)); // PendingSubmitUnlockLocal
+        Assert.Equal(1u, ReadRamU32(host, 8));   // Still locked while busy
+        Assert.NotEqual(preUnlockClickHash, host.Display.ComputeFrontBufferSha256());
+
+        // Stale clicks & keystrokes while busy are discarded on Tick N+1!
+        host.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.NewPersonaBtnCenterX, flowB.NewPersonaBtnCenterY, buttons: 1u);
+        TypeAscii(host, "Q");
+        _ = host.StepFrameTick(); // Tick N+1: unlocks cleanly!
+        Assert.Equal(0u, ReadRamU32(host, 396));
+        Assert.Equal(0u, ReadRamU32(host, 8));
+        Assert.Equal(1u, ReadRamU32(host, 352));
+    }
+
+    // =========================================================================
+    // GATE 10: Live 2-Instance Real Loopback UDP Auto-Discovery, Flow B Search,
+    //          Autonomous HDP2 -> PQ-FLIP Contacts, & Gallery Lock+Re-Unlock Recovery
+    // =========================================================================
+    [Fact]
+    public void LiveTwoInstance_RealLoopbackUdpAutoDiscovery_FlowBSearch_Contacts_And_LockReUnlockRecovery()
+    {
+        const int vpW = 640;
+        const int vpH = 360;
+        const string alicePass = "UdpMesh!1";
+        const string bobPass = "UdpMesh!2";
+
+        using var hostA = new NativeMachineHost(new NativeMachineConfig(
+            Profile: ChipProfileKind.DesktopNative,
+            UdpPort: 0,
+            EnableAutoUdpDiscovery: true,
+            DeterministicEntropySeed: 0x0806_000A_0001_0001UL,
+            UtcClockSource: FixedClockSource,
+            InitialWidth: vpW,
+            InitialHeight: vpH));
+
+        using var hostB = new NativeMachineHost(new NativeMachineConfig(
+            Profile: ChipProfileKind.DesktopNative,
+            UdpPort: 0,
+            EnableAutoUdpDiscovery: true,
+            DeterministicEntropySeed: 0x0806_000B_0002_0002UL,
+            UtcClockSource: FixedClockSource,
+            InitialWidth: vpW,
+            InitialHeight: vpH));
+
+        // Verify zero-config localhost UDP auto-discovery ports & unique hardware NIC addresses!
+        Assert.InRange(hostA.BoundUdpPort, NativeMachineHost.DefaultLocalDiscoveryPortStart, NativeMachineHost.DefaultLocalDiscoveryPortEnd);
+        Assert.InRange(hostB.BoundUdpPort, NativeMachineHost.DefaultLocalDiscoveryPortStart, NativeMachineHost.DefaultLocalDiscoveryPortEnd);
+        Assert.NotEqual(hostA.BoundUdpPort, hostB.BoundUdpPort);
+        Assert.NotEqual(hostA.EffectiveNicHwAddr, hostB.EffectiveNicHwAddr);
+
+        Assert.True(hostA.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
+        Assert.True(hostB.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor).Succeeded);
+
+        // --- PART A: Live Real Loopback UDP Flow B Mesh Search ---
+        CreatePersonaViaFlowB(hostA, "AliceMesh", alicePass);
+        Assert.Equal(0u, ReadRamU32(hostA, 8));
+        Assert.Equal("AliceMesh", ReadRosterString(hostA, 10240, 0, 136, 8));
+
+        // hostB (blank disk, locked) clicks Flow B Search and types lowercase "alicemesh"!
+        var flowB = ComputeFlowBGeometry(vpW, vpH);
+        hostB.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.SearchCenterX, flowB.SearchCenterY, buttons: 1u);
+        hostB.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.SearchCenterX, flowB.SearchCenterY, buttons: 0u);
+        _ = hostB.StepFrameTick();
+        Assert.Equal(0u, ReadRamU32(hostB, 368)); // LoginFocusSearch
+
+        TypeAscii(hostB, "alicemesh");
+        _ = hostB.StepFrameTick();
+        Assert.True(ReadRamU32(hostB, 476) >= 1u, "Expected hostB to broadcast HPQ1 over real loopback UDP.");
+
+        var sw = Stopwatch.StartNew();
+        var searchRounds = 0;
+        for (; searchRounds < 20 && sw.Elapsed < TimeSpan.FromMinutes(2); searchRounds++)
+        {
+            if (ReadRamU32(hostB, 380) >= 1u)
+            {
+                break;
+            }
+
+            Thread.Sleep(10);
+            _ = hostA.StepFrameTick();
+            Thread.Sleep(10);
+            _ = hostB.StepFrameTick();
+        }
+
+        Assert.True(
+            ReadRamU32(hostB, 380) == 1u,
+            $"Expected hostB remote_hit_count == 1 over real loopback UDP (actual={ReadRamU32(hostB, 380)}, rounds={searchRounds}, elapsed={sw.Elapsed}).");
+        Assert.Equal("AliceMesh", ReadRosterString(hostB, 13312, 0, 136, 8));
+        Assert.Equal("alicemesh.personal", ReadRosterString(hostB, 13312, 0, 168, 12));
+
+        // --- PART B: Autonomous HDP2 Discovery -> PQ-FLIP -> Live Contacts -> Lock + Re-Unlock Recovery ---
+        // Switch hostB back to CreateNew and create "BobMesh" (zero manual TrigNicBeacon calls anywhere!)
+        hostB.InjectPointerEvent(NativeMachineHost.EventPointerDown, flowB.NewPersonaBtnCenterX, flowB.NewPersonaBtnCenterY, buttons: 1u);
+        hostB.InjectPointerEvent(NativeMachineHost.EventPointerUp, flowB.NewPersonaBtnCenterX, flowB.NewPersonaBtnCenterY, buttons: 0u);
+        _ = hostB.StepFrameTick();
+        Assert.Equal(2u, ReadRamU32(hostB, 364)); // LoginModeCreateNew
+
+        CreatePersonaViaFlowB(hostB, "BobMesh", bobPass);
+        Assert.Equal(0u, ReadRamU32(hostB, 8));
+        Assert.Equal("BobMesh", ReadRosterString(hostB, 10240, 0, 136, 8));
+
+        // Pump ticks purely on autonomous HDP2 beacons (crossing up to the 30-tick periodic beacon) until BOTH establish PQ-FLIP!
+        sw.Restart();
+        var establishedBoth = false;
+        var estRounds = 0;
+        ulong preLockLocalA = 0;
+        ulong preLockRemoteA = 0;
+        ulong preLockLocalB = 0;
+        ulong preLockRemoteB = 0;
+        for (; estRounds < 45 && sw.Elapsed < TimeSpan.FromMinutes(4); estRounds++)
+        {
+            Thread.Sleep(5);
+            _ = hostA.StepFrameTick();
+            Thread.Sleep(5);
+            _ = hostB.StepFrameTick();
+
+            if (ReadRamU32(hostA, 140) >= 1u
+                && ReadRamU32(hostB, 140) >= 1u
+                && TryGetEstablishedPeerSession(hostA, out preLockLocalA, out preLockRemoteA)
+                && TryGetEstablishedPeerSession(hostB, out preLockLocalB, out preLockRemoteB)
+                && preLockLocalA != 0UL
+                && preLockLocalB != 0UL
+                && preLockLocalA == preLockRemoteB
+                && preLockLocalB == preLockRemoteA)
+            {
+                establishedBoth = true;
+                break;
+            }
+        }
+
+        Assert.True(
+            establishedBoth,
+            $"Expected autonomous HDP2 -> PQ-FLIP establishment over real loopback UDP " +
+            $"(rounds={estRounds}, elapsed={sw.Elapsed}, hostA est={ReadRamU32(hostA, 140)}, hostB est={ReadRamU32(hostB, 140)}, " +
+            $"localA={preLockLocalA}, remoteA={preLockRemoteA}, localB={preLockLocalB}, remoteB={preLockRemoteB}).");
+        Assert.NotEqual(0UL, preLockLocalA);
+        Assert.NotEqual(0UL, preLockLocalB);
+        Assert.Equal(preLockLocalA, preLockRemoteB);
+        Assert.Equal(preLockLocalB, preLockRemoteA);
+
+        // Identify whichever host has the HIGHER NodeId -> lock via Primary Gallery HUD Lock button!
+        var nodeCmp = CompareNodeId(hostA, hostB);
+        Assert.NotEqual(0, nodeCmp);
+        var aIsHigher = nodeCmp > 0;
+        var higherHost = aIsHigher ? hostA : hostB;
+        var lowerHost = aIsHigher ? hostB : hostA;
+        var higherPass = aIsHigher ? alicePass : bobPass;
+        var preLockLowerSid = aIsHigher ? preLockLocalB : preLockLocalA;
+        var preLockHigherSid = aIsHigher ? preLockLocalA : preLockLocalB;
+
+        var (_, _, lockX, lockY) = ComputeGalleryHudPillCenters(vpW, vpH);
+        higherHost.InjectPointerEvent(NativeMachineHost.EventPointerDown, lockX, lockY, buttons: 1u);
+        higherHost.InjectPointerEvent(NativeMachineHost.EventPointerUp, lockX, lockY, buttons: 0u);
+        _ = higherHost.StepFrameTick();
+
+        Assert.Equal(1u, ReadRamU32(higherHost, 8)); // Locked!
+        Assert.Equal(0u, ReadRamU32(higherHost, 140));
+        Assert.All(ReadRamSlice(higherHost, 4096, 1280), static b => Assert.Equal(0, b)); // RamFlipPeersOff wiped!
+
+        // Re-unlock the higher-NodeId host via Flow B!
+        TypePassphraseAndSubmit(higherHost, higherPass);
+        Assert.Equal(0u, ReadRamU32(higherHost, 8));
+
+        // Pump ticks across periodic HDP2 intervals (up to 2x30 ticks) until BOTH hosts re-establish a fresh PQ-FLIP session!
+        sw.Restart();
+        var recoveredBoth = false;
+        var recoveryRounds = 0;
+        ulong postRecoveryHigherLocalSid = 0;
+        ulong postRecoveryHigherRemoteSid = 0;
+        ulong postRecoveryLowerLocalSid = 0;
+        ulong postRecoveryLowerRemoteSid = 0;
+        for (; recoveryRounds < 80 && sw.Elapsed < TimeSpan.FromMinutes(5); recoveryRounds++)
+        {
+            Thread.Sleep(5);
+            _ = lowerHost.StepFrameTick();
+            Thread.Sleep(5);
+            _ = higherHost.StepFrameTick();
+
+            if (ReadRamU32(higherHost, 140) >= 1u
+                && ReadRamU32(lowerHost, 140) >= 1u
+                && TryGetEstablishedPeerSession(higherHost, out postRecoveryHigherLocalSid, out postRecoveryHigherRemoteSid)
+                && TryGetEstablishedPeerSession(lowerHost, out postRecoveryLowerLocalSid, out postRecoveryLowerRemoteSid)
+                && postRecoveryHigherLocalSid != 0UL
+                && postRecoveryLowerLocalSid != 0UL
+                && postRecoveryHigherLocalSid == postRecoveryLowerRemoteSid
+                && postRecoveryLowerLocalSid == postRecoveryHigherRemoteSid
+                && postRecoveryLowerLocalSid != preLockLowerSid
+                && postRecoveryHigherLocalSid != preLockHigherSid)
+            {
+                recoveredBoth = true;
+                break;
+            }
+        }
+
+        Assert.True(
+            recoveredBoth,
+            $"Expected autonomous periodic HDP2 PQ-FLIP recovery after higher-NodeId Lock+Re-Unlock " +
+            $"(rounds={recoveryRounds}, elapsed={sw.Elapsed}, higher est={ReadRamU32(higherHost, 140)}, lower est={ReadRamU32(lowerHost, 140)}, " +
+            $"preLockHigherSid={preLockHigherSid}, preLockLowerSid={preLockLowerSid}, " +
+            $"postHigherLocal={postRecoveryHigherLocalSid}, postHigherRemote={postRecoveryHigherRemoteSid}, " +
+            $"postLowerLocal={postRecoveryLowerLocalSid}, postLowerRemote={postRecoveryLowerRemoteSid}).");
+        Assert.NotEqual(0UL, postRecoveryHigherLocalSid);
+        Assert.NotEqual(0UL, postRecoveryLowerLocalSid);
+        Assert.Equal(postRecoveryHigherLocalSid, postRecoveryLowerRemoteSid);
+        Assert.Equal(postRecoveryLowerLocalSid, postRecoveryHigherRemoteSid);
+        Assert.NotEqual(preLockHigherSid, postRecoveryHigherLocalSid);
+        Assert.NotEqual(preLockLowerSid, postRecoveryLowerLocalSid);
     }
 
     private static void StageRawCoprocessorRequest(NativeMachineHost host, byte[] lbcBytes)

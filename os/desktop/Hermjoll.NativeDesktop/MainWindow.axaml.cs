@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
@@ -7,6 +8,7 @@ using Avalonia.Platform;
 using Avalonia.Threading;
 using Laeradr.Peripherals.Display;
 using Laeradr.Simulator.Observability;
+using Laeradr.Simulator.Scaled;
 
 namespace Hermjoll.NativeDesktop;
 
@@ -63,7 +65,11 @@ internal sealed partial class MainWindow : Window, IDisposable
                 DiskImagePath: options.DiskImagePath,
                 UdpPort: options.UdpPort,
                 EnableReplayRecording: !string.IsNullOrWhiteSpace(options.RecordReplayPath),
-                ReplayInput: replayInput));
+                ReplayInput: replayInput,
+                EnableAutoUdpDiscovery: true,
+                BootstrapPeers: options.PeerEndPoints));
+
+            Title = BuildWindowTitle(options.MeshProfile, _machine.BoundUdpPort);
 
             var hnbiBytes = File.ReadAllBytes(options.BootImagePath);
             var trustAnchor = NativeDesktopOptions.LoadTrustAnchorFromFile(options.TrustAnchorPath);
@@ -74,6 +80,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             }
 
             _machine.Display.FramePresented += OnDisplayFramePresented;
+            Opened += OnWindowOpened;
             Closed += OnWindowClosed;
 
             BlitFramebufferToBitmap(hasDirtyRect: false, dirtyRect: default);
@@ -127,6 +134,40 @@ internal sealed partial class MainWindow : Window, IDisposable
 
         _framebufferBitmap?.Dispose();
         _framebufferBitmap = null;
+    }
+
+    private void OnWindowOpened(object? sender, EventArgs e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        ViewportHost?.Focus();
+
+        var primary = Screens?.Primary;
+        if (primary is null || !double.IsFinite(primary.Scaling) || primary.Scaling <= 0)
+        {
+            return;
+        }
+
+        var workingArea = primary.WorkingArea;
+        var maxLogicalW = workingArea.Width / primary.Scaling;
+        var maxLogicalH = workingArea.Height / primary.Scaling;
+        if (!double.IsFinite(maxLogicalW) || !double.IsFinite(maxLogicalH) || maxLogicalW < 320 || maxLogicalH < 240)
+        {
+            return;
+        }
+
+        if (Width > maxLogicalW)
+        {
+            Width = Math.Max(320.0, Math.Floor(maxLogicalW));
+        }
+
+        if (Height > maxLogicalH)
+        {
+            Height = Math.Max(240.0, Math.Floor(maxLogicalH));
+        }
     }
 
     private void OnWindowClosed(object? sender, EventArgs e) => Dispose();
@@ -227,8 +268,8 @@ internal sealed partial class MainWindow : Window, IDisposable
             return;
         }
 
-        var targetW = (uint)(Math.Clamp((int)Math.Round(e.NewSize.Width), 320, 1920) & ~1);
-        var targetH = (uint)(Math.Clamp((int)Math.Round(e.NewSize.Height), 240, 1080) & ~1);
+        var targetW = (uint)((int)Math.Clamp(Math.Round(e.NewSize.Width), 320.0, 1920.0) & ~1);
+        var targetH = (uint)((int)Math.Clamp(Math.Round(e.NewSize.Height), 240.0, 1080.0) & ~1);
         if (_hasPendingResize && targetW == _pendingWidth && targetH == _pendingHeight)
         {
             return;
@@ -365,7 +406,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         var mods = PackKeyModifiers(e.KeyModifiers);
-        var (keyCode, codepoint) = MapKey(e.Key, e.KeyModifiers);
+        var (keyCode, codepoint) = MapKey(e);
         _machine.InjectKeyEvent(keyCode, codepoint, isPressed: true, modifiers: mods);
         e.Handled = true;
     }
@@ -378,7 +419,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         var mods = PackKeyModifiers(e.KeyModifiers);
-        var (keyCode, codepoint) = MapKey(e.Key, e.KeyModifiers);
+        var (keyCode, codepoint) = MapKey(e);
         _machine.InjectKeyEvent(keyCode, codepoint, isPressed: false, modifiers: mods);
         e.Handled = true;
     }
@@ -448,8 +489,61 @@ internal sealed partial class MainWindow : Window, IDisposable
         return mask;
     }
 
-    private static (uint KeyCode, uint Codepoint) MapKey(Key key, KeyModifiers mods)
+    internal static string BuildWindowTitle(ChipProfileKind profile, int boundUdpPort)
     {
+        var gridLabel = profile switch
+        {
+            ChipProfileKind.CompactTest => "4x4",
+            ChipProfileKind.DesktopNative => "8x8",
+            ChipProfileKind.HighScale => "16x16",
+            _ => profile.ToString(),
+        };
+
+        return boundUdpPort > 0
+            ? $"HermjollOS Native (Laeradr {gridLabel}) [UDP :{boundUdpPort.ToString(CultureInfo.InvariantCulture)}]"
+            : $"HermjollOS Native (Laeradr {gridLabel})";
+    }
+
+    private static (uint KeyCode, uint Codepoint) MapKey(KeyEventArgs e) =>
+        MapKey(e.Key, e.KeyModifiers, e.KeySymbol);
+
+    internal static (uint KeyCode, uint Codepoint) MapKey(Key key, KeyModifiers mods, string? keySymbol = null)
+    {
+        switch (key)
+        {
+            case Key.Tab:
+                return (9u, 0u);
+            case Key.Enter:
+                return (13u, 0u);
+            case Key.Escape:
+                return (27u, 0u);
+            case Key.Back:
+                return (8u, 0u);
+            case Key.Left:
+                return (37u, 0u);
+            case Key.Up:
+                return (38u, 0u);
+            case Key.Right:
+                return (39u, 0u);
+            case Key.Down:
+                return (40u, 0u);
+            case Key.LeftAlt:
+            case Key.RightAlt:
+                return (18u, 0u);
+        }
+
+        var keyCode = ResolveHardwareKeyCode(key);
+
+        if (mods.HasFlag(KeyModifiers.Control) || mods.HasFlag(KeyModifiers.Meta))
+        {
+            return (keyCode, 0u);
+        }
+
+        if (!string.IsNullOrEmpty(keySymbol) && keySymbol.Length == 1 && keySymbol[0] is >= ' ' and <= '~')
+        {
+            return (keyCode, keySymbol[0]);
+        }
+
         var shift = mods.HasFlag(KeyModifiers.Shift);
         if (key is >= Key.A and <= Key.Z)
         {
@@ -460,18 +554,55 @@ internal sealed partial class MainWindow : Window, IDisposable
 
         if (key is >= Key.D0 and <= Key.D9)
         {
-            var d = (uint)('0' + (key - Key.D0));
-            return (d, d);
+            var digitIndex = key - Key.D0;
+            const string shiftedDigits = ")!@#$%^&*(";
+            var cp = shift ? (uint)shiftedDigits[digitIndex] : (uint)('0' + digitIndex);
+            return ((uint)('0' + digitIndex), cp);
         }
 
-        return key switch
+        if (key == Key.Space)
         {
-            Key.Enter => (13u, 0u),
-            Key.Escape => (27u, 0u),
-            Key.Back => (8u, 0u),
-            Key.Space => (32u, 32u),
-            Key.LeftAlt or Key.RightAlt => (18u, 0u),
-            _ => ((uint)key, 0u),
+            return (32u, 32u);
+        }
+
+        var oemCodepoint = key switch
+        {
+            Key.OemMinus => shift ? '_' : '-',
+            Key.OemPlus => shift ? '+' : '=',
+            Key.OemPeriod => shift ? '>' : '.',
+            Key.OemComma => shift ? '<' : ',',
+            Key.OemQuestion => shift ? '?' : '/',
+            Key.OemSemicolon => shift ? ':' : ';',
+            Key.OemQuotes => shift ? '"' : '\'',
+            Key.OemOpenBrackets => shift ? '{' : '[',
+            Key.OemCloseBrackets => shift ? '}' : ']',
+            Key.OemPipe => shift ? '|' : '\\',
+            Key.OemTilde => shift ? '~' : '`',
+            _ => '\0',
         };
+
+        return oemCodepoint != '\0' ? (keyCode, (uint)oemCodepoint) : (keyCode, 0u);
+    }
+
+    private static uint ResolveHardwareKeyCode(Key key)
+    {
+        if (key is >= Key.A and <= Key.Z)
+        {
+            return (uint)('A' + (key - Key.A));
+        }
+
+        if (key is >= Key.D0 and <= Key.D9)
+        {
+            return (uint)('0' + (key - Key.D0));
+        }
+
+        if (key == Key.Space)
+        {
+            return 32u;
+        }
+
+        // Offset non-alphanumeric Avalonia Key enum values above ASCII so they never collide with
+        // explicit control/navigation key codes (8, 9, 13, 18, 27, 37..40).
+        return 0x1000u + (uint)key;
     }
 }

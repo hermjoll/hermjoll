@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using Avalonia;
 using Laeradr.Simulator.Observability;
 
@@ -37,7 +38,7 @@ internal static class Program
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
             return 0;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or SocketException or ArgumentException)
         {
             Console.Error.WriteLine($"Hermjoll.NativeDesktop startup failed: {ex.Message}");
             return 4;
@@ -78,7 +79,9 @@ internal static class Program
                 DiskImagePath: options.DiskImagePath,
                 UdpPort: options.UdpPort,
                 EnableReplayRecording: !string.IsNullOrWhiteSpace(options.RecordReplayPath),
-                ReplayInput: replayInput));
+                ReplayInput: replayInput,
+                EnableAutoUdpDiscovery: false,
+                BootstrapPeers: options.PeerEndPoints.Count > 0 ? options.PeerEndPoints : null));
 
             var boot = host.BootFromSignedImage(hnbiBytes, trustAnchor);
             if (!boot.Succeeded)
@@ -104,7 +107,7 @@ internal static class Program
                 $"frames={host.Display.FrameSequence} interactions={host.TotalOsInteractions:N0} fbSha256={fbHash}");
             return 0;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or SocketException or ArgumentException)
         {
             Console.Error.WriteLine($"Headless execution failed: {ex.Message}");
             return 4;

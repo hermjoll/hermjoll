@@ -1397,6 +1397,44 @@ yields u64
     end
 end
 
+func MicroGlyphBitsLowerAM
+    ch : u8
+yields u64
+    if ch == 97u8 then ret 0x01F30B800u64       // 'a'
+    elsif ch == 98u8 then ret 0x03D18FA10u64   // 'b'
+    elsif ch == 99u8 then ret 0x01F083C00u64   // 'c'
+    elsif ch == 100u8 then ret 0x01F18BC21u64  // 'd'
+    elsif ch == 101u8 then ret 0x01F0BB800u64  // 'e'
+    elsif ch == 102u8 then ret 0x010847907u64  // 'f'
+    elsif ch == 103u8 then ret 0x382F8BC00u64  // 'g'
+    elsif ch == 104u8 then ret 0x02318FA10u64  // 'h'
+    elsif ch == 105u8 then ret 0x01C423004u64  // 'i'
+    elsif ch == 106u8 then ret 0x324211802u64  // 'j'
+    elsif ch == 107u8 then ret 0x0232E4A10u64  // 'k'
+    elsif ch == 108u8 then ret 0x01C42108Cu64  // 'l'
+    else ret 0x0235AE800u64                    // 'm' (109)
+    end
+end
+
+func MicroGlyphBitsLowerNZ
+    ch : u8
+yields u64
+    if ch == 110u8 then ret 0x02318F800u64      // 'n'
+    elsif ch == 111u8 then ret 0x01D18B800u64   // 'o'
+    elsif ch == 112u8 then ret 0x421E8F800u64   // 'p'
+    elsif ch == 113u8 then ret 0x042F8BC00u64   // 'q'
+    elsif ch == 114u8 then ret 0x0210CD800u64   // 'r'
+    elsif ch == 115u8 then ret 0x03C3C3C00u64   // 's'
+    elsif ch == 116u8 then ret 0x00C947908u64   // 't'
+    elsif ch == 117u8 then ret 0x01F18C400u64   // 'u'
+    elsif ch == 118u8 then ret 0x008A8C400u64   // 'v'
+    elsif ch == 119u8 then ret 0x0155AC400u64   // 'w'
+    elsif ch == 120u8 then ret 0x022A54400u64   // 'x'
+    elsif ch == 121u8 then ret 0x382F8C400u64   // 'y'
+    else ret 0x03EC37C00u64                     // 'z' (122)
+    end
+end
+
 func MicroGlyphBitsPunct1
     ch : u8
 yields u64
@@ -1420,8 +1458,6 @@ yields u64
     var c : u8 = ch
     if c == 149u8 then
         c = 7u8
-    elsif (c >= 97u8) and (c <= 122u8) then
-        c = c.SubWrap(other = 32u8)
     end
     if c < 48u8 then
         ret MicroGlyphBitsPunct0(ch = c)
@@ -1431,6 +1467,10 @@ yields u64
         ret MicroGlyphBitsUpperAM(ch = c)
     elsif c <= 90u8 then
         ret MicroGlyphBitsUpperNZ(ch = c)
+    elsif (c >= 97u8) and (c <= 109u8) then
+        ret MicroGlyphBitsLowerAM(ch = c)
+    elsif (c >= 110u8) and (c <= 122u8) then
+        ret MicroGlyphBitsLowerNZ(ch = c)
     end
     ret MicroGlyphBitsPunct1(ch = c)
 end

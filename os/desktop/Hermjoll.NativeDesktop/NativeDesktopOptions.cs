@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using Hermjoll.Native.Tcb;
 using Laeradr.Simulator.Scaled;
 
@@ -14,15 +16,19 @@ public sealed class NativeDesktopOptions
     public const int ExactTrustAnchorBytes = 8 + NativeBootSigningKeyPair.Ed25519PublicKeyLength + NativeBootSigningKeyPair.MlDsa65PublicKeyLength;
     public const int PaddedTrustAnchorBytes = 2048;
 
+    private readonly List<string> _peerEndPoints = [];
+
     public string BootImagePath { get; set; } = "hermjoll-os.hnbi";
 
     public string TrustAnchorPath { get; set; } = "hermjoll-os.trust";
 
     public string? DiskImagePath { get; set; }
 
-    public ChipProfileKind MeshProfile { get; set; } = ChipProfileKind.DesktopNative;
+    public ChipProfileKind MeshProfile { get; set; } = ChipProfileKind.HighScale;
 
     public int UdpPort { get; set; }
+
+    public IReadOnlyList<string> PeerEndPoints => _peerEndPoints;
 
     public bool Headless { get; set; }
 
@@ -64,6 +70,10 @@ public sealed class NativeDesktopOptions
                     }
 
                     opts.UdpPort = port;
+                    break;
+                case "--peer" when i + 1 < args.Length:
+                    var peerRaw = RequireNonEmpty(args[++i], "--peer");
+                    opts.AddPeerEndPoint(peerRaw);
                     break;
                 case "--headless":
                     opts.Headless = true;
@@ -134,6 +144,232 @@ public sealed class NativeDesktopOptions
         return new NativeBootTrustAnchor(edPub, mlPub, epoch);
     }
 
+    public void AddPeerEndPoint(string peerEndPoint)
+    {
+        var normalized = ValidatePeerEndPoint(peerEndPoint);
+        _peerEndPoints.Add(normalized);
+    }
+
+    /// <summary>
+    /// Strictly validates a <c>host:port</c> (IPv4, bracketed IPv6, <c>localhost</c>, or DNS hostname)
+    /// endpoint specification without performing blocking network I/O.
+    /// </summary>
+    public static string ValidatePeerEndPoint(string raw)
+    {
+        if (!TryParsePeerEndPoint(raw, out _, out _, out _, out var normalized))
+        {
+            throw new ArgumentException($"Invalid --peer endpoint '{raw}' (expected <host:port> with port 1..65535).");
+        }
+
+        return normalized;
+    }
+
+    /// <summary>
+    /// Parses and resolves a validated <c>host:port</c> peer endpoint string into one or more UDP <see cref="IPEndPoint"/>s.
+    /// When <paramref name="preferredFamily"/> is <c>null</c>, returns all resolved IPv4/IPv6 endpoints (with <c>localhost</c>
+    /// resolving to IPv4 loopback).
+    /// </summary>
+    public static IReadOnlyList<IPEndPoint> ResolvePeerEndPoints(string raw, AddressFamily? preferredFamily = null)
+    {
+        if (!TryParsePeerEndPoint(raw, out var ipEndPoint, out var host, out var port, out _))
+        {
+            throw new ArgumentException($"Invalid peer endpoint '{raw}' (expected <host:port> with port 1..65535).");
+        }
+
+        if (ipEndPoint is not null)
+        {
+            return [ipEndPoint];
+        }
+
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            var loopback = preferredFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+            return [new IPEndPoint(loopback, port)];
+        }
+
+        IPAddress[] addresses;
+        try
+        {
+            addresses = Dns.GetHostAddresses(host);
+        }
+        catch (Exception ex) when (ex is SocketException or ArgumentException)
+        {
+            throw new InvalidOperationException($"Failed to resolve peer host '{host}': {ex.Message}", ex);
+        }
+
+        var valid = new List<IPEndPoint>(addresses.Length);
+        foreach (var addr in addresses)
+        {
+            if ((addr.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
+                && !IsDisallowedPeerAddress(addr))
+            {
+                valid.Add(new IPEndPoint(addr, port));
+            }
+        }
+
+        if (valid.Count == 0)
+        {
+            throw new InvalidOperationException($"Peer host '{host}' resolved to zero valid IP addresses.");
+        }
+
+        if (preferredFamily is AddressFamily targetFamily)
+        {
+            var preferred = new List<IPEndPoint>(valid.Count);
+            foreach (var ep in valid)
+            {
+                if (ep.AddressFamily == targetFamily)
+                {
+                    preferred.Add(ep);
+                }
+            }
+
+            if (preferred.Count > 0)
+            {
+                return preferred;
+            }
+        }
+
+        return valid;
+    }
+
+    private static bool TryParsePeerEndPoint(
+        string? raw,
+        out IPEndPoint? parsedIpEndPoint,
+        out string host,
+        out int port,
+        out string normalized)
+    {
+        parsedIpEndPoint = null;
+        host = string.Empty;
+        port = 0;
+        normalized = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var trimmed = raw.Trim();
+        if (IPEndPoint.TryParse(trimmed, out var ipEp))
+        {
+            if (ipEp.Port is < 1 or > 65535 || IsDisallowedPeerAddress(ipEp.Address))
+            {
+                return false;
+            }
+
+            parsedIpEndPoint = ipEp;
+            port = ipEp.Port;
+            normalized = ipEp.ToString();
+            return true;
+        }
+
+        var colonIndex = trimmed.AsSpan().LastIndexOf(':');
+        if (colonIndex <= 0 || colonIndex >= trimmed.Length - 1)
+        {
+            return false;
+        }
+
+        var rawHost = trimmed[..colonIndex];
+        var rawPort = trimmed[(colonIndex + 1)..];
+        if (rawHost.Length > 253
+            || rawHost.Contains(':', StringComparison.Ordinal)
+            || rawHost.Contains('[', StringComparison.Ordinal)
+            || rawHost.Contains(']', StringComparison.Ordinal)
+            || !int.TryParse(rawPort, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedPort)
+            || parsedPort is < 1 or > 65535)
+        {
+            return false;
+        }
+
+        if (Uri.CheckHostName(rawHost) != UriHostNameType.Dns
+            || !HasValidDnsLabelLengths(rawHost)
+            || LooksLikeMalformedNumericIpv4(rawHost))
+        {
+            return false;
+        }
+
+        host = rawHost;
+        port = parsedPort;
+        normalized = $"{rawHost}:{parsedPort.ToString(CultureInfo.InvariantCulture)}";
+        return true;
+    }
+
+    private static bool IsDisallowedPeerAddress(IPAddress address)
+    {
+        if (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any) || address.Equals(IPAddress.None))
+        {
+            return true;
+        }
+
+        if (address.IsIPv4MappedToIPv6)
+        {
+            var v4 = address.MapToIPv4();
+            if (v4.Equals(IPAddress.Any) || v4.Equals(IPAddress.None))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasValidDnsLabelLengths(string rawHost)
+    {
+        var span = rawHost.AsSpan();
+        if (span.EndsWith('.'))
+        {
+            span = span[..^1];
+            if (span.IsEmpty)
+            {
+                return false;
+            }
+        }
+
+        var labelLen = 0;
+        foreach (var ch in span)
+        {
+            if (ch == '.')
+            {
+                if (labelLen is 0 or > 63)
+                {
+                    return false;
+                }
+
+                labelLen = 0;
+            }
+            else
+            {
+                labelLen++;
+                if (labelLen > 63)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return labelLen is >= 1 and <= 63;
+    }
+
+    private static bool LooksLikeMalformedNumericIpv4(string rawHost)
+    {
+        var hasDot = false;
+        foreach (var ch in rawHost)
+        {
+            if (ch == '.')
+            {
+                hasDot = true;
+                continue;
+            }
+
+            if (ch is < '0' or > '9')
+            {
+                return false;
+            }
+        }
+
+        return hasDot;
+    }
+
     private static string RequireNonEmpty(string value, string flagName)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -146,6 +382,6 @@ public sealed class NativeDesktopOptions
 
     public static string UsageText =>
         "Usage: Hermjoll.NativeDesktop --boot-image <path.hnbi> --trust-anchor <path.trust> " +
-        "[--disk-image <path.hdsk>] [--mesh 4x4|8x8|16x16] [--udp-port <port>] [--headless] " +
+        "[--disk-image <path.hdsk>] [--mesh 4x4|8x8|16x16] [--udp-port <port>] [--peer <host:port>] [--headless] " +
         "[--headless-ticks <n>] [--record-replay <path>] [--replay <path>]";
 }
