@@ -25,16 +25,17 @@ Related: [[Specs/UX/README|UX Spec Index]] · [[Specs/UX/ux-principles|UX Princi
 
 ## Normative Specification
 
-### 1. Local Vault Gate (Pre-3D Unlock & Lock Lifecycle)
+### 1. Local Vault Gate (Pre-3D Multi-Persona Login, Mesh Enrollment & Lock Lifecycle)
 
-Backed directly by `IdentityService` (`R4-04` Argon2id `Locked` / `Unlocked` state, [[Specs/HermjollOS/identity|Identity Spec]] §6):
+Backed directly by `IdentityService` (`R4-04` Argon2id `Locked` / `Unlocked` state, [[Specs/HermjollOS/identity|Identity Spec]] §6) and specified in full detail in [[Specs/UX/login-and-lock-screen|Pre-3D Multi-Persona Login, Lock Screen & FLIP Mesh Enrollment UX]] (`R8-01`):
 
-1. **Blank-space pre-3D presentation:** At machine boot, user switch, or idle/manual lock, the compositor renders **zero** 3D Gallery geometry, zero compartment surfaces, zero Notification Drawers, and zero world-tracked AR notes. Instead, it presents a single **centered minimal Vault Unlock card** in a calm blank space.
-2. **Unlock flow:**
-   - Displays local machine/account Petname, passphrase input field (physical keyboard or virtual keyboard), and optional hardware-token/recovery trigger (`PersonaKeyResetCert` / Shamir recovery flow).
-   - While `Locked`, `IdentityService` refuses all signing, `ReadCap` unwrapping, and private checkpoint hydration.
-   - Upon valid Argon2id unlock, the compositor transitions smoothly from blank space into the user's last active Gallery (preserving exact `GalleryState` and Persona filter mask).
-3. **Instant Lock (`Super+Shift+L` or idle timeout):** Immediately blanks the display back to the centered Vault Unlock card, zeroizes volatile unwrapped keys in `IdentityService`, and mutes active Audio DSP playback streams until unlocked.
+1. **Blank-space pre-3D presentation & zero default user:** At machine boot, user switch, or idle/manual lock, the compositor renders **zero** 3D Gallery geometry, zero compartment surfaces, zero `EnergyCredit` balances, zero Notification Drawers, and zero world-tracked AR notes. Fresh machines create **no default user** automatically. Instead, the compositor presents the **Flow B Split Two-Pane Atelier Card** in calm blank space: a recessed left rail (`LOCAL` Personas + live `NETWORK (FLIP MESH)` search + pinned `+ New Persona`) paired with a context-sensitive right pane (`Unlock Vault`, `Unlock & Enroll Device`, or `Create New Persona`).
+2. **Independent per-Persona vaults & mesh enrollment:**
+   - Each enrolled local Persona has its own independent Argon2id + ChaCha20-Poly1305 passphrase-sealed `"HVLT"` vault on disk; local Persona Petnames and owning Domain names are shown in the left rail while locked (zero balances or workspace data).
+   - Searching for a Persona not yet enrolled locally queries the PQ-FLIP mesh, fetches the remote Persona's encrypted `SyncedVault` blob, authenticates via Argon2id passphrase unseal, and **always enrolls the machine** (no temporary sessions; *"Approve from an existing device"* deferred to a later task).
+   - On a brand-new machine (`0` local Personas), the first Persona created or enrolled receives `MachineAdminCapSet`.
+   - While `Locked`, `IdentityService` refuses all signing, `ReadCap` unwrapping, and private checkpoint hydration. Upon valid Argon2id unlock, the compositor transitions smoothly from blank space into that Persona's active Gallery.
+3. **Instant Lock (`Super+L` / `Super+Shift+L` or idle timeout):** Immediately blanks the display back to the Flow B Login/Lock screen, unconditionally zeroizes volatile unwrapped keys and passphrase scratch buffers, and mutes active Audio DSP playback streams until unlocked.
 
 ### 2. Persona Picker: Visibility, Input & Audio Filter
 
