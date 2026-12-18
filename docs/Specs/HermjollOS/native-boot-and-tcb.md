@@ -18,7 +18,7 @@ tags:
 
 Related: [[Specs/Decisions/native-self-hosted-os|ADR-002: Native Self-Hosted OS]] · [[Specs/Decisions/bootstrapping-stack|ADR-001: Bootstrapping Stack]] · [[Specs/HermjollOS/microkernel-abi|Microkernel ABI]] · [[Specs/HermjollOS/capability-model|Capability Model]] · [[Specs/HermjollOS/orthogonal-persistence|Orthogonal Persistence]] · [[Specs/Laeradr/tile-and-interconnect|Tile & Interconnect]] · [[Specs/Hardware/display-interface|Display Interface]] · [[plan_dag]]
 
-> **Status: Accepted (`R7-01` — Sealed `Done:`)** — Approved normative companion specification to [[Specs/Decisions/native-self-hosted-os|ADR-002]] defining (1) scaled `8x8` default / `16x16` optional Laeradr mesh profiles and required deterministic BSP parallel tile execution (`R7-02`), (2) native bare-metal `.lasm` TCB boot and `"HNBI"` signed boot image layout (`R7-04` / `R7-08`), and (3) the strict hardware-only Avalonia wrapper contract for `Hermjoll.NativeDesktop` (`R7-08`).
+> **Status: Accepted (`R7-01` — Sealed `Done:`; defaults updated in `R8-03`)** — Approved normative companion specification to [[Specs/Decisions/native-self-hosted-os|ADR-002]] defining (1) scaled `16x16` default / `8x8` & `4x4` optional Laeradr mesh profiles and required deterministic BSP parallel tile execution (`R7-02`, `R8-04`), (2) native bare-metal `.lasm` TCB boot and `"HNBI"` signed boot image layout (`R7-04` / `R7-08`), and (3) the strict hardware-only Avalonia wrapper contract (`1920x1080` default viewport, full mixed-case HID forwarding, zero-config localhost UDP underlay discovery) for `Hermjoll.NativeDesktop` (`R7-08`, `R8-04`).
 
 ---
 
@@ -31,8 +31,8 @@ Related: [[Specs/Decisions/native-self-hosted-os|ADR-002: Native Self-Hosted OS]
 | Profile | Grid | Tiles | `SlotsPerTile` (`16 B` each) | Total On-Chip Tile SRAM | Cluster SRAM (`T0` Spill) | Target Use Case |
 |---|---:|---:|---:|---:|---:|---|
 | **`CompactTest`** | `4x4` | `16` | `32,768` (`512 KiB`) | `8 MiB` | `16 MiB` | Fast unit tests, differential parity (`R2-05`), minimal multi-node clusters. |
-| **`DesktopNative`** *(default OS)* | **`8x8`** | **`64`** | **`65,536` (`1 MiB`)** | **`64 MiB`** | **`128 MiB`** | Default desktop & multi-instance `Hermjoll.NativeDesktop` boot (allows 2–4 concurrent instances on a standard 16 GiB workstation). |
-| **`HighScale`** | **`16x16`** | **`256`** | **`65,536` (`1 MiB`)** | **`256 MiB`** | **`256 MiB`** | Heavy multi-compartment stress tests, `1x -> 8x` scaling benchmarks, and FPGA/ASIC sizing studies. |
+| **`DesktopNative`** | **`8x8`** | **`64`** | **`65,536` (`1 MiB`)** | **`64 MiB`** | **`128 MiB`** | Compact multi-instance workstations (`--mesh 8x8`) and acceptance clusters. |
+| **`HighScale`** *(default OS, `R8-03`)* | **`16x16`** | **`256`** | **`65,536` (`1 MiB`)** | **`256 MiB`** | **`256 MiB`** | Default desktop `Hermjoll.NativeDesktop` boot (`--mesh 16x16`), heavy multi-compartment workloads, and FPGA/ASIC sizing studies. |
 
 ### 1.2 Default `8x8` Tile Placement & Compartment Zones
 
@@ -155,13 +155,16 @@ All TCB primitives are exposed to `RootMicrokernel` via a single attenuated `Tcb
                                    │  Raw Hardware Signals Only
 ┌──────────────────────────────────▼──────────────────────────────────────┐
 │  NativeMachineHost (C# Hardware Emulation Only)                         │
-│  • Scaled ChipSimulator (8x8 default, BSP parallel epochs)              │
+│  • Scaled ChipSimulator (16x16 default, BSP parallel epochs)            │
+│  • Initial Display Viewport: 1920x1080 (2x larger; clamped to screen)   │
+│  • Full Mixed-Case & Punctuation HID Forwarding (Avalonia KeySymbol)    │
 │  • PeripheralBus + BufferCapTable                                       │
 │  • Simulated Hardware Edge Tiles:                                       │
-│      [0x0000] DeviceDirectory    [0x0004] Nic (UDP / VirtualSwitch)     │
-│      [0x0001] Clock (Host UTC)   [0x0005] Entropy (OS CSPRNG)           │
-│      [0x0002] Display (H3DC v1)  [0x0006] Disk (Raw .hdsk image)        │
-│      [0x0003] Keyboard/Ptr/Imu   [0x0007] AudioDsp (Host audio bridge)  │
+│      [0x0000] DeviceDirectory    [0x0004] Nic (Auto-UDP 4318..4325 /    │
+│      [0x0001] Clock (Host UTC)                 VirtualSwitch + --peer)  │
+│      [0x0002] Display (H3DC v1)  [0x0005] Entropy (OS CSPRNG)           │
+│      [0x0003] Keyboard/Ptr/Imu   [0x0006] Disk (Raw .hdsk image)        │
+│                                  [0x0007] AudioDsp (Host audio bridge)  │
 │                                  [0x0008] Crypto (stateless primitives) │
 │  • Immutable Boot ROM loader (.hnbi file -> BootRomBufferCap)           │
 │  • Optional ReplayRecorder / ReplayPlayer (--record-replay / --replay)  │
@@ -171,22 +174,24 @@ All TCB primitives are exposed to `RootMicrokernel` via a single attenuated `Tcb
 ### 3.2 CLI Contract for Multi-Instance & Multi-Machine Native Execution
 
 ```bash
-# Instance 1 (Alice) — persistent raw virtual disk, UDP FLIP port 4318
-dotnet run --project os/desktop/Hermjoll.NativeDesktop/Hermjoll.NativeDesktop.csproj -- \
-  --boot-image os-native/boot-image/hermjoll-os.hnbi \
-  --disk-image ~/.local/share/hermjoll/native/alice.hdsk \
-  --mesh 8x8 \
-  --udp-port 4318
+# Instance 1 (auto-binds 16x16 mesh, 1920x1080 window, UDP port 4318, unique MAC)
+dotnet run --project os/desktop/Hermjoll.NativeDesktop/Hermjoll.NativeDesktop.csproj --configuration Release -- \
+  --boot-image ./hermjoll-os.hnbi \
+  --trust-anchor ./hermjoll-os.trust \
+  --disk-image ~/.local/share/hermjoll/native/node1.hdsk
 
-# Instance 2 (Bob) — second native instance talking to Alice over real UDP PQ-FLIP
-dotnet run --project os/desktop/Hermjoll.NativeDesktop/Hermjoll.NativeDesktop.csproj -- \
-  --boot-image os-native/boot-image/hermjoll-os.hnbi \
-  --disk-image ~/.local/share/hermjoll/native/bob.hdsk \
-  --mesh 8x8 \
-  --udp-port 4319
+# Instance 2 (auto-binds next free UDP port 4319 & auto-discovers 4318..4325 over loopback UDP!)
+dotnet run --project os/desktop/Hermjoll.NativeDesktop/Hermjoll.NativeDesktop.csproj --configuration Release -- \
+  --boot-image ./hermjoll-os.hnbi \
+  --trust-anchor ./hermjoll-os.trust \
+  --disk-image ~/.local/share/hermjoll/native/node2.hdsk
 ```
 
-- **Cold-Boot Persistence:** Shutting down and relaunching with the same `--disk-image` boots a brand-new `ChipSimulator` (zero SRAM, `GlobalStep = 0`), while the native Verdandi `PersistenceDaemon` and `IdentityAndPayments` recover the machine's `NodeId`, `HJOB` blocks, `SignedRoot`, `HGAL` Gallery, and sealed `vault.hvl` directly from `DiskEdgeActor` blocks!
+- **Zero-Config Localhost & Multi-Machine UDP Underlay (`R8-04`, pure hardware NIC layer):**
+  - When launched interactively without an injected `INicLinkBackend`, `NativeMachineHost` binds `UdpEncapBackend` to `--udp-port` (or automatically scans and binds the first available port in `4318..4325` when `--udp-port` is omitted), assigns a unique non-zero 64-bit `NicHwAddr` derived from the bound port/instance (preventing L2 MAC collisions), and registers `127.0.0.1:4318..4325` plus any user-supplied `--peer <host:port>` endpoints as L2 broadcast bootstrap peers on `UdpEncapBackend`.
+  - No FLIP/OS protocol logic lives in C#: `UdpEncapBackend` simply delivers opaque L2 broadcast/unicast Ethernet-style frames (`NicFrameHeader` + payload) so native Verdandi `HPQ1`/`HPA1`/`HVF1`/`HVR1` and `HDP2` frames traverse real host UDP sockets transparently.
+- **Default Viewport & Mesh Profile (`R8-04`):** Interactive desktop boot defaults to **`--mesh 16x16`** (`HighScale`, dynamic window title `HermjollOS Native (Laeradr 16x16)`) and **`1920x1080`** initial viewport/window size (clamped gracefully to the host monitor's working area when smaller).
+- **Cold-Boot Persistence:** Shutting down and relaunching with the same `--disk-image` boots a brand-new `ChipSimulator` (zero SRAM, `GlobalStep = 0`), while the native Verdandi `PersistenceDaemon` and `IdentityAndPayments` recover the machine's `NodeId`, `HJOB` blocks, `SignedRoot`, `HGAL` Gallery, and sealed `"HVLT"` vaults directly from `DiskEdgeActor` blocks!
 - **Headless Mode (`--headless`):** Runs `NativeMachineHost` without Avalonia for CI integration tests (`tests/native-os-acceptance/`), multi-instance `VirtualSwitchBackend` clusters, and deterministic replay verification.
 
 ### 3.3 Mechanical Verification Gate (`R7-08`)

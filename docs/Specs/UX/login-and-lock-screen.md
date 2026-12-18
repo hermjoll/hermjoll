@@ -18,7 +18,7 @@ tags:
 
 Related: [[Specs/UX/README|UX Spec Index]] · [[Specs/UX/capability-and-identity-ux|Capability & Identity UX]] · [[Specs/HermjollOS/identity|Cryptographic Identity]] · [[Specs/Network/ip-protocol|FLIP Transport]] · [[Specs/Decisions/native-self-hosted-os|ADR-002]] · [[plan_dag]]
 
-> **Status: Accepted (`R8-01` — Sealed `Done:`)** — Approved by the human architect on `2026-12-18`. Governs **`R8-02`** (native Verdandi zero-default-user multi-persona Login & Lock Screen with local + FLIP mesh Persona search and isolated per-Persona Argon2id vaults).
+> **Status: Accepted (`R8-01` — Sealed `Done:`; refined in `R8-03`)** — Approved by the human architect on `2026-12-18`. Governs **`R8-02`** and **`R8-04`–`R8-06`** (native Verdandi zero-default-user multi-persona Login & Lock Screen with mixed-case typography, `U3` busy-disabled controls, Primary Gallery Lock button, live UDP/FLIP mesh Persona search, and isolated per-Persona Argon2id vaults).
 
 ---
 
@@ -48,7 +48,7 @@ Related: [[Specs/UX/README|UX Spec Index]] · [[Specs/UX/capability-and-identity
 
 At cold boot, user switch, manual lock (`Super+L` / `Super+Shift+L`), or idle lock:
 - The compositor renders **zero** 3D Gallery geometry, **zero** compartment surfaces, **zero** `EnergyCredit` balances, **zero** notifications, and **zero** Audio DSP output.
-- Top chrome shows only the calm monospace live UTC clock (`YYYY-MM-DD HH:MM:SS UTC`) on the left and hardware/mesh readiness (`Laeradr 8x8 · FLIP Mesh Online/Local`) on the right.
+- Top chrome shows only the calm monospace live UTC clock (`YYYY-MM-DD HH:MM:SS UTC`) on the left and hardware/mesh readiness (`Laeradr 16x16 · FLIP Mesh Online/Local`, reflecting the active mesh grid) on the right.
 - Centered in the blank space sits the **Flow B Split Two-Pane Atelier Card**.
 
 ### 3.2 Boot & Lock States
@@ -57,7 +57,20 @@ At cold boot, user switch, manual lock (`Super+L` / `Super+Shift+L`), or idle lo
 |---|---|---|
 | **Fresh Machine (`0` local Personas)** | Search bar at top (`Find existing Persona on mesh…`); empty local list (*"No local Personas yet. Search above to sign in from the network."*); **`+ New Persona`** highlighted active at bottom. | **`Create New Persona`** form immediately ready for keyboard input (first Persona created or enrolled from mesh receives `MachineAdminCapSet`). |
 | **Returning Machine (`>= 1` local Personas)** | Search bar at top (`Search local or mesh…`); **`LOCAL`** list showing enrolled Persona Petnames + owning Domain names; **`NETWORK (FLIP MESH)`** section populated dynamically when searching; **`+ New Persona`** pinned at bottom. Most recently unlocked local Persona is pre-selected. | **`Unlock Vault`** pane for the selected local Persona, with keyboard focus placed directly in the **Passphrase** field. |
-| **Locked Active Session (`Super+L`)** | Same as Returning Machine, with the previously active Persona pre-selected in the left rail (volatile keys and plaintext buffers already zeroized). | **`Unlock Vault`** pane for the active Persona (switching to another Persona or creating a new one is also allowed directly from the left rail). |
+| **Locked Active Session (`Super+L` or Gallery `Lock` Button)** | Same as Returning Machine, with the previously active Persona pre-selected in the left rail (volatile keys and plaintext buffers already zeroized). | **`Unlock Vault`** pane for the active Persona (switching to another Persona or creating a new one is also allowed directly from the left rail). |
+
+### 3.3 Returning to the Login/Lock Screen from the Gallery (`R8-03`)
+
+Users MUST have an unmistakable pointer/touch/AR affordance to return to the Flow B Login/Lock screen without relying solely on keyboard shortcuts (`Super+L`):
+- The unlocked Gallery's top-center **`Primary Gallery`** compositor HUD pill MUST include an integrated tactile **`Lock / Login`** button (separated by a thin vertical divider inside the pill, rendered in compositor chrome so compartments cannot spoof or occlude it).
+- Clicking **`Lock / Login`** executes the exact same full-wipe lock path as `Super+L`: unconditionally zeroizing volatile Ed25519 keys, passphrase buffers, PQ-FLIP peer session keys (`RamFlipPeersOff`), Live Verdandi Code buffers, and active Gallery state before presenting Flow B with the previously active Persona pre-selected.
+
+### 3.4 Mixed-Case Input & `U3` Pending-Operation Disabling (`R8-03`)
+
+- **Mixed-Case Preservation:** All text inputs (Search, Persona Name, Owning Domain, Passphrase, Confirm Passphrase) MUST accept, store, and render full mixed-case ASCII (`'a'..'z'`, `'A'..'Z'`, digits, punctuation, and symbols) with distinct lowercase and uppercase glyphs—never folding displayed text to all-caps. Search matching remains case-insensitive.
+- **`U3` Busy-Disabled Controls:** Per [[Specs/UX/ux-principles|UX Principles]] Invariant **`U3`**, clicking **`Unlock Vault`**, **`Unlock & Enroll Device`**, or **`Create Persona & Unlock`** (or pressing `Enter` to submit) MUST use a two-phase busy transition:
+  1. **Immediate Disabled Frame (Tick `N`):** Sets `pending_submit_op != 0`, visually dims all input fields and the primary submit button (replacing the button label with `"Unlocking..."`, `"Enrolling..."`, or `"Creating Vault..."`), disables left-rail switching / `+ New Persona`, and suppresses all subsequent pointer and keyboard events while presenting that frame to `DisplayEdgeActor`.
+  2. **Execution & Settlement (Tick `N+1`):** Executes the Argon2id KDF, AEAD seal/unseal, and disk flush; upon completion (unlock) or error (inline message + passphrase zeroization), clears `pending_submit_op` and re-enables interactive controls cleanly.
 
 ---
 
@@ -124,7 +137,7 @@ Selected automatically on a fresh machine (`0` local Personas) or when clicking 
 
 To support independent per-Persona vaults cleanly on raw 4 KiB `DiskEdgeActor` blocks with atomic crash-consistency:
 - **Blocks `0..1`:** Dual-slot `"HDSK"` superblock (stores monotonic `epoch`, `boot_count`, `machine_node_id`, `admin_persona_id`, `local_persona_count` [`0..8`], `last_active_slot`, and CRC-32C).
-- **Block `2` (`"HPRS"` — Local Persona Roster Directory, 4 KiB):** Public non-secret index of up to `8` locally enrolled Personas: `(slot_active, is_machine_admin, persona_id[32], domain_id[32], petname_utf8[32], domain_name_utf8[32], vault_block_lba, hgal_block_lba, accent_hue_u8)` + CRC-32C. Contains **zero** private keys, **zero** balances, and **zero** workspace data.
+- **Blocks `2..3` (`"HPRS"` — Dual-Slot Local Persona Roster Directory, 4 KiB each):** Crash-safe dual-slot public non-secret index (selected in lockstep with `"HDSK"` `epoch % 2`) of up to `8` locally enrolled Personas: `(slot_active, is_machine_admin, persona_id[32], domain_id[32], petname_utf8[32], domain_name_utf8[32], vault_block_lba, hgal_block_lba, accent_hue_u8)` + CRC-32. Contains **zero** private keys, **zero** balances, and **zero** workspace data. If valid `"HDSK"` reports `local_persona_count > 0` while both `"HPRS"` slots fail validation, boot fails closed (`ROSTER CORRUPT - LOCKED`) without permitting slot-0 takeover.
 - **Per-Persona Isolated Disk Regions (slot `k in 0..7`):**
   - `vault_block_lba = 16 + (k * 4)` (1 block = independent sealed `"HVLT"` v1 Argon2id + ChaCha20-Poly1305 vault blob for Persona `k`).
   - `hgal_block_lba = 17 + (k * 4)` (up to 2 blocks = Persona `k`'s persisted `"HGAL"` Gallery state).
@@ -144,3 +157,8 @@ To support independent per-Persona vaults cleanly on raw 4 KiB `DiskEdgeActor` b
    - Instance `Bob` boots on a **brand-new blank Disk B (`0` local Personas)** connected over `VirtualSwitchBackend` / UDP PQ-FLIP, searches `"alice"` in the login search bar, receives `Alice` under `NETWORK (FLIP MESH)`, rejects a wrong passphrase (persisting `0` local Personas on Disk B!), then enters `Alice`'s valid passphrase -> fetches & verifies `Alice`'s encrypted `"HVLT"` blob over PQ-FLIP -> unseals with `Argon2id` -> **enrolls `Alice` permanently onto Disk B** -> grants `MachineAdminCapSet` (as Disk B's first Persona) -> survives a cold reboot of Instance `Bob` as a `LOCAL` Persona!
 5. **Unconditional Passphrase & Confirm-Passphrase Zeroization:** Switching rows, toggling `+ New Persona`, failing unlock, mismatching confirm-passphrase, completing creation/enrollment, or locking with `Super+L` MUST unconditionally zeroize all 256 B passphrase + 256 B confirm-passphrase RAM & DMA scratch buffers under strict interaction-net `SWI` barriers.
 6. **Zero-C#-OS-Logic Boundary & Scaling:** `Hermjoll.NativeDesktop` remains 100% hardware-only (zero `Hermjoll.OS.*`/`Hermjoll.Network.*`/`Verdandi.*` references), and all existing + new `1x -> 8x` scaling benchmarks pass `<= 9.0x`.
+7. **Live Multi-Instance UX & Networking Gate (`R8-04`–`R8-06`):**
+   - Mixed-case Persona names and Search queries render distinct lowercase/uppercase glyphs (never folded to all-caps).
+   - Submitting Unlock / Create / Enroll renders a `U3` busy-disabled frame before Argon2id runs and rejects duplicate clicks / keystrokes while busy.
+   - Clicking the `Lock / Login` button inside the unlocked Gallery's `Primary Gallery` HUD pill performs a full volatile wipe and returns to Flow B.
+   - Two `Hermjoll.NativeDesktop` instances launched locally with zero manual `--peer` wiring automatically discover each other over real loopback `UdpEncapBackend` (`4318..4325`), returning remote Personas in Flow B Search and populating live discovered peers in the unlocked `Contacts` compartment via autonomous periodic `HDP2` beacons.
