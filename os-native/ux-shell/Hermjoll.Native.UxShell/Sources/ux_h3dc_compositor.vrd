@@ -1403,16 +1403,16 @@ yields None
     else
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = bw, a3 = bh, rgba = brd_col, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
     end
-    var max_dots : i32 = (bw - 24) / 9
+    var max_dots : i32 = (bw - 24) / 11
     if max_dots > 32 then max_dots = 32 end
     if max_dots < 0 then max_dots = 0 end
     var shown : i32 = dot_count.ToI32()
     if shown > max_dots then shown = max_dots end
     if shown < 0 then shown = 0 end
-    let dot_y = y + ((bh - 10) / 2)
+    let dot_y = y + ((bh - 12) / 2)
     var d : i32 = 0
     while d < shown do
-        EmitMicroChar(w = borrow! w, ch = 7u8, x = (x + 10) + (d * 9), y = dot_y, gw = 6, gh = 10, rgba = dot_col)
+        EmitMicroChar(w = borrow! w, ch = 7u8, x = (x + 10) + (d * 11), y = dot_y, gw = 8, gh = 12, rgba = dot_col)
         if w.cmd_count == 0u32 then
             d = d + 1
         else
@@ -1420,7 +1420,7 @@ yields None
         end
     end
     if ((not disabled) and focused) and ((tick_seq % 30u32) < 22u32) then
-        let caret_x = (x + 10) + (shown * 9) + 1
+        let caret_x = (x + 10) + (shown * 11) + 1
         if caret_x < ((x + bw) - 8) then
             w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = caret_x, a1 = y + 6, a2 = 2, a3 = bh - 12, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         end
@@ -1440,25 +1440,25 @@ yields None
         ret
     elsif err_code == AuthErrNameRequired() then
         // "Name required"
-        let _ = EmitText2(w = borrow! w, w0 = 0x71657220656D614Eu64, w1 = 0x0000006465726975u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x71657220656D614Eu64, w1 = 0x0000006465726975u64, x = x, y = y, gw = 8, gh = 11, step = 9, rgba = pal.error_text)
     elsif err_code == AuthErrPassRequired() then
         // "Passphrase required"
-        let _ = EmitText3(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x6975716572206573u64, w2 = 0x0000000000646572u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+        let _ = EmitText3(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x6975716572206573u64, w2 = 0x0000000000646572u64, x = x, y = y, gw = 8, gh = 11, step = 9, rgba = pal.error_text)
     elsif err_code == AuthErrPassMismatch() then
         // "Passphrases do not match"
-        let _ = EmitText3(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x6E206F6420736573u64, w2 = 0x686374616D20746Fu64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+        let _ = EmitText3(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x6E206F6420736573u64, w2 = 0x686374616D20746Fu64, x = x, y = y, gw = 8, gh = 11, step = 9, rgba = pal.error_text)
     elsif err_code == AuthErrRosterFull() then
         // "Roster full (max 8)"
-        let _ = EmitText3(w = borrow! w, w0 = 0x6620726574736F52u64, w1 = 0x78616D28206C6C75u64, w2 = 0x0000000000293820u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+        let _ = EmitText3(w = borrow! w, w0 = 0x6620726574736F52u64, w1 = 0x78616D28206C6C75u64, w2 = 0x0000000000293820u64, x = x, y = y, gw = 8, gh = 11, step = 9, rgba = pal.error_text)
     elsif err_code == AuthErrRemoteUnverifiable() then
         // "Invalid passphrase or unverifiable vault"
-        let _ = EmitText5(w = borrow! w, w0 = 0x2064696C61766E49u64, w1 = 0x6172687073736170u64, w2 = 0x6E7520726F206573u64, w3 = 0x6261696669726576u64, w4 = 0x746C75617620656Cu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.error_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x2064696C61766E49u64, w1 = 0x6172687073736170u64, w2 = 0x6E7520726F206573u64, w3 = 0x6261696669726576u64, w4 = 0x746C75617620656Cu64, x = x, y = y, gw = 7, gh = 11, step = 8, rgba = pal.error_text)
     elsif err_code == AuthErrRosterCorrupt() then
         // "Roster corrupt - locked"
-        let _ = EmitText3(w = borrow! w, w0 = 0x6320726574736F52u64, w1 = 0x2D2074707572726Fu64, w2 = 0x0064656B636F6C20u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+        let _ = EmitText3(w = borrow! w, w0 = 0x6320726574736F52u64, w1 = 0x2D2074707572726Fu64, w2 = 0x0064656B636F6C20u64, x = x, y = y, gw = 8, gh = 11, step = 9, rgba = pal.error_text)
     else
         // "Invalid passphrase - try again"
-        let _ = EmitText4(w = borrow! w, w0 = 0x2064696C61766E49u64, w1 = 0x6172687073736170u64, w2 = 0x797274202D206573u64, w3 = 0x00006E6961676120u64, x = x, y = y, gw = 5, gh = 8, step = 7, rgba = pal.error_text)
+        let _ = EmitText4(w = borrow! w, w0 = 0x2064696C61766E49u64, w1 = 0x6172687073736170u64, w2 = 0x797274202D206573u64, w3 = 0x00006E6961676120u64, x = x, y = y, gw = 8, gh = 11, step = 9, rgba = pal.error_text)
     end
     ret
 end
@@ -1485,8 +1485,8 @@ yields None
     // Subtle top-left monospace live UTC clock (starting at x=24 so (16,16) stays pure backdrop!)
     let (utc_len, utc_bytes) = FormatGregorianUtcLabel(jd = jd)
     var ui_c : i32 = 0
-    while (ui_c < utc_len) and ((24 + (ui_c * 7)) < (vp_w - 210)) do
-        EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 24 + (ui_c * 7), y = 10, gw = 5, gh = 8, rgba = pal.secondary_text)
+    while (ui_c < utc_len) and ((24 + (ui_c * 9)) < (vp_w - 255)) do
+        EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 24 + (ui_c * 9), y = 12, gw = 8, gh = 12, rgba = pal.secondary_text)
         if w.cmd_count == 0u32 then
             ui_c = ui_c + 1
         else
@@ -1497,9 +1497,9 @@ yields None
     // Subtle top-right hardware/mesh readiness badge ("Laeradr 16x16 - FLIP Mesh" / "Laeradr 8x8 - FLIP Mesh")
     if vp_w >= 640 then
         if ui.tile_count == 64u32 then
-            let _ = EmitText3(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x4C46202D20387838u64, w2 = 0x006873654D205049u64, x = vp_w - 186, y = 10, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+            let _ = EmitText3(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x4C46202D20387838u64, w2 = 0x006873654D205049u64, x = vp_w - 230, y = 12, gw = 8, gh = 12, step = 9, rgba = pal.secondary_text)
         else
-            let _ = EmitText4(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x202D203631783631u64, w2 = 0x73654D2050494C46u64, w3 = 0x0000000000000068u64, x = vp_w - 200, y = 10, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+            let _ = EmitText4(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x202D203631783631u64, w2 = 0x73654D2050494C46u64, w3 = 0x0000000000000068u64, x = vp_w - 248, y = 12, gw = 8, gh = 12, step = 9, rgba = pal.secondary_text)
         end
     end
 
@@ -1552,10 +1552,18 @@ yields None
     else
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.search_y, a2 = lay.lw, a3 = lay.search_h, rgba = search_brd, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
     end
-    let s_ty = lay.search_y + ((lay.search_h - 8) / 2)
+    var sgw : i32 = 8
+    var sgh : i32 = 12
+    var sstep : i32 = 9
+    if lay.compact then
+        sgw = 7
+        sgh = 10
+        sstep = 7
+    end
+    let s_ty = lay.search_y + ((lay.search_h - sgh) / 2)
     if has_ram_buf and (ui.search_len > 0u32) then
-        let max_sc = ((lay.lw - 18) / 7).ToU32()
-        let end_sx = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = CompRamSearchOff(), len = ui.search_len, max_chars = max_sc, x = lay.lx + 8, y = s_ty, gw = 5, gh = 8, step = 7, rgba = search_fg)
+        let max_sc = ((lay.lw - 18) / sstep).ToU32()
+        let end_sx = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = CompRamSearchOff(), len = ui.search_len, max_chars = max_sc, x = lay.lx + 8, y = s_ty, gw = sgw, gh = sgh, step = sstep, rgba = search_fg)
         if search_focused and ((ui.tick_seq % 30u32) < 22u32) then
             if end_sx < ((lay.lx + lay.lw) - 6) then
                 w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = end_sx + 1, a1 = lay.search_y + 5, a2 = 2, a3 = lay.search_h - 10, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
@@ -1563,14 +1571,14 @@ yields None
         end
     else
         // "Search local or mesh..."
-        let _ = EmitText3(w = borrow! w, w0 = 0x6C20686372616553u64, w1 = 0x20726F206C61636Fu64, w2 = 0x002E2E2E6873656Du64, x = lay.lx + 8, y = s_ty, gw = 5, gh = 8, step = 6, rgba = search_ph)
+        let _ = EmitText3(w = borrow! w, w0 = 0x6C20686372616553u64, w1 = 0x20726F206C61636Fu64, w2 = 0x002E2E2E6873656Du64, x = lay.lx + 8, y = s_ty, gw = sgw, gh = sgh, step = sstep, rgba = search_ph)
         if search_focused and ((ui.tick_seq % 30u32) < 22u32) then
             w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = lay.lx + 6, a1 = lay.search_y + 5, a2 = 2, a3 = lay.search_h - 10, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         end
     end
 
     // LOCAL Section Header
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000004C41434F4Cu64, x = lay.lx + 2, y = lay.list_y - 12, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+    let _ = EmitText1(w = borrow! w, w0 = 0x0000004C41434F4Cu64, x = lay.lx + 2, y = lay.list_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
 
     var cur_y : i32 = lay.list_y
     let list_bottom = lay.new_btn_y - 8
@@ -1600,9 +1608,17 @@ yields None
                     end
                     let plen = ram_buf.LoadU32(offset = eoff + 8u32)
                     let dlen = ram_buf.LoadU32(offset = eoff + 12u32)
-                    let max_rc = ((lay.lw - 20) / 7).ToU32()
-                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 6, gw = 6, gh = 9, step = 7, rgba = row_fg)
-                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 19, gw = 5, gh = 7, step = 6, rgba = row_sub)
+                    if lay.compact then
+                        let max_rc = ((lay.lw - 20) / 8).ToU32()
+                        let max_dc = ((lay.lw - 20) / 7).ToU32()
+                        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 3, gw = 7, gh = 10, step = 8, rgba = row_fg)
+                        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = max_dc, x = lay.lx + 10, y = cur_y + 16, gw = 6, gh = 9, step = 7, rgba = row_sub)
+                    else
+                        let max_rc = ((lay.lw - 20) / 9).ToU32()
+                        let max_dc = ((lay.lw - 20) / 8).ToU32()
+                        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 5, gw = 8, gh = 12, step = 9, rgba = row_fg)
+                        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = max_dc, x = lay.lx + 10, y = cur_y + 21, gw = 7, gh = 10, step = 8, rgba = row_sub)
+                    end
                     cur_y = cur_y + lay.row_step
                     local_drawn = local_drawn + 1
                 end
@@ -1617,17 +1633,27 @@ yields None
 
     if local_drawn == 0 then
         // "No local Personas yet." / "Search above or create."
-        let _ = EmitText3(w = borrow! w, w0 = 0x6C61636F6C206F4Eu64, w1 = 0x616E6F7372655020u64, w2 = 0x00002E7465792073u64, x = lay.lx + 4, y = cur_y + 4, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-        let _ = EmitText3(w = borrow! w, w0 = 0x6120686372616553u64, w1 = 0x20726F2065766F62u64, w2 = 0x002E657461657263u64, x = lay.lx + 4, y = cur_y + 18, gw = 5, gh = 7, step = 6, rgba = pal.secondary_text)
-        cur_y = cur_y + 36
+        if lay.compact then
+            let _ = EmitText3(w = borrow! w, w0 = 0x6C61636F6C206F4Eu64, w1 = 0x616E6F7372655020u64, w2 = 0x00002E7465792073u64, x = lay.lx + 4, y = cur_y + 4, gw = 7, gh = 10, step = 7, rgba = pal.secondary_text)
+            let _ = EmitText3(w = borrow! w, w0 = 0x6120686372616553u64, w1 = 0x20726F2065766F62u64, w2 = 0x002E657461657263u64, x = lay.lx + 4, y = cur_y + 18, gw = 7, gh = 10, step = 7, rgba = pal.secondary_text)
+        else
+            let _ = EmitText3(w = borrow! w, w0 = 0x6C61636F6C206F4Eu64, w1 = 0x616E6F7372655020u64, w2 = 0x00002E7465792073u64, x = lay.lx + 4, y = cur_y + 4, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+            let _ = EmitText3(w = borrow! w, w0 = 0x6120686372616553u64, w1 = 0x20726F2065766F62u64, w2 = 0x002E657461657263u64, x = lay.lx + 4, y = cur_y + 20, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+        end
+        cur_y = cur_y + 38
     end
 
     // NETWORK (FLIP MESH) Section (rendered dynamically when remote search hits exist!)
     if has_ram_buf and (ui.remote_hit_count > 0u32) then
-        if (cur_y + 16 + lay.row_h) <= list_bottom then
+        if (cur_y + 18 + lay.row_h) <= list_bottom then
             cur_y = cur_y + 4
-            let _ = EmitText3(w = borrow! w, w0 = 0x204B524F5754454Eu64, w1 = 0x454D2050494C4628u64, w2 = 0x0000000000294853u64, x = lay.lx + 2, y = cur_y, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-            cur_y = cur_y + 14
+            if lay.compact then
+                let _ = EmitText3(w = borrow! w, w0 = 0x204B524F5754454Eu64, w1 = 0x454D2050494C4628u64, w2 = 0x0000000000294853u64, x = lay.lx + 2, y = cur_y, gw = 7, gh = 10, step = 8, rgba = pal.accent)
+                cur_y = cur_y + 14
+            else
+                let _ = EmitText3(w = borrow! w, w0 = 0x204B524F5754454Eu64, w1 = 0x454D2050494C4628u64, w2 = 0x0000000000294853u64, x = lay.lx + 2, y = cur_y, gw = 8, gh = 11, step = 9, rgba = pal.accent)
+                cur_y = cur_y + 16
+            end
             var r : u32 = 0u32
             while (r < ui.remote_hit_count) and ((r < 4u32) and ((cur_y + lay.row_h) <= list_bottom)) do
                 let roff = CompRamRemoteRosterOff() + (r * CompRosterStride())
@@ -1651,13 +1677,21 @@ yields None
                     end
                     let rplen = ram_buf.LoadU32(offset = roff + 8u32)
                     let rdlen = ram_buf.LoadU32(offset = roff + 12u32)
-                    let max_rc = ((lay.lw - 64) / 7).ToU32()
-                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 136u32, len = rplen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 6, gw = 6, gh = 9, step = 7, rgba = r_fg)
-                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 168u32, len = rdlen, max_chars = max_rc + 4u32, x = lay.lx + 10, y = cur_y + 19, gw = 5, gh = 7, step = 6, rgba = r_sub)
+                    if lay.compact then
+                        let max_rc = ((lay.lw - 66) / 8).ToU32()
+                        let max_dc = ((lay.lw - 20) / 7).ToU32()
+                        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 136u32, len = rplen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 3, gw = 7, gh = 10, step = 8, rgba = r_fg)
+                        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 168u32, len = rdlen, max_chars = max_dc, x = lay.lx + 10, y = cur_y + 16, gw = 6, gh = 9, step = 7, rgba = r_sub)
+                    else
+                        let max_rc = ((lay.lw - 72) / 9).ToU32()
+                        let max_dc = ((lay.lw - 20) / 8).ToU32()
+                        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 136u32, len = rplen, max_chars = max_rc, x = lay.lx + 10, y = cur_y + 5, gw = 8, gh = 12, step = 9, rgba = r_fg)
+                        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 168u32, len = rdlen, max_chars = max_dc, x = lay.lx + 10, y = cur_y + 21, gw = 7, gh = 10, step = 8, rgba = r_sub)
+                    end
                     // Subtle "Remote" pill
-                    let pill_x = (lay.lx + lay.lw) - 46
-                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = pill_x, a1 = cur_y + 5, a2 = 42, a3 = 14, rgba = pal.chrome, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-                    let _ = EmitText1(w = borrow! w, w0 = 0x000065746F6D6552u64, x = pill_x + 4, y = cur_y + 8, gw = 5, gh = 7, step = 6, rgba = r_pill_fg)
+                    let pill_x = (lay.lx + lay.lw) - 60
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = pill_x, a1 = cur_y + 4, a2 = 56, a3 = 16, rgba = pal.chrome, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    let _ = EmitText1(w = borrow! w, w0 = 0x000065746F6D6552u64, x = pill_x + 4, y = cur_y + 7, gw = 7, gh = 10, step = 8, rgba = r_pill_fg)
                     cur_y = cur_y + lay.row_step
                 end
                 if w.cmd_count == 0u32 then
@@ -1683,29 +1717,29 @@ yields None
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.new_btn_y, a2 = lay.lw, a3 = lay.new_btn_h, rgba = pal.pill, f0 = 7.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.lx, a1 = lay.new_btn_y, a2 = lay.lw, a3 = lay.new_btn_h, rgba = pal.border, f0 = 7.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
     end
-    let nb_ty = lay.new_btn_y + ((lay.new_btn_h - 9) / 2)
+    let nb_ty = lay.new_btn_y + ((lay.new_btn_h - 12) / 2)
     // "+ New Persona"
-    let _ = EmitText2(w = borrow! w, w0 = 0x65502077654E202Bu64, w1 = 0x000000616E6F7372u64, x = lay.lx + 14, y = nb_ty, gw = 6, gh = 9, step = 7, rgba = new_btn_txt)
+    let _ = EmitText2(w = borrow! w, w0 = 0x65502077654E202Bu64, w1 = 0x000000616E6F7372u64, x = lay.lx + 14, y = nb_ty, gw = 8, gh = 12, step = 9, rgba = new_btn_txt)
 
     // =========================================================================
     // RIGHT PANE: Mode 0 (Unlock Local) | Mode 1 (Enroll Remote) | Mode 2 (Create New Persona)
     // =========================================================================
     if ui.login_mode == LoginModeCreateNew() then
         // Mode 3: Create New Persona
-        var title_y : i32 = lay.cy + 16
-        if lay.compact then title_y = lay.cy + 10 end
+        var title_y : i32 = lay.cy + 14
+        if lay.compact then title_y = lay.cy + 8 end
         // "Create New Persona"
-        let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x4E20657461657243u64, x = lay.px, y = title_y, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-        let tx1 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x6F73726550207765u64, x = tx0, y = title_y, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-        let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x000000000000616Eu64, x = tx1, y = title_y, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+        let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x4E20657461657243u64, x = lay.px, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+        let tx1 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x6F73726550207765u64, x = tx0, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+        let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x000000000000616Eu64, x = tx1, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
 
         if (not lay.compact) and (ui.local_persona_count == 0u32) then
             // "First Persona receives Machine Admin"
-            let _ = EmitText5(w = borrow! w, w0 = 0x6550207473726946u64, w1 = 0x657220616E6F7372u64, w2 = 0x4D20736576696563u64, w3 = 0x4120656E69686361u64, w4 = 0x000000006E696D64u64, x = lay.px, y = lay.cy + 34, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+            let _ = EmitText5(w = borrow! w, w0 = 0x6550207473726946u64, w1 = 0x657220616E6F7372u64, w2 = 0x4D20736576696563u64, w3 = 0x4120656E69686361u64, w4 = 0x000000006E696D64u64, x = lay.px, y = lay.cy + 34, gw = 8, gh = 11, step = 9, rgba = pal.accent)
         end
 
         // 1. Persona Name Field
-        let _ = EmitText2(w = borrow! w, w0 = 0x20616E6F73726550u64, w1 = 0x00000000656D614Eu64, x = lay.px, y = lay.c_name_y - 11, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x20616E6F73726550u64, w1 = 0x00000000656D614Eu64, x = lay.px, y = lay.c_name_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         let name_foc = (not is_busy) and (ui.login_focus == LoginFocusCreateName())
         var name_bg : u32 = pal.content_well
         var name_brd : u32 = pal.border
@@ -1721,11 +1755,11 @@ yields None
         else
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_name_y, a2 = lay.pw, a3 = lay.field_h, rgba = name_brd, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
         end
-        let n_ty = lay.c_name_y + ((lay.field_h - 10) / 2)
+        let n_ty = lay.c_name_y + ((lay.field_h - 12) / 2)
         var n_end_x : i32 = lay.px + 10
         if has_ram_buf and (ui.create_name_len > 0u32) then
-            let max_nc = ((lay.pw - 24) / 8).ToU32()
-            n_end_x = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = CompRamCreateNameOff(), len = ui.create_name_len, max_chars = max_nc, x = lay.px + 10, y = n_ty, gw = 6, gh = 10, step = 8, rgba = name_fg)
+            let max_nc = ((lay.pw - 24) / 9).ToU32()
+            n_end_x = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = CompRamCreateNameOff(), len = ui.create_name_len, max_chars = max_nc, x = lay.px + 10, y = n_ty, gw = 8, gh = 12, step = 9, rgba = name_fg)
         end
         if name_foc and ((ui.tick_seq % 30u32) < 22u32) then
             if n_end_x < ((lay.px + lay.pw) - 8) then
@@ -1734,7 +1768,7 @@ yields None
         end
 
         // 2. Owning Domain Segmented Toggle ("New Personal" vs "Join Domain")
-        let _ = EmitText2(w = borrow! w, w0 = 0x4420676E696E774Fu64, w1 = 0x0000006E69616D6Fu64, x = lay.px, y = lay.c_dom_y - 11, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x4420676E696E774Fu64, w1 = 0x0000006E69616D6Fu64, x = lay.px, y = lay.c_dom_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         let dom_foc = (not is_busy) and (ui.login_focus == LoginFocusCreateDomain())
         let half_w = (lay.pw - 6) / 2
         let is_pers = ui.create_domain_mode == 0u32
@@ -1762,17 +1796,19 @@ yields None
         elsif dom_foc then
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px - 2, a1 = lay.c_dom_y - 2, a2 = lay.pw + 4, a3 = lay.field_h + 4, rgba = pal.accent, f0 = 7.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
         end
-        let d_ty = lay.c_dom_y + ((lay.field_h - 8) / 2)
+        let d_ty = lay.c_dom_y + ((lay.field_h - 11) / 2)
         // "New Personal" / "Join Domain"
-        let _ = EmitText2(w = borrow! w, w0 = 0x737265502077654Eu64, w1 = 0x000000006C616E6Fu64, x = lay.px + 12, y = d_ty, gw = 5, gh = 8, step = 7, rgba = fg_l)
-        let _ = EmitText2(w = borrow! w, w0 = 0x6D6F44206E696F4Au64, w1 = 0x00000000006E6961u64, x = (lay.px + half_w) + 18, y = d_ty, gw = 5, gh = 8, step = 7, rgba = fg_r)
+        let dl_x = lay.px + ((half_w - 108) / 2)
+        let dr_x = ((lay.px + half_w) + 6) + ((((lay.pw - half_w) - 6) - 99) / 2)
+        let _ = EmitText2(w = borrow! w, w0 = 0x737265502077654Eu64, w1 = 0x000000006C616E6Fu64, x = dl_x, y = d_ty, gw = 8, gh = 11, step = 9, rgba = fg_l)
+        let _ = EmitText2(w = borrow! w, w0 = 0x6D6F44206E696F4Au64, w1 = 0x00000000006E6961u64, x = dr_x, y = d_ty, gw = 8, gh = 11, step = 9, rgba = fg_r)
 
         // 3. Passphrase Field
-        let _ = EmitText2(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x0000000000006573u64, x = lay.px, y = lay.c_pass_y - 11, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x0000000000006573u64, x = lay.px, y = lay.c_pass_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.c_pass_y, bw = lay.pw, bh = lay.field_h, dot_count = ui.pass_len, focused = ui.login_focus == LoginFocusCreatePass(), disabled = is_busy, tick_seq = ui.tick_seq)
 
         // 4. Confirm Passphrase Field
-        let _ = EmitText3(w = borrow! w, w0 = 0x206D7269666E6F43u64, w1 = 0x6172687073736150u64, w2 = 0x0000000000006573u64, x = lay.px, y = lay.c_conf_y - 11, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText3(w = borrow! w, w0 = 0x206D7269666E6F43u64, w1 = 0x6172687073736150u64, w2 = 0x0000000000006573u64, x = lay.px, y = lay.c_conf_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.c_conf_y, bw = lay.pw, bh = lay.field_h, dot_count = ui.confirm_pass_len, focused = ui.login_focus == LoginFocusCreateConfirm(), disabled = is_busy, tick_seq = ui.tick_seq)
 
         // Inline Red Validation Error
@@ -1789,20 +1825,20 @@ yields None
         end
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_btn_y, a2 = lay.pw, a3 = lay.c_btn_h, rgba = cbtn_bg, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.c_btn_y, a2 = lay.pw, a3 = lay.c_btn_h, rgba = cbtn_brd, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-        let cb_ty = lay.c_btn_y + ((lay.c_btn_h - 9) / 2)
+        let cb_ty = lay.c_btn_y + ((lay.c_btn_h - 12) / 2)
         if is_busy then
             // "Creating Vault..."
-            let cb_lx = lay.px + ((lay.pw - 136) / 2)
-            let _ = EmitText3(w = borrow! w, w0 = 0x676E697461657243u64, w1 = 0x2E2E746C75615620u64, w2 = 0x000000000000002Eu64, x = cb_lx, y = cb_ty, gw = 6, gh = 9, step = 8, rgba = cbtn_fg)
+            let cb_lx = lay.px + ((lay.pw - 153) / 2)
+            let _ = EmitText3(w = borrow! w, w0 = 0x676E697461657243u64, w1 = 0x2E2E746C75615620u64, w2 = 0x000000000000002Eu64, x = cb_lx, y = cb_ty, gw = 8, gh = 12, step = 9, rgba = cbtn_fg)
         else
             // "Create Persona & Unlock"
-            let cb_lx = lay.px + ((lay.pw - 184) / 2)
-            let _ = EmitText3(w = borrow! w, w0 = 0x5020657461657243u64, w1 = 0x2620616E6F737265u64, w2 = 0x006B636F6C6E5520u64, x = cb_lx, y = cb_ty, gw = 6, gh = 9, step = 8, rgba = cbtn_fg)
+            let cb_lx = lay.px + ((lay.pw - 207) / 2)
+            let _ = EmitText3(w = borrow! w, w0 = 0x5020657461657243u64, w1 = 0x2620616E6F737265u64, w2 = 0x006B636F6C6E5520u64, x = cb_lx, y = cb_ty, gw = 8, gh = 12, step = 9, rgba = cbtn_fg)
         end
 
         if not lay.compact then
             // "Tab: Next   Enter: Submit"
-            let _ = EmitText4(w = borrow! w, w0 = 0x78654E203A626154u64, w1 = 0x65746E4520202074u64, w2 = 0x696D627553203A72u64, w3 = 0x0000000000000074u64, x = lay.px, y = lay.c_btn_y + lay.c_btn_h + 14, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+            let _ = EmitText4(w = borrow! w, w0 = 0x78654E203A626154u64, w1 = 0x65746E4520202074u64, w2 = 0x696D627553203A72u64, w3 = 0x0000000000000074u64, x = lay.px, y = lay.c_btn_y + lay.c_btn_h + 14, gw = 7, gh = 11, step = 8, rgba = pal.secondary_text)
         end
     else
         // Mode 1 (Unlock Local Persona) or Mode 2 (Remote Persona Enrollment — Always Enroll!)
@@ -1822,8 +1858,8 @@ yields None
         var hdr_y : i32 = lay.cy + 26
         if lay.compact then hdr_y = lay.cy + 14 end
 
-        // Circular monogram badge (38x38; uppercase monogram letter only)
-        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = hdr_y, a2 = 38, a3 = 38, rgba = pal.accent, f0 = 19.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        // Circular monogram badge (42x42; uppercase monogram letter only)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = hdr_y, a2 = 42, a3 = 42, rgba = pal.accent, f0 = 21.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         var mono_ch : u8 = 72u8 // 'H'
         if valid_sel then
             let first_b = ram_buf.LoadU8(offset = eoff + 136u32)
@@ -1833,37 +1869,37 @@ yields None
                 mono_ch = first_b
             end
         end
-        EmitMicroChar(w = borrow! w, ch = mono_ch, x = lay.px + 13, y = hdr_y + 11, gw = 11, gh = 15, rgba = pal.btn_text)
+        EmitMicroChar(w = borrow! w, ch = mono_ch, x = lay.px + 15, y = hdr_y + 13, gw = 12, gh = 16, rgba = pal.btn_text)
 
         if valid_sel then
             let plen = ram_buf.LoadU32(offset = eoff + 8u32)
             let dlen = ram_buf.LoadU32(offset = eoff + 12u32)
             let id_w0 = ram_buf.LoadU64(offset = eoff + 40u32)
-            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = 22u32, x = lay.px + 48, y = hdr_y + 2, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = 28u32, x = lay.px + 48, y = hdr_y + 19, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 136u32, len = plen, max_chars = 22u32, x = lay.px + 54, y = hdr_y + 1, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = 28u32, x = lay.px + 54, y = hdr_y + 20, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
             // "id: "
-            let idx_x = EmitText1(w = borrow! w, w0 = 0x00000000203A6469u64, x = lay.px + 48, y = hdr_y + 32, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
-            let _ = EmitHex32(w = borrow! w, val = id_w0.Shr(bits = 32u32).ToU32(), x = idx_x, y = hdr_y + 32, gw = 5, gh = 8, step = 7, rgba = pal.accent)
+            let idx_x = EmitText1(w = borrow! w, w0 = 0x00000000203A6469u64, x = lay.px + 54, y = hdr_y + 35, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+            let _ = EmitHex32(w = borrow! w, val = id_w0.Shr(bits = 32u32).ToU32(), x = idx_x, y = hdr_y + 35, gw = 8, gh = 11, step = 9, rgba = pal.accent)
         else
             // "HermjollOS Vault"
-            let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x6C6C6F6A6D726548u64, x = lay.px + 48, y = hdr_y + 8, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-            let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x746C75615620534Fu64, x = tx0, y = hdr_y + 8, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+            let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x6C6C6F6A6D726548u64, x = lay.px + 54, y = hdr_y + 10, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+            let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x746C75615620534Fu64, x = tx0, y = hdr_y + 10, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
         end
 
         if is_remote then
-            let pill_y = hdr_y + 52
-            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = pill_y, a2 = 166, a3 = 18, rgba = pal.pill, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = pill_y, a2 = 166, a3 = 18, rgba = pal.accent, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+            let pill_y = hdr_y + 54
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = pill_y, a2 = 204, a3 = 20, rgba = pal.pill, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = pill_y, a2 = 204, a3 = 20, rgba = pal.accent, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
             // "New Device Enrollment"
-            let _ = EmitText3(w = borrow! w, w0 = 0x697665442077654Eu64, w1 = 0x6C6F726E45206563u64, w2 = 0x000000746E656D6Cu64, x = lay.px + 8, y = pill_y + 5, gw = 5, gh = 8, step = 7, rgba = pal.accent)
+            let _ = EmitText3(w = borrow! w, w0 = 0x697665442077654Eu64, w1 = 0x6C6F726E45206563u64, w2 = 0x000000746E656D6Cu64, x = lay.px + 8, y = pill_y + 4, gw = 8, gh = 11, step = 9, rgba = pal.accent)
             if not lay.compact then
                 // "Enter passphrase to fetch & enroll"
-                let _ = EmitText5(w = borrow! w, w0 = 0x6170207265746E45u64, w1 = 0x6573617268707373u64, w2 = 0x63746566206F7420u64, w3 = 0x6F726E6520262068u64, w4 = 0x0000000000006C6Cu64, x = lay.px, y = pill_y + 26, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                let _ = EmitText5(w = borrow! w, w0 = 0x6170207265746E45u64, w1 = 0x6573617268707373u64, w2 = 0x63746566206F7420u64, w3 = 0x6F726E6520262068u64, w4 = 0x0000000000006C6Cu64, x = lay.px, y = pill_y + 26, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
             end
         end
 
         // Passphrase Label & Masked Input Field
-        let _ = EmitText2(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x0000000000006573u64, x = lay.px, y = lay.unlock_pass_y - 12, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x0000000000006573u64, x = lay.px, y = lay.unlock_pass_y - 15, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.unlock_pass_y, bw = lay.pw, bh = lay.unlock_pass_h, dot_count = ui.pass_len, focused = ui.login_focus == LoginFocusUnlockPass(), disabled = is_busy, tick_seq = ui.tick_seq)
 
         // Inline Red Error (or subtle vault-fetched status for remote enrollment)
@@ -1872,10 +1908,10 @@ yields None
         elsif is_remote then
             if ui.selected_remote_has_blob then
                 // "Vault fetched - Ready"
-                let _ = EmitText3(w = borrow! w, w0 = 0x656620746C756156u64, w1 = 0x202D206465686374u64, w2 = 0x0000007964616552u64, x = lay.px, y = lay.unlock_err_y, gw = 5, gh = 8, step = 7, rgba = pal.accent)
+                let _ = EmitText3(w = borrow! w, w0 = 0x656620746C756156u64, w1 = 0x202D206465686374u64, w2 = 0x0000007964616552u64, x = lay.px, y = lay.unlock_err_y, gw = 8, gh = 11, step = 9, rgba = pal.accent)
             else
                 // "Fetching vault from mesh..."
-                let _ = EmitText4(w = borrow! w, w0 = 0x676E696863746546u64, w1 = 0x6620746C75617620u64, w2 = 0x6873656D206D6F72u64, w3 = 0x00000000002E2E2Eu64, x = lay.px, y = lay.unlock_err_y, gw = 5, gh = 8, step = 7, rgba = pal.secondary_text)
+                let _ = EmitText4(w = borrow! w, w0 = 0x676E696863746546u64, w1 = 0x6620746C75617620u64, w2 = 0x6873656D206D6F72u64, w3 = 0x00000000002E2E2Eu64, x = lay.px, y = lay.unlock_err_y, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
             end
         end
 
@@ -1890,29 +1926,29 @@ yields None
         end
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.unlock_btn_y, a2 = lay.pw, a3 = lay.unlock_btn_h, rgba = ubtn_bg, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.unlock_btn_y, a2 = lay.pw, a3 = lay.unlock_btn_h, rgba = ubtn_brd, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-        let ub_ty = lay.unlock_btn_y + ((lay.unlock_btn_h - 10) / 2)
+        let ub_ty = lay.unlock_btn_y + ((lay.unlock_btn_h - 12) / 2)
         if is_busy then
-            let lbl_x = lay.px + ((lay.pw - 96) / 2)
+            let lbl_x = lay.px + ((lay.pw - 108) / 2)
             if ui.busy_submit_op == PendingSubmitEnrollRemote() then
                 // "Enrolling..."
-                let _ = EmitText2(w = borrow! w, w0 = 0x6E696C6C6F726E45u64, w1 = 0x000000002E2E2E67u64, x = lbl_x, y = ub_ty, gw = 6, gh = 10, step = 8, rgba = ubtn_fg)
+                let _ = EmitText2(w = borrow! w, w0 = 0x6E696C6C6F726E45u64, w1 = 0x000000002E2E2E67u64, x = lbl_x, y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
             else
                 // "Unlocking..."
-                let _ = EmitText2(w = borrow! w, w0 = 0x6E696B636F6C6E55u64, w1 = 0x000000002E2E2E67u64, x = lbl_x, y = ub_ty, gw = 6, gh = 10, step = 8, rgba = ubtn_fg)
+                let _ = EmitText2(w = borrow! w, w0 = 0x6E696B636F6C6E55u64, w1 = 0x000000002E2E2E67u64, x = lbl_x, y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
             end
         elsif is_remote then
             // "Unlock & Enroll Device"
-            let lbl_x = lay.px + ((lay.pw - 176) / 2)
-            let _ = EmitText3(w = borrow! w, w0 = 0x26206B636F6C6E55u64, w1 = 0x206C6C6F726E4520u64, w2 = 0x0000656369766544u64, x = lbl_x, y = ub_ty, gw = 6, gh = 10, step = 8, rgba = ubtn_fg)
+            let lbl_x = lay.px + ((lay.pw - 198) / 2)
+            let _ = EmitText3(w = borrow! w, w0 = 0x26206B636F6C6E55u64, w1 = 0x206C6C6F726E4520u64, w2 = 0x0000656369766544u64, x = lbl_x, y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
         else
             // "Unlock Vault"
-            let lbl_x = lay.px + ((lay.pw - 96) / 2)
-            let _ = EmitText2(w = borrow! w, w0 = 0x56206B636F6C6E55u64, w1 = 0x00000000746C7561u64, x = lbl_x, y = ub_ty, gw = 6, gh = 10, step = 8, rgba = ubtn_fg)
+            let lbl_x = lay.px + ((lay.pw - 108) / 2)
+            let _ = EmitText2(w = borrow! w, w0 = 0x56206B636F6C6E55u64, w1 = 0x00000000746C7561u64, x = lbl_x, y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
         end
 
         if not lay.compact then
             // "Up/Down: Select   Enter: Unlock"
-            let _ = EmitText4(w = borrow! w, w0 = 0x3A6E776F442F7055u64, w1 = 0x207463656C655320u64, w2 = 0x3A7265746E452020u64, w3 = 0x006B636F6C6E5520u64, x = lay.px, y = lay.unlock_btn_y + lay.unlock_btn_h + 18, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+            let _ = EmitText4(w = borrow! w, w0 = 0x3A6E776F442F7055u64, w1 = 0x207463656C655320u64, w2 = 0x3A7265746E452020u64, w3 = 0x006B636F6C6E5520u64, x = lay.px, y = lay.unlock_btn_y + lay.unlock_btn_h + 18, gw = 7, gh = 11, step = 8, rgba = pal.secondary_text)
         end
     end
     ret
