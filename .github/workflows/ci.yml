@@ -5,8 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  verify:
+  lint-build-and-dag:
+    name: DAG, Format & Release Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -21,6 +26,14 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.Packages.props', 'Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
 
       - name: Cache make-no-mistakes Rust validator build
         uses: actions/cache@v4
@@ -38,64 +51,232 @@ jobs:
       - name: Validate docs/plan_dag.md structure
         run: ./tooling/scripts/validate-plan-dag.sh docs/plan_dag.md
 
+      - name: Verify CI test and benchmark manifest completeness
+        run: python3 tooling/scripts/check-ci-manifest.py
+
       - name: Restore .NET dependencies
         run: dotnet restore Hermjoll.slnx
 
       - name: Verify formatting
         run: dotnet format Hermjoll.slnx --verify-no-changes --no-restore
 
-      - name: Build (Release)
+      - name: Build full solution (Release)
         run: dotnet build Hermjoll.slnx --configuration Release --no-restore
 
-      - name: Run tests with coverage
-        run: |
-          dotnet test Hermjoll.slnx --configuration Release --no-build \
-            --collect:"XPlat Code Coverage" \
-            --results-directory TestResults
+  tests-core:
+    name: Tests (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: lang-sim-net
+            projects: |
+              benchmarks/harness/Hermjoll.Benchmarks.Harness.Tests/Hermjoll.Benchmarks.Harness.Tests.csproj
+              verdandi/frontend/Verdandi.Frontend.Tests/Verdandi.Frontend.Tests.csproj
+              verdandi/interpreter/Verdandi.Interpreter.Tests/Verdandi.Interpreter.Tests.csproj
+              verdandi/compiler/Verdandi.Compiler.Tests/Verdandi.Compiler.Tests.csproj
+              verdandi/stdlib/Verdandi.Stdlib.Tests/Verdandi.Stdlib.Tests.csproj
+              laeradr/isa/Laeradr.Isa.Tests/Laeradr.Isa.Tests.csproj
+              laeradr/simulator/Laeradr.Simulator.Tests/Laeradr.Simulator.Tests.csproj
+              laeradr/peripherals/Laeradr.Peripherals.Tests/Laeradr.Peripherals.Tests.csproj
+              laeradr/peripherals/audio/Laeradr.Peripherals.Audio.Tests/Laeradr.Peripherals.Audio.Tests.csproj
+              network/cache-engine/Hermjoll.Network.CacheEngine.Tests/Hermjoll.Network.CacheEngine.Tests.csproj
+              tests/differential/Hermjoll.Differential.Tests/Hermjoll.Differential.Tests.csproj
+          - shard: os-and-integration
+            projects: |
+              tests/hardware-network/Hermjoll.HardwareNetwork.Tests/Hermjoll.HardwareNetwork.Tests.csproj
+              os/microkernel/Hermjoll.OS.Microkernel.Tests/Hermjoll.OS.Microkernel.Tests.csproj
+              os/persistence/Hermjoll.OS.Persistence.Tests/Hermjoll.OS.Persistence.Tests.csproj
+              os/identity-payments/Hermjoll.OS.IdentityPayments.Tests/Hermjoll.OS.IdentityPayments.Tests.csproj
+              tests/os-integration/Hermjoll.OS.Integration.Tests/Hermjoll.OS.Integration.Tests.csproj
+              os/ux-shell/Hermjoll.OS.UxShell.Tests/Hermjoll.OS.UxShell.Tests.csproj
+              os/desktop/Hermjoll.OS.Host.Tests/Hermjoll.OS.Host.Tests.csproj
+              tests/system-acceptance/Hermjoll.SystemAcceptance.Tests/Hermjoll.SystemAcceptance.Tests.csproj
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Run separate-tree 1x -> 8x scaling benchmarks (Release)
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.Packages.props', 'Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Build and run tests with coverage
+        env:
+          PROJECTS: ${{ matrix.projects }}
         run: |
-          dotnet run --project benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/verdandi-interpreter/Verdandi.Interpreter.Benchmarks/Verdandi.Interpreter.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/laeradr-isa/Laeradr.Isa.Benchmarks/Laeradr.Isa.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/verdandi-compiler/Verdandi.Compiler.Benchmarks/Verdandi.Compiler.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/Laeradr.Simulator.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/end-to-end-sim/Hermjoll.EndToEnd.Benchmarks/Hermjoll.EndToEnd.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/laeradr-peripherals/Laeradr.Peripherals.Benchmarks/Laeradr.Peripherals.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/laeradr-audio/Laeradr.Peripherals.Audio.Benchmarks/Laeradr.Peripherals.Audio.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/Hermjoll.Network.CacheEngine.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/hardware-network/Hermjoll.HardwareNetwork.Benchmarks/Hermjoll.HardwareNetwork.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-microkernel/Hermjoll.OS.Microkernel.Benchmarks/Hermjoll.OS.Microkernel.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-persistence/Hermjoll.OS.Persistence.Benchmarks/Hermjoll.OS.Persistence.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-identity-payments/Hermjoll.OS.IdentityPayments.Benchmarks/Hermjoll.OS.IdentityPayments.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-integration/Hermjoll.OS.Integration.Benchmarks/Hermjoll.OS.Integration.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-ux-shell/Hermjoll.OS.UxShell.Benchmarks/Hermjoll.OS.UxShell.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/laeradr-scaled-sim/Laeradr.ScaledSim.Benchmarks/Laeradr.ScaledSim.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/verdandi-stdlib/Verdandi.Stdlib.Benchmarks/Verdandi.Stdlib.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-native-kernel/Hermjoll.Native.Kernel.Benchmarks/Hermjoll.Native.Kernel.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-native-net-persist/Hermjoll.Native.NetPersist.Benchmarks/Hermjoll.Native.NetPersist.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-native-idpay/Hermjoll.Native.IdPay.Benchmarks/Hermjoll.Native.IdPay.Benchmarks.csproj \
-            --configuration Release --no-build
-          dotnet run --project benchmarks/os-native-ux/Hermjoll.Native.Ux.Benchmarks/Hermjoll.Native.Ux.Benchmarks.csproj \
-            --configuration Release --no-build
+          set -euo pipefail
+          while IFS= read -r proj; do
+            [[ -z "$proj" ]] && continue
+            echo "==> Testing $proj"
+            dotnet test "$proj" --configuration Release \
+              --collect:"XPlat Code Coverage" \
+              --results-directory TestResults
+          done <<< "$PROJECTS"
+
+  tests-native:
+    name: Native OS Tests (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: native-subsystems
+            filter: ""
+            projects: |
+              os-native/microkernel/Hermjoll.Native.Kernel.Tests/Hermjoll.Native.Kernel.Tests.csproj
+              os-native/network/Hermjoll.Native.NetPersist.Tests/Hermjoll.Native.NetPersist.Tests.csproj
+              os-native/payments/Hermjoll.Native.IdPay.Tests/Hermjoll.Native.IdPay.Tests.csproj
+              os-native/apps/Hermjoll.Native.Ux.Tests/Hermjoll.Native.Ux.Tests.csproj
+          - shard: native-acceptance-1
+            filter: "FullyQualifiedName~ZeroCSharpOsLogic|FullyQualifiedName~SignedHnbiBootImage|FullyQualifiedName~ColdBoot_VaultLock|FullyQualifiedName~MultiInstance_TwoNode|FullyQualifiedName~OnChip_LiveVerdandiCode"
+            projects: |
+              tests/native-os-acceptance/Hermjoll.NativeOsAcceptance.Tests/Hermjoll.NativeOsAcceptance.Tests.csproj
+          - shard: native-acceptance-2
+            filter: "FullyQualifiedName!~ZeroCSharpOsLogic&FullyQualifiedName!~SignedHnbiBootImage&FullyQualifiedName!~ColdBoot_VaultLock&FullyQualifiedName!~MultiInstance_TwoNode&FullyQualifiedName!~OnChip_LiveVerdandiCode"
+            projects: |
+              tests/native-os-acceptance/Hermjoll.NativeOsAcceptance.Tests/Hermjoll.NativeOsAcceptance.Tests.csproj
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.Packages.props', 'Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Build and run native tests with targeted coverage
+        env:
+          PROJECTS: ${{ matrix.projects }}
+          TEST_FILTER: ${{ matrix.filter }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r proj; do
+            [[ -z "$proj" ]] && continue
+            echo "==> Testing $proj"
+            if [[ -n "$TEST_FILTER" ]]; then
+              dotnet test "$proj" --configuration Release \
+                --settings tooling/ci/native-tests.runsettings \
+                --collect:"XPlat Code Coverage" \
+                --results-directory TestResults \
+                --filter "$TEST_FILTER"
+            else
+              dotnet test "$proj" --configuration Release \
+                --settings tooling/ci/native-tests.runsettings \
+                --collect:"XPlat Code Coverage" \
+                --results-directory TestResults
+            fi
+          done <<< "$PROJECTS"
+
+  benchmarks:
+    name: Scaling Benchmarks (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: compiler-and-isa
+            projects: |
+              benchmarks/harness/Hermjoll.Benchmarks.Runner/Hermjoll.Benchmarks.Runner.csproj
+              benchmarks/verdandi-frontend/Verdandi.Frontend.Benchmarks/Verdandi.Frontend.Benchmarks.csproj
+              benchmarks/verdandi-interpreter/Verdandi.Interpreter.Benchmarks/Verdandi.Interpreter.Benchmarks.csproj
+              benchmarks/laeradr-isa/Laeradr.Isa.Benchmarks/Laeradr.Isa.Benchmarks.csproj
+              benchmarks/verdandi-compiler/Verdandi.Compiler.Benchmarks/Verdandi.Compiler.Benchmarks.csproj
+              benchmarks/verdandi-stdlib/Verdandi.Stdlib.Benchmarks/Verdandi.Stdlib.Benchmarks.csproj
+          - group: sim-and-peripherals
+            projects: |
+              benchmarks/laeradr-simulator/Laeradr.Simulator.Benchmarks/Laeradr.Simulator.Benchmarks.csproj
+              benchmarks/end-to-end-sim/Hermjoll.EndToEnd.Benchmarks/Hermjoll.EndToEnd.Benchmarks.csproj
+              benchmarks/laeradr-peripherals/Laeradr.Peripherals.Benchmarks/Laeradr.Peripherals.Benchmarks.csproj
+              benchmarks/laeradr-audio/Laeradr.Peripherals.Audio.Benchmarks/Laeradr.Peripherals.Audio.Benchmarks.csproj
+              benchmarks/network-cache/Hermjoll.Network.CacheEngine.Benchmarks/Hermjoll.Network.CacheEngine.Benchmarks.csproj
+              benchmarks/hardware-network/Hermjoll.HardwareNetwork.Benchmarks/Hermjoll.HardwareNetwork.Benchmarks.csproj
+          - group: os-and-ux
+            projects: |
+              benchmarks/os-microkernel/Hermjoll.OS.Microkernel.Benchmarks/Hermjoll.OS.Microkernel.Benchmarks.csproj
+              benchmarks/os-persistence/Hermjoll.OS.Persistence.Benchmarks/Hermjoll.OS.Persistence.Benchmarks.csproj
+              benchmarks/os-identity-payments/Hermjoll.OS.IdentityPayments.Benchmarks/Hermjoll.OS.IdentityPayments.Benchmarks.csproj
+              benchmarks/os-integration/Hermjoll.OS.Integration.Benchmarks/Hermjoll.OS.Integration.Benchmarks.csproj
+              benchmarks/os-ux-shell/Hermjoll.OS.UxShell.Benchmarks/Hermjoll.OS.UxShell.Benchmarks.csproj
+          - group: native-os
+            projects: |
+              benchmarks/laeradr-scaled-sim/Laeradr.ScaledSim.Benchmarks/Laeradr.ScaledSim.Benchmarks.csproj
+              benchmarks/os-native-kernel/Hermjoll.Native.Kernel.Benchmarks/Hermjoll.Native.Kernel.Benchmarks.csproj
+              benchmarks/os-native-net-persist/Hermjoll.Native.NetPersist.Benchmarks/Hermjoll.Native.NetPersist.Benchmarks.csproj
+              benchmarks/os-native-idpay/Hermjoll.Native.IdPay.Benchmarks/Hermjoll.Native.IdPay.Benchmarks.csproj
+              benchmarks/os-native-ux/Hermjoll.Native.Ux.Benchmarks/Hermjoll.Native.Ux.Benchmarks.csproj
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.Packages.props', 'Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Build and run separate-tree 1x -> 8x scaling benchmarks (Release)
+        env:
+          PROJECTS: ${{ matrix.projects }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r proj; do
+            [[ -z "$proj" ]] && continue
+            echo "==> Building $proj"
+            dotnet build "$proj" --configuration Release
+          done <<< "$PROJECTS"
+          while IFS= read -r proj; do
+            [[ -z "$proj" ]] && continue
+            echo "==> Running $proj"
+            dotnet run --project "$proj" --configuration Release --no-build
+          done <<< "$PROJECTS"
+
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - lint-build-and-dag
+      - tests-core
+      - tests-native
+      - benchmarks
+    steps:
+      - name: Confirm all parallel verification jobs succeeded
+        env:
+          R_LINT: ${{ needs.lint-build-and-dag.result }}
+          R_CORE: ${{ needs.tests-core.result }}
+          R_NATIVE: ${{ needs.tests-native.result }}
+          R_BENCH: ${{ needs.benchmarks.result }}
+        run: |
+          echo "lint-build-and-dag: $R_LINT"
+          echo "tests-core:         $R_CORE"
+          echo "tests-native:       $R_NATIVE"
+          echo "benchmarks:         $R_BENCH"
+          if [[ "$R_LINT" != "success" || "$R_CORE" != "success" || "$R_NATIVE" != "success" || "$R_BENCH" != "success" ]]; then
+            echo "One or more parallel verification jobs failed." >&2
+            exit 1
+          fi

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RunSettings>
+  <DataCollectionRunSettings>
+    <DataCollectors>
+      <DataCollector friendlyName="XPlat Code Coverage">
+        <Configuration>
+          <!-- Native on-chip OS tests execute tens of millions of simulated Laeradr interactions.
+               Excluding the simulator, peripheral rasterizer, ISA codec, and Verdandi compiler
+               assemblies here avoids 30x+ IL-probe overhead inside TileEngine/H3dcEdgeRasterizer
+               hot loops; those assemblies receive full unit/integration coverage in the
+               tests-core-and-os jobs, while Hermjoll.Native.* and Hermjoll.NativeDesktop
+               remain fully instrumented here. -->
+          <Exclude>[Laeradr.Simulator]*,[Laeradr.Peripherals]*,[Laeradr.Peripherals.Audio]*,[Laeradr.Isa]*,[Verdandi.*]*,[Hermjoll.Network.CacheEngine]*</Exclude>
+        </Configuration>
+      </DataCollector>
+    </DataCollectors>
+  </DataCollectionRunSettings>
+</RunSettings>

@@ -7,6 +7,9 @@ cd "$ROOT_DIR"
 echo "==> Validating docs/plan_dag.md structure"
 "$ROOT_DIR/tooling/scripts/validate-plan-dag.sh" "$ROOT_DIR/docs/plan_dag.md"
 
+echo "==> Checking CI manifest completeness"
+python3 "$ROOT_DIR/tooling/scripts/check-ci-manifest.py"
+
 echo "==> Restoring .NET dependencies"
 dotnet restore Hermjoll.slnx
 
