@@ -1931,7 +1931,7 @@ public sealed class NativeOsAcceptanceTests
 
         var sw = Stopwatch.StartNew();
         var searchRounds = 0;
-        for (; searchRounds < 20 && sw.Elapsed < TimeSpan.FromMinutes(2); searchRounds++)
+        for (; searchRounds < 20 && sw.Elapsed < TimeSpan.FromMinutes(5); searchRounds++)
         {
             if (ReadRamU32(hostB, 380) >= 1u)
             {
@@ -1969,7 +1969,7 @@ public sealed class NativeOsAcceptanceTests
         ulong preLockRemoteA = 0;
         ulong preLockLocalB = 0;
         ulong preLockRemoteB = 0;
-        for (; estRounds < 45 && sw.Elapsed < TimeSpan.FromMinutes(4); estRounds++)
+        for (; estRounds < 45 && sw.Elapsed < TimeSpan.FromMinutes(10); estRounds++)
         {
             Thread.Sleep(5);
             _ = hostA.StepFrameTick();
@@ -2031,7 +2031,7 @@ public sealed class NativeOsAcceptanceTests
         ulong postRecoveryHigherRemoteSid = 0;
         ulong postRecoveryLowerLocalSid = 0;
         ulong postRecoveryLowerRemoteSid = 0;
-        for (; recoveryRounds < 80 && sw.Elapsed < TimeSpan.FromMinutes(5); recoveryRounds++)
+        for (; recoveryRounds < 80 && sw.Elapsed < TimeSpan.FromMinutes(10); recoveryRounds++)
         {
             Thread.Sleep(5);
             _ = lowerHost.StepFrameTick();

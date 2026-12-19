@@ -66,6 +66,7 @@ func RamPendingSubmitOpOff yields u32 ret 396u32 end   // 4B U3 pending submit o
 func RamUnlockedBeaconTicksOff yields u32 ret 400u32 end // 4B unlocked tick counter for autonomous HDP2 beacons
 func RamTileCountOff yields u32 ret 404u32 end         // 4B active hardware tile count (e.g. 64 or 256)
 func RamFontCacheOff yields u32 ret 512u32 end         // 80B cached HvgfFontView
+func RamLockCycleGenOff yields u32 ret 600u32 end      // 4B volatile Lock+Re-Unlock cycle counter for wire FLIP boot_epoch
 func RamPassInputOff yields u32 ret 640u32 end         // 256B volatile passphrase typing buffer
 func RamTransientUxOff yields u32 ret 960u32 end       // 64B transient UX state
 func RamHgalOff yields u32 ret 1024u32 end             // 2048B HGAL snapshot (active persona only, wiped on lock!)
@@ -1333,8 +1334,18 @@ yields (bool, hjob.Hash256, hjob.Hash256)
     ret (true, key_ir, key_ri)
 end
 
-// Broadcasts a canonical 64-byte "HDP2" discovery beacon over live NicEdgeActor (protocol 0x88F1).
-func SendHdp2Beacon
+// Computes strictly monotonic non-zero wire FLIP boot epoch combining persistent disk boot_count (bits 16..63)
+// and in-memory Lock+Re-Unlock cycle counter (bits 0..15) so peers detect both cold reboots and volatile Lock wipes immediately!
+func ReadWireSessionBootEpoch
+    ram : uxhw.UxDmaBuf
+yields u64
+    let bc = ram.LoadU64(offset = 16u32)
+    let lg = ram.LoadU32(offset = RamLockCycleGenOff()).BitAnd(other = 0xFFFFu32).ToU64()
+    ret bc.Shl(bits = 16u32).BitOr(other = lg)
+end
+
+// Sends a canonical 64-byte "HDP2" discovery beacon over live NicEdgeActor (protocol 0x88F1) to `dst_addr`.
+func SendHdp2BeaconTo
     nic_cap : u64
     ram : uxhw.UxDmaBuf
     net_tx_io : borrow! io.BufferCap
@@ -1342,6 +1353,8 @@ func SendHdp2Beacon
     net_tx_gen : u32
     net_tx_len : u32
     hw_addr : u64
+    dst_addr : u64
+    flags : u16
 yields u32
     let local_node = ReadLocalNodeId(ram = ram)
     if local_node.IsZero() then
@@ -1349,7 +1362,7 @@ yields u32
     end
     let beacon = fcodec.Hdp2Beacon with
         node_id = local_node
-        boot_count = ram.LoadU64(offset = 16u32)
+        boot_count = ReadWireSessionBootEpoch(ram = ram)
         udp_port = 4318u16
         capabilities = 1u32
         hw_addr = hw_addr
@@ -1363,12 +1376,34 @@ yields u32
         buf_id = net_tx_id,
         buf_gen = net_tx_gen,
         buf_len = net_tx_len,
-        dst_addr = 0xFFFF_FFFF_FFFF_FFFFu64,
+        dst_addr = dst_addr,
         protocol_tag = fcodec.NicProtoLinkDiscovery(),
         payload_offset = 0u16,
         payload_length = written.ToU16(),
-        flags = 1u16)
+        flags = flags)
     ret tx_st
+end
+
+// Broadcasts a canonical 64-byte "HDP2" discovery beacon over live NicEdgeActor (protocol 0x88F1).
+func SendHdp2Beacon
+    nic_cap : u64
+    ram : uxhw.UxDmaBuf
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    hw_addr : u64
+yields u32
+    ret SendHdp2BeaconTo(
+        nic_cap = nic_cap,
+        ram = ram,
+        net_tx_io = borrow! net_tx_io,
+        net_tx_id = net_tx_id,
+        net_tx_gen = net_tx_gen,
+        net_tx_len = net_tx_len,
+        hw_addr = hw_addr,
+        dst_addr = 0xFFFF_FFFF_FFFF_FFFFu64,
+        flags = 1u16)
 end
 
 // Initiates a 1-RTT authenticated PQ-FLIP ClientHello (256B: 32B hdr + 96B frame + 32B X25519 + 32B Ed25519 pub + 64B Ed25519 sig)!
@@ -1465,7 +1500,7 @@ yields u32
         x25519_len = 32u16
         mlkem_len = 0u16
         proposed_session_id = local_sid
-        boot_count = ram.LoadU64(offset = 16u32)
+        boot_count = ReadWireSessionBootEpoch(ram = ram)
         timestamp_ticks = now_ticks
         node_id = local_node
         transcript_hash = local_node
@@ -2291,6 +2326,7 @@ func ProcessNicRxFrames
     ram : uxhw.UxDmaBuf
     pt : borrow! frouter.FlipPeerTable
     rx_count : u32
+    local_hw_addr : u64
     net_tx_io : borrow! io.BufferCap
     net_tx_id : u32
     net_tx_gen : u32
@@ -2404,6 +2440,22 @@ yields u64
                                         net_crypto_io = borrow! net_crypto_io,
                                         net_crypto_id = net_crypto_id)
                                     rx_w = rx_w.BitOr(other = hs_st.ToU64())
+                                elsif ((p_state == frouter.StateUnauthenticated()) and (not already_known)) and (not lower_node) then
+                                    // First time hearing from a lower-NodeId peer (e.g., it was locked during our initial beacon):
+                                    // send ONE unicast HDP2 reply immediately so it initiates PQ-FLIP on the next tick instead of waiting 30 ticks!
+                                    if ((src_hw != 0u64) and (src_hw != 0xFFFF_FFFF_FFFF_FFFFu64)) and (net_tx_len >= 64u32) then
+                                        let rep_st = SendHdp2BeaconTo(
+                                            nic_cap = nic_cap,
+                                            ram = ram,
+                                            net_tx_io = borrow! net_tx_io,
+                                            net_tx_id = net_tx_id,
+                                            net_tx_gen = net_tx_gen,
+                                            net_tx_len = net_tx_len,
+                                            hw_addr = local_hw_addr,
+                                            dst_addr = src_hw,
+                                            flags = 0u16)
+                                        rx_w = rx_w.BitOr(other = rep_st.ToU64())
+                                    end
                                 end
                             end
                         end
@@ -2523,7 +2575,7 @@ yields u64
                                                                             x25519_len = 32u16
                                                                             mlkem_len = 0u16
                                                                             proposed_session_id = resp_sid
-                                                                            boot_count = ram.LoadU64(offset = 16u32)
+                                                                            boot_count = ReadWireSessionBootEpoch(ram = ram)
                                                                             timestamp_ticks = now_ticks
                                                                             node_id = local_node
                                                                             transcript_hash = remote_node
@@ -2816,6 +2868,7 @@ func HandleNicRxIfAny
     dma_id : idhw.DmaBuf
     ram : uxhw.UxDmaBuf
     rx_count : u32
+    local_hw_addr : u64
     net_tx_io : borrow! io.BufferCap
     net_tx_id : u32
     net_tx_gen : u32
@@ -2836,6 +2889,7 @@ yields u64
         ram = ram,
         pt = borrow! pt,
         rx_count = rx_count,
+        local_hw_addr = local_hw_addr,
         net_tx_io = borrow! net_tx_io,
         net_tx_id = net_tx_id,
         net_tx_gen = net_tx_gen,
@@ -3955,15 +4009,20 @@ func LockSessionAndWipeVolatile
     vg : borrow! vault.VaultGate
 yields u64
     let prev_active = ram.LoadU32(offset = 356u32)
+    let prev_lg = ram.LoadU32(offset = RamLockCycleGenOff())
+    var next_lg : u32 = prev_lg
+    if prev_lg < 65535u32 then
+        next_lg = prev_lg + 1u32
+    end
     var pre_w : u64 = 0u64
     if prev_active < 8u32 then
         pre_w = pre_w.BitOr(other = ram.StoreU32(offset = 360u32, value = prev_active))
         pre_w = pre_w.BitOr(other = ram.StoreU32(offset = 364u32, value = comp.LoginModeUnlockLocal()))
         pre_w = pre_w.BitOr(other = ram.StoreU32(offset = 368u32, value = comp.LoginFocusUnlockPass()))
     end
-    // Strict unconditional SWI barrier forcing prev_active load/branch BEFORE overwriting ram[356] and zeroing volatile session RAM!
+    // Strict unconditional SWI barrier forcing prev_active & prev_lg loads BEFORE overwriting RAM and zeroing volatile session RAM!
     var wipe_w : u64 = pre_w
-    if (pre_w == 0u64) or (pre_w != 0u64) then
+    if ((pre_w == 0u64) or (pre_w != 0u64)) and ((next_lg == 0u32) or (next_lg != 0u32)) then
         let lk_st = vg.LockVault(dma_buf = dma_id)
         wipe_w = wipe_w.BitOr(other = lk_st.ToU64())
         wipe_w = wipe_w.BitOr(other = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux))
@@ -3983,6 +4042,7 @@ yields u64
         wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 380u32, value = 0u32))
         wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = RamPendingSubmitOpOff(), value = comp.PendingSubmitNone()))
         wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = RamUnlockedBeaconTicksOff(), value = 0u32))
+        wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = RamLockCycleGenOff(), value = next_lg))
         wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 492u32, value = 0u32))
         wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
         wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 500u32, value = 0u32))
@@ -5037,6 +5097,7 @@ yields u64
             dma_id = dma_id,
             ram = ram,
             rx_count = nic_rx_count,
+            local_hw_addr = nic_hw_addr,
             net_tx_io = borrow! net_tx_io,
             net_tx_id = net_tx_id,
             net_tx_gen = net_tx_gen,
