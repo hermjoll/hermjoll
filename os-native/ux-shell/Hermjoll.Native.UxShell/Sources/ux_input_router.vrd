@@ -1328,10 +1328,79 @@ func RamDirFormNameOff yields u32 ret 17984u32 end
 func RamDirDomainsOff yields u32 ret 18432u32 end
 func RamDirMeshesOff yields u32 ret 19456u32 end
 func RamSpawnMetaOff yields u32 ret 20480u32 end
-func RamAtelierWipeLen yields u32 ret 8192u32 end
+
+// ============================================================================
+// R8-11 Disjoint Option C Documentation, Contacts & Annotations RAM Map (24576..40959)
+// Strictly disjoint from 0..24575 and atomically wiped on Cold Boot & Vault Lock!
+// ============================================================================
+func RamDocUiOff yields u32 ret 24576u32 end
+func RamContactsUiOff yields u32 ret 24832u32 end
+func RamContactsSearchOff yields u32 ret 24960u32 end
+func RamContactsComposeOff yields u32 ret 24992u32 end
+func RamContactsTagInputOff yields u32 ret 25088u32 end
+func RamOfflinePassOff yields u32 ret 25120u32 end
+func RamOfflineExpectedHashOff yields u32 ret 25184u32 end
+func RamOfflineTargetNameOff yields u32 ret 25216u32 end
+func RamOfflineTargetDomOff yields u32 ret 25248u32 end
+func RamOfflineBurnMaskOff yields u32 ret 25312u32 end
+func RamOfflineAttemptsOff yields u32 ret 25316u32 end
+func RamContactsTableOff yields u32 ret 25344u32 end
+func RamMessagesOff yields u32 ret 27648u32 end
+func RamAnnotUiOff yields u32 ret 30208u32 end
+func RamAnnotStoreOff yields u32 ret 30464u32 end
+func RamAtelierWipeLen yields u32 ret 24576u32 end
 
 func DirEntryStride yields u32 ret 128u32 end
 func SpawnMetaStride yields u32 ret 64u32 end
+func ContactStride yields u32 ret 192u32 end
+func MaxContacts yields u32 ret 12u32 end
+func MessageStride yields u32 ret 160u32 end
+func MaxMessages yields u32 ret 16u32 end
+func AnnotStride yields u32 ret 160u32 end
+func MaxAnnotations yields u32 ret 24u32 end
+
+// Unified private Annotation anchor kinds in RamAnnotStoreOff (SPEC-UX-INITIAL-GALLERY Section 5).
+func AnnotKindDirPersona yields u8 ret 1u8 end
+func AnnotKindDirDomain yields u8 ret 2u8 end
+func AnnotKindDirMesh yields u8 ret 3u8 end
+func AnnotKindDirTool yields u8 ret 4u8 end
+func AnnotKindDocPara yields u8 ret 5u8 end
+func AnnotKindContact yields u8 ret 6u8 end
+func AnnotKindMessage yields u8 ret 7u8 end
+
+// Contacts focus field modes (RamContactsUiOff + 20).
+func ContactsFocusNone yields u32 ret 0u32 end
+func ContactsFocusSearch yields u32 ret 1u32 end
+func ContactsFocusCompose yields u32 ret 2u32 end
+func ContactsFocusTagAdd yields u32 ret 3u32 end
+func ContactsFocusOfflinePass yields u32 ret 4u32 end
+
+// Offline introduction passphrase error codes (RamContactsUiOff + 88).
+func OfflineErrNone yields u32 ret 0u32 end
+func OfflineErrTooShort yields u32 ret 1u32 end
+func OfflineErrMismatch yields u32 ret 2u32 end
+func OfflineErrBurned yields u32 ret 3u32 end
+func OfflineErrTableFull yields u32 ret 4u32 end
+
+// Contacts introduction result codes (RamContactsUiOff + 92).
+func IntroResNone yields u32 ret 0u32 end
+func IntroResAlreadyContact yields u32 ret 1u32 end
+func IntroResAutoIntroDomain yields u32 ret 2u32 end
+func IntroResMutualVouch yields u32 ret 3u32 end
+func IntroResRefusedNeedsOffline yields u32 ret 4u32 end
+func IntroResOfflineSucceeded yields u32 ret 5u32 end
+
+// AttenuationCard pending workflow kinds (RamContactsUiOff + 96) & interactive buttons.
+func AttenPendingNone yields u32 ret 0u32 end
+func AttenPendingCapDropContact yields u32 ret 1u32 end
+func AttenPendingShareAnnot yields u32 ret 2u32 end
+
+func AttenBtnNone yields u8 ret 0u8 end
+func AttenBtnScopeReadOnly yields u8 ret 1u8 end
+func AttenBtnScopeComment yields u8 ret 2u8 end
+func AttenBtnScopeReadWrite yields u8 ret 3u8 end
+func AttenBtnGrant yields u8 ret 4u8 end
+func AttenBtnCancel yields u8 ret 5u8 end
 
 // System compartment tab IDs.
 func SysTabPersonas yields u32 ret 0u32 end
@@ -1411,6 +1480,7 @@ func SpawnMetaContactsIntroduced yields u32 ret 2u32 end
 func SpawnMetaUserMesh yields u32 ret 3u32 end
 func SpawnMetaClipboard yields u32 ret 4u32 end
 func SpawnMetaSystemLog yields u32 ret 5u32 end
+func SpawnMetaDocPage yields u32 ret 6u32 end
 
 // System compartment surface hit-test targets (390x244 exact pixel parity with DrawAppSystemAtelier!).
 func SysHitNone yields u8 ret 0u8 end
@@ -2068,4 +2138,875 @@ yields DirectoryRowView
         i = i + 1
     end
     ret out
+end
+
+// ============================================================================
+// R8-11 Unified Private Annotation Lookup & Counting (SPEC-UX-INITIAL-GALLERY §5)
+// ============================================================================
+// Computes the active Persona visibility mask (bits 0..7) combining unlocked mask & System [ON]/[OFF] toggles.
+func ActiveVisiblePersonaMask
+    ram : hw.UxDmaBuf
+yields u32
+    if ram.byte_length < 24576u32 then
+        ret 1u32
+    end
+    let unlocked_mask = ram.LoadU32(offset = RamSysUiOff() + 4u32)
+    var out_mask : u32 = 0u32
+    var s : u32 = 0u32
+    while s < 8u32 do
+        let bit = 1u32.Shl(bits = s)
+        if unlocked_mask.BitAnd(other = bit) != 0u32 then
+            if ram.LoadU32(offset = (RamSysUiOff() + 128u32) + (s * 4u32)) != 0u32 then
+                out_mask = out_mask.BitOr(other = bit)
+            end
+        end
+        s = s + 1u32
+    end
+    ret out_mask
+end
+
+// Counts live persisted private annotations matching (owner_slot_mask, anchor_kind, anchor_id) with text_len > 0!
+// Used identically across Directory, Documentation paragraphs, Contacts rows, and Message rows.
+func CountAnnotationsForAnchor
+    ram : hw.UxDmaBuf
+    owner_slot_mask : u32
+    anchor_kind : u8
+    anchor_id : u64
+yields u32
+    if ram.byte_length < 40960u32 then
+        ret 0u32
+    end
+    var count : u32 = 0u32
+    var i : u32 = 0u32
+    while i < MaxAnnotations() do
+        let aoff = RamAnnotStoreOff() + (i * AnnotStride())
+        if ram.LoadU8(offset = aoff + 0u32) != 0u8 then
+            if ram.LoadU8(offset = aoff + 2u32) == anchor_kind then
+                if ram.LoadU64(offset = aoff + 8u32) == anchor_id then
+                    let owner = ram.LoadU8(offset = aoff + 1u32).ToU32()
+                    if owner < 8u32 then
+                        if owner_slot_mask.BitAnd(other = 1u32.Shl(bits = owner)) != 0u32 then
+                            if ram.LoadU32(offset = aoff + 4u32) > 0u32 then
+                                count = count + 1u32
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1u32
+    end
+    ret count
+end
+
+// Finds the slot index (0..23) of an existing annotation for (owner_slot, anchor_kind, anchor_id), or 0xFFFF_FFFF.
+func FindAnnotationIndex
+    ram : hw.UxDmaBuf
+    owner_slot : u32
+    anchor_kind : u8
+    anchor_id : u64
+yields u32
+    if ram.byte_length < 40960u32 then
+        ret 0xFFFF_FFFFu32
+    end
+    if owner_slot >= 8u32 then
+        ret 0xFFFF_FFFFu32
+    end
+    var i : u32 = 0u32
+    while i < MaxAnnotations() do
+        let aoff = RamAnnotStoreOff() + (i * AnnotStride())
+        if ram.LoadU8(offset = aoff + 0u32) != 0u8 then
+            if ram.LoadU8(offset = aoff + 1u32).ToU32() == owner_slot then
+                if ram.LoadU8(offset = aoff + 2u32) == anchor_kind then
+                    if ram.LoadU64(offset = aoff + 8u32) == anchor_id then
+                        ret i
+                    end
+                end
+            end
+        end
+        i = i + 1u32
+    end
+    ret 0xFFFF_FFFFu32
+end
+
+// Hit-tests the editable body area (below the 28 px header) of an open Layer-2 Annotation sheet.
+func HitTestAnnotationSheetBody
+    scene : borrow! sg.GalleryScene
+    screen_x : f64
+    screen_y : f64
+yields (bool, u64)
+    if (scene.vault_locked or scene.input_lock_active) or scene.attenuation_card_active then
+        ret (false, 0u64)
+    end
+    if (not hw.IsFiniteF64(v = screen_x)) or (not hw.IsFiniteF64(v = screen_y)) then
+        ret (false, 0u64)
+    end
+    var s : i32 = 7
+    while s >= 0 do
+        if scene.sheet_active[s] == 1u8 then
+            let sx = scene.sheet_x[s].ToF64()
+            let sy = scene.sheet_y[s].ToF64()
+            let sw = scene.sheet_w[s].ToF64()
+            let sh = scene.sheet_h[s].ToF64()
+            if RectContains(x = screen_x, y = screen_y, rx = sx, ry = sy, rw = sw, rh = sh) then
+                if scene.sheet_kind[s] != sg.SheetKindAnnotation() then
+                    ret (false, 0u64)
+                end
+                if screen_y >= (sy + 28.0) then
+                    ret (true, scene.sheet_id[s])
+                end
+                ret (false, 0u64)
+            end
+        end
+        s = s - 1
+    end
+    ret (false, 0u64)
+end
+
+// Hit-tests the interactive buttons inside the unspoofable Layer-2 CapabilityAttenuationCard.
+// Exact pixel parity with DrawLayer2AndHud (card = 360x240 centered in vp_w x vp_h).
+func HitTestAttenuationCardButton
+    vp_w : i32
+    vp_h : i32
+    screen_x : f64
+    screen_y : f64
+yields u8
+    if (vp_w <= 0) or (vp_h <= 0) then
+        ret AttenBtnNone()
+    end
+    if (not hw.IsFiniteF64(v = screen_x)) or (not hw.IsFiniteF64(v = screen_y)) then
+        ret AttenBtnNone()
+    end
+    let ax = ((vp_w - 360) / 2).ToF64()
+    let ay = ((vp_h - 240) / 2).ToF64()
+    if not RectContains(x = screen_x, y = screen_y, rx = ax, ry = ay, rw = 360.0, rh = 240.0) then
+        ret AttenBtnNone()
+    end
+    // Scope pills: y in [ay + 122 .. ay + 146]
+    if RectContains(x = screen_x, y = screen_y, rx = ax + 20.0, ry = ay + 122.0, rw = 102.0, rh = 24.0) then
+        ret AttenBtnScopeReadOnly()
+    elsif RectContains(x = screen_x, y = screen_y, rx = ax + 128.0, ry = ay + 122.0, rw = 102.0, rh = 24.0) then
+        ret AttenBtnScopeComment()
+    elsif RectContains(x = screen_x, y = screen_y, rx = ax + 236.0, ry = ay + 122.0, rw = 104.0, rh = 24.0) then
+        ret AttenBtnScopeReadWrite()
+    end
+    // Action buttons: y in [ay + 184 .. ay + 216]
+    if RectContains(x = screen_x, y = screen_y, rx = ax + 20.0, ry = ay + 184.0, rw = 196.0, rh = 32.0) then
+        ret AttenBtnGrant()
+    elsif RectContains(x = screen_x, y = screen_y, rx = ax + 226.0, ry = ay + 184.0, rw = 114.0, rh = 32.0) then
+        ret AttenBtnCancel()
+    end
+    ret AttenBtnNone()
+end
+
+// ============================================================================
+// R8-11 Sub-DAG 1: Documentation Hypertext Mesh & Guided Tour Hit-Testing
+// ============================================================================
+func DocHitNone yields u8 ret 0u8 end
+func DocHitTabSelect yields u8 ret 1u8 end
+func DocHitTabClose yields u8 ret 2u8 end
+func DocHitTabNew yields u8 ret 3u8 end
+func DocHitParaAnnot yields u8 ret 4u8 end
+func DocHitLink yields u8 ret 5u8 end
+func DocHitStartTour yields u8 ret 6u8 end
+
+func TourBtnNone yields u8 ret 0u8 end
+func TourBtnNext yields u8 ret 1u8 end
+func TourBtnDone yields u8 ret 2u8 end
+func TourBtnBody yields u8 ret 3u8 end
+
+func DocTabWidthPx
+    tab_count : u32
+yields i32
+    if tab_count <= 2u32 then
+        ret 90
+    elsif tab_count == 3u32 then
+        ret 68
+    elsif tab_count == 4u32 then
+        ret 50
+    end
+    ret 44
+end
+
+// Returns the 3 related cross-link page_ids for any detail page 1..9 (identical in compositor & hit-test!).
+func DocRelatedLinkTarget
+    page_id : u32
+    link_idx : u32
+yields u32
+    if page_id == 1u32 then
+        if link_idx == 0u32 then ret 2u32 elsif link_idx == 1u32 then ret 3u32 else ret 5u32 end
+    elsif page_id == 2u32 then
+        if link_idx == 0u32 then ret 1u32 elsif link_idx == 1u32 then ret 3u32 else ret 6u32 end
+    elsif page_id == 3u32 then
+        if link_idx == 0u32 then ret 4u32 elsif link_idx == 1u32 then ret 5u32 else ret 8u32 end
+    elsif page_id == 4u32 then
+        if link_idx == 0u32 then ret 5u32 elsif link_idx == 1u32 then ret 6u32 else ret 8u32 end
+    elsif page_id == 5u32 then
+        if link_idx == 0u32 then ret 3u32 elsif link_idx == 1u32 then ret 4u32 else ret 9u32 end
+    elsif page_id == 6u32 then
+        if link_idx == 0u32 then ret 7u32 elsif link_idx == 1u32 then ret 2u32 else ret 4u32 end
+    elsif page_id == 7u32 then
+        if link_idx == 0u32 then ret 6u32 elsif link_idx == 1u32 then ret 8u32 else ret 9u32 end
+    elsif page_id == 8u32 then
+        if link_idx == 0u32 then ret 7u32 elsif link_idx == 1u32 then ret 9u32 else ret 4u32 end
+    end
+    if link_idx == 0u32 then ret 7u32 elsif link_idx == 1u32 then ret 8u32 else ret 5u32 end
+end
+
+// Exact-pixel-parity hit-tester for Documentation full-height surface (390x520).
+// Returns (hit_kind, target_idx):
+//   TabSelect/TabClose -> tab_idx (0..4)
+//   ParaAnnot -> para_idx (0..3)
+//   Link -> target page_id (0..9)
+func HitTestDocSurface
+    local_u : f64
+    local_v : f64
+    tab_count : u32
+    active_page_id : u32
+    is_spawned_single_page : bool
+yields (u8, u32)
+    if (not hw.IsFiniteF64(v = local_u)) or (not hw.IsFiniteF64(v = local_v)) then
+        ret (DocHitNone(), 0u32)
+    end
+    if not (((local_u >= 0.0) and (local_u <= 1.0)) and ((local_v >= 0.0) and (local_v <= 1.0))) then
+        ret (DocHitNone(), 0u32)
+    end
+    let px = (local_u * 390.0).Floor().ToI32()
+    let py = (local_v * 520.0).Floor().ToI32()
+
+    // 1. Browser-style tab strip in slim header (y in 4..26, x in 6..234)
+    if (py >= 4) and (py <= 26) then
+        if (not is_spawned_single_page) and (px <= 235) then
+            var eff_tc : u32 = tab_count
+            if eff_tc < 1u32 then eff_tc = 1u32 end
+            if eff_tc > 5u32 then eff_tc = 5u32 end
+            let tw = DocTabWidthPx(tab_count = eff_tc)
+            let stride = tw + 2
+            var ti : u32 = 0u32
+            while ti < eff_tc do
+                let x0 = 6 + (ti.ToI32() * stride)
+                let x1 = x0 + tw
+                if (px >= x0) and (px <= x1) then
+                    if eff_tc > 1u32 then
+                        if px >= (x1 - 14) then
+                            ret (DocHitTabClose(), ti)
+                        end
+                    end
+                    ret (DocHitTabSelect(), ti)
+                end
+                ti = ti + 1u32
+            end
+            if eff_tc < 5u32 then
+                let plus_x = 6 + (eff_tc.ToI32() * stride)
+                if (px >= plus_x) and (px <= (plus_x + 18)) then
+                    ret (DocHitTabNew(), 0u32)
+                end
+            end
+        end
+        ret (DocHitNone(), 0u32)
+    end
+
+    // 2. Overview page (page_id == 0)
+    if active_page_id == 0u32 then
+        // 3 editorial paragraphs with left-gutter ○/● markers at cx=20, cy=82, 126, 170 (x in 8..32)
+        if (px >= 8) and (px <= 32) then
+            var pi : u32 = 0u32
+            while pi < 3u32 do
+                let cy = 82 + (pi.ToI32() * 44)
+                if (py >= (cy - 12)) and (py <= (cy + 12)) then
+                    ret (DocHitParaAnnot(), pi)
+                end
+                pi = pi + 1u32
+            end
+        end
+
+        // Left index card: Technical Reference links (page_id 1..5) at x in 20..184, y = 248 + k*26 (h=22)
+        if (px >= 20) and (px <= 184) then
+            var k : u32 = 0u32
+            while k < 5u32 do
+                let ly = 248 + (k.ToI32() * 26)
+                if (py >= ly) and (py <= (ly + 22)) then
+                    ret (DocHitLink(), 1u32 + k)
+                end
+                k = k + 1u32
+            end
+        end
+
+        // Right index card: Default Compartments links (page_id 6..9) at x in 204..370, y = 248 + k*26 (h=22)
+        if (px >= 204) and (px <= 370) then
+            var k : u32 = 0u32
+            while k < 4u32 do
+                let ly = 248 + (k.ToI32() * 26)
+                if (py >= ly) and (py <= (ly + 22)) then
+                    ret (DocHitLink(), 6u32 + k)
+                end
+                k = k + 1u32
+            end
+            // Start Guided Tour tactile button (x in 208..364, y in 452..482)
+            if (px >= 208) and (px <= 364) then
+                if (py >= 452) and (py <= 482) then
+                    ret (DocHitStartTour(), 0u32)
+                end
+            end
+        end
+        ret (DocHitNone(), 0u32)
+    end
+
+    // 3. Detail Hypertext Mesh Pages (page_id 1..9)
+    // Back-to-Overview breadcrumb link: x in 24..116, y in 66..84
+    if (py >= 66) and (py <= 84) then
+        if (px >= 24) and (px <= 116) then
+            ret (DocHitLink(), 0u32)
+        end
+    end
+
+    // 4 editorial paragraphs with left-gutter ○/● markers at cx=20, cy=104, 160, 216, 272 (x in 8..32)
+    if (px >= 8) and (px <= 32) then
+        var pi : u32 = 0u32
+        while pi < 4u32 do
+            let cy = 104 + (pi.ToI32() * 56)
+            if (py >= (cy - 12)) and (py <= (cy + 12)) then
+                ret (DocHitParaAnnot(), pi)
+            end
+            pi = pi + 1u32
+        end
+    end
+
+    // Related Cross-Links card (3 clickable links at x in 24..366, y = 374 + k*28, h=22)
+    if (px >= 24) and (px <= 366) then
+        var k : u32 = 0u32
+        while k < 3u32 do
+            let ly = 374 + (k.ToI32() * 28)
+            if (py >= ly) and (py <= (ly + 22)) then
+                ret (DocHitLink(), DocRelatedLinkTarget(page_id = active_page_id, link_idx = k))
+            end
+            k = k + 1u32
+        end
+    end
+    ret (DocHitNone(), 0u32)
+end
+
+// Shared Layer-2 Guided Tour coach-mark card geometry (exact parity between InputRouter & H3dcCompositor).
+func ComputeGuidedTourCardRect
+    vp_w : i32
+    vp_h : i32
+yields (i32, i32, i32, i32)
+    var cw : i32 = 440
+    if vp_w < 500 then
+        cw = vp_w - 40
+    end
+    if cw < 240 then cw = 240 end
+    let ch = 84
+    let cx = (vp_w - cw) / 2
+    var cy : i32 = (vp_h - ch) - 24
+    if cy < 48 then cy = 48 end
+    ret (cx, cy, cw, ch)
+end
+
+// Hit-tests the Layer-2 Guided Tour coach-mark buttons ([Next] / [Done]).
+// STRICTLY suppressed when vault_locked, attenuation_card_active, tour inactive, or lacking TransientOverlayCap!
+func HitTestGuidedTourOverlay
+    scene : borrow! sg.GalleryScene
+    ram : hw.UxDmaBuf
+    screen_x : f64
+    screen_y : f64
+    vp_w : i32
+    vp_h : i32
+yields u8
+    if (scene.vault_locked or scene.input_lock_active) or scene.attenuation_card_active then
+        ret TourBtnNone()
+    end
+    if ram.byte_length < 40960u32 then
+        ret TourBtnNone()
+    end
+    if ram.LoadU32(offset = RamDocUiOff() + 20u32) == 0u32 then
+        ret TourBtnNone()
+    end
+    if ram.LoadU32(offset = RamDocUiOff() + 12u32) == 0u32 then
+        ret TourBtnNone()
+    end
+    if (not hw.IsFiniteF64(v = screen_x)) or (not hw.IsFiniteF64(v = screen_y)) then
+        ret TourBtnNone()
+    end
+    let (cx, cy, cw, ch) = ComputeGuidedTourCardRect(vp_w = vp_w, vp_h = vp_h)
+    let fx = cx.ToF64()
+    let fy = cy.ToF64()
+    let fw = cw.ToF64()
+    let fh = ch.ToF64()
+    if not RectContains(x = screen_x, y = screen_y, rx = fx, ry = fy, rw = fw, rh = fh) then
+        ret TourBtnNone()
+    end
+    // Buttons: [Next] at ((cx + cw) - 150, (cy + ch) - 30, 68, 22), [Done] at ((cx + cw) - 76, (cy + ch) - 30, 64, 22)
+    let btn_y = ((cy + ch) - 30).ToF64()
+    if RectContains(x = screen_x, y = screen_y, rx = ((cx + cw) - 150).ToF64(), ry = btn_y, rw = 68.0, rh = 22.0) then
+        ret TourBtnNext()
+    elsif RectContains(x = screen_x, y = screen_y, rx = ((cx + cw) - 76).ToF64(), ry = btn_y, rw = 64.0, rh = 22.0) then
+        ret TourBtnDone()
+    end
+    ret TourBtnBody()
+end
+
+// ============================================================================
+// R8-11 Sub-DAG 2: Contacts IMetadataQueryView Filter/Sort, Message Tree & Hit-Tests
+// ============================================================================
+func CntHitNone yields u8 ret 0u8 end
+func CntHitSearchInput yields u8 ret 1u8 end
+func CntHitSearchClear yields u8 ret 2u8 end
+func CntHitSortCol0 yields u8 ret 3u8 end
+func CntHitSortCol1 yields u8 ret 4u8 end
+func CntHitSortCol2 yields u8 ret 5u8 end
+func CntHitSortCol3 yields u8 ret 6u8 end
+func CntHitContactRow yields u8 ret 7u8 end
+func CntHitContactNote yields u8 ret 8u8 end
+func CntHitContactTag0 yields u8 ret 9u8 end
+func CntHitContactTag1 yields u8 ret 10u8 end
+func CntHitContactTag2 yields u8 ret 11u8 end
+func CntHitContactAddTag yields u8 ret 12u8 end
+func CntHitTagAddConfirm yields u8 ret 13u8 end
+func CntHitTagAddCancel yields u8 ret 14u8 end
+func CntHitMsgToggle yields u8 ret 15u8 end
+func CntHitMsgRow yields u8 ret 16u8 end
+func CntHitMsgNote yields u8 ret 17u8 end
+func CntHitFromPersona yields u8 ret 18u8 end
+func CntHitComposeInput yields u8 ret 19u8 end
+func CntHitSendBtn yields u8 ret 20u8 end
+func CntHitOfflineInput yields u8 ret 21u8 end
+func CntHitOfflineVerify yields u8 ret 22u8 end
+func CntHitOfflineCancel yields u8 ret 23u8 end
+func CntHitUnintroMutual yields u8 ret 24u8 end
+func CntHitUnintroOffline yields u8 ret 25u8 end
+
+struct ContactsRowView
+has
+    count : u32
+    visible_contact_mask : u32
+    slot_idx : Array[12, u32]
+    contact_id : Array[12, u32]
+end
+
+struct MessagesRowView
+has
+    count : u32
+    slot_idx : Array[16, u32]
+    msg_id : Array[16, u32]
+    is_child : Array[16, u8]
+end
+
+// Checks whether a search query (optionally starting with '#') matches a contact's petname, domain, or any #tag.
+func ContactMatchesSearch
+    ram : hw.UxDmaBuf
+    coff : u32
+    search_off : u32
+    search_len : u32
+yields bool
+    if search_len == 0u32 then
+        ret true
+    end
+    var eff_off : u32 = search_off
+    var eff_len : u32 = search_len
+    var tag_only : bool = false
+    if ram.LoadU8(offset = search_off) == 35u8 then // '#'
+        if search_len == 1u32 then
+            ret ram.LoadU32(offset = coff + 80u32) > 0u32
+        end
+        eff_off = search_off + 1u32
+        eff_len = search_len - 1u32
+        tag_only = true
+    end
+
+    if not tag_only then
+        let plen = ram.LoadU32(offset = coff + 24u32)
+        if IrDmaContainsIgnoreCase(ram = ram, hay_off = coff + 32u32, hay_len = plen, needle_off = eff_off, needle_len = eff_len) then
+            ret true
+        end
+        let dlen = ram.LoadU32(offset = coff + 28u32)
+        if IrDmaContainsIgnoreCase(ram = ram, hay_off = coff + 56u32, hay_len = dlen, needle_off = eff_off, needle_len = eff_len) then
+            ret true
+        end
+    end
+
+    let tcnt = ram.LoadU32(offset = coff + 80u32)
+    var ti : u32 = 0u32
+    while (ti < tcnt) and (ti < 3u32) do
+        let tlen = ram.LoadU32(offset = (coff + 84u32) + (ti * 4u32))
+        let toff = (coff + 96u32) + (ti * 16u32)
+        if IrDmaContainsIgnoreCase(ram = ram, hay_off = toff, hay_len = tlen, needle_off = eff_off, needle_len = eff_len) then
+            ret true
+        end
+        ti = ti + 1u32
+    end
+    ret false
+end
+
+func CompareContactRecords
+    ram : hw.UxDmaBuf
+    owner_vis_mask : u32
+    sort_col : u32
+    idx_a : u32
+    idx_b : u32
+yields i32
+    let aoff = RamContactsTableOff() + (idx_a * ContactStride())
+    let boff = RamContactsTableOff() + (idx_b * ContactStride())
+    if sort_col == 0u32 then
+        ret IrCompareDmaStringsIgnoreCase(ram = ram, a_off = aoff + 32u32, a_len = ram.LoadU32(offset = aoff + 24u32), b_off = boff + 32u32, b_len = ram.LoadU32(offset = boff + 24u32))
+    elsif sort_col == 1u32 then
+        ret IrCompareDmaStringsIgnoreCase(ram = ram, a_off = aoff + 56u32, a_len = ram.LoadU32(offset = aoff + 28u32), b_off = boff + 56u32, b_len = ram.LoadU32(offset = boff + 28u32))
+    elsif sort_col == 2u32 then
+        let ta = ram.LoadU32(offset = aoff + 80u32)
+        let tb = ram.LoadU32(offset = boff + 80u32)
+        if (ta > 0u32) and (tb > 0u32) then
+            ret IrCompareDmaStringsIgnoreCase(ram = ram, a_off = aoff + 96u32, a_len = ram.LoadU32(offset = aoff + 84u32), b_off = boff + 96u32, b_len = ram.LoadU32(offset = boff + 84u32))
+        end
+        if ta < tb then ret -1 end
+        if ta > tb then ret 1 end
+        ret 0
+    end
+    let ca = CountAnnotationsForAnchor(ram = ram, owner_slot_mask = owner_vis_mask, anchor_kind = AnnotKindContact(), anchor_id = ram.LoadU32(offset = aoff + 4u32).ToU64())
+    let cb = CountAnnotationsForAnchor(ram = ram, owner_slot_mask = owner_vis_mask, anchor_kind = AnnotKindContact(), anchor_id = ram.LoadU32(offset = boff + 4u32).ToU64())
+    if ca < cb then ret -1 end
+    if ca > cb then ret 1 end
+    ret 0
+end
+
+// Shared Contacts IMetadataQueryView filter & sort engine (100% parity between compositor & input handlers!).
+// If filter_contact_id > 0, restricts strictly to that single pre-filtered Contact!
+func BuildContactsViewRows
+    ram : hw.UxDmaBuf
+    vis_persona_mask : u32
+    filter_contact_id : u32
+yields ContactsRowView
+    var out = mut ContactsRowView with
+        count = 0u32
+        visible_contact_mask = 0u32
+        slot_idx = [0u32; 12]
+        contact_id = [0u32; 12]
+    end
+    if ram.byte_length < 40960u32 then
+        ret out
+    end
+    let sort_col = ram.LoadU32(offset = RamContactsUiOff() + 8u32)
+    let sort_desc = ram.LoadU32(offset = RamContactsUiOff() + 12u32) != 0u32
+    let search_len = ram.LoadU32(offset = RamContactsUiOff() + 16u32)
+
+    var k : u32 = 0u32
+    while (k < MaxContacts()) and (out.count < 12u32) do
+        let coff = RamContactsTableOff() + (k * ContactStride())
+        if ram.LoadU32(offset = coff + 0u32) != 0u32 then
+            let cid = ram.LoadU32(offset = coff + 4u32)
+            let owner = ram.LoadU32(offset = coff + 8u32)
+            var owner_ok : bool = false
+            if owner < 8u32 then
+                if vis_persona_mask.BitAnd(other = 1u32.Shl(bits = owner)) != 0u32 then
+                    owner_ok = true
+                end
+            end
+            var cid_ok : bool = true
+            if filter_contact_id != 0u32 then
+                cid_ok = cid == filter_contact_id
+            end
+            if owner_ok and cid_ok then
+                var search_ok : bool = true
+                if filter_contact_id == 0u32 then
+                    search_ok = ContactMatchesSearch(ram = ram, coff = coff, search_off = RamContactsSearchOff(), search_len = search_len)
+                end
+                if search_ok then
+                    let c = out.count.ToI32()
+                    out.slot_idx[c] = k
+                    out.contact_id[c] = cid
+                    out.count = out.count + 1u32
+                    if (cid >= 1u32) and (cid <= 31u32) then
+                        out.visible_contact_mask = out.visible_contact_mask.BitOr(other = 1u32.Shl(bits = cid))
+                    end
+                end
+            end
+        end
+        k = k + 1u32
+    end
+
+    // Deterministic insertion sort over visible contacts (max 12)
+    let n = out.count.ToI32()
+    var i : i32 = 1
+    while i < n do
+        let key_slot = out.slot_idx[i]
+        let key_cid = out.contact_id[i]
+        var j : i32 = i - 1
+        var shifting : bool = true
+        while (j >= 0) and shifting do
+            let cmp = CompareContactRecords(ram = ram, owner_vis_mask = vis_persona_mask, sort_col = sort_col, idx_a = out.slot_idx[j], idx_b = key_slot)
+            var swap : bool = cmp > 0
+            if sort_desc then
+                swap = cmp < 0
+            end
+            if swap then
+                let jp1 = j + 1
+                out.slot_idx[jp1] = out.slot_idx[j]
+                out.contact_id[jp1] = out.contact_id[j]
+                j = j - 1
+            else
+                shifting = false
+            end
+        end
+        let dest = j + 1
+        out.slot_idx[dest] = key_slot
+        out.contact_id[dest] = key_cid
+        i = i + 1
+    end
+    ret out
+end
+
+// Shared indented Netscape-style Message Tree view builder:
+// Includes ONLY messages whose contact_id is in visible_contact_mask AND whose owner_slot is visible in System -> Personas!
+// Places expanded child replies immediately underneath their parent thread!
+func BuildVisibleMessagesView
+    ram : hw.UxDmaBuf
+    visible_contact_mask : u32
+    vis_persona_mask : u32
+yields MessagesRowView
+    var out = mut MessagesRowView with
+        count = 0u32
+        slot_idx = [0u32; 16]
+        msg_id = [0u32; 16]
+        is_child = [0u8; 16]
+    end
+    if ram.byte_length < 40960u32 then
+        ret out
+    end
+
+    // Emit each visible root thread (parent_msg_id == 0) followed immediately by its child replies when expanded!
+    var i : u32 = 0u32
+    while (i < MaxMessages()) and (out.count < 16u32) do
+        let moff = RamMessagesOff() + (i * MessageStride())
+        if ram.LoadU32(offset = moff + 0u32) != 0u32 then
+            if ram.LoadU32(offset = moff + 8u32) == 0u32 then
+                let cid = ram.LoadU32(offset = moff + 12u32)
+                let owner = ram.LoadU32(offset = moff + 16u32)
+                var vis_ok : bool = false
+                if (cid >= 1u32) and (cid <= 31u32) then
+                    if visible_contact_mask.BitAnd(other = 1u32.Shl(bits = cid)) != 0u32 then
+                        if owner < 8u32 then
+                            if vis_persona_mask.BitAnd(other = 1u32.Shl(bits = owner)) != 0u32 then
+                                vis_ok = true
+                            end
+                        end
+                    end
+                end
+                if vis_ok then
+                    let root_id = ram.LoadU32(offset = moff + 4u32)
+                    let collapsed = ram.LoadU32(offset = moff + 20u32) != 0u32
+                    let rpos = out.count.ToI32()
+                    out.slot_idx[rpos] = i
+                    out.msg_id[rpos] = root_id
+                    out.is_child[rpos] = 0u8
+                    out.count = out.count + 1u32
+
+                    if not collapsed then
+                        var j : u32 = 0u32
+                        while (j < MaxMessages()) and (out.count < 16u32) do
+                            let coff = RamMessagesOff() + (j * MessageStride())
+                            if ram.LoadU32(offset = coff + 0u32) != 0u32 then
+                                if ram.LoadU32(offset = coff + 8u32) == root_id then
+                                    let c_owner = ram.LoadU32(offset = coff + 16u32)
+                                    var c_ok : bool = false
+                                    if c_owner < 8u32 then
+                                        if vis_persona_mask.BitAnd(other = 1u32.Shl(bits = c_owner)) != 0u32 then
+                                            c_ok = true
+                                        end
+                                    end
+                                    if c_ok then
+                                        let cpos = out.count.ToI32()
+                                        out.slot_idx[cpos] = j
+                                        out.msg_id[cpos] = ram.LoadU32(offset = coff + 4u32)
+                                        out.is_child[cpos] = 1u8
+                                        out.count = out.count + 1u32
+                                    end
+                                end
+                            end
+                            j = j + 1u32
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1u32
+    end
+    ret out
+end
+
+// Exact-pixel-parity hit-tester for Contacts full-height surface (390x520) and spawned Unintroduced view!
+func HitTestContactsSurface
+    local_u : f64
+    local_v : f64
+    search_len : u32
+    visible_contacts : u32
+    visible_msgs : u32
+    offline_prompt_active : u32
+    tag_edit_active : bool
+    is_unintroduced_view : bool
+    has_mutual_option : bool
+yields (u8, u32)
+    if (not hw.IsFiniteF64(v = local_u)) or (not hw.IsFiniteF64(v = local_v)) then
+        ret (CntHitNone(), 0u32)
+    end
+    if not (((local_u >= 0.0) and (local_u <= 1.0)) and ((local_v >= 0.0) and (local_v <= 1.0))) then
+        ret (CntHitNone(), 0u32)
+    end
+    let px = (local_u * 390.0).Floor().ToI32()
+    let py = (local_v * 520.0).Floor().ToI32()
+
+    // Unintroduced spawned Contacts view (zero messaging allowed until introduced!)
+    if is_unintroduced_view then
+        if offline_prompt_active == 2u32 then
+            if (py >= 214) and (py <= 240) then
+                if (px >= 18) and (px <= 372) then
+                    ret (CntHitOfflineInput(), 0u32)
+                end
+            elsif (py >= 266) and (py <= 294) then
+                if (px >= 18) and (px <= 236) then
+                    ret (CntHitOfflineVerify(), 0u32)
+                elsif (px >= 244) and (px <= 372) then
+                    ret (CntHitOfflineCancel(), 0u32)
+                end
+            end
+            ret (CntHitNone(), 0u32)
+        end
+        if has_mutual_option then
+            if (py >= 140) and (py <= 170) then
+                if (px >= 18) and (px <= 372) then
+                    ret (CntHitUnintroMutual(), 0u32)
+                end
+            end
+            if (py >= 180) and (py <= 210) then
+                if (px >= 18) and (px <= 372) then
+                    ret (CntHitUnintroOffline(), 0u32)
+                end
+            end
+        else
+            if (py >= 140) and (py <= 172) then
+                if (px >= 18) and (px <= 372) then
+                    ret (CntHitUnintroOffline(), 0u32)
+                end
+            end
+        end
+        ret (CntHitNone(), 0u32)
+    end
+
+    // Inline Offline Introduction Passphrase drawer overlay above bottom compose bar (y in 368..470)
+    if offline_prompt_active == 1u32 then
+        if (py >= 368) and (py <= 470) then
+            if (py >= 408) and (py <= 432) then
+                if (px >= 16) and (px <= 374) then
+                    ret (CntHitOfflineInput(), 0u32)
+                end
+            elsif (py >= 439) and (py <= 463) then
+                if (px >= 16) and (px <= 236) then
+                    ret (CntHitOfflineVerify(), 0u32)
+                elsif (px >= 244) and (px <= 374) then
+                    ret (CntHitOfflineCancel(), 0u32)
+                end
+            end
+            ret (CntHitNone(), 0u32)
+        end
+    end
+
+    // 1. Top Half: Search Bar (x=12..378, y=36..58)
+    if (py >= 36) and (py <= 58) then
+        if (px >= 12) and (px <= 378) then
+            if (search_len > 0u32) and (px >= 356) then
+                ret (CntHitSearchClear(), 0u32)
+            end
+            ret (CntHitSearchInput(), 0u32)
+        end
+        ret (CntHitNone(), 0u32)
+    end
+
+    // 2. Sortable Column Headers (y=62..80)
+    if (py >= 62) and (py <= 80) then
+        if (px >= 12) and (px < 106) then
+            ret (CntHitSortCol0(), 0u32)
+        elsif (px >= 106) and (px < 196) then
+            ret (CntHitSortCol1(), 1u32)
+        elsif (px >= 196) and (px < 334) then
+            ret (CntHitSortCol2(), 2u32)
+        elsif (px >= 334) and (px <= 378) then
+            ret (CntHitSortCol3(), 3u32)
+        end
+        ret (CntHitNone(), 0u32)
+    end
+
+    // 3. Inline "+ tag" bar when active (y=204..228)
+    if tag_edit_active then
+        if (py >= 204) and (py <= 228) then
+            if (px >= 286) and (px <= 332) then
+                ret (CntHitTagAddConfirm(), 0u32)
+            elsif (px >= 336) and (px <= 376) then
+                ret (CntHitTagAddCancel(), 0u32)
+            end
+            ret (CntHitNone(), 0u32)
+        end
+    end
+
+    // 4. Visible Contact Rows (up to 4 rows at y = 84 + r * 34, height = 34; max 3 when tag_edit_active)
+    var max_cr : u32 = 4u32
+    if tag_edit_active then
+        max_cr = 3u32
+    end
+    var eff_c : u32 = visible_contacts
+    if eff_c > max_cr then eff_c = max_cr end
+    var r : u32 = 0u32
+    while r < eff_c do
+        let ry = 84 + (r.ToI32() * 34)
+        if (py >= ry) and (py < (ry + 34)) then
+            if (px >= 336) and (px <= 376) then
+                ret (CntHitContactNote(), r)
+            elsif (py <= (ry + 19)) and ((px >= 196) and (px <= 332)) then
+                // Tag pills & inline [+] button: Tag0 [196..234], Tag1 [236..274], Tag2 [276..312], [+] [314..332]
+                if (px >= 314) and (px <= 332) then
+                    ret (CntHitContactAddTag(), r)
+                elsif px < 236 then
+                    ret (CntHitContactTag0(), r)
+                elsif px < 276 then
+                    ret (CntHitContactTag1(), r)
+                else
+                    ret (CntHitContactTag2(), r)
+                end
+            elsif (px >= 12) and (px <= 335) then
+                ret (CntHitContactRow(), r)
+            end
+        end
+        r = r + 1u32
+    end
+
+    // 5. Bottom Half: Indented Threaded Message Tree (up to 7 rows at y = 240 + m * 30, height = 28)
+    var max_mr : u32 = 7u32
+    if offline_prompt_active == 1u32 then
+        max_mr = 4u32
+    end
+    var eff_m : u32 = visible_msgs
+    if eff_m > max_mr then eff_m = max_mr end
+    var m : u32 = 0u32
+    while m < eff_m do
+        let my = 240 + (m.ToI32() * 30)
+        if (py >= my) and (py < (my + 28)) then
+            if (px >= 336) and (px <= 376) then
+                ret (CntHitMsgNote(), m)
+            elsif (px >= 12) and (px <= 28) then
+                ret (CntHitMsgToggle(), m)
+            elsif (px > 28) and (px <= 335) then
+                ret (CntHitMsgRow(), m)
+            end
+        end
+        m = m + 1u32
+    end
+
+    // 6. Compact Bottom Compose Bar (y = 476..504): [From: Persona] [Input] [Send]
+    if (py >= 476) and (py <= 504) then
+        if (px >= 12) and (px <= 106) then
+            ret (CntHitFromPersona(), 0u32)
+        elsif (px >= 110) and (px <= 322) then
+            ret (CntHitComposeInput(), 0u32)
+        elsif (px >= 326) and (px <= 378) then
+            ret (CntHitSendBtn(), 0u32)
+        end
+    end
+    ret (CntHitNone(), 0u32)
 end

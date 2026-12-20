@@ -2,15 +2,20 @@ using System.Buffers.Binary;
 using System.Reflection;
 using System.Text;
 using Hermjoll.Native.Apps;
+using Hermjoll.Native.Identity;
+using Hermjoll.Native.Tcb;
 using Hermjoll.Native.UxShell;
 using Laeradr.Isa.Model;
 using Laeradr.Isa.Validator;
 using Laeradr.Peripherals.Bus;
 using Laeradr.Peripherals.Display;
+using Laeradr.Peripherals.Storage;
 using Laeradr.Simulator;
 using Laeradr.Simulator.Observability;
 using Laeradr.Simulator.Scaled;
 using Laeradr.Simulator.Tile;
+using Verdandi.Compiler;
+using Verdandi.Compiler.Linking;
 using Xunit;
 
 namespace Hermjoll.Native.Ux.Tests;
@@ -127,6 +132,11 @@ public sealed class NativeUxShellTests
         }
 
         // Compile and strictly validate EVERY UX + Apps module with AllowPrivilegedCapConstruction = false!
+        foreach (var mod in NativeAppsCatalog.AppModules)
+        {
+            Assert.False(mod.AllowExternLasm, $"App module '{mod.SourcePath}' must have AllowExternLasm = false.");
+        }
+
         const string probe = """
             import ux/scene_graph as sg
             import ux/input_router as ir
@@ -134,13 +144,15 @@ public sealed class NativeUxShellTests
             import ux/h3dc_compositor as comp
             import apps/verdandi_mini_compiler as mc
             import apps/core_shell as apps
+            import apps/docs_contacts_annotations as dca
+            import apps/system_directory as sysdir
 
             func Main yields bool
                 let sc = sg.NewGalleryScene()
                 let ct = ir.NewContentControlTable()
                 let _ = typo.EmptyFontView()
                 let _ = apps.NewVaultLockApp(pass_hash = 1u64, start_locked = true)
-                ret (sc.CompartmentCount() == 0) and (mc.CompOk() == 0u16) and (comp.H3dcMagic() == 0x4344_3348u32) and (ct.HitTestLocal(target_comp_id = 1u64, local_u = 0.5, local_v = 0.5).hit == false)
+                ret (sc.CompartmentCount() == 0) and (mc.CompOk() == 0u16) and (comp.H3dcMagic() == 0x4344_3348u32) and (ct.HitTestLocal(target_comp_id = 1u64, local_u = 0.5, local_v = 0.5).hit == false) and (dca.UnifiedToSceneAnchorKind(unified_kind = ir.AnnotKindDocPara()) == sg.AnchorKindDocParagraph()) and (sysdir.SysActionNone() == 0u8)
             end
             """;
 
@@ -1813,5 +1825,998 @@ public sealed class NativeUxShellTests
             $"Expected U64, got {val.Kind} ({val}), interactions={res.TotalInteractions}, " +
             $"mask={Ru32(16388)}, sysTab={Ru32(16384)}, logOpen={Ru32(16420)}, dirTab={Ru32(17664)}, domCnt={Ru32(17708)}, meshCnt={Ru32(17712)}, formErr={Ru32(17704)}, lastSpawn={Ru32(17724)}");
         Assert.Equal(63UL, val.AsU64());
+    }
+
+    [Fact]
+    public void R8_11_DocumentationMultiTabLinks_LeftGutterAnnotations_And_ExclusiveGuidedTour_On_8x8_Chip()
+    {
+        const string driver = """
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/h3dc_compositor as comp
+            import apps/docs_contacts_annotations as dca
+            import apps/system_directory as sysdir
+
+            func RunTest
+                ram_cap : u64
+                ram_id : u32
+                ram_gen : u32
+                ram_len : u32
+            yields u64
+                let ram = hw.MakeUxDmaBuf(
+                    cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen,
+                    byte_length = ram_len, permissions = 24u16, owner_actor_id = 0u32)
+                if ram.FillZero(offset = 0u32, length = 40960u32) != 0u64 then ret 100u64 end
+
+                // Seed local Persona 0 = "Gordon" / "gordon.personal"
+                let e0 = comp.CompRamLocalRosterOff()
+                var w : u64 = ram.StoreU32(offset = 352u32, value = 1u32)
+                w = w.BitOr(other = ram.StoreU32(offset = 356u32, value = 0u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e0 + 0u32, value = 1u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e0 + 8u32, value = 6u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e0 + 12u32, value = 15u32))
+                w = w.BitOr(other = ram.StoreU64(offset = e0 + 136u32, value = 0x00006E6F64726F47u64))
+                w = w.BitOr(other = ram.StoreU64(offset = e0 + 168u32, value = 0x702E6E6F64726F67u64))
+                w = w.BitOr(other = ram.StoreU64(offset = e0 + 176u32, value = 0x006C616E6F737265u64))
+                if w != 0u64 then ret 101u64 end
+
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                if sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! scene, active_slot = 0u32, nic_hw_addr = 0x0248_4A00_0000_0001u64) != 0u64 then ret 102u64 end
+
+                // 1. Verify initial Overview tab state (tab_count == 1, active == 0, tabs[0] == 0, exclusive cap == 1)
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 0u32) != 1u32 then ret 201u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 4u32) != 0u32 then ret 202u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 28u32) != 0u32 then ret 203u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 20u32) != 1u32 then ret 204u64 end
+
+                // 2. Default click on "Verdandi Linear" link (x=80, y=258 -> page 1) -> opens NEW tab 1!
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = 3u64, local_u = 80.0 / 390.0, local_v = 258.0 / 520.0, screen_x = 960, screen_y = 540, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 205u64 end
+                let (w_click1, _) = sysdir.CommitTypedDragDrop(ram = ram, scene = borrow! scene, screen_x = 960, screen_y = 540, vp_w = 1920, vp_h = 1080)
+                if w_click1 != 0u64 then ret 206u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 0u32) != 2u32 then ret 207u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 4u32) != 1u32 then ret 208u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 32u32) != 1u32 then ret 209u64 end
+
+                // 3. Shift+Click on first Related Cross-Link on Page 1 (y=384 -> page 2 "Laeradr") -> navigates IN-PLACE!
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = 3u64, local_u = 120.0 / 390.0, local_v = 384.0 / 520.0, screen_x = 960, screen_y = 680, vp_w = 1920, vp_h = 1080, shift_held = true) != 0u64 then ret 210u64 end
+                let (w_sh, _) = sysdir.CommitTypedDragDrop(ram = ram, scene = borrow! scene, screen_x = 960, screen_y = 680, vp_w = 1920, vp_h = 1080)
+                if w_sh != 0u64 then ret 211u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 0u32) != 2u32 then ret 212u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 4u32) != 1u32 then ret 213u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 32u32) != 2u32 then ret 214u64 end
+
+                // 4. Open up to max 5 tabs & verify cap + tab close button!
+                if dca.ResolveDocumentationLinkClick(ram = ram, target_page_id = 3u32, shift_held = false) != 0u64 then ret 215u64 end
+                if dca.ResolveDocumentationLinkClick(ram = ram, target_page_id = 4u32, shift_held = false) != 0u64 then ret 216u64 end
+                if dca.ResolveDocumentationLinkClick(ram = ram, target_page_id = 5u32, shift_held = false) != 0u64 then ret 217u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 0u32) != 5u32 then ret 218u64 end
+                // 6th distinct page reuses last tab (index 4) without overflowing 5!
+                if dca.ResolveDocumentationLinkClick(ram = ram, target_page_id = 6u32, shift_held = false) != 0u64 then ret 219u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 0u32) != 5u32 then ret 220u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 44u32) != 6u32 then ret 221u64 end
+                // Close tab 1 via 'x' hit target (tw=44, stride=46 -> tab 1 x0=52, close at 88)
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = 3u64, local_u = 88.0 / 390.0, local_v = 14.0 / 520.0, screen_x = 88, screen_y = 14, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 222u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 0u32) != 4u32 then ret 223u64 end
+
+                // Switch back to Tab 0 (Overview)
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = 3u64, local_u = 20.0 / 390.0, local_v = 14.0 / 520.0, screen_x = 20, screen_y = 14, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 224u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 4u32) != 0u32 then ret 225u64 end
+
+                // 5. Drag link ("PQ-FLIP & HJOB", page 4, y=336) onto an empty Gallery slot -> spawns Documentation compartment with SpawnMetaDocPage(4) & zero overlap!
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = 3u64, local_u = 80.0 / 390.0, local_v = 336.0 / 520.0, screen_x = 960, screen_y = 600, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 226u64 end
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 36u32, value = 1u32) != 0u64 then ret 227u64 end
+                // Zoom out FOV so empty Gallery column +2 is visible on screen, then drop at (1740, 460)!
+                scene.camera_fov_deg = 82.0
+                let (w_drag, _) = sysdir.CommitTypedDragDrop(ram = ram, scene = borrow! scene, screen_x = 1740, screen_y = 460, vp_w = 1920, vp_h = 1080)
+                scene.camera_fov_deg = sg.DefaultCameraFovDeg()
+                if w_drag != 0u64 then ret 228u64 end
+                if scene.CompartmentCount() != 5 then ret 229u64 end
+                if scene.HasAnyPairwiseOverlap(gallery_id = 0u32) then ret 230u64 end
+                let (sp_page, is_sp) = dca.GetDocumentationPageId(ram = ram, scene = borrow! scene, comp_id = 5u64)
+                if (not is_sp) or (sp_page != 4u32) then ret 231u64 end
+
+                // 6. Left-gutter paragraph annotation on Overview paragraph 1 (cy=126) -> ○ -> amber ● 1 -> ○!
+                let vis = ir.ActiveVisiblePersonaMask(ram = ram)
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 1u64) != 0u32 then ret 232u64 end
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = 3u64, local_u = 20.0 / 390.0, local_v = 126.0 / 520.0, screen_x = 760, screen_y = 320, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 233u64 end
+                if scene.annot_sheet_id == 0u64 then ret 234u64 end
+                if scene.annot_anchor_kind != sg.AnchorKindDocParagraph() then ret 235u64 end
+                if ram.LoadU32(offset = ir.RamAnnotUiOff() + 20u32) != 1u32 then ret 236u64 end
+                // Type "Hi" directly (zero Save button, U6) -> flips count 0 -> 1 & marks HANT dirty!
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = 0u16, codepoint = 72u32) != 0u64 then ret 237u64 end
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = 0u16, codepoint = 105u32) != 0u64 then ret 238u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 1u64) != 1u32 then ret 239u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 116u32) != 1u32 then ret 240u64 end
+                // Backspace twice -> frees annotation and reverts ○!
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = ir.KeyBackspace(), codepoint = 0u32) != 0u64 then ret 241u64 end
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = ir.KeyBackspace(), codepoint = 0u32) != 0u64 then ret 242u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 1u64) != 0u32 then ret 243u64 end
+
+                // 7. Exclusive TransientOverlayCap 4-step Guided Tour (U2 zero focus steal + subordinate to VaultLock & AttenuationCard!)
+                scene.focused_comp_id = 1u64 // Focus System
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = 3u64, local_u = 280.0 / 390.0, local_v = 466.0 / 520.0, screen_x = 1000, screen_y = 820, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 244u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 12u32) != 1u32 then ret 245u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 16u32) != 0u32 then ret 246u64 end
+                if scene.focused_comp_id != 1u64 then ret 247u64 end
+
+                // Subordinate to AttenuationCard & VaultLock: HitTestGuidedTourOverlay returns TourBtnNone()!
+                let (tcx, tcy, tcw, tch) = ir.ComputeGuidedTourCardRect(vp_w = 1920, vp_h = 1080)
+                let nxt_x = (((tcx + tcw) - 150) + 20).ToF64()
+                let nxt_y = (((tcy + tch) - 30) + 10).ToF64()
+                scene.attenuation_card_active = true
+                if ir.HitTestGuidedTourOverlay(scene = borrow! scene, ram = ram, screen_x = nxt_x, screen_y = nxt_y, vp_w = 1920, vp_h = 1080) != ir.TourBtnNone() then ret 248u64 end
+                scene.attenuation_card_active = false
+                scene.vault_locked = true
+                if ir.HitTestGuidedTourOverlay(scene = borrow! scene, ram = ram, screen_x = nxt_x, screen_y = nxt_y, vp_w = 1920, vp_h = 1080) != ir.TourBtnNone() then ret 249u64 end
+                scene.vault_locked = false
+
+                // Step through all 4 steps 0 -> 1 -> 2 -> 3 -> close with ZERO focus steal!
+                var step_k : u32 = 0u32
+                while step_k < 4u32 do
+                    let tb = ir.HitTestGuidedTourOverlay(scene = borrow! scene, ram = ram, screen_x = nxt_x, screen_y = nxt_y, vp_w = 1920, vp_h = 1080)
+                    if tb != ir.TourBtnNext() then ret 250u64 + step_k.ToU64() end
+                    if dca.HandleGuidedTourClick(ram = ram, tour_btn = tb) != 0u64 then ret 260u64 end
+                    if scene.focused_comp_id != 1u64 then ret 261u64 end
+                    step_k = step_k + 1u32
+                end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 12u32) != 0u32 then ret 262u64 end
+
+                // Revoking exclusive TransientOverlayCap -> Start Guided Tour fails closed with ErrPermissionDenied!
+                if ram.StoreU32(offset = ir.RamDocUiOff() + 20u32, value = 0u32) != 0u64 then ret 263u64 end
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = 3u64, local_u = 280.0 / 390.0, local_v = 466.0 / 520.0, screen_x = 1000, screen_y = 820, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 264u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 12u32) != 0u32 then ret 265u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 52u32) != sg.ErrPermissionDenied().ToU32() then ret 266u64 end
+
+                ret 1001u64
+            end
+
+            func Main yields u64 ret 0u64 end
+            """;
+
+        var linked = NativeAppsCatalog.CompileAndLinkWithApps(driver, "ux_r8_11_doc_test", extraRootTemplates: ["Main", "RunTest"]);
+        var container = linked.Container!;
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 30_000_000, enableSpilling: true);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        Assert.True(bus.Buffers.TryAllocate(0, 65536, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var ramCap, out _));
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBufferCapability(0, ramCap.BufferId, ramCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(ramCap.BufferId),
+            tile0.AllocateImmU32Node(ramCap.Generation),
+            tile0.AllocateImmU32Node((uint)ramCap.ByteLength),
+        ]);
+        tile0.LoadTemplateWithRoots(FindTemplate(container, "RunTest"), [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+        var res = sim.RunParallel(maxSteps: 30_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"R8-11 Documentation test did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(1001UL, val.AsU64());
+    }
+
+    [Fact]
+    public void R8_11_ContactsTagFilterSort_MessageTreeMultiPersonaCompose_IntrosOfflinePass_Unintroduced_And_Attenuation_On_8x8_Chip()
+    {
+        const string driver = """
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/h3dc_compositor as comp
+            import apps/docs_contacts_annotations as dca
+            import apps/system_directory as sysdir
+
+            func SeedPersona
+                ram : hw.UxDmaBuf
+                slot : u32
+                name_w0 : u64
+                name_len : u32
+                dom_w0 : u64
+                dom_w1 : u64
+                dom_len : u32
+            yields u64
+                let off = comp.CompRamLocalRosterOff() + (slot * comp.CompRosterStride())
+                var w : u64 = ram.StoreU32(offset = off + 0u32, value = 1u32)
+                w = w.BitOr(other = ram.StoreU32(offset = off + 8u32, value = name_len))
+                w = w.BitOr(other = ram.StoreU32(offset = off + 12u32, value = dom_len))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 136u32, value = name_w0))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 168u32, value = dom_w0))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 176u32, value = dom_w1))
+                ret w
+            end
+
+            func RunTest
+                ram_cap : u64
+                ram_id : u32
+                ram_gen : u32
+                ram_len : u32
+            yields u64
+                let ram = hw.MakeUxDmaBuf(
+                    cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen,
+                    byte_length = ram_len, permissions = 24u16, owner_actor_id = 0u32)
+                if ram.FillZero(offset = 0u32, length = 40960u32) != 0u64 then ret 100u64 end
+
+                // Seed 6 local personas:
+                //   0: Gordon (gordon.personal) [active]
+                //   1: Work (work.corp)         [2nd unlocked persona for From: switching]
+                //   2: Research (research.personal) [no mutual/auto-intro -> refuses & requires Offline Passphrase!]
+                //   3: Dana (atelier.studio)    [Auto-Intro shared domain!]
+                //   4: Eve (verdandi.dev)       [Mutual vouch via Clara!]
+                //   5: Frank (frank.net)        [Unintroduced spawned view test!]
+                var w : u64 = ram.StoreU32(offset = 352u32, value = 6u32)
+                w = w.BitOr(other = ram.StoreU32(offset = 356u32, value = 0u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 0u32, name_w0 = 0x00006E6F64726F47u64, name_len = 6u32, dom_w0 = 0x702E6E6F64726F67u64, dom_w1 = 0x006C616E6F737265u64, dom_len = 15u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 1u32, name_w0 = 0x000000006B726F57u64, name_len = 4u32, dom_w0 = 0x726F632E6B726F77u64, dom_w1 = 0x0000000000000070u64, dom_len = 9u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 2u32, name_w0 = 0x6863726165736552u64, name_len = 8u32, dom_w0 = 0x6863726165736572u64, dom_w1 = 0x6F737265702E0000u64, dom_len = 8u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 3u32, name_w0 = 0x00000000616E6144u64, name_len = 4u32, dom_w0 = 0x2E7265696C657461u64, dom_w1 = 0x00006F6964757473u64, dom_len = 14u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 4u32, name_w0 = 0x0000000000657645u64, name_len = 3u32, dom_w0 = 0x69646E6164726576u64, dom_w1 = 0x000000007665642Eu64, dom_len = 12u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 5u32, name_w0 = 0x0000006B6E617246u64, name_len = 5u32, dom_w0 = 0x656E2E6B6E617266u64, dom_w1 = 0x0000000000000074u64, dom_len = 9u32))
+                if w != 0u64 then ret 101u64 end
+
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                if sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! scene, active_slot = 0u32, nic_hw_addr = 0x0248_4A00_0000_0001u64) != 0u64 then ret 102u64 end
+
+                // 1. Initial 3 contacts & 4 visible messages
+                let vis0 = ir.ActiveVisiblePersonaMask(ram = ram)
+                let cv0 = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                let mv0 = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv0.visible_contact_mask, vis_persona_mask = vis0)
+                if (cv0.count != 3u32) or (mv0.count != 4u32) then ret 301u64 end
+
+                // 2. #tag filter ("#dsp") dynamically filters BOTH contacts AND bottom message tree to ONLY Bob!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 80.0 / 390.0, local_v = 46.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 302u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 35u32, hhmm = 600u32) != 0u64 then ret 303u64 end // '#'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 100u32, hhmm = 600u32) != 0u64 then ret 304u64 end // 'd'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 115u32, hhmm = 600u32) != 0u64 then ret 305u64 end // 's'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 112u32, hhmm = 600u32) != 0u64 then ret 306u64 end // 'p'
+                let cv_dsp = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                let mv_dsp = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv_dsp.visible_contact_mask, vis_persona_mask = vis0)
+                if (cv_dsp.count != 1u32) or (cv_dsp.contact_id[0] != 2u32) then ret 307u64 end
+                if (mv_dsp.count != 1u32) or (mv_dsp.msg_id[0] != 3u32) then ret 308u64 end
+
+                // Clear search -> restores all 3 contacts & 4 messages
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 365.0 / 390.0, local_v = 46.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 309u64 end
+
+                // 3. Inline "+ tag" add ("#ai") on Bob (row 1, y=84+34+10=128, [+] at x=320) + click pill to remove!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 320.0 / 390.0, local_v = 128.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 310u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 97u32, hhmm = 600u32) != 0u64 then ret 311u64 end // 'a'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 105u32, hhmm = 600u32) != 0u64 then ret 312u64 end // 'i'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = ir.KeyEnter(), codepoint = 0u32, hhmm = 600u32) != 0u64 then ret 313u64 end
+                let bob_off = ir.RamContactsTableOff() + (1u32 * ir.ContactStride())
+                if ram.LoadU32(offset = bob_off + 80u32) != 2u32 then ret 314u64 end
+                // Click Tag1 pill on Bob (x=250, y=128) -> removes "#ai", back to 1 tag!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 250.0 / 390.0, local_v = 128.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 315u64 end
+                if ram.LoadU32(offset = bob_off + 80u32) != 1u32 then ret 316u64 end
+
+                // 4. Sort column toggle (Contact desc -> Clara first!)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 40.0 / 390.0, local_v = 70.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 317u64 end
+                let cv_desc = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                if cv_desc.contact_id[0] != 3u32 then ret 318u64 end
+                // Toggle back to ascending
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 40.0 / 390.0, local_v = 70.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 319u64 end
+
+                // 5. Thread expand/collapse (collapse Alice's root thread -> drops from 4 -> 3; expand -> back to 4!)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 20.0 / 390.0, local_v = 250.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 320u64 end
+                let mv_col = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv0.visible_contact_mask, vis_persona_mask = vis0)
+                if mv_col.count != 3u32 then ret 321u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 20.0 / 390.0, local_v = 250.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 322u64 end
+
+                // 6. Multi-Persona From: cycling + Send + System [ON]/[OFF] message visibility filter!
+                var wm : u64 = ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = 3u32) // Unlock slot 0 + slot 1 (Work)
+                wm = wm.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = 2u32))
+                if wm != 0u64 then ret 323u64 end
+                // Cycle From: Gordon -> Work (x=50, y=490)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 50.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 845u32) != 0u64 then ret 324u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 24u32) != 1u32 then ret 325u64 end
+                // Focus compose & type "Ping" + click [Send]
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 200.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 845u32) != 0u64 then ret 326u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 80u32, hhmm = 845u32) != 0u64 then ret 327u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 105u32, hhmm = 845u32) != 0u64 then ret 328u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 350.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 845u32) != 0u64 then ret 329u64 end
+                let vis_both = ir.ActiveVisiblePersonaMask(ram = ram)
+                let mv_both = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv0.visible_contact_mask, vis_persona_mask = vis_both)
+                if mv_both.count != 5u32 then ret 330u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 112u32) != 5u32 then ret 331u64 end
+                // Toggle Work (slot 1) [OFF] -> Work's message disappears from bottom tree!
+                if ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + 4u32, value = 0u32) != 0u64 then ret 332u64 end
+                let vis_g = ir.ActiveVisiblePersonaMask(ram = ram)
+                let mv_g = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv0.visible_contact_mask, vis_persona_mask = vis_g)
+                if mv_g.count != 4u32 then ret 333u64 end
+
+                // 7. Introduction Protocol: Auto-Intro (Dana in atelier.studio) + Mutual Vouch (Eve in verdandi.dev) + Refusal (Research)!
+                if dca.TryIntroduceDirectoryPersona(ram = ram, scene = borrow! scene, target_comp_id = 4u64, item_idx = 3u32, is_remote = false, item_id = 103u64) != 0u64 then ret 334u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 92u32) != ir.IntroResAutoIntroDomain() then ret 335u64 end
+                if dca.TryIntroduceDirectoryPersona(ram = ram, scene = borrow! scene, target_comp_id = 4u64, item_idx = 4u32, is_remote = false, item_id = 104u64) != 0u64 then ret 336u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 92u32) != ir.IntroResMutualVouch() then ret 337u64 end
+
+                // Refusal on Research -> zero contact added, Notification Drawer opens, focused_comp_id preserved (U2)!
+                scene.focused_comp_id = 2u64
+                if dca.TryIntroduceDirectoryPersona(ram = ram, scene = borrow! scene, target_comp_id = 4u64, item_idx = 2u32, is_remote = false, item_id = 102u64) != 0u64 then ret 338u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 92u32) != ir.IntroResRefusedNeedsOffline() then ret 339u64 end
+                if scene.focused_comp_id != 2u64 then ret 340u64 end
+                let (n_act, _, n_ak, _, _) = scene.GetNotificationDrawer(target_comp_id = 4u64)
+                if (not n_act) or (n_ak != sg.NotifActionOfflinePassphrase()) then ret 341u64 end
+
+                // Offline Passphrase 5-attempt lockout burn + unconditional RamOfflinePassOff wipe!
+                if dca.OpenOfflinePassphrasePrompt(ram = ram, scene = borrow! scene, prompt_mode = 1u32, target_comp_id = 4u64, preserve_focus = true) != 0u64 then ret 342u64 end
+                if scene.focused_comp_id != 2u64 then ret 343u64 end
+                var att : u32 = 0u32
+                while att < 5u32 do
+                    if ram.StoreU64(offset = ir.RamOfflinePassOff(), value = 0x3132333435363738u64) != 0u64 then ret 344u64 end
+                    if dca.CompleteOfflinePassphraseCheck(ram = ram, scene = borrow! scene, matched = false, was_too_short = false) != 0u64 then ret 345u64 end
+                    if ram.LoadU64(offset = ir.RamOfflinePassOff()) != 0u64 then ret 346u64 end
+                    att = att + 1u32
+                end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 80u32) != 1u32 then ret 347u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 88u32) != ir.OfflineErrBurned() then ret 348u64 end
+
+                // Cancel burned prompt so focus_field resets cleanly before Unintroduced view test
+                if dca.CancelOfflinePassphrasePrompt(ram = ram) != 0u64 then ret 348u64 end
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusNone()) != 0u64 then ret 348u64 end
+
+                // 8. Directory -> Empty Slot Unintroduced view (Frank): blocks compose until offline intro succeeds!
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 0u32, value = 1u32) != 0u64 then ret 349u64 end
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 4u32, value = ir.DragTagPersona().ToU32()) != 0u64 then ret 350u64 end
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 12u32, value = 5u32) != 0u64 then ret 351u64 end
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 36u32, value = 1u32) != 0u64 then ret 352u64 end
+                scene.camera_fov_deg = 82.0
+                let (w_un, _) = sysdir.CommitTypedDragDrop(ram = ram, scene = borrow! scene, screen_x = 1740, screen_y = 460, vp_w = 1920, vp_h = 1080)
+                scene.camera_fov_deg = sg.DefaultCameraFovDeg()
+                if w_un != 0u64 then ret 353u64 end
+                let (_, is_un, _, _) = dca.GetContactsCompMode(ram = ram, scene = borrow! scene, comp_id = 5u64)
+                if not is_un then ret 354u64 end
+                // Attempting to click bottom compose bar in Unintroduced view does NOTHING (focus_field remains None!)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 5u64, local_u = 200.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 900u32) != 0u64 then ret 355u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 20u32) != ir.ContactsFocusNone() then ret 356u64 end
+                // Click [Enter Offline Passphrase] on Unintroduced view (y=155) -> complete offline intro -> transitions in-place to Introduced!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 5u64, local_u = 180.0 / 390.0, local_v = 155.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 900u32) != 0u64 then ret 357u64 end
+                if dca.CompleteOfflinePassphraseCheck(ram = ram, scene = borrow! scene, matched = true, was_too_short = false) != 0u64 then ret 358u64 end
+                let (fcid_now, is_un_now, _, _) = dca.GetContactsCompMode(ram = ram, scene = borrow! scene, comp_id = 5u64)
+                if is_un_now or (fcid_now == 0u32) then ret 359u64 end
+
+                // 9. Capability Drop (Mesh -> Contacts) ALWAYS opens mandatory CapabilityAttenuationCard!
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 0u32, value = 1u32) != 0u64 then ret 360u64 end
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 4u32, value = ir.DragTagMesh().ToU32()) != 0u64 then ret 361u64 end
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 12u32, value = 0u32) != 0u64 then ret 362u64 end
+                if ram.StoreU32(offset = ir.RamDragStateOff() + 36u32, value = 1u32) != 0u64 then ret 363u64 end
+                // Contacts is at col=+1, row=0..1 -> right-of-center x=1420, y=540 on 1920x1080
+                let (w_cap, _) = sysdir.CommitTypedDragDrop(ram = ram, scene = borrow! scene, screen_x = 1420, screen_y = 540, vp_w = 1920, vp_h = 1080)
+                if w_cap != 0u64 then ret 364u64 end
+                if not scene.attenuation_card_active then ret 365u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 96u32) != ir.AttenPendingCapDropContact() then ret 366u64 end
+                // Select Comment scope & click [Grant & Send] -> closes card & appends cap-grant message!
+                if dca.HandleAttenuationCardClick(ram = ram, scene = borrow! scene, btn = ir.AttenBtnScopeComment(), hhmm = 910u32) != 0u64 then ret 367u64 end
+                if dca.HandleAttenuationCardClick(ram = ram, scene = borrow! scene, btn = ir.AttenBtnGrant(), hhmm = 910u32) != 0u64 then ret 368u64 end
+                if scene.attenuation_card_active then ret 369u64 end
+
+                ret 2002u64
+            end
+
+            func Main yields u64 ret 0u64 end
+            """;
+
+        var linked = NativeAppsCatalog.CompileAndLinkWithApps(driver, "ux_r8_11_contacts_test", extraRootTemplates: ["Main", "RunTest"]);
+        var container = linked.Container!;
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 30_000_000, enableSpilling: true);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        Assert.True(bus.Buffers.TryAllocate(0, 65536, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var ramCap, out _));
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBufferCapability(0, ramCap.BufferId, ramCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(ramCap.BufferId),
+            tile0.AllocateImmU32Node(ramCap.Generation),
+            tile0.AllocateImmU32Node((uint)ramCap.ByteLength),
+        ]);
+        tile0.LoadTemplateWithRoots(FindTemplate(container, "RunTest"), [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+        var res = sim.RunParallel(maxSteps: 30_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"R8-11 Contacts test did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(2002UL, val.AsU64());
+    }
+
+    [Fact]
+    public void R8_11_PrivateAnnotationsCrud_PinShareCap_And_AeadHantPersistenceIsolationTamper_On_8x8_Chip()
+    {
+        const string driver = """
+            import id/hw_bridge as idhw
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/h3dc_compositor as comp
+            import apps/docs_contacts_annotations as dca
+            import apps/system_directory as sysdir
+
+            func ForceU8
+                b : u8
+            yields bool
+                if b == 0u8 then ret true end
+                ret true
+            end
+
+            func ForceU64
+                v : u64
+            yields bool
+                if v == 0u64 then ret true end
+                ret true
+            end
+
+            // Hardware SHA-256 KDF -> ChaCha20-Poly1305 AEAD seal -> Disk LBA = 18 + slot*4 + FlushBarrier + wipe!
+            func SealHantBlock
+                disk_cap : u64
+                crypto_cap : u64
+                entropy_cap : u64
+                dma_ux : hw.UxDmaBuf
+                dma_id : idhw.DmaBuf
+                ram : hw.UxDmaBuf
+                slot : u32
+            yields u32
+                let blk_off : u32 = 8192u32
+                let req_off : u32 = 12288u32
+                if dma_ux.FillZero(offset = blk_off, length = 8192u32) != 0u64 then ret 1u32 end
+                // Derive isolated per-Persona AEAD key via SHA-256("HERMJOLL-HANT-KEY-V1\0" || priv[32])
+                let kdf_in : u32 = 12352u32
+                var wk : u64 = dma_ux.StoreU64(offset = kdf_in + 0u32, value = 0x4C4C4F4A4D524548u64)
+                wk = wk.BitOr(other = dma_ux.StoreU64(offset = kdf_in + 8u32, value = 0x454B2D544E41482Du64))
+                wk = wk.BitOr(other = dma_ux.StoreU64(offset = kdf_in + 16u32, value = 0x0000000031562D59u64))
+                let priv_src = (ir.RamSysActiveKeysOff() + (slot * 64u32)) + 32u32
+                var i : u32 = 0u32
+                while i < 32u32 do
+                    let b = ram.LoadU8(offset = priv_src + i)
+                    if ForceU8(b = b) then
+                        wk = wk.BitOr(other = dma_ux.StoreU8(offset = (kdf_in + 21u32) + i, value = b))
+                    end
+                    i = i + 1u32
+                end
+                if wk != 0u64 then ret 2u32 end
+                let (kst, _) = idhw.CryptoSha256Dma(crypto_cap = crypto_cap, buf = dma_id, in_offset = kdf_in, in_length = 53u32, out_offset = req_off)
+                if kst != 0u32 then ret 30u32 + kst end
+                let zk = dma_ux.FillZero(offset = kdf_in, length = 64u32)
+                if zk != 0u64 then ret 3u32 end
+
+                let (ws, pt_len) = dca.SerializePersonaHantPlaintext(ram = ram, owner_slot = slot, dst_buf = dma_ux, dst_off = req_off + 100u32, max_len = 3900u32)
+                if (ws != 0u64) or (pt_len < 16u32) then ret 4u32 end
+                let (est, _) = idhw.EntropyFillDma(entropy_cap = entropy_cap, dst_buf = dma_id, dst_offset = blk_off + 20u32, byte_count = 12u32)
+                if est != 0u32 then ret 50u32 + est end
+                var wh : u64 = dma_ux.StoreU32(offset = blk_off + 0u32, value = 0x544E_4148u32)
+                wh = wh.BitOr(other = dma_ux.StoreU32(offset = blk_off + 4u32, value = 1u32))
+                wh = wh.BitOr(other = dma_ux.StoreU32(offset = blk_off + 8u32, value = slot))
+                wh = wh.BitOr(other = dma_ux.StoreU32(offset = blk_off + 12u32, value = pt_len))
+                if ForceU64(v = wh) then
+                    var ni : u32 = 0u32
+                    while ni < 12u32 do
+                        let nb = dma_ux.LoadU8(offset = (blk_off + 20u32) + ni)
+                        if ForceU8(b = nb) then
+                            wh = wh.BitOr(other = dma_ux.StoreU8(offset = (req_off + 32u32) + ni, value = nb))
+                        end
+                        if wh == 0u64 then ni = ni + 1u32 else ni = ni + 1u32 end
+                    end
+                    wh = wh.BitOr(other = dma_ux.StoreU32(offset = req_off + 44u32, value = 48u32))
+                    wh = wh.BitOr(other = dma_ux.StoreU32(offset = req_off + 48u32, value = pt_len))
+                    var ai : u32 = 0u32
+                    while ai < 48u32 do
+                        let ab = dma_ux.LoadU8(offset = blk_off + ai)
+                        if ForceU8(b = ab) then
+                            wh = wh.BitOr(other = dma_ux.StoreU8(offset = (req_off + 52u32) + ai, value = ab))
+                        end
+                        if wh == 0u64 then ai = ai + 1u32 else ai = ai + 1u32 end
+                    end
+                end
+                if wh != 0u64 then ret 6u32 end
+                let (sst, _) = idhw.CryptoChaChaSealDma(crypto_cap = crypto_cap, buf = dma_id, in_offset = req_off, in_length = 100u32 + pt_len, out_offset = blk_off + 48u32, out_capacity = pt_len + 16u32)
+                if sst != 0u32 then ret 70u32 + sst end
+                let zr = dma_ux.FillZero(offset = req_off, length = 4096u32)
+                if zr != 0u64 then ret 7u32 end
+                let lba = 18u64 + (slot.ToU64() * 4u64)
+                let (wst, _) = idhw.DiskWriteBlocksDma(disk_cap = disk_cap, src_buf = dma_id, start_block = lba, block_count = 1u32, buf_offset = blk_off)
+                if wst != 0u32 then ret 80u32 + wst end
+                let (fst, _) = idhw.DiskFlushBarrierStatus(disk_cap = disk_cap)
+                if fst != 0u32 then ret 90u32 + fst end
+                let ze = dma_ux.FillZero(offset = blk_off, length = 8192u32)
+                if ze != 0u64 then ret 8u32 end
+                ret 0u32
+            end
+
+            func OpenHantBlock
+                disk_cap : u64
+                crypto_cap : u64
+                dma_ux : hw.UxDmaBuf
+                dma_id : idhw.DmaBuf
+                ram : hw.UxDmaBuf
+                lba_slot : u32
+                key_slot : u32
+            yields u32
+                let blk_off : u32 = 8192u32
+                let req_off : u32 = 12288u32
+                let lba = 18u64 + (lba_slot.ToU64() * 4u64)
+                let (rst, _) = idhw.DiskReadBlocksDma(disk_cap = disk_cap, dst_buf = dma_id, start_block = lba, block_count = 1u32, buf_offset = blk_off)
+                if rst != 0u32 then ret 10u32 end
+                let magic = dma_ux.LoadU32(offset = blk_off + 0u32)
+                let ct_len = dma_ux.LoadU32(offset = blk_off + 12u32)
+                if (magic != 0x544E_4148u32) or ((ct_len < 16u32) or (ct_len > 3900u32)) then ret 11u32 end
+
+                let kdf_in : u32 = 12352u32
+                if dma_ux.FillZero(offset = req_off, length = 4096u32).BitOr(other = dma_ux.FillZero(offset = 0u32, length = 4096u32)) != 0u64 then ret 12u32 end
+                var wk : u64 = dma_ux.StoreU64(offset = kdf_in + 0u32, value = 0x4C4C4F4A4D524548u64)
+                wk = wk.BitOr(other = dma_ux.StoreU64(offset = kdf_in + 8u32, value = 0x454B2D544E41482Du64))
+                wk = wk.BitOr(other = dma_ux.StoreU64(offset = kdf_in + 16u32, value = 0x0000000031562D59u64))
+                let priv_src = (ir.RamSysActiveKeysOff() + (key_slot * 64u32)) + 32u32
+                var i : u32 = 0u32
+                while i < 32u32 do
+                    let b = ram.LoadU8(offset = priv_src + i)
+                    if ForceU8(b = b) then
+                        wk = wk.BitOr(other = dma_ux.StoreU8(offset = (kdf_in + 21u32) + i, value = b))
+                    end
+                    if wk == 0u64 then i = i + 1u32 else i = i + 1u32 end
+                end
+                if wk != 0u64 then ret 13u32 end
+                let (kst, _) = idhw.CryptoSha256Dma(crypto_cap = crypto_cap, buf = dma_id, in_offset = kdf_in, in_length = 53u32, out_offset = req_off)
+                if kst != 0u32 then ret 14u32 end
+                let zk = dma_ux.FillZero(offset = kdf_in, length = 64u32)
+                if zk != 0u64 then ret 14u32 end
+
+                var wo : u64 = 0u64
+                var ni : u32 = 0u32
+                while ni < 12u32 do
+                    let nb = dma_ux.LoadU8(offset = (blk_off + 20u32) + ni)
+                    if ForceU8(b = nb) then
+                        wo = wo.BitOr(other = dma_ux.StoreU8(offset = (req_off + 32u32) + ni, value = nb))
+                    end
+                    if wo == 0u64 then ni = ni + 1u32 else ni = ni + 1u32 end
+                end
+                wo = wo.BitOr(other = dma_ux.StoreU32(offset = req_off + 44u32, value = 48u32))
+                wo = wo.BitOr(other = dma_ux.StoreU32(offset = req_off + 48u32, value = ct_len))
+                var ai : u32 = 0u32
+                while ai < 48u32 do
+                    let ab = dma_ux.LoadU8(offset = blk_off + ai)
+                    if ForceU8(b = ab) then
+                        wo = wo.BitOr(other = dma_ux.StoreU8(offset = (req_off + 52u32) + ai, value = ab))
+                    end
+                    if wo == 0u64 then ai = ai + 1u32 else ai = ai + 1u32 end
+                end
+                let ctt = ct_len + 16u32
+                var ci : u32 = 0u32
+                while ci < ctt do
+                    let cb = dma_ux.LoadU8(offset = (blk_off + 48u32) + ci)
+                    if ForceU8(b = cb) then
+                        wo = wo.BitOr(other = dma_ux.StoreU8(offset = (req_off + 100u32) + ci, value = cb))
+                    end
+                    if wo == 0u64 then ci = ci + 1u32 else ci = ci + 1u32 end
+                end
+                if wo != 0u64 then ret 15u32 end
+                let (ost, _) = idhw.CryptoChaChaOpenDma(crypto_cap = crypto_cap, buf = dma_id, in_offset = req_off, in_length = 116u32 + ct_len, out_offset = 0u32, out_capacity = ct_len)
+                var res_code : u32 = ost
+                if ost == 0u32 then
+                    if dca.DeserializePersonaHantPlaintext(ram = ram, owner_slot = key_slot, src_buf = dma_ux, src_off = 0u32, pt_len = ct_len) != 0u64 then
+                        res_code = 16u32
+                    end
+                end
+                if (res_code == 0u32) or (res_code != 0u32) then
+                    let zall = dma_ux.FillZero(offset = 0u32, length = 4096u32).BitOr(other = dma_ux.FillZero(offset = blk_off, length = 8192u32))
+                    if ForceU64(v = zall) then
+                        if zall != 0u64 then ret 17u32 end
+                        ret res_code
+                    end
+                end
+                ret 17u32
+            end
+
+            func RunTest
+                ent_cap : u64
+                cry_cap : u64
+                dsk_cap : u64
+                ram_cap : u64
+                ram_id : u32
+                ram_gen : u32
+                dma_cap : u64
+                dma_id_n : u32
+                dma_gen : u32
+            yields u64
+                let ram = hw.MakeUxDmaBuf(cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen, byte_length = 65536u32, permissions = 24u16, owner_actor_id = 0u32)
+                let dma_ux = hw.MakeUxDmaBuf(cap_handle = dma_cap, buffer_id = dma_id_n, generation = dma_gen, byte_length = 16384u32, permissions = 24u16, owner_actor_id = 0u32)
+                let dma_id = idhw.MakeDmaBuf(cap_handle = dma_cap, buffer_id = dma_id_n, generation = dma_gen, byte_length = 16384u32, permissions = 24u16, owner_actor_id = 0u32)
+                if ram.FillZero(offset = 0u32, length = 40960u32) != 0u64 then ret 100u64 end
+
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                if sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! scene, active_slot = 0u32, nic_hw_addr = 0x0248_4A00_0000_0001u64) != 0u64 then ret 101u64 end
+
+                // Provision distinct 32-byte private keys for Persona A (slot 0) and Persona B (slot 1)!
+                var wk : u64 = ram.StoreU64(offset = (ir.RamSysActiveKeysOff() + 0u32) + 32u32, value = 0x1111_2222_3333_4444u64)
+                wk = wk.BitOr(other = ram.StoreU64(offset = (ir.RamSysActiveKeysOff() + 64u32) + 32u32, value = 0xAAAA_BBBB_CCCC_DDDDu64))
+                if wk != 0u64 then ret 102u64 end
+
+                // 1. Unified Annotation CRUD across 4 anchor kinds (DirDomain, DocPara, Contact, Message) for Persona A (slot 0)!
+                if dca.OpenAnnotationForAnchor(ram = ram, scene = borrow! scene, parent_comp_id = 2u64, unified_kind = ir.AnnotKindDirDomain(), anchor_id = 200u64, ctx_src_off = 0u32, ctx_len = 0u32, vp_w = 1920, vp_h = 1080) != 0u64 then ret 401u64 end
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = 0u16, codepoint = 68u32) != 0u64 then ret 402u64 end // 'D'
+                if dca.OpenDocParagraphAnnotation(ram = ram, scene = borrow! scene, parent_comp_id = 3u64, page_id = 0u32, para_idx = 2u32, vp_w = 1920, vp_h = 1080) != 0u64 then ret 403u64 end
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = 0u16, codepoint = 80u32) != 0u64 then ret 404u64 end // 'P'
+                if dca.OpenAnnotationForAnchor(ram = ram, scene = borrow! scene, parent_comp_id = 4u64, unified_kind = ir.AnnotKindContact(), anchor_id = 1u64, ctx_src_off = 0u32, ctx_len = 0u32, vp_w = 1920, vp_h = 1080) != 0u64 then ret 405u64 end
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = 0u16, codepoint = 67u32) != 0u64 then ret 406u64 end // 'C'
+                if dca.OpenAnnotationForAnchor(ram = ram, scene = borrow! scene, parent_comp_id = 4u64, unified_kind = ir.AnnotKindMessage(), anchor_id = 1u64, ctx_src_off = 0u32, ctx_len = 0u32, vp_w = 1920, vp_h = 1080) != 0u64 then ret 407u64 end
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = 0u16, codepoint = 77u32) != 0u64 then ret 408u64 end // 'M'
+
+                // Verify all 4 anchor kinds immediately show count == 1 for Persona A (slot 0) and 0 for Persona B (slot 1)!
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindDirDomain(), anchor_id = 200u64) != 1u32 then ret 409u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 2u64) != 1u32 then ret 410u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindContact(), anchor_id = 1u64) != 1u32 then ret 411u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindMessage(), anchor_id = 1u64) != 1u32 then ret 412u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 2u32, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 2u64) != 0u32 then ret 413u64 end
+
+                // 2. Pin Layer-2 Annotation to Layer-1 Gallery slot (zero overlap!) & Share Cap via mandatory AttenuationCard!
+                let fslot = sysdir.FindFreeGallerySlot(scene = borrow! scene, prefer_span2 = false)
+                if not fslot.found then ret 414u64 end
+                if scene.PinAnnotationSheetToSlot(new_comp_id = 5u64, dest_col = fslot.col, dest_row = fslot.row, dest_row_span = fslot.row_span) != sg.UxOk() then ret 415u64 end
+                if dca.BindPinnedAnnotationSlot(ram = ram, scene = borrow! scene, pinned_comp_id = 5u64) != 0u64 then ret 416u64 end
+                if scene.HasAnyPairwiseOverlap(gallery_id = 0u32) then ret 417u64 end
+                // Share Cap opens AttenuationCard first (private until confirmed!)
+                if dca.ArmShareAnnotationAttenuation(ram = ram, scene = borrow! scene) != 0u64 then ret 418u64 end
+                if not scene.attenuation_card_active then ret 419u64 end
+                if dca.HandleAttenuationCardClick(ram = ram, scene = borrow! scene, btn = ir.AttenBtnGrant(), hhmm = 920u32) != 0u64 then ret 420u64 end
+                let sh_idx = ram.LoadU32(offset = ir.RamAnnotUiOff() + 180u32)
+                if ram.LoadU8(offset = (ir.RamAnnotStoreOff() + (sh_idx * ir.AnnotStride())) + 3u32) != 1u8 then ret 421u64 end
+
+                // 3. AEAD "HANT" seal Persona A (slot 0) to LBA = 18 on live DiskEdgeActor!
+                let seal_rc = SealHantBlock(disk_cap = dsk_cap, crypto_cap = cry_cap, entropy_cap = ent_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram, slot = 0u32)
+                if seal_rc != 0u32 then ret 422000u64 + seal_rc.ToU64() end
+
+                // 4. Simulate Vault Lock full volatile wipe (16384..40959)!
+                if ram.FillZero(offset = ir.RamSysUiOff(), length = ir.RamAtelierWipeLen()) != 0u64 then ret 423u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 2u64) != 0u32 then ret 424u64 end
+
+                // 5. Cold reboot -> Persona B (slot 1) attempts to open Persona A's LBA 18 with Persona B's key -> MUST FAIL CLOSED!
+                if ram.StoreU64(offset = (ir.RamSysActiveKeysOff() + 64u32) + 32u32, value = 0xAAAA_BBBB_CCCC_DDDDu64) != 0u64 then ret 425u64 end
+                let cross_st = OpenHantBlock(disk_cap = dsk_cap, crypto_cap = cry_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram, lba_slot = 0u32, key_slot = 1u32)
+                if cross_st == 0u32 then ret 426u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 2u32, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 2u64) != 0u32 then ret 427u64 end
+
+                // 6. Persona A (slot 0) unlocks with its own key -> AEAD verifies & restores ALL 4 annotations + Contacts + Shared bit!
+                if ram.StoreU64(offset = (ir.RamSysActiveKeysOff() + 0u32) + 32u32, value = 0x1111_2222_3333_4444u64) != 0u64 then ret 428u64 end
+                if OpenHantBlock(disk_cap = dsk_cap, crypto_cap = cry_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram, lba_slot = 0u32, key_slot = 0u32) != 0u32 then ret 429u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindDirDomain(), anchor_id = 200u64) != 1u32 then ret 430u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 2u64) != 1u32 then ret 431u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindContact(), anchor_id = 1u64) != 1u32 then ret 432u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindMessage(), anchor_id = 1u64) != 1u32 then ret 433u64 end
+
+                // 7. Tamper a single ciphertext byte on LBA 18 -> AEAD MUST reject & fail closed!
+                let (rt_st, _) = idhw.DiskReadBlocksDma(disk_cap = dsk_cap, dst_buf = dma_id, start_block = 18u64, block_count = 1u32, buf_offset = 8192u32)
+                if rt_st != 0u32 then ret 434u64 end
+                let orig_b = dma_ux.LoadU8(offset = 8192u32 + 52u32)
+                if ForceU8(b = orig_b) then
+                    if dma_ux.StoreU8(offset = 8192u32 + 52u32, value = orig_b.BitXor(other = 0xFFu8)) != 0u64 then ret 435u64 end
+                end
+                let (wt_st, _) = idhw.DiskWriteBlocksDma(disk_cap = dsk_cap, src_buf = dma_id, start_block = 18u64, block_count = 1u32, buf_offset = 8192u32)
+                if wt_st != 0u32 then ret 436u64 end
+                if ram.FillZero(offset = ir.RamAnnotStoreOff(), length = ir.MaxAnnotations() * ir.AnnotStride()) != 0u64 then ret 437u64 end
+                let tamp_st = OpenHantBlock(disk_cap = dsk_cap, crypto_cap = cry_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram, lba_slot = 0u32, key_slot = 0u32)
+                if tamp_st == 0u32 then ret 438u64 end
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 2u64) != 0u32 then ret 439u64 end
+
+                ret 3003u64
+            end
+
+            func Main yields u64 ret 0u64 end
+            """;
+
+        var idHwDisambig = new VerdandiSourceModule(
+            NativeIdentityCatalog.HwBridgeNamespace,
+            NativeIdentityCatalog.HwBridgeSource.Replace("EncodeBufferCapIntoChunk", "IdEncodeBufferCapIntoChunk", StringComparison.Ordinal),
+            "id_hw_bridge.vrd",
+            AllowExternLasm: true,
+            LbcBundleKind.VerdandiService);
+        var allSources = new List<VerdandiSourceModule>(NativeAppsCatalog.AllUxAndAppModules)
+        {
+            idHwDisambig,
+            new("ux_r8_11_annot_hant_test", driver, "ux_r8_11_annot_hant_test.vrd", AllowExternLasm: false, LbcBundleKind.App),
+        };
+        var compiled = VerdandiCompiler.CompileProject(allSources, new CompilerOptions(ValidateOutput: true), entryNamespace: "ux_r8_11_annot_hant_test", linkSingleContainer: false);
+        Assert.False(compiled.HasErrors, string.Join(Environment.NewLine, compiled.Diagnostics.Select(static d => $"{d.Code} ({d.SourcePath}:{d.Line}): {d.Message}")));
+
+        var inputs = new List<LbcModuleInput>
+        {
+            new(NativeTcbCatalog.TcbModuleName, NativeTcbCatalog.CoreBundle.Container, NativeTcbCatalog.CoreBundle.ContentHash, LbcBundleKind.TcbLasm),
+            NativeIdentityCatalog.DmaBridgeBundle,
+            NativeUxShellCatalog.IoBridgeBundle,
+        };
+        foreach (var ns in compiled.TopologicalOrder)
+        {
+            var mod = compiled.Modules[ns];
+            inputs.Add(new LbcModuleInput(ns, mod.Container!, mod.ContainerHash, LbcBundleKind.VerdandiService));
+        }
+
+        var linked = LbcLinker.LinkSingleContainer(inputs, options: new LbcLinkOptions(
+            RootTemplateNames: ["Main", "RunTest"],
+            EntryModuleName: "ux_r8_11_annot_hant_test",
+            EliminateDeadTemplates: true,
+            ValidateOutput: true,
+            AllowPrivilegedCapConstruction: false));
+        Assert.False(linked.HasErrors, string.Join(Environment.NewLine, linked.Diagnostics.Select(static d => $"{d.Code}: {d.Message}")));
+
+        var container = linked.Container!;
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 40_000_000, enableSpilling: true);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        var entropy = new EntropyEdgeActor(bus.Directory.AllocatePeripheralActorId(), bus.Buffers, deterministicSeed: 0x0811_CAFE_0001UL);
+        var crypto = new CryptoEdgeActor(bus.Directory.AllocatePeripheralActorId(), bus.Buffers);
+        using var disk = new DiskEdgeActor(bus.Directory.AllocatePeripheralActorId(), bus.Buffers, blockCount: 64);
+
+        var entDesc = bus.AttachPeripheral(entropy);
+        var cryDesc = bus.AttachPeripheral(crypto);
+        var dskDesc = bus.AttachPeripheral(disk);
+        Assert.True(bus.Send(bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, entDesc.DeviceId).Succeeded);
+        Assert.True(bus.Send(bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, cryDesc.DeviceId).Succeeded);
+        Assert.True(bus.Send(bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, dskDesc.DeviceId).Succeeded);
+
+        Assert.True(bus.Buffers.TryAllocate(0, 65536, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var ramCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 16384, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var dmaCap, out _));
+
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBootCapability(0, entropy.ActorId, CapPermissions.All),
+            sim.CreateBootCapability(0, crypto.ActorId, CapPermissions.All),
+            sim.CreateBootCapability(0, disk.ActorId, CapPermissions.All),
+            sim.CreateBufferCapability(0, ramCap.BufferId, ramCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(ramCap.BufferId),
+            tile0.AllocateImmU32Node(ramCap.Generation),
+            sim.CreateBufferCapability(0, dmaCap.BufferId, dmaCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(dmaCap.BufferId),
+            tile0.AllocateImmU32Node(dmaCap.Generation),
+        ]);
+        tile0.LoadTemplateWithRoots(FindTemplate(container, "RunTest"), [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+        var res = sim.RunParallel(maxSteps: 40_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"R8-11 Annotations/HANT test did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(3003UL, val.AsU64());
+        Assert.True(disk.TotalBlocksWritten >= 2UL);
+        Assert.True(disk.FlushGeneration >= 1UL);
+        Assert.True(crypto.TotalOperations >= 6UL);
+        Assert.True(entropy.TotalBytesGenerated >= 12UL);
+    }
+
+    [Fact]
+    public void R8_11_Pass1AuditRegressions_OfflineBurnPersistence_MalformedHant_PinnedEviction_UserMeshCapIsolation_And_UnintroducedKeyBlock_On_8x8_Chip()
+    {
+        const string TestSource = """
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/h3dc_compositor as comp
+            import apps/docs_contacts_annotations as dca
+            import apps/system_directory as sysdir
+
+            func SeedLocalPersona
+                ram : hw.UxDmaBuf
+                slot : u32
+                name_w0 : u64
+                name_len : u32
+                dom_w0 : u64
+                dom_w1 : u64
+                dom_len : u32
+            yields u64
+                let eoff = comp.CompRamLocalRosterOff() + (slot * comp.CompRosterStride())
+                var w : u64 = ram.FillZero(offset = eoff, length = comp.CompRosterStride())
+                if w == 0u64 then
+                    w = w.BitOr(other = ram.StoreU32(offset = eoff + 0u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = eoff + 4u32, value = slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = eoff + 8u32, value = name_len))
+                    w = w.BitOr(other = ram.StoreU32(offset = eoff + 12u32, value = dom_len))
+                    w = w.BitOr(other = ram.StoreU64(offset = eoff + 40u32, value = 0x811A_0000_0000_0001u64 + slot.ToU64()))
+                    w = w.BitOr(other = ram.StoreU64(offset = eoff + 136u32, value = name_w0))
+                    w = w.BitOr(other = ram.StoreU64(offset = eoff + 168u32, value = dom_w0))
+                    w = w.BitOr(other = ram.StoreU64(offset = eoff + 176u32, value = dom_w1))
+                end
+                ret w
+            end
+
+            func RunTest
+                ram_cap : u64
+                ram_id : u32
+                ram_gen : u32
+                dma_cap : u64
+                dma_id : u32
+                dma_gen : u32
+            yields u64
+                let ram = hw.MakeUxDmaBuf(cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen, byte_length = 65536u32, permissions = 24u16, owner_actor_id = 0u32)
+                let dma = hw.MakeUxDmaBuf(cap_handle = dma_cap, buffer_id = dma_id, generation = dma_gen, byte_length = 16384u32, permissions = 24u16, owner_actor_id = 0u32)
+                if ram.FillZero(offset = 0u32, length = 40960u32) != 0u64 then ret 500u64 end
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                scene.SetVaultLocked(locked = false)
+
+                // Seed Personas: 0=Gordon, 1=Work, 2=Research (isolated), 5=Frank (isolated)
+                if SeedLocalPersona(ram = ram, slot = 0u32, name_w0 = 0x00006E6F64726F47u64, name_len = 6u32, dom_w0 = 0x2E6E6F64726F67u64, dom_w1 = 0u64, dom_len = 7u32) != 0u64 then ret 501u64 end
+                if SeedLocalPersona(ram = ram, slot = 1u32, name_w0 = 0x000000006B726F57u64, name_len = 4u32, dom_w0 = 0x2E6B726F77u64, dom_w1 = 0u64, dom_len = 5u32) != 0u64 then ret 502u64 end
+                if SeedLocalPersona(ram = ram, slot = 2u32, name_w0 = 0x6863726165736552u64, name_len = 8u32, dom_w0 = 0x6863726165736572u64, dom_w1 = 0x0000000062616C2Eu64, dom_len = 12u32) != 0u64 then ret 503u64 end
+                if SeedLocalPersona(ram = ram, slot = 5u32, name_w0 = 0x0000006B6E617246u64, name_len = 5u32, dom_w0 = 0x6F6E2E6B6E617266u64, dom_w1 = 0x000000000000656Eu64, dom_len = 10u32) != 0u64 then ret 504u64 end
+                if ram.StoreU32(offset = 352u32, value = 4u32) != 0u64 then ret 505u64 end
+                if ram.StoreU32(offset = 356u32, value = 0u32) != 0u64 then ret 506u64 end
+                if sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! scene, active_slot = 0u32, nic_hw_addr = 0x02484A0000000011u64) != 0u64 then ret 507u64 end
+
+                // Activate Persona 1 ("Work") alongside Persona 0 ("Gordon")
+                if ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = 3u32) != 0u64 then ret 508u64 end
+                if ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = 2u32) != 0u64 then ret 509u64 end
+                if ram.StoreU64(offset = ir.RamSysActiveKeysOff() + 64u32, value = 0xAABB_CCDD_EEFF_1122u64) != 0u64 then ret 510u64 end
+                let _ = scene.SetPersonaFilter(pid = 2u32, visible = true, audio_muted = false)
+
+                // =========================================================================
+                // 1. Finding 1: Persistent per-target 5-attempt lockout burn survives
+                //    Cancel+Re-open AND Re-drag, blocks 6th attempt even with matched=true!
+                // =========================================================================
+                if dca.TryIntroduceDirectoryPersona(ram = ram, scene = borrow! scene, target_comp_id = 4u64, item_idx = 2u32, is_remote = false, item_id = 102u64) != 0u64 then ret 511u64 end
+                if dca.OpenOfflinePassphrasePrompt(ram = ram, scene = borrow! scene, prompt_mode = 1u32, target_comp_id = 4u64, preserve_focus = true) != 0u64 then ret 512u64 end
+                // Confirm OpenOfflinePassphrasePrompt NEVER auto-arms any hardcoded hash!
+                if ram.LoadU64(offset = ir.RamOfflineExpectedHashOff()) != 0u64 then ret 513u64 end
+
+                var att : u32 = 0u32
+                while att < 5u32 do
+                    if ram.StoreU64(offset = ir.RamOfflinePassOff(), value = 0x3132333435363738u64) != 0u64 then ret 514u64 end
+                    if dca.CompleteOfflinePassphraseCheck(ram = ram, scene = borrow! scene, matched = false, was_too_short = false) != 0u64 then ret 515u64 end
+                    att = att + 1u32
+                end
+                if ram.LoadU32(offset = ir.RamOfflineBurnMaskOff()).BitAnd(other = 1u32.Shl(bits = 2u32)) == 0u32 then ret 516u64 end
+                if ram.LoadU8(offset = ir.RamOfflineAttemptsOff() + 2u32) != 5u8 then ret 517u64 end
+
+                // Cancel + Re-open + Re-drag MUST NOT clear burn status or attempt count!
+                if dca.CancelOfflinePassphrasePrompt(ram = ram) != 0u64 then ret 518u64 end
+                if dca.TryIntroduceDirectoryPersona(ram = ram, scene = borrow! scene, target_comp_id = 4u64, item_idx = 2u32, is_remote = false, item_id = 102u64) != 0u64 then ret 519u64 end
+                if (ram.LoadU32(offset = ir.RamContactsUiOff() + 80u32) != 1u32) or (ram.LoadU32(offset = ir.RamContactsUiOff() + 76u32) != 5u32) then ret 520u64 end
+                if dca.OpenOfflinePassphrasePrompt(ram = ram, scene = borrow! scene, prompt_mode = 1u32, target_comp_id = 4u64, preserve_focus = false) != 0u64 then ret 521u64 end
+                if (ram.LoadU32(offset = ir.RamContactsUiOff() + 80u32) != 1u32) or (ram.LoadU32(offset = ir.RamContactsUiOff() + 88u32) != ir.OfflineErrBurned()) then ret 522u64 end
+
+                // 6th attempt EVEN WITH matched=true MUST FAIL CLOSED (Research NOT added!)
+                if dca.CompleteOfflinePassphraseCheck(ram = ram, scene = borrow! scene, matched = true, was_too_short = false) != 0u64 then ret 523u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 88u32) != ir.OfflineErrBurned() then ret 524u64 end
+                let (res_intro, _) = dca.IsDirectoryPersonaIntroduced(ram = ram, item_idx = 2u32, is_remote = false)
+                if res_intro then ret 525u64 end
+
+                // Tab switch in System/Directory/Documentation & clicking away in Contacts wipes RamOfflinePassOff!
+                if ram.StoreU64(offset = ir.RamOfflinePassOff(), value = 0x5345435245543131u64) != 0u64 then ret 526u64 end
+                let (wt_sys, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 40.0 / 244.0)
+                if wt_sys != 0u64 then ret 527u64 end
+                if (ram.LoadU64(offset = ir.RamOfflinePassOff()) != 0u64) or (ram.LoadU32(offset = ir.RamContactsUiOff() + 48u32) != 0u32) then ret 528u64 end
+                // Restore System tab to Personas
+                let (_, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 40.0 / 390.0, local_v = 40.0 / 244.0)
+
+                // =========================================================================
+                // 2. Finding 6: Crafted malformed HANT plaintexts fail closed with ZERO trap
+                //    and preserve existing owner_slot=0 annotations untouched!
+                // =========================================================================
+                if dca.OpenDocParagraphAnnotation(ram = ram, scene = borrow! scene, parent_comp_id = 3u64, page_id = 1u32, para_idx = 0u32, vp_w = 1920, vp_h = 1080) != 0u64 then ret 529u64 end
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = 79u16, codepoint = 79u32) != 0u64 then ret 530u64 end // 'O'
+                if dca.HandleAnnotationEditorKey(ram = ram, scene = borrow! scene, key_code = 75u16, codepoint = 75u32) != 0u64 then ret 531u64 end // 'K'
+                let ok_before = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 16u64)
+                if ok_before != 1u32 then ret 532u64 end
+
+                // 2a. pt_len > 3900 rejected
+                if dca.DeserializePersonaHantPlaintext(ram = ram, owner_slot = 0u32, src_buf = dma, src_off = 0u32, pt_len = 3904u32) == 0u64 then ret 533u64 end
+                // 2b. Contact cid == 0 rejected
+                if dma.FillZero(offset = 0u32, length = 128u32) != 0u64 then ret 534u64 end
+                if dma.StoreU32(offset = 0u32, value = 1u32) != 0u64 then ret 535u64 end // ver=1
+                if dma.StoreU32(offset = 4u32, value = 0u32) != 0u64 then ret 536u64 end // slot=0
+                if dma.StoreU32(offset = 12u32, value = 1u32) != 0u64 then ret 537u64 end // cnt_cnt=1
+                if dma.StoreU32(offset = 16u32, value = 0u32) != 0u64 then ret 538u64 end // cid=0 (invalid!)
+                if dca.DeserializePersonaHantPlaintext(ram = ram, owner_slot = 0u32, src_buf = dma, src_off = 0u32, pt_len = 44u32) != 13u64 then ret 539u64 end
+                // 2c. Contact cid == 0xFFFF_FFFF rejected (no u32 overflow!)
+                if dma.StoreU32(offset = 16u32, value = 0xFFFF_FFFFu32) != 0u64 then ret 540u64 end
+                if dca.DeserializePersonaHantPlaintext(ram = ram, owner_slot = 0u32, src_buf = dma, src_off = 0u32, pt_len = 44u32) != 13u64 then ret 541u64 end
+                // 2d. Message mid == 0xFFFF_FFFF rejected (no u32 overflow!)
+                if dma.FillZero(offset = 0u32, length = 128u32) != 0u64 then ret 542u64 end
+                if dma.StoreU32(offset = 0u32, value = 1u32) != 0u64 then ret 543u64 end
+                if dma.StoreU32(offset = 12u32, value = 1u32.Shl(bits = 16u32)) != 0u64 then ret 544u64 end // msg_cnt=1
+                if dma.StoreU32(offset = 16u32, value = 0xFFFF_FFFFu32) != 0u64 then ret 545u64 end // mid=0xFFFFFFFF
+                if dma.StoreU32(offset = 24u32, value = 1u32) != 0u64 then ret 546u64 end // cid=1
+                if dca.DeserializePersonaHantPlaintext(ram = ram, owner_slot = 0u32, src_buf = dma, src_off = 0u32, pt_len = 40u32) != 14u64 then ret 547u64 end
+                // Verify existing annotation remained 100% untouched after all malformed rejects!
+                if ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = 1u32, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 16u64) != 1u32 then ret 548u64 end
+
+                // Out-of-bounds item_idx & invalid from_slot bounds checks
+                let (oob_i, _) = dca.IsDirectoryPersonaIntroduced(ram = ram, item_idx = 99u32, is_remote = false)
+                if oob_i then ret 549u64 end
+                if dca.TryIntroduceDirectoryPersona(ram = ram, scene = borrow! scene, target_comp_id = 4u64, item_idx = 99u32, is_remote = true, item_id = 999u64) != 0u64 then ret 550u64 end
+
+                // =========================================================================
+                // 3. Finding 4: Partial lock evicts pinned Layer-1 Annotation compartment,
+                //    clears ctx/compose/tag/offline buffers, & prevents cross-Persona reuse leak!
+                // =========================================================================
+                if scene.PinAnnotationSheetToSlot(new_comp_id = 5u64, dest_col = 2, dest_row = 0, dest_row_span = 1) != sg.UxOk() then ret 551u64 end
+                if dca.BindPinnedAnnotationSlot(ram = ram, scene = borrow! scene, pinned_comp_id = 5u64) != 0u64 then ret 552u64 end
+                let pin_sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = 5u64)
+                if pin_sidx < 0 then ret 553u64 end
+                // Stage draft compose message attributed to Persona 0 + tag draft + offline pass + open Layer-2 sheet
+                if dca.OpenDocParagraphAnnotation(ram = ram, scene = borrow! scene, parent_comp_id = 3u64, page_id = 1u32, para_idx = 0u32, vp_w = 1920, vp_h = 1080) != 0u64 then ret 554u64 end
+                if ram.StoreU64(offset = ir.RamContactsComposeOff(), value = 0x544552434553u64) != 0u64 then ret 555u64 end
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 28u32, value = 6u32) != 0u64 then ret 556u64 end
+                if ram.StoreU64(offset = ir.RamContactsTagInputOff(), value = 0x676174u64) != 0u64 then ret 557u64 end
+
+                // HandleSystemSurfaceClick on Persona 0 Lock button MUST return SysActionLockPersonaSlot (4) with slot=0!
+                let (w_lreq, act_lreq) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 345.0 / 390.0, local_v = 74.0 / 244.0)
+                if (w_lreq != 0u64) or (act_lreq != sysdir.SysActionLockPersonaSlot()) then ret 558u64 end
+                if ram.LoadU32(offset = ir.RamSysUiOff() + 52u32) != 0u32 then ret 559u64 end
+
+                // Complete partial lock for slot 0 -> evicts pinned Layer-1 comp_id=5, wipes ctx/compose/tag/annot!
+                let (w_pl, act_pl) = sysdir.CompletePartialPersonaLock(ram = ram, scene = borrow! scene, slot = 0u32)
+                if (w_pl != 0u64) or (act_pl != sysdir.SysActionSyncPrimaryKey()) then ret 560u64 end
+                if sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = 5u64) >= 0 then ret 561u64 end
+                if ram.LoadU32(offset = (ir.RamAnnotUiOff() + 80u32) + (pin_sidx.ToU32() * 4u32)) != 0xFFFF_FFFFu32 then ret 562u64 end
+                if ram.LoadU64(offset = ir.RamAnnotUiOff() + 32u32) != 0u64 then ret 563u64 end
+                if ram.LoadU64(offset = ir.RamContactsComposeOff()) != 0u64 then ret 564u64 end
+                if ram.LoadU64(offset = ir.RamContactsTagInputOff()) != 0u64 then ret 565u64 end
+
+                // Toggling Persona 1 ("Work") [OFF] closes its open Layer-2 Annotation sheet immediately!
+                if dca.OpenDocParagraphAnnotation(ram = ram, scene = borrow! scene, parent_comp_id = 3u64, page_id = 1u32, para_idx = 1u32, vp_w = 1920, vp_h = 1080) != 0u64 then ret 566u64 end
+                if scene.annot_sheet_id == 0u64 then ret 567u64 end
+                let (w_tog, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 295.0 / 390.0, local_v = 74.0 / 244.0)
+                if w_tog != 0u64 then ret 568u64 end
+                if scene.annot_sheet_id != 0u64 then ret 569u64 end
+                // Toggle Persona 1 back [ON]
+                let (_, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 295.0 / 390.0, local_v = 74.0 / 244.0)
+
+                // =========================================================================
+                // 4. Finding 7: SpawnMetaUserMesh CANNOT invoke Start Guided Tour (TransientOverlayCap)
+                //    or mutate primary Documentation tabs, but CAN annotate its own gutter!
+                // =========================================================================
+                let sp_m = sysdir.SpawnCompartmentWithMeta(
+                    ram = ram, scene = borrow! scene, app_kind = sg.AppKindDocumentation(),
+                    col = 2, row = 0, row_span = 2, owner_pid = 2u32,
+                    title_hash = 0x4A52_4E4Cu64, meta_kind = ir.SpawnMetaUserMesh(),
+                    meta_target = 1u32, label_src_off = 0u32, label_len = 0u32)
+                if sp_m.status != sg.UxOk() then ret 570u64 end
+                // Attempt to click Start Guided Tour coordinates (280, 468) on spawned UserMesh -> MUST FAIL CLOSED!
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = sp_m.comp_id, local_u = 280.0 / 390.0, local_v = 468.0 / 520.0, screen_x = 0, screen_y = 0, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 571u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 12u32) != 0u32 then ret 572u64 end
+                if ram.LoadU32(offset = ir.RamDocUiOff() + 52u32) != sg.ErrPermissionDenied().ToU32() then ret 573u64 end
+                // Left-gutter annotation on spawned UserMesh (20, 84) opens AnnotKindDirMesh (300 + 1 = 301)!
+                if dca.HandleDocumentationClick(ram = ram, scene = borrow! scene, comp_id = sp_m.comp_id, local_u = 20.0 / 390.0, local_v = 84.0 / 520.0, screen_x = 0, screen_y = 0, vp_w = 1920, vp_h = 1080, shift_held = false) != 0u64 then ret 574u64 end
+                if (ram.LoadU32(offset = ir.RamAnnotUiOff() + 4u32) != ir.AnnotKindDirMesh().ToU32()) or (ram.LoadU64(offset = ir.RamAnnotUiOff() + 8u32) != 301u64) then ret 575u64 end
+
+                // =========================================================================
+                // 5. Finding 8: Keyboard Enter on Unintroduced Contacts view (even with
+                //    ContactsFocusCompose & non-empty compose buffer!) sends ZERO messages!
+                // =========================================================================
+                let sp_un = sysdir.SpawnCompartmentWithMeta(
+                    ram = ram, scene = borrow! scene, app_kind = sg.AppKindContactsV2(),
+                    col = -2, row = 0, row_span = 2, owner_pid = 2u32,
+                    title_hash = 0x554E_494Eu64, meta_kind = ir.SpawnMetaContactsUnintroduced(),
+                    meta_target = 5u32, label_src_off = 0u32, label_len = 0u32)
+                if sp_un.status != sg.UxOk() then ret 576u64 end
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusCompose()) != 0u64 then ret 577u64 end
+                if ram.StoreU64(offset = ir.RamContactsComposeOff(), value = 0x4D415053u64) != 0u64 then ret 578u64 end
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 28u32, value = 4u32) != 0u64 then ret 579u64 end
+                let next_mid_before = ram.LoadU32(offset = ir.RamContactsUiOff() + 44u32)
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = sp_un.comp_id, key_code = ir.KeyEnter(), codepoint = 13u32, hhmm = 905u32) != 0u64 then ret 580u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 44u32) != next_mid_before then ret 581u64 end
+
+                ret 3004u64
+            end
+
+            func Main yields i32 ret 0 end
+            """;
+
+        var linked = NativeAppsCatalog.CompileAndLinkWithApps(TestSource, "ux_r8_11_audit_reg_test", extraRootTemplates: ["Main", "RunTest"]);
+        var container = linked.Container!;
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 30_000_000, enableSpilling: true);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        Assert.True(bus.Buffers.TryAllocate(0, 65536, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var ramCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 16384, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var dmaCap, out _));
+
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBufferCapability(0, ramCap.BufferId, ramCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(ramCap.BufferId),
+            tile0.AllocateImmU32Node(ramCap.Generation),
+            sim.CreateBufferCapability(0, dmaCap.BufferId, dmaCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(dmaCap.BufferId),
+            tile0.AllocateImmU32Node(dmaCap.Generation),
+        ]);
+        tile0.LoadTemplateWithRoots(FindTemplate(container, "RunTest"), [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+        var res = sim.RunParallel(maxSteps: 30_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"R8-11 Pass-1 audit regression test did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(3004UL, val.AsU64());
     }
 }

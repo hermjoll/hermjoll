@@ -10,12 +10,14 @@ import ux/scene_graph as sg
 import ux/input_router as ir
 import ux/h3dc_compositor as comp
 import apps/core_shell as apps
+import apps/docs_contacts_annotations as dca
 
 // System click return actions for boot/os_runtime orchestration.
 func SysActionNone yields u8 ret 0u8 end
 func SysActionLockAllSession yields u8 ret 1u8 end
 func SysActionSubmitAddPersona yields u8 ret 2u8 end
 func SysActionSyncPrimaryKey yields u8 ret 3u8 end
+func SysActionLockPersonaSlot yields u8 ret 4u8 end
 
 // Interaction-net strict leaf-forcing helpers.
 func SdForceU8
@@ -226,14 +228,15 @@ yields u32
     ret max_id + 1u32
 end
 
-// Initializes ALL unlocked Option C System & Directory state in os_ram[16384..24575] upon Vault Unlock!
+// Initializes ALL unlocked Option C System, Directory, Documentation, Contacts & Annotations state
+// in os_ram[16384..40959] upon Vault Unlock!
 func InitUnlockedAtelierSessionState
     ram : hw.UxDmaBuf
     scene : borrow! sg.GalleryScene
     active_slot : u32
     nic_hw_addr : u64
 yields u64
-    if ram.byte_length < 24576u32 then
+    if ram.byte_length < 40960u32 then
         ret 1u64
     end
     var eff_slot : u32 = active_slot
@@ -241,7 +244,7 @@ yields u64
         eff_slot = 0u32
     end
 
-    // Zeroize entire 8 KiB atelier session region first with strict SWI barrier!
+    // Zeroize entire 24 KiB atelier session region first with strict SWI barrier!
     let z = ram.FillZero(offset = ir.RamSysUiOff(), length = ir.RamAtelierWipeLen())
     if z != 0u64 then
         ret z
@@ -390,6 +393,9 @@ yields u64
     end
     m_cnt = 2u32
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 48u32, value = m_cnt))
+    if SdForceU64(v = w) then
+        w = w.BitOr(other = dca.InitDocsContactsAnnotationsState(ram = ram, active_slot = eff_slot))
+    end
     ret w
 end
 
@@ -846,6 +852,78 @@ yields u64
     ret w
 end
 
+// Finalizes partial Persona lock AFTER os_runtime has orthogonally flushed `slot`'s dirty "HANT" block!
+// Zeroizes `slot`'s volatile Ed25519 key, evicts/purges its private annotations/contacts/messages,
+// and promotes the remaining active primary Persona if `slot` was primary.
+func CompletePartialPersonaLock
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    slot : u32
+yields (u64, u8)
+    if slot >= 8u32 then
+        ret (0u64, SysActionNone())
+    end
+    let mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
+    let bit = 1u32.Shl(bits = slot)
+    if mask.BitAnd(other = bit) == 0u32 then
+        ret (0u64, SysActionNone())
+    end
+    let next_mask = mask.BitAnd(other = bit.BitXor(other = 0xFFFF_FFFFu32))
+    let next_cnt = CountActivePersonaBits(mask = next_mask)
+    if next_cnt == 0u32 then
+        ret (0u64, SysActionLockAllSession())
+    end
+    var w : u64 = ram.FillZero(offset = ir.RamSysActiveKeysOff() + (slot * 64u32), length = 64u32)
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = next_mask))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = next_cnt))
+    w = w.BitOr(other = ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + (slot * 4u32), value = 0u32))
+    let _ = scene.SetPersonaFilter(pid = slot + 1u32, visible = false, audio_muted = true)
+
+    let fallback = FindLowestActivePersonaSlot(ram = ram, mask = next_mask)
+    if fallback >= 8u32 then
+        // Fail closed if no valid active fallback slot exists: trigger full session lock & volatile wipe!
+        ret (w, SysActionLockAllSession())
+    end
+    var sync_primary : bool = false
+    let cur_def = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+    if cur_def == slot then
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 12u32, value = fallback))
+    end
+    let cur_act = ram.LoadU32(offset = 356u32)
+    if cur_act == slot then
+        w = w.BitOr(other = ram.StoreU32(offset = 356u32, value = fallback))
+        w = w.BitOr(other = ram.StoreU32(offset = 408u32, value = fallback))
+        w = w.BitOr(other = ram.StoreU32(offset = 64u32, value = fallback + 1u32))
+        w = w.BitOr(other = ram.StoreU32(offset = 68u32, value = fallback + 1u32))
+        w = w.BitOr(other = CopyRamQwords(ram = ram, dst_off = 288u32, src_off = ir.RamSysActiveKeysOff() + (fallback * 64u32), qword_count = 8u32))
+        let feoff = comp.CompRamLocalRosterOff() + (fallback * comp.CompRosterStride())
+        w = w.BitOr(other = CopyRamQwords(ram = ram, dst_off = 32u32, src_off = feoff + 40u32, qword_count = 4u32))
+        // Hand off Gallery-level System & Directory shells to the remaining active primary Persona
+        // so the unlocked session remains controllable while all locked-Persona content stays hidden!
+        var ci : i32 = 0
+        while ci < 16 do
+            if scene.comp_active[ci] == 1u8 then
+                let cak = scene.comp_app_kind[ci]
+                if (cak == sg.AppKindSystem()) or (cak == sg.AppKindDirectory()) then
+                    if scene.comp_persona_id[ci] == (slot + 1u32) then
+                        scene.comp_persona_id[ci] = fallback + 1u32
+                    end
+                end
+            end
+            ci = ci + 1
+        end
+        sync_primary = true
+    end
+    if SdForceU64(v = w) then
+        w = w.BitOr(other = RecomputeActiveAdminFlag(ram = ram))
+        w = w.BitOr(other = dca.PurgePersonaDocsContactsAnnot(ram = ram, scene = borrow! scene, locked_slot = slot))
+    end
+    if sync_primary then
+        ret (w, SysActionSyncPrimaryKey())
+    end
+    ret (w, SysActionNone())
+end
+
 // Handles a left-click inside the System compartment (exact parity with ir.HitTestSystemSurface!).
 func HandleSystemSurfaceClick
     ram : hw.UxDmaBuf
@@ -864,13 +942,13 @@ yields (u64, u8)
     if hit_kind == ir.SysHitNone() then
         ret (0u64, SysActionNone())
     elsif hit_kind == ir.SysHitTabPersonas() then
-        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabPersonas()))
+        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = dca.CancelOfflinePassphrasePrompt(ram = ram)).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabPersonas()))
         ret (wt, SysActionNone())
     elsif hit_kind == ir.SysHitTabNetwork() then
-        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabNetwork()))
+        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = dca.CancelOfflinePassphrasePrompt(ram = ram)).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabNetwork()))
         ret (wt, SysActionNone())
     elsif hit_kind == ir.SysHitTabMachine() then
-        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabMachine()))
+        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = dca.CancelOfflinePassphrasePrompt(ram = ram)).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabMachine()))
         ret (wt, SysActionNone())
     elsif hit_kind == ir.SysHitPromptCancelBtn() then
         ret (CancelSystemUnlockPrompt(ram = ram), SysActionNone())
@@ -899,68 +977,28 @@ yields (u64, u8)
             var next_u32 : u32 = 0u32
             if next_vis then next_u32 = 1u32 end
             let _ = scene.SetPersonaFilter(pid = slot + 1u32, visible = next_vis, audio_muted = not next_vis)
-            ret (ram.StoreU32(offset = f_off, value = next_u32), SysActionNone())
+            var wt : u64 = ram.StoreU32(offset = f_off, value = next_u32)
+            // When hiding a Persona ([OFF]), close any open Layer-2 Annotation sheet owned by that Persona!
+            if not next_vis then
+                let cur_asid = scene.annot_sheet_id
+                let cur_aown = scene.annot_owning_persona
+                if (cur_asid != 0u64) and (cur_aown == (slot + 1u32)) then
+                    let _ = scene.CloseCompanionSheet(target_sheet_id = cur_asid)
+                    wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamAnnotUiOff() + 20u32, value = 0u32))
+                end
+            end
+            ret (wt, SysActionNone())
         end
         ret (0u64, SysActionNone())
     elsif hit_kind == ir.SysHitPersonaLock() then
         let slot = GetNthActivePersonaSlot(ram = ram, mask = mask, row_idx = hit_idx)
         if slot < 8u32 then
             if active_cnt <= 1u32 then
-                // Locking the last active Persona triggers full LockSessionAndWipeVolatile!
+                // Locking the last active Persona triggers flush-before-lock + full LockSessionAndWipeVolatile!
                 ret (0u64, SysActionLockAllSession())
             end
-            // Unload ONLY this Persona from the Gallery active set, zeroize its volatile key slot, and hide its compartments!
-            let bit = 1u32.Shl(bits = slot)
-            let next_mask = mask.BitAnd(other = bit.BitXor(other = 0xFFFF_FFFFu32))
-            let next_cnt = CountActivePersonaBits(mask = next_mask)
-            var w : u64 = ram.FillZero(offset = ir.RamSysActiveKeysOff() + (slot * 64u32), length = 64u32)
-            w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = next_mask))
-            w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = next_cnt))
-            w = w.BitOr(other = ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + (slot * 4u32), value = 0u32))
-            let _ = scene.SetPersonaFilter(pid = slot + 1u32, visible = false, audio_muted = true)
-
-            let fallback = FindLowestActivePersonaSlot(ram = ram, mask = next_mask)
-            if fallback >= 8u32 then
-                // Fail closed if no valid active fallback slot exists: trigger full session lock & volatile wipe!
-                ret (w, SysActionLockAllSession())
-            end
-            var sync_primary : bool = false
-            let cur_def = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
-            if cur_def == slot then
-                w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 12u32, value = fallback))
-            end
-            let cur_act = ram.LoadU32(offset = 356u32)
-            if cur_act == slot then
-                w = w.BitOr(other = ram.StoreU32(offset = 356u32, value = fallback))
-                w = w.BitOr(other = ram.StoreU32(offset = 408u32, value = fallback))
-                w = w.BitOr(other = ram.StoreU32(offset = 64u32, value = fallback + 1u32))
-                w = w.BitOr(other = ram.StoreU32(offset = 68u32, value = fallback + 1u32))
-                w = w.BitOr(other = CopyRamQwords(ram = ram, dst_off = 288u32, src_off = ir.RamSysActiveKeysOff() + (fallback * 64u32), qword_count = 8u32))
-                let feoff = comp.CompRamLocalRosterOff() + (fallback * comp.CompRosterStride())
-                w = w.BitOr(other = CopyRamQwords(ram = ram, dst_off = 32u32, src_off = feoff + 40u32, qword_count = 4u32))
-                // Hand off Gallery-level System & Directory shells to the remaining active primary Persona
-                // so the unlocked session remains controllable while all locked-Persona content stays hidden!
-                var ci : i32 = 0
-                while ci < 16 do
-                    if scene.comp_active[ci] == 1u8 then
-                        let cak = scene.comp_app_kind[ci]
-                        if (cak == sg.AppKindSystem()) or (cak == sg.AppKindDirectory()) then
-                            if scene.comp_persona_id[ci] == (slot + 1u32) then
-                                scene.comp_persona_id[ci] = fallback + 1u32
-                            end
-                        end
-                    end
-                    ci = ci + 1
-                end
-                sync_primary = true
-            end
-            if SdForceU64(v = w) then
-                w = w.BitOr(other = RecomputeActiveAdminFlag(ram = ram))
-            end
-            if sync_primary then
-                ret (w, SysActionSyncPrimaryKey())
-            end
-            ret (w, SysActionNone())
+            // Defer key zeroization & purge to os_runtime AFTER flushing `slot`'s dirty "HANT" block to disk!
+            ret (ram.StoreU32(offset = ir.RamSysUiOff() + 52u32, value = slot), SysActionLockPersonaSlot())
         end
     end
     ret (0u64, SysActionNone())
@@ -1054,7 +1092,8 @@ yields u64
         wn = wn.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
         ret wn
     elsif (hit_kind >= ir.DirHitTabPersonas()) and (hit_kind <= ir.DirHitTabTools()) then
-        var wt : u64 = ram.StoreU32(offset = ir.RamDirUiOff() + 0u32, value = hit_idx)
+        var wt : u64 = dca.CancelOfflinePassphrasePrompt(ram = ram)
+        wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 0u32, value = hit_idx))
         wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 24u32, value = ir.DirFormNone()))
         wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
         wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 56u32, value = 0u32))
@@ -1110,33 +1149,44 @@ yields u64
                 anchor_id = anchor_id + 50u64
             end
             var wa : u64 = 0u64
+            var ukind : u8 = ir.AnnotKindDirPersona()
+            var ctx_off : u32 = 0u32
+            var ctx_len : u32 = 0u32
             if active_tab == ir.DirTabDomains() then
+                ukind = ir.AnnotKindDirDomain()
                 let doff = ir.RamDirDomainsOff() + (r_i * ir.DirEntryStride())
                 let cur_a = ram.LoadU32(offset = doff + 68u32)
                 wa = ram.StoreU32(offset = doff + 68u32, value = cur_a + 1u32)
+                ctx_off = doff + 32u32
+                ctx_len = ram.LoadU32(offset = doff + 28u32)
             elsif active_tab == ir.DirTabMeshes() then
+                ukind = ir.AnnotKindDirMesh()
                 let moff = ir.RamDirMeshesOff() + (r_i * ir.DirEntryStride())
                 let cur_a = ram.LoadU32(offset = moff + 24u32)
                 wa = ram.StoreU32(offset = moff + 24u32, value = cur_a + 1u32)
+                ctx_off = moff + 32u32
+                ctx_len = ram.LoadU32(offset = moff + 20u32)
             elsif active_tab == ir.DirTabPersonas() then
+                ukind = ir.AnnotKindDirPersona()
                 var aslot : u32 = r_i % 8u32
-                if r_rem != 0u8 then aslot = 8u32 + (r_i % 4u32) end
+                var roff : u32 = comp.CompRamLocalRosterOff() + (r_i * comp.CompRosterStride())
+                if r_rem != 0u8 then
+                    aslot = 8u32 + (r_i % 4u32)
+                    roff = comp.CompRamRemoteRosterOff() + (r_i * comp.CompRosterStride())
+                end
                 let aoff = ir.RamAnnotCountsOff() + (aslot * 4u32)
                 wa = ram.StoreU32(offset = aoff, value = ram.LoadU32(offset = aoff) + 1u32)
+                ctx_off = roff + 136u32
+                ctx_len = ram.LoadU32(offset = roff + 8u32)
             else
+                ukind = ir.AnnotKindDirTool()
                 let aoff = ir.RamAnnotCountsOff() + ((24u32 + (r_i % 4u32)) * 4u32)
                 wa = ram.StoreU32(offset = aoff, value = ram.LoadU32(offset = aoff) + 1u32)
             end
-            let owner_pid = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32) + 1u32
-            let sx = (vp_w * 34) / 100
-            let sy = (vp_h * 46) / 100
-            let (_, _) = scene.OpenAnnotationSheet(
-                parent_comp_id = 2u64,
-                anchor_kind = sg.AnchorKindDirectoryItem(),
-                anchor_id = anchor_id,
-                owning_persona = owner_pid,
-                dock = sg.SheetDockBesideRight(),
-                x = sx, y = sy, w = 310, h = 196)
+            wa = wa.BitOr(other = dca.OpenAnnotationForAnchor(
+                ram = ram, scene = borrow! scene, parent_comp_id = 2u64,
+                unified_kind = ukind, anchor_id = anchor_id,
+                ctx_src_off = ctx_off, ctx_len = ctx_len, vp_w = vp_w, vp_h = vp_h))
             ret wa
         end
         ret 0u64
@@ -1301,7 +1351,16 @@ yields (u64, u32)
     if SdForceU64(v = drag_loaded_tok) then
         z_drag = ram.FillZero(offset = ir.RamDragStateOff(), length = 64u32)
     end
-    if (not is_active) or (not moved) then
+    if not is_active then
+        ret (z_drag, 0xFFFF_FFFFu32)
+    end
+    if not moved then
+        // A clean click (no drag movement) on a Documentation Hypertext Mesh link navigates!
+        if drag_tag == ir.DragTagDocLink() then
+            let sh_flag = ram.LoadU32(offset = ir.RamDocUiOff() + 48u32) != 0u32
+            let wn = dca.ResolveDocumentationLinkClick(ram = ram, target_page_id = item_idx, shift_held = sh_flag)
+            ret (z_drag.BitOr(other = wn), 0xFFFF_FFFFu32)
+        end
         ret (z_drag, 0xFFFF_FFFFu32)
     end
 
@@ -1344,14 +1403,11 @@ yields (u64, u32)
         wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = err_c))
         ret (wp, 0xFFFF_FFFFu32)
     elsif res.action == ir.DropActionIntroduceContact() then
-        // Open non-focus-stealing Notification Drawer on Contacts with Offline Passphrase fallback (Invariant U2!)
-        let _ = scene.OpenNotificationDrawer(
+        let wi = dca.TryIntroduceDirectoryPersona(
+            ram = ram, scene = borrow! scene,
             target_comp_id = res.target_comp_id,
-            severity = sg.NotifSeverityWarn(),
-            action_kind = sg.NotifActionOfflinePassphrase(),
-            code = 0x8410u16,
-            target_id = item_id)
-        ret (z_drag, 0xFFFF_FFFFu32)
+            item_idx = item_idx, is_remote = is_remote, item_id = item_id)
+        ret (z_drag.BitOr(other = wi), 0xFFFF_FFFFu32)
     elsif res.action == ir.DropActionSpawnFilteredContacts() then
         var span : i32 = 1
         if (res.dest_row + 2) <= scene.row_count then
@@ -1365,17 +1421,34 @@ yields (u64, u32)
         var roff : u32 = comp.CompRamLocalRosterOff() + (item_idx * comp.CompRosterStride())
         if is_remote then roff = comp.CompRamRemoteRosterOff() + (item_idx * comp.CompRosterStride()) end
         let plen = ram.LoadU32(offset = roff + 8u32)
+        let (is_intro, intro_cid) = dca.IsDirectoryPersonaIntroduced(ram = ram, item_idx = item_idx, is_remote = is_remote)
+        var mk : u32 = ir.SpawnMetaContactsUnintroduced()
+        var mt : u32 = item_idx.BitOr(other = is_remote_u.Shl(bits = 16u32))
+        if is_intro then
+            mk = ir.SpawnMetaContactsIntroduced()
+            mt = intro_cid
+        end
         let sp_res = SpawnCompartmentWithMeta(
             ram = ram, scene = borrow! scene, app_kind = sg.AppKindContactsV2(),
             col = res.dest_col, row = res.dest_row, row_span = span, owner_pid = owner_pid,
-            title_hash = 0x434F_4E54u64, meta_kind = ir.SpawnMetaContactsUnintroduced(),
-            meta_target = item_idx, label_src_off = roff + 136u32, label_len = plen)
+            title_hash = 0x434F_4E54u64, meta_kind = mk,
+            meta_target = mt, label_src_off = roff + 136u32, label_len = plen)
         var wout : u64 = z_drag.BitOr(other = sp_res.write_err)
         if sp_res.status == sg.UxOk() then
-            let cur_u = ram.LoadU32(offset = ir.RamDirUiOff() + 64u32)
-            wout = wout.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 64u32, value = cur_u + 1u32))
+            if not is_intro then
+                let cur_u = ram.LoadU32(offset = ir.RamDirUiOff() + 64u32)
+                wout = wout.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 64u32, value = cur_u + 1u32))
+            end
         end
         ret (wout, 0xFFFF_FFFFu32)
+    elsif res.action == ir.DropActionAttenuationSend() then
+        // ResolveTypedDrop already set scene.attenuation_card_active = true!
+        let sel_cid = ram.LoadU32(offset = ir.RamContactsUiOff() + 0u32)
+        var wa : u64 = z_drag.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 96u32, value = ir.AttenPendingCapDropContact()))
+        wa = wa.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 100u32, value = sel_cid))
+        wa = wa.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 104u32, value = item_idx))
+        wa = wa.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 108u32, value = 0u32)) // Read-Only default
+        ret (wa, 0xFFFF_FFFFu32)
     elsif res.action == ir.DropActionSpawnCompartment() then
         var span : i32 = 1
         if (res.dest_row + 2) <= scene.row_count then
@@ -1386,7 +1459,19 @@ yields (u64, u32)
                 ignore_idx_a = -1, ignore_idx_b = -1)
             if occ2 < 0 then span = 2 end
         end
-        if drag_tag == ir.DragTagMesh() then
+        if drag_tag == ir.DragTagDocLink() then
+            let (wt, tlen) = dca.WriteDocPageShortTitle(ram = ram, dst_off = 25280u32, page_id = item_idx)
+            var wd : u64 = z_drag.BitOr(other = wt)
+            if SdForceU64(v = wt) then
+                let sp_res = SpawnCompartmentWithMeta(
+                    ram = ram, scene = borrow! scene, app_kind = sg.AppKindDocumentation(),
+                    col = res.dest_col, row = res.dest_row, row_span = span, owner_pid = owner_pid,
+                    title_hash = 0x444F_4353u64 + item_idx.ToU64(), meta_kind = ir.SpawnMetaDocPage(),
+                    meta_target = item_idx, label_src_off = 25280u32, label_len = tlen)
+                wd = wd.BitOr(other = sp_res.write_err)
+            end
+            ret (wd, 0xFFFF_FFFFu32)
+        elsif drag_tag == ir.DragTagMesh() then
             let moff = ir.RamDirMeshesOff() + (item_idx * ir.DirEntryStride())
             let tlen = ram.LoadU32(offset = moff + 20u32)
             let th = ram.LoadU32(offset = moff + 28u32).ToU64()

@@ -1973,6 +1973,82 @@ yields u32
     ret PackRgba(r = 128u32, g = 90u32, b = 213u32, a = 255u32)
 end
 
+// Emits a concise 2-digit zero-padded decimal number ("00".."99") for tabular mono HH:MM timestamps.
+func EmitTwoDigitDec
+    w : borrow! H3dcWriter
+    val : u32
+    x : i32
+    y : i32
+    gw : i32
+    gh : i32
+    step : i32
+    rgba : u32
+yields i32
+    let v = val % 100u32
+    let d0 = 48u8.AddWrap(other = (v / 10u32).ToU8())
+    let d1 = 48u8.AddWrap(other = (v % 10u32).ToU8())
+    let word = d0.ToU64().BitOr(other = d1.ToU64().Shl(bits = 8u32))
+    ret EmitMicro8(w = borrow! w, word = word, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+end
+
+// Emits a short Documentation tab label for page_id 0..9 (trimmed cleanly when tab width is narrow).
+func EmitDocPageTabTitle
+    w : borrow! H3dcWriter
+    page_id : u32
+    compact_tab : bool
+    x : i32
+    y : i32
+    rgba : u32
+yields None
+    if compact_tab then
+        // Ultra-compact 4-char tab label when 4-5 tabs are open simultaneously
+        if page_id == 0u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x000000007265764Fu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Over"
+        elsif page_id == 1u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x0000000064726556u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Verd"
+        elsif page_id == 2u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x000000007265614Cu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Laer"
+        elsif page_id == 3u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x000000006E72654Bu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Kern"
+        elsif page_id == 4u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x0000000050494C46u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "FLIP"
+        elsif page_id == 5u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x0000000073726550u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Pers"
+        elsif page_id == 6u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x0000000074737953u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Syst"
+        elsif page_id == 7u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x0000000000726944u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Dir"
+        elsif page_id == 8u32 then
+            let _ = EmitText1(w = borrow! w, w0 = 0x00000000746E6F43u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Cont"
+        else
+            let _ = EmitText1(w = borrow! w, w0 = 0x0000000065746F4Eu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Note"
+        end
+        ret
+    end
+    if page_id == 0u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x776569767265764Fu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Overview"
+    elsif page_id == 1u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x69646E6164726556u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Verdandi"
+    elsif page_id == 2u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x007264617265614Cu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Laeradr"
+    elsif page_id == 3u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x00006C656E72654Bu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Kernel"
+    elsif page_id == 4u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x0050494C462D5150u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "PQ-FLIP"
+    elsif page_id == 5u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x0074736973726550u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Persist"
+    elsif page_id == 6u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x00006D6574737953u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "System"
+    elsif page_id == 7u32 then
+        let _ = EmitText2(w = borrow! w, w0 = 0x726F746365726944u64, w1 = 0x0000000000000079u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Directory"
+    elsif page_id == 8u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x73746361746E6F43u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Contacts"
+    else
+        let _ = EmitText1(w = borrow! w, w0 = 0x0000007365746F4Eu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = rgba) // "Notes"
+    end
+    ret
+end
+
 // Ultra-slim Option C Drafting Atelier single-line compartment header (28 px warm stone #E5E1D8)
 // with compact title (13 px), right-aligned micro-pills (Notes · Log · Code · Hist) or context action,
 // 1 px hairline, and bright-ivory (#FDFCF9) content well!
@@ -2014,15 +2090,57 @@ yields None
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 8, a1 = 4, a2 = 136, a3 = 23, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 8, a1 = 4, a2 = 136, a3 = 23, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
             let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = meta_off + 12u32, len = mlen, max_chars = 16u32, x = 14, y = 10, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-            EmitMicroChar(w = borrow! w, ch = 43u8, x = 150, y = 10, gw = 6, gh = 9, rgba = pal.secondary_text)
+        elsif has_custom_meta and (meta_kind == ir.SpawnMetaDocPage()) then
+            let sp_page = ram_buf.LoadU32(offset = meta_off + 4u32)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 6, a1 = 4, a2 = 120, a3 = 23, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 6, a1 = 4, a2 = 120, a3 = 23, rgba = pal.accent, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+            EmitDocPageTabTitle(w = borrow! w, page_id = sp_page, compact_tab = false, x = 12, y = 10, rgba = pal.primary_text)
+        elsif has_ram_buf then
+            if ram_buf.byte_length >= 40960u32 then
+                // Live browser-style multi-tab strip (1..5 tabs, exact parity with ir.HitTestDocSurface!)
+                var tc : u32 = ram_buf.LoadU32(offset = ir.RamDocUiOff() + 0u32)
+                if tc < 1u32 then tc = 1u32 end
+                if tc > 5u32 then tc = 5u32 end
+                var act_ti : u32 = ram_buf.LoadU32(offset = ir.RamDocUiOff() + 4u32)
+                if act_ti >= tc then act_ti = 0u32 end
+                let tw = ir.DocTabWidthPx(tab_count = tc)
+                let stride = tw + 2
+                let is_compact = tc >= 4u32
+                var ti : u32 = 0u32
+                while ti < tc do
+                    let x0 = 6 + (ti.ToI32() * stride)
+                    let pid = ram_buf.LoadU32(offset = (ir.RamDocUiOff() + 28u32) + (ti * 4u32))
+                    if ti == act_ti then
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x0, a1 = 4, a2 = tw, a3 = 23, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x0, a1 = 4, a2 = tw, a3 = 23, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x0 + 3, a1 = 4, a2 = tw - 6, a3 = 2, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        EmitDocPageTabTitle(w = borrow! w, page_id = pid, compact_tab = is_compact, x = x0 + 5, y = 10, rgba = pal.primary_text)
+                    else
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x0, a1 = 5, a2 = tw, a3 = 21, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        EmitDocPageTabTitle(w = borrow! w, page_id = pid, compact_tab = is_compact, x = x0 + 5, y = 10, rgba = pal.secondary_text)
+                    end
+                    if tc > 1u32 then
+                        EmitMicroChar(w = borrow! w, ch = 120u8, x = (x0 + tw) - 10, y = 10, gw = 5, gh = 8, rgba = pal.secondary_text)
+                    end
+                    if w.cmd_count == 0u32 then ti = ti + 1u32 else ti = ti + 1u32 end
+                end
+                if tc < 5u32 then
+                    let plus_x = 6 + (tc.ToI32() * stride)
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = plus_x, a1 = 5, a2 = 18, a3 = 20, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = plus_x, a1 = 5, a2 = 18, a3 = 20, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+                    EmitMicroChar(w = borrow! w, ch = 43u8, x = plus_x + 6, y = 10, gw = 5, gh = 8, rgba = pal.primary_text)
+                end
+            else
+                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 6, a1 = 4, a2 = 90, a3 = 23, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 6, a1 = 4, a2 = 90, a3 = 23, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+                let _ = EmitText1(w = borrow! w, w0 = 0x776569767265764Fu64, x = 12, y = 10, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                EmitMicroChar(w = borrow! w, ch = 43u8, x = 104, y = 10, gw = 6, gh = 9, rgba = pal.secondary_text)
+            end
         else
-            // Browser-style tabs in Documentation header: "Overview" (active) | "Core" | "+"
-            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 8, a1 = 4, a2 = 76, a3 = 23, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 8, a1 = 4, a2 = 76, a3 = 23, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-            let _ = EmitText1(w = borrow! w, w0 = 0x776569767265764Fu64, x = 14, y = 10, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 88, a1 = 5, a2 = 46, a3 = 21, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-            let _ = EmitText1(w = borrow! w, w0 = 0x0000000065726F43u64, x = 96, y = 10, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
-            EmitMicroChar(w = borrow! w, ch = 43u8, x = 140, y = 10, gw = 6, gh = 9, rgba = pal.secondary_text)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 6, a1 = 4, a2 = 90, a3 = 23, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 6, a1 = 4, a2 = 90, a3 = 23, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+            let _ = EmitText1(w = borrow! w, w0 = 0x776569767265764Fu64, x = 12, y = 10, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+            EmitMicroChar(w = borrow! w, ch = 43u8, x = 104, y = 10, gw = 6, gh = 9, rgba = pal.secondary_text)
         end
     elsif app_kind == sg.AppKindContactsV2() then
         let _ = EmitText1(w = borrow! w, w0 = 0x73746361746E6F43u64, x = 12, y = 8, gw = 7, gh = 11, step = 8, rgba = pal.primary_text)
@@ -2155,11 +2273,14 @@ yields None
     ret
 end
 
-// Renders the Layer-2 beside-docked transient "Annotation · Private" sheet (SPEC-UX-INITIAL-GALLERY Section 5).
-// Strictly occludes neighbors on Layer 2 without bumping them; micro-buttons match HitTestAnnotationSheetButton!
+// Renders the Layer-2 beside-docked editable "Annotation · Private (<Persona>)" sheet (SPEC-UX-INITIAL-GALLERY §5).
+// Strictly occludes neighbors on Layer 2 without bumping them (U1); live edits persist immediately (no Save button, U6)!
 func DrawLayer2AnnotationSheet
     w : borrow! H3dcWriter
     pal : ThemePalette
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
+    tick_seq : u32
     sx : i32
     sy : i32
     sw : i32
@@ -2169,6 +2290,35 @@ func DrawLayer2AnnotationSheet
     persona_id : u32
     is_private : bool
 yields None
+    var live_ram : bool = false
+    if has_ram_buf then
+        if ram_buf.byte_length >= 40960u32 then
+            live_ram = true
+        end
+    end
+
+    var aidx : u32 = 0xFFFF_FFFFu32
+    var owner_slot : u32 = 0u32
+    if persona_id > 0u32 then
+        owner_slot = (persona_id - 1u32) % 8u32
+    end
+    var eff_private : bool = is_private
+    var ed_focused : bool = false
+    var ctx_len : u32 = 0u32
+    if live_ram then
+        aidx = ram_buf.LoadU32(offset = ir.RamAnnotUiOff() + 0u32)
+        owner_slot = ram_buf.LoadU32(offset = ir.RamAnnotUiOff() + 16u32)
+        if owner_slot >= 8u32 then owner_slot = 0u32 end
+        ed_focused = ram_buf.LoadU32(offset = ir.RamAnnotUiOff() + 20u32) != 0u32
+        ctx_len = ram_buf.LoadU32(offset = ir.RamAnnotUiOff() + 24u32)
+        if aidx < ir.MaxAnnotations() then
+            let aoff = ir.RamAnnotStoreOff() + (aidx * ir.AnnotStride())
+            if ram_buf.LoadU8(offset = aoff + 0u32) != 0u8 then
+                eff_private = ram_buf.LoadU8(offset = aoff + 3u32) == 0u8
+            end
+        end
+    end
+
     if not pal.is_high_contrast then
         w.EmitRaw(opcode = OpDrawDropShadowQuad(), flags = 0u16, a0 = sx, a1 = sy, a2 = sw, a3 = sh, rgba = pal.shadow, f0 = 8.0, f1 = 12.0, f2 = 0.0, f3 = 5.0)
         w.shadow_cmds_emitted = w.shadow_cmds_emitted + 1u32
@@ -2182,14 +2332,20 @@ yields None
     // Subtle terracotta-amber link hairline on left edge connecting visually to anchored parent
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = sx, a1 = sy + 8, a2 = 3, a3 = sh - 16, rgba = pal.annot_amber, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
-    // Header title: "Annotation" + amber "Private" badge
+    // Header title: "Annotation" + amber "Private" (or accent "Shared") badge
     let tx_end = EmitText2(w = borrow! w, w0 = 0x697461746F6E6E41u64, w1 = 0x0000000000006E6Fu64, x = sx + 10, y = sy + 9, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
-    if is_private and (sw >= 260) then
+    if sw >= 260 then
         let bx = tx_end + 6
         if (bx + 48) < ((sx + sw) - 138) then
-            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = bx, a1 = sy + 6, a2 = 46, a3 = 16, rgba = pal.annot_amber, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-            let pw = MeasureText1Px(w = borrow! w, w0 = 0x0065746176697250u64, gh = 8, step = 6)
-            let _ = EmitText1(w = borrow! w, w0 = 0x0065746176697250u64, x = bx + ((46 - pw) / 2), y = sy + 9, gw = 5, gh = 8, step = 6, rgba = pal.btn_text)
+            if eff_private then
+                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = bx, a1 = sy + 6, a2 = 46, a3 = 16, rgba = pal.annot_amber, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                let pw = MeasureText1Px(w = borrow! w, w0 = 0x0065746176697250u64, gh = 8, step = 6)
+                let _ = EmitText1(w = borrow! w, w0 = 0x0065746176697250u64, x = bx + ((46 - pw) / 2), y = sy + 9, gw = 5, gh = 8, step = 6, rgba = pal.btn_text)
+            else
+                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = bx, a1 = sy + 6, a2 = 46, a3 = 16, rgba = pal.accent, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                let pw = MeasureText1Px(w = borrow! w, w0 = 0x0000646572616853u64, gh = 8, step = 6)
+                let _ = EmitText1(w = borrow! w, w0 = 0x0000646572616853u64, x = bx + ((46 - pw) / 2), y = sy + 9, gw = 5, gh = 8, step = 6, rgba = pal.btn_text)
+            end
         end
     end
 
@@ -2205,8 +2361,8 @@ yields None
         let sc_x = (sx + sw) - 96
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sc_x, a1 = sy + 5, a2 = 66, a3 = 18, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sc_x, a1 = sy + 5, a2 = 66, a3 = 18, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-        let sc_w = MeasureText2Px(w = borrow! w, w0 = 0x6143206572616853u64, w1 = 0x0000000000000070u64, gh = 8, step = 6)
-        let _ = EmitText2(w = borrow! w, w0 = 0x6143206572616853u64, w1 = 0x0000000000000070u64, x = sc_x + ((66 - sc_w) / 2), y = sy + 9, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+        let sc_w = MeasureText2Px(w = borrow! w, w0 = 0x6143206572616853u64, w1 = 0x0000000000000070u64, gh = 7, step = 5)
+        let _ = EmitText2(w = borrow! w, w0 = 0x6143206572616853u64, w1 = 0x0000000000000070u64, x = sc_x + ((66 - sc_w) / 2), y = sy + 10, gw = 5, gh = 7, step = 5, rgba = pal.primary_text)
 
         let cl_x = (sx + sw) - 26
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = cl_x, a1 = sy + 5, a2 = 20, a3 = 18, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
@@ -2214,35 +2370,90 @@ yields None
         EmitMicroChar(w = borrow! w, ch = 120u8, x = cl_x + 7, y = sy + 9, gw = 6, gh = 8, rgba = pal.primary_text)
     end
 
-    // Anchor context subtitle ("On: Overview #...", "On: Directory item", "On: Contact", "On: Message")
-    var sub_x : i32 = sx + 12
-    if anchor_kind == sg.AnchorKindDirectoryItem() then
-        sub_x = EmitText3(w = borrow! w, w0 = 0x65726944203A6E4Fu64, w1 = 0x74692079726F7463u64, w2 = 0x0000000000006D65u64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
-    elsif anchor_kind == sg.AnchorKindContactRow() then
-        sub_x = EmitText2(w = borrow! w, w0 = 0x746E6F43203A6E4Fu64, w1 = 0x0000000000746361u64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
-    elsif anchor_kind == sg.AnchorKindMessageRow() then
-        sub_x = EmitText2(w = borrow! w, w0 = 0x7373654D203A6E4Fu64, w1 = 0x0000000000656761u64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    // Anchor context subtitle ("On: <live context>" + owning Persona)
+    if live_ram and (ctx_len > 0u32) then
+        let ox = EmitText1(w = borrow! w, w0 = 0x00000000203A6E4Fu64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamAnnotUiOff() + 32u32, len = ctx_len, max_chars = 24u32, x = ox, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
     else
-        sub_x = EmitText2(w = borrow! w, w0 = 0x7265764F203A6E4Fu64, w1 = 0x0000000077656976u64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        var sub_x : i32 = sx + 12
+        if anchor_kind == sg.AnchorKindDirectoryItem() then
+            sub_x = EmitText3(w = borrow! w, w0 = 0x65726944203A6E4Fu64, w1 = 0x74692079726F7463u64, w2 = 0x0000000000006D65u64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        elsif anchor_kind == sg.AnchorKindContactRow() then
+            sub_x = EmitText2(w = borrow! w, w0 = 0x746E6F43203A6E4Fu64, w1 = 0x0000000000746361u64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        elsif anchor_kind == sg.AnchorKindMessageRow() then
+            sub_x = EmitText2(w = borrow! w, w0 = 0x7373654D203A6E4Fu64, w1 = 0x0000000000656761u64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        else
+            sub_x = EmitText2(w = borrow! w, w0 = 0x7265764F203A6E4Fu64, w1 = 0x0000000077656976u64, x = sx + 12, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        end
+        w.use_mono = true
+        let ax_num = EmitMicro8(w = borrow! w, word = 0x0000000000002320u64, x = sub_x, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
+        let _ = EmitU32Dec(w = borrow! w, val = anchor_id.ToU32(), x = ax_num, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
+        w.use_mono = false
     end
-    w.use_mono = true
-    let ax_num = EmitMicro8(w = borrow! w, word = 0x0000000000002320u64, x = sub_x, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
-    let _ = EmitU32Dec(w = borrow! w, val = anchor_id.ToU32(), x = ax_num, y = sy + 36, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
-    w.use_mono = false
+    // Right-aligned owning Persona name in subtitle row
+    if live_ram and (sw >= 240) then
+        let oeoff = CompRamLocalRosterOff() + (owner_slot * CompRosterStride())
+        if ram_buf.LoadU32(offset = oeoff) != 0u32 then
+            let oplen = ram_buf.LoadU32(offset = oeoff + 8u32)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = oeoff + 136u32, len = oplen, max_chars = 10u32, x = (sx + sw) - 72, y = sy + 36, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        end
+    end
 
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = sx + 10, a1 = sy + 52, a2 = sw - 20, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
-    // Crisp bright-ivory note body preview
+    // Editable bright-ivory note body well (live wrapped text from RamAnnotStoreOff + blinking caret!)
     if sh >= 120 then
-        let _ = EmitText4(w = borrow! w, w0 = 0x2065746176697250u64, w1 = 0x636E612065746F6Eu64, w2 = 0x6568206465726F68u64, w3 = 0x00000000002E6572u64, x = sx + 12, y = sy + 64, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
-        let _ = EmitText4(w = borrow! w, w0 = 0x6C62697369766E49u64, w1 = 0x636F64206F742065u64, w2 = 0x756120746E656D75u64, w3 = 0x00002E73726F6874u64, x = sx + 12, y = sy + 82, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let well_h = sh - 88
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx + 10, a1 = sy + 58, a2 = sw - 20, a3 = well_h, rgba = pal.code_bg, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if ed_focused then
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx + 10, a1 = sy + 58, a2 = sw - 20, a3 = well_h, rgba = pal.accent, f0 = 4.0, f1 = 1.2, f2 = 0.0, f3 = 0.0)
+        else
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = sx + 10, a1 = sy + 58, a2 = sw - 20, a3 = well_h, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        end
+        var caret_x : i32 = sx + 16
+        var caret_y : i32 = sy + 64
+        var has_live_text : bool = false
+        if live_ram and (aidx < ir.MaxAnnotations()) then
+            let aoff = ir.RamAnnotStoreOff() + (aidx * ir.AnnotStride())
+            if ram_buf.LoadU8(offset = aoff + 0u32) != 0u8 then
+                let tlen = ram_buf.LoadU32(offset = aoff + 4u32)
+                if tlen > 0u32 then
+                    has_live_text = true
+                    var line : u32 = 0u32
+                    while line < 4u32 do
+                        let lstart = line * 36u32
+                        if lstart < tlen then
+                            var lcnt : u32 = tlen - lstart
+                            if lcnt > 36u32 then lcnt = 36u32 end
+                            let ly = (sy + 66) + (line.ToI32() * 18)
+                            let ex = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = (aoff + 32u32) + lstart, len = lcnt, max_chars = 36u32, x = sx + 16, y = ly, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+                            caret_x = ex + 1
+                            caret_y = ly - 2
+                        end
+                        if w.cmd_count == 0u32 then line = line + 1u32 else line = line + 1u32 end
+                    end
+                end
+            end
+        end
+        if not has_live_text then
+            let _ = EmitText4(w = borrow! w, w0 = 0x6E61206B63696C43u64, w1 = 0x7020657079742064u64, w2 = 0x6E20657461766972u64, w3 = 0x00002E2E2E65746Fu64, x = sx + 16, y = sy + 66, gw = 6, gh = 10, step = 7, rgba = pal.secondary_text)
+        end
+        if ed_focused and ((tick_seq % 30u32) < 22u32) then
+            if caret_x < ((sx + sw) - 16) then
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = caret_x, a1 = caret_y, a2 = 2, a3 = 14, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            end
+        end
     end
 
-    // Bottom private-by-default isolation footer
+    // Bottom private-by-default AEAD orthogonal persistence footer (zero Save button — U6!)
     if sh >= 140 then
         w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = sx + 10, a1 = (sy + sh) - 26, a2 = sw - 20, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.use_mono = true
-        let _ = EmitText5(w = borrow! w, w0 = 0x6156206C61636F4Cu64, w1 = 0x6F43202D20746C75u64, w2 = 0x706143746E656D6Du64, w3 = 0x65726168736E5520u64, w4 = 0x0000000000000064u64, x = sx + 12, y = (sy + sh) - 18, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        if eff_private then
+            let _ = EmitText4(w = borrow! w, w0 = 0x7661732D6F747541u64, w1 = 0x4441454128206465u64, w2 = 0x76697250202D2029u64, w3 = 0x0000000000657461u64, x = sx + 12, y = (sy + sh) - 18, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        else
+            let _ = EmitText4(w = borrow! w, w0 = 0x7661732D6F747541u64, w1 = 0x4441454128206465u64, w2 = 0x72616853202D2029u64, w3 = 0x0000000000006465u64, x = sx + 12, y = (sy + sh) - 18, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        end
         w.use_mono = false
     end
 
@@ -2929,6 +3140,10 @@ yields None
         end
 
         var annot_slot : u32 = 0u32
+        var dir_vis_mask : u32 = 1u32
+        if ram_buf.byte_length >= 40960u32 then
+            dir_vis_mask = ir.ActiveVisiblePersonaMask(ram = ram_buf)
+        end
         if active_tab == ir.DirTabPersonas() then
             var eoff : u32 = CompRamLocalRosterOff() + (r_idx * CompRosterStride())
             if r_rem != 0u8 then
@@ -2946,14 +3161,22 @@ yields None
             else
                 let _ = EmitText1(w = borrow! w, w0 = 0x0000006C61636F4Cu64, x = 246, y = ry + 7, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
             end
-            let ac = ram_buf.LoadU32(offset = ir.RamAnnotCountsOff() + (annot_slot * 4u32))
+            var ac : u32 = ram_buf.LoadU32(offset = ir.RamAnnotCountsOff() + (annot_slot * 4u32))
+            if ram_buf.byte_length >= 40960u32 then
+                var aid : u64 = 100u64 + r_idx.ToU64()
+                if r_rem != 0u8 then aid = aid + 50u64 end
+                ac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = dir_vis_mask, anchor_kind = ir.AnnotKindDirPersona(), anchor_id = aid)
+            end
             DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 354, cy = ry + 12, count = ac)
         elsif active_tab == ir.DirTabDomains() then
             let doff = ir.RamDirDomainsOff() + (r_idx * ir.DirEntryStride())
             let pol = ram_buf.LoadU32(offset = doff + 4u32)
             let mem = ram_buf.LoadU32(offset = doff + 12u32)
             let nlen = ram_buf.LoadU32(offset = doff + 28u32)
-            let ac = ram_buf.LoadU32(offset = doff + 68u32)
+            var ac : u32 = ram_buf.LoadU32(offset = doff + 68u32)
+            if ram_buf.byte_length >= 40960u32 then
+                ac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = dir_vis_mask, anchor_kind = ir.AnnotKindDirDomain(), anchor_id = 200u64 + r_idx.ToU64())
+            end
             let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = doff + 32u32, len = nlen, max_chars = 18u32, x = 16, y = ry + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
             if pol == 0u32 then
                 let _ = EmitText1(w = borrow! w, w0 = 0x0065746176697250u64, x = 148, y = ry + 7, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
@@ -2970,7 +3193,10 @@ yields None
             let moff = ir.RamDirMeshesOff() + (r_idx * ir.DirEntryStride())
             let kind = ram_buf.LoadU32(offset = moff + 12u32)
             let tlen = ram_buf.LoadU32(offset = moff + 20u32)
-            let ac = ram_buf.LoadU32(offset = moff + 24u32)
+            var ac : u32 = ram_buf.LoadU32(offset = moff + 24u32)
+            if ram_buf.byte_length >= 40960u32 then
+                ac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = dir_vis_mask, anchor_kind = ir.AnnotKindDirMesh(), anchor_id = 300u64 + r_idx.ToU64())
+            end
             let olen = ram_buf.LoadU32(offset = moff + 64u32)
             let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 32u32, len = tlen, max_chars = 18u32, x = 16, y = ry + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
             if kind == 2u32 then
@@ -3005,7 +3231,10 @@ yields None
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 294, a1 = ry + 4, a2 = 38, a3 = 17, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
             let opw = MeasureText1Px(w = borrow! w, w0 = 0x000000006E65704Fu64, gh = 8, step = 6)
             let _ = EmitText1(w = borrow! w, w0 = 0x000000006E65704Fu64, x = 294 + ((38 - opw) / 2), y = ry + 8, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
-            let ac = ram_buf.LoadU32(offset = ir.RamAnnotCountsOff() + ((24u32 + (r_idx % 4u32)) * 4u32))
+            var ac : u32 = ram_buf.LoadU32(offset = ir.RamAnnotCountsOff() + ((24u32 + (r_idx % 4u32)) * 4u32))
+            if ram_buf.byte_length >= 40960u32 then
+                ac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = dir_vis_mask, anchor_kind = ir.AnnotKindDirTool(), anchor_id = 400u64 + r_idx.ToU64())
+            end
             DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 354, cy = ry + 12, count = ac)
         end
 
@@ -3019,153 +3248,667 @@ yields None
     ret
 end
 
-// Option C Skeleton: Full-height Documentation Hypertext Mesh (390x520, Overview + left-gutter annotations + 2 index cards)
+// Helper emitting a readable Documentation page title for page_id 0..9 (used in H1 & Related links).
+func EmitDocPageFullTitle
+    w : borrow! H3dcWriter
+    page_id : u32
+    x : i32
+    y : i32
+    gw : i32
+    gh : i32
+    step : i32
+    rgba : u32
+yields None
+    if page_id == 0u32 then
+        let _ = EmitText1(w = borrow! w, w0 = 0x776569767265764Fu64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    elsif page_id == 1u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x69646E6164726556u64, w1 = 0x207261656E694C20u64, w2 = 0x65676175676E614Cu64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    elsif page_id == 2u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x6954203631783631u64, w2 = 0x005550432064656Cu64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    elsif page_id == 3u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x696C696261706143u64, w1 = 0x6F7263694D207974u64, w2 = 0x00006C656E72656Bu64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    elsif page_id == 4u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x2050494C462D5150u64, w1 = 0x4320424F4A482026u64, w2 = 0x0000000065686361u64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    elsif page_id == 5u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x6E6F676F6874724Fu64, w1 = 0x6973726550206C61u64, w2 = 0x000065636E657473u64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    elsif page_id == 6u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x43206D6574737953u64, w1 = 0x656D747261706D6Fu64, w2 = 0x000000000000746Eu64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    elsif page_id == 7u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x726F746365726944u64, w1 = 0x6761724420262079u64, w2 = 0x000000706F72442Du64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    elsif page_id == 8u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x73746361746E6F43u64, w1 = 0x6F72746E49202620u64, w2 = 0x736E6F6974637564u64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    else
+        let _ = EmitText3(w = borrow! w, w0 = 0x2065746176697250u64, w1 = 0x697461746F6E6E41u64, w2 = 0x0000000000736E6Fu64, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
+    end
+    ret
+end
+
+// Renders the 4 editorial paragraphs + live left-gutter ○/● markers for detail Hypertext Mesh pages 1..9!
+func DrawDocDetailParagraphs
+    w : borrow! H3dcWriter
+    pal : ThemePalette
+    page_id : u32
+    ram_buf : hw.UxDmaBuf
+    live_ram : bool
+    vis_mask : u32
+yields None
+    var pi : u32 = 0u32
+    while pi < 4u32 do
+        let cy = 104 + (pi.ToI32() * 56)
+        var ac : u32 = 0u32
+        if live_ram then
+            let aid = (page_id.ToU64() * 16u64) + pi.ToU64()
+            ac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindDocPara(), anchor_id = aid)
+        end
+        DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = cy, count = ac)
+        if w.cmd_count == 0u32 then pi = pi + 1u32 else pi = pi + 1u32 end
+    end
+
+    if page_id == 1u32 then
+        let _ = EmitText5(w = borrow! w, w0 = 0x746E692065727550u64, w1 = 0x6E6F697463617265u64, w2 = 0x6E616C2074656E2Du64, w3 = 0x6977206567617567u64, w4 = 0x0000000000006874u64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6C20746369727473u64, w1 = 0x7974207261656E69u64, w2 = 0x20646E6120736570u64, w3 = 0x2064656B63656863u64, w4 = 0x0000002E6874616Du64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x616873206F72655Au64, w1 = 0x6174756D20646572u64, w2 = 0x7461747320656C62u64, w3 = 0x6E61726175672065u64, w4 = 0x0000000073656574u64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6E696D7265746564u64, w1 = 0x6170206369747369u64, w2 = 0x72206C656C6C6172u64, w3 = 0x6E6F697463756465u64, w4 = 0x000000000000002Eu64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x20656C69706D6F43u64, w1 = 0x646F6D206576696Cu64, w2 = 0x6769722073656C75u64, w3 = 0x6863206E6F207468u64, w4 = 0x0000000000007069u64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6C6C412068746977u64, w1 = 0x6E7265747845776Fu64, w2 = 0x746573206D73614Cu64, w3 = 0x736C6166206F7420u64, w4 = 0x0000000000002E65u64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x746963696C707845u64, w1 = 0x206C617375616320u64, w2 = 0x7372656972726162u64, w3 = 0x6520726564726F20u64, w4 = 0x0000000079726576u64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x726F747320414D44u64, w1 = 0x2C6C6C6966202C65u64, w2 = 0x63657320646E6120u64, w3 = 0x6570697720746572u64, w4 = 0x000000000000002Eu64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    elsif page_id == 2u32 then
+        let _ = EmitText5(w = borrow! w, w0 = 0x656C697420363532u64, w1 = 0x676E617272612073u64, w2 = 0x2061206E69206465u64, w3 = 0x656D203631783631u64, w4 = 0x0000000000006873u64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x657463656E6E6F63u64, w1 = 0x636F6C2079622064u64, w2 = 0x656B636170206C61u64, w3 = 0x726574756F722074u64, w4 = 0x0000000000002E73u64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6C69742068636145u64, w1 = 0x6563756465722065u64, w2 = 0x6576697463612073u64, w3 = 0x6920737269617020u64, w4 = 0x000000000000006Eu64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6C656C6C61726170u64, w1 = 0x74756F6874697720u64, w2 = 0x206C61626F6C6720u64, w3 = 0x6F6C206568636163u64, w4 = 0x000000002E736B63u64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6572617764726148u64, w1 = 0x66756220414D4420u64, w2 = 0x6F73692073726566u64, w3 = 0x736964206574616Cu64, w4 = 0x0000002C79616C70u64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x494E202C6B736964u64, w1 = 0x7470797263202C43u64, w2 = 0x6120646E61202C6Fu64, w3 = 0x746361206F696475u64, w4 = 0x000000002E73726Fu64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x4579616C70736944u64, w1 = 0x726F746341656764u64, w2 = 0x737265646E657220u64, w3 = 0x696C204344334820u64, w4 = 0x0000000000737473u64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x4453482068746977u64, w1 = 0x726F746365762046u64, w2 = 0x612073746E6F6620u64, w3 = 0x5350462030362074u64, w4 = 0x000000000000002Eu64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    elsif page_id == 3u32 then
+        let _ = EmitText4(w = borrow! w, w0 = 0x616567726F666E55u64, w1 = 0x6170616320656C62u64, w2 = 0x73656974696C6962u64, w3 = 0x6563616C70657220u64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x20746E6569626D61u64, w1 = 0x646E6120746F6F72u64, w2 = 0x206C61626F6C6720u64, w3 = 0x6F6F6C2068746170u64, w4 = 0x0000002E7370756Bu64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x7461756E65747441u64, w1 = 0x64726163206E6F69u64, w2 = 0x7269666E6F632073u64, w3 = 0x207972657665206Du64, w4 = 0x000000746E617267u64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x7665722068746977u64, w1 = 0x6D20656C6261636Fu64, w2 = 0x20656E6172626D65u64, w3 = 0x697261646E756F62u64, w4 = 0x00000000002E7365u64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x622064656C616553u64, w1 = 0x6365686320746F6Fu64, w2 = 0x353532644520736Bu64, w3 = 0x2D4C4D202B203931u64, w4 = 0x0000000000415344u64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x722065726F666562u64, w1 = 0x6120676E696E6E75u64, w2 = 0x20656C676E697320u64, w3 = 0x7274736E6920534Fu64, w4 = 0x002E6E6F69746375u64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6F4C20746C756156u64, w1 = 0x736F72657A206B63u64, w2 = 0x6C6974616C6F7620u64, w3 = 0x6877204D41522065u64, w4 = 0x0000000000656C69u64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6976726573657270u64, w1 = 0x20796C6E6F20676Eu64, w2 = 0x6574707972636E65u64, w3 = 0x73206B7369642064u64, w4 = 0x0000002E65746174u64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    elsif page_id == 4u32 then
+        let _ = EmitText5(w = borrow! w, w0 = 0x6175712D74736F50u64, w1 = 0x627968206D75746Eu64, w2 = 0x6E61727420646972u64, w3 = 0x61702074726F7073u64, w4 = 0x0000000000737269u64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x2B20393135353258u64, w1 = 0x204D454B2D4C4D20u64, w2 = 0x54522D3120726F66u64, w3 = 0x6F69737365732054u64, w4 = 0x00000000002E736Eu64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x4E414C2032504448u64, w1 = 0x65766F6373696420u64, w2 = 0x7461636F6C207972u64, w3 = 0x7372656570207365u64, w4 = 0x00000000646E6120u64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x69746E6568747561u64, w1 = 0x6572207365746163u64, w2 = 0x7561762065746F6Du64, w3 = 0x6574736F7220746Cu64, w4 = 0x00000000002E7372u64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6E6F6320424F4A48u64, w1 = 0x6464612D746E6574u64, w2 = 0x6220646573736572u64, w3 = 0x657620736B636F6Cu64, w4 = 0x0000000079666972u64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x7220656C6B72654Du64, w1 = 0x6665622073746F6Fu64, w2 = 0x65746E652065726Fu64, w3 = 0x63616320676E6972u64, w4 = 0x00000000002E6568u64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x736567617373654Du64, w1 = 0x6374617073696420u64, w2 = 0x6C207265766F2068u64, w3 = 0x462D515020657669u64, w4 = 0x000000000050494Cu64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x736C656E6E616863u64, w1 = 0x6E65206874697720u64, w2 = 0x646E652D6F742D64u64, w3 = 0x74707972636E6520u64, w4 = 0x000000002E6E6F69u64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    elsif page_id == 5u32 then
+        let _ = EmitText5(w = borrow! w, w0 = 0x6465207972657645u64, w1 = 0x6973726570207469u64, w2 = 0x6F74756120737473u64, w3 = 0x6C6C61636974616Du64, w4 = 0x000000006F742079u64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6574707972636E65u64, w1 = 0x206B7364682E2064u64, w2 = 0x7720736B636F6C62u64, w3 = 0x53206F6E20687469u64, w4 = 0x000000002E657661u64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x737265502D726550u64, w1 = 0x544E414820616E6Fu64, w2 = 0x20736B636F6C6220u64, w3 = 0x6920657669726564u64, w4 = 0x00646574616C6F73u64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText4(w = borrow! w, w0 = 0x79656B2044414541u64, w1 = 0x6168206169762073u64, w2 = 0x5320657261776472u64, w3 = 0x002E3635322D4148u64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x64657265706D6154u64, w1 = 0x736F726320726F20u64, w2 = 0x6E6F737265502D73u64, w3 = 0x736B636F6C622061u64, w4 = 0x0000006C69616620u64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x77206465736F6C63u64, w1 = 0x6C2074756F687469u64, w2 = 0x6120676E696B6165u64, w3 = 0x20656C676E697320u64, w4 = 0x0000002E65747962u64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6F6F6220646C6F43u64, w1 = 0x615620646E612074u64, w2 = 0x6B636F4C20746C75u64, w3 = 0x6163696D6F746120u64, w4 = 0x0000000000796C6Cu64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText4(w = borrow! w, w0 = 0x6C6C612065706977u64, w1 = 0x656B636F6C6E7520u64, w2 = 0x65696C6574612064u64, w3 = 0x2E65746174732072u64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    elsif page_id == 6u32 then
+        let _ = EmitText5(w = borrow! w, w0 = 0x6D206567616E614Du64, w1 = 0x20656C7069746C75u64, w2 = 0x64656B636F6C6E75u64, w3 = 0x616E6F7372655020u64, w4 = 0x0000000000002C73u64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x7365636E616C6162u64, w1 = 0x696269736976202Cu64, w2 = 0x6E61202C7974696Cu64, w3 = 0x6169747261702064u64, w4 = 0x002E6B636F6C206Cu64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x206B726F7774654Eu64, w1 = 0x6361727420626174u64, w2 = 0x492F50445520736Bu64, w3 = 0x612043494E202C50u64, w4 = 0x000000002C726464u64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x2050494C462D5150u64, w1 = 0x6174732072656570u64, w2 = 0x646E61202C736574u64, w3 = 0x6F6320424F4A4820u64, w4 = 0x0000002E73746E75u64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x20656E696863614Du64, w1 = 0x70736E6920626174u64, w2 = 0x7836312073746365u64, w3 = 0x206873656D203631u64, w4 = 0x000000002C73706Fu64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x74732033542D3054u64, w1 = 0x61202C656761726Fu64, w2 = 0x636164657220646Eu64, w3 = 0x73676F6C20646574u64, w4 = 0x000000000000002Eu64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x796E612067617244u64, w1 = 0x616E6F7372655020u64, w2 = 0x7953206F746E6F20u64, w3 = 0x206F74206D657473u64, w4 = 0x0000000000646461u64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x746977206D656874u64, w1 = 0x632D6C6961662068u64, w2 = 0x7241206465736F6Cu64, w3 = 0x61206469326E6F67u64, w4 = 0x000000002E687475u64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    elsif page_id == 7u32 then
+        let _ = EmitText5(w = borrow! w, w0 = 0x50206573776F7242u64, w1 = 0x2C73616E6F737265u64, w2 = 0x736E69616D6F4420u64, w3 = 0x73656873654D202Cu64, w4 = 0x000000646E61202Cu64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x697720736C6F6F54u64, w1 = 0x206576696C206874u64, w2 = 0x6120686372616573u64, w3 = 0x6974726F7320646Eu64, w4 = 0x00000000002E676Eu64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x4420657461657243u64, w1 = 0x7720736E69616D6Fu64, w2 = 0x7669725020687469u64, w3 = 0x74754D202C657461u64, w4 = 0x000000002C6C6175u64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText4(w = borrow! w, w0 = 0x2D6F74754120726Fu64, w1 = 0x6F70206F72746E49u64, w2 = 0x692073656963696Cu64, w3 = 0x00002E656E696C6Eu64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x73654D2067617244u64, w1 = 0x5420726F20736568u64, w2 = 0x206F7420736C6F6Fu64, w3 = 0x6C73207974706D65u64, w4 = 0x000000000073746Fu64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6E77617073206F74u64, w1 = 0x747261706D6F6320u64, w2 = 0x69772073746E656Du64, w3 = 0x206F72657A206874u64, w4 = 0x2E70616C7265766Fu64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6E61206B63696C43u64, w1 = 0x632065746F4E2079u64, w2 = 0x6F7420656C637269u64, w3 = 0x2068636174746120u64, w4 = 0x0000000000000061u64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x2065746176697270u64, w1 = 0x636E612065746F6Eu64, w2 = 0x6F74206465726F68u64, w3 = 0x7469207461687420u64, w4 = 0x00000000002E6D65u64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    elsif page_id == 8u32 then
+        let _ = EmitText5(w = borrow! w, w0 = 0x666C616820706F54u64, w1 = 0x737265746C696620u64, w2 = 0x746361746E6F6320u64, w3 = 0x6D616E2079622073u64, w4 = 0x0000000000002C65u64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x202C6E69616D6F64u64, w1 = 0x736761742320726Fu64, w2 = 0x6E69206874697720u64, w3 = 0x67617420656E696Cu64, w4 = 0x0000002E676E6967u64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x74206D6F74746F42u64, w1 = 0x7073696420656572u64, w2 = 0x6C6E6F207379616Cu64, w3 = 0x6461657268742079u64, w4 = 0x000000726F662073u64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x20656C6269736976u64, w1 = 0x73746361746E6F63u64, w2 = 0x204E4F20646E6120u64, w3 = 0x73616E6F73726550u64, w4 = 0x000000000000002Eu64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x50206120706F7244u64, w1 = 0x7420616E6F737265u64, w2 = 0x646F72746E69206Fu64, w3 = 0x2061697620656375u64, w4 = 0x0000646572616873u64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x746E492D6F747541u64, w1 = 0x7574754D202C6F72u64, w2 = 0x6863756F76206C61u64, w3 = 0x66664F20726F202Cu64, w4 = 0x0000002E656E696Cu64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x646F72746E696E55u64, w1 = 0x6569762064656375u64, w2 = 0x6B636F6C62207377u64, w3 = 0x65736F706D6F6320u64, w4 = 0x00006C69746E7520u64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6F74707972632061u64, w1 = 0x2063696870617267u64, w2 = 0x6375646F72746E69u64, w3 = 0x6D6F63206E6F6974u64, w4 = 0x002E736574656C70u64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    else
+        let _ = EmitText5(w = borrow! w, w0 = 0x697461746F6E6E41u64, w1 = 0x2065726120736E6Fu64, w2 = 0x2065746176697270u64, w3 = 0x7561666564207962u64, w4 = 0x0000646E6120746Cu64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6C62697369766E69u64, w1 = 0x747561206F742065u64, w2 = 0x646E612073726F68u64, w3 = 0x5020726568746F20u64, w4 = 0x2E73616E6F737265u64, x = 36, y = 110, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6E61206B63696C43u64, w1 = 0x672D7466656C2079u64, w2 = 0x726F207265747475u64, w3 = 0x69632065746F4E20u64, w4 = 0x00000000656C6372u64, x = 36, y = 150, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x2074696465206F74u64, w1 = 0x79614C2061206E6Fu64, w2 = 0x73656220322D7265u64, w3 = 0x6565687320656469u64, w4 = 0x0000000000002E74u64, x = 36, y = 166, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6D6F7270206E6950u64, w1 = 0x6E2061207365746Fu64, w2 = 0x4C206F742065746Fu64, w3 = 0x203B312072657961u64, w4 = 0x0000006572616853u64, x = 36, y = 206, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6E65706F20706143u64, w1 = 0x747441206E612073u64, w2 = 0x6E6F697461756E65u64, w3 = 0x6966206472614320u64, w4 = 0x000000002E747372u64, x = 36, y = 222, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6963207974706D45u64, w1 = 0x75742073656C6372u64, w2 = 0x7265626D61206E72u64, w3 = 0x6E6F6F7320736120u64, w4 = 0x0000000000736120u64, x = 36, y = 262, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6570797420756F79u64, w1 = 0x76657220646E6120u64, w2 = 0x6E65687720747265u64, w3 = 0x64657261656C6320u64, w4 = 0x000000000000002Eu64, x = 36, y = 278, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    end
+    ret
+end
+
+// Live Option C Full-Height Multi-Tab Documentation Hypertext Mesh (390x520, exact parity with ir.HitTestDocSurface!).
 func DrawAppDocumentationAtelier
     w : borrow! H3dcWriter
     pal : ThemePalette
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
+    meta_kind : u32
+    meta_target : u32
 yields None
-    // Editorial H1 ("Overview" at ~18 px: gh = 14)
-    let _ = EmitText1(w = borrow! w, w0 = 0x776569767265764Fu64, x = 28, y = 44, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+    var live_ram : bool = false
+    var vis_mask : u32 = 1u32
+    var active_page : u32 = 0u32
+    if has_ram_buf then
+        if ram_buf.byte_length >= 40960u32 then
+            live_ram = true
+            vis_mask = ir.ActiveVisiblePersonaMask(ram = ram_buf)
+            if meta_kind == ir.SpawnMetaDocPage() then
+                active_page = meta_target
+            else
+                var act_t : u32 = ram_buf.LoadU32(offset = ir.RamDocUiOff() + 4u32)
+                if act_t >= 5u32 then act_t = 0u32 end
+                active_page = ram_buf.LoadU32(offset = (ir.RamDocUiOff() + 28u32) + (act_t * 4u32))
+            end
+            if active_page > 9u32 then active_page = 0u32 end
+        end
+    end
 
-    // 4 paragraphs with quiet left-gutter annotation indicators (○ empty on p1/p3, amber ● on p2/p4!)
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 84, count = 0u32)
-    let _ = EmitText5(w = borrow! w, w0 = 0x6E65442D68676948u64, w1 = 0x6172442079746973u64, w2 = 0x744120676E697466u64, w3 = 0x6F66207265696C65u64, w4 = 0x0000000000000072u64, x = 36, y = 78, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
-    let _ = EmitText4(w = borrow! w, w0 = 0x6F69736963657270u64, w1 = 0x616974617073206Eu64, w2 = 0x6C666B726F77206Cu64, w3 = 0x000000002E73776Fu64, x = 36, y = 94, gw = 6, gh = 10, step = 7, rgba = pal.secondary_text)
+    if active_page == 0u32 then
+        // Overview Page (page_id = 0)
+        let _ = EmitText1(w = borrow! w, w0 = 0x776569767265764Fu64, x = 28, y = 42, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
 
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 128, count = 1u32)
-    let _ = EmitText4(w = borrow! w, w0 = 0x3520646576727543u64, w1 = 0x696C7963206D302Eu64, w2 = 0x657270207265646Eu64, w3 = 0x0000736576726573u64, x = 36, y = 122, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
-    let _ = EmitText4(w = borrow! w, w0 = 0x6D656D20746F6C73u64, w1 = 0x20646E612079726Fu64, w2 = 0x65766F206F72657Au64, w3 = 0x0000002E70616C72u64, x = 36, y = 138, gw = 6, gh = 10, step = 7, rgba = pal.secondary_text)
+        // 3 editorial paragraphs with live left-gutter ○ / amber ● annotation markers (cy = 82, 126, 170)
+        var c0 : u32 = 0u32
+        var c1 : u32 = 0u32
+        var c2 : u32 = 0u32
+        if live_ram then
+            c0 = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 0u64)
+            c1 = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 1u64)
+            c2 = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 2u64)
+        else
+            c1 = 1u32
+        end
+        DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 82, count = c0)
+        let _ = EmitText5(w = borrow! w, w0 = 0x6E65442D68676948u64, w1 = 0x6172442079746973u64, w2 = 0x744120676E697466u64, w3 = 0x6F66207265696C65u64, w4 = 0x0000000000000072u64, x = 36, y = 74, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText4(w = borrow! w, w0 = 0x6F69736963657270u64, w1 = 0x616974617073206Eu64, w2 = 0x6C666B726F77206Cu64, w3 = 0x000000002E73776Fu64, x = 36, y = 90, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
 
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 172, count = 0u32)
-    let _ = EmitText4(w = borrow! w, w0 = 0x696C696261706143u64, w1 = 0x7275636573207974u64, w2 = 0x6F666E6520797469u64, w3 = 0x0000000073656372u64, x = 36, y = 166, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
-    let _ = EmitText4(w = borrow! w, w0 = 0x7020746369727473u64, w1 = 0x6F737265502D7265u64, w2 = 0x616C6F736920616Eu64, w3 = 0x0000002E6E6F6974u64, x = 36, y = 182, gw = 6, gh = 10, step = 7, rgba = pal.secondary_text)
+        DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 126, count = c1)
+        let _ = EmitText4(w = borrow! w, w0 = 0x3520646576727543u64, w1 = 0x696C7963206D302Eu64, w2 = 0x657270207265646Eu64, w3 = 0x0000736576726573u64, x = 36, y = 118, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText4(w = borrow! w, w0 = 0x6D656D20746F6C73u64, w1 = 0x20646E612079726Fu64, w2 = 0x65766F206F72657Au64, w3 = 0x0000002E70616C72u64, x = 36, y = 134, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
 
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 216, count = 2u32)
-    let _ = EmitText4(w = borrow! w, w0 = 0x65702D69746C754Du64, w1 = 0x4C462D5150207265u64, w2 = 0x20636E7973205049u64, w3 = 0x000000737065656Bu64, x = 36, y = 210, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
-    let _ = EmitText4(w = borrow! w, w0 = 0x6576206574617473u64, w1 = 0x6120646569666972u64, w2 = 0x6F6E2073736F7263u64, w3 = 0x000000002E736564u64, x = 36, y = 226, gw = 6, gh = 10, step = 7, rgba = pal.secondary_text)
+        DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 170, count = c2)
+        let _ = EmitText4(w = borrow! w, w0 = 0x696C696261706143u64, w1 = 0x7275636573207974u64, w2 = 0x6F666E6520797469u64, w3 = 0x0000000073656372u64, x = 36, y = 162, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        let _ = EmitText4(w = borrow! w, w0 = 0x7020746369727473u64, w1 = 0x6F737265502D7265u64, w2 = 0x616C6F736920616Eu64, w3 = 0x0000002E6E6F6974u64, x = 36, y = 178, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
 
-    // Two structured index cards (Technical Reference | Default Compartments + Start Guided Tour)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = 264, a2 = 172, a3 = 226, rgba = pal.code_bg, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = 264, a2 = 172, a3 = 226, rgba = pal.hairline, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText3(w = borrow! w, w0 = 0x6163696E68636554u64, w1 = 0x657265666552206Cu64, w2 = 0x000000000065636Eu64, x = 24, y = 276, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
-    let _ = EmitText3(w = borrow! w, w0 = 0x69646E6164726556u64, w1 = 0x207261656E694C20u64, w2 = 0x65676175676E614Cu64, x = 24, y = 304, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    let _ = EmitText3(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x6954203631783631u64, w2 = 0x005550432064656Cu64, x = 24, y = 326, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    let _ = EmitText3(w = borrow! w, w0 = 0x696C696261706143u64, w1 = 0x6F7263694D207974u64, w2 = 0x00006C656E72656Bu64, x = 24, y = 348, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    let _ = EmitText3(w = borrow! w, w0 = 0x2050494C462D5150u64, w1 = 0x4320424F4A482026u64, w2 = 0x0000000065686361u64, x = 24, y = 370, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    let _ = EmitText3(w = borrow! w, w0 = 0x6E6F676F6874724Fu64, w1 = 0x6973726550206C61u64, w2 = 0x000065636E657473u64, x = 24, y = 392, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        // Left index card: Technical Reference (links 1..5 at x=20..184, y=248 + k*26, h=22)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = 220, a2 = 172, a3 = 272, rgba = pal.code_bg, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = 220, a2 = 172, a3 = 272, rgba = pal.hairline, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let _ = EmitText3(w = borrow! w, w0 = 0x6163696E68636554u64, w1 = 0x657265666552206Cu64, w2 = 0x000000000065636Eu64, x = 24, y = 228, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
 
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 200, a1 = 264, a2 = 174, a3 = 226, rgba = pal.code_bg, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 200, a1 = 264, a2 = 174, a3 = 226, rgba = pal.hairline, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText3(w = borrow! w, w0 = 0x20746C7561666544u64, w1 = 0x6D747261706D6F43u64, w2 = 0x0000000073746E65u64, x = 208, y = 276, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
-    let _ = EmitText4(w = borrow! w, w0 = 0x28206D6574737953u64, w1 = 0x73616E6F73726550u64, w2 = 0x4D202C74654E202Cu64, w3 = 0x0029656E69686361u64, x = 208, y = 304, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    let _ = EmitText3(w = borrow! w, w0 = 0x726F746365726944u64, w1 = 0x6761724420262079u64, w2 = 0x000000706F72442Du64, x = 208, y = 326, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    let _ = EmitText3(w = borrow! w, w0 = 0x73746361746E6F43u64, w1 = 0x6F72746E49202620u64, w2 = 0x006E6F6974637564u64, x = 208, y = 348, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    let _ = EmitText3(w = borrow! w, w0 = 0x2065746176697250u64, w1 = 0x6465726168532026u64, w2 = 0x00007365746F4E20u64, x = 208, y = 370, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let _ = EmitText2(w = borrow! w, w0 = 0x69646E6164726556u64, w1 = 0x007261656E694C20u64, x = 24, y = 254, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let _ = EmitText3(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x5043203631783631u64, w2 = 0x0000000000000055u64, x = 24, y = 280, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let _ = EmitText3(w = borrow! w, w0 = 0x696C696261706143u64, w1 = 0x656E72654B207974u64, w2 = 0x000000000000006Cu64, x = 24, y = 306, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let _ = EmitText2(w = borrow! w, w0 = 0x2050494C462D5150u64, w1 = 0x0000424F4A482026u64, x = 24, y = 332, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let _ = EmitText3(w = borrow! w, w0 = 0x6E6F676F6874724Fu64, w1 = 0x6973726550206C61u64, w2 = 0x0000000000007473u64, x = 24, y = 358, gw = 5, gh = 8, step = 6, rgba = pal.accent)
 
-    // Tactile "Start Guided Tour" button
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 208, a1 = 448, a2 = 156, a3 = 28, rgba = pal.content_well, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 208, a1 = 448, a2 = 156, a3 = 28, rgba = pal.border, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let tw_g = MeasureText3Px(w = borrow! w, w0 = 0x7547207472617453u64, w1 = 0x756F542064656469u64, w2 = 0x0000000000000072u64, gh = 9, step = 7)
-    let _ = EmitText3(w = borrow! w, w0 = 0x7547207472617453u64, w1 = 0x756F542064656469u64, w2 = 0x0000000000000072u64, x = 208 + ((156 - tw_g) / 2), y = 456, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 24, a1 = 388, a2 = 156, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let _ = EmitText2(w = borrow! w, w0 = 0x4E203A6B63696C43u64, w1 = 0x0000626154207765u64, x = 24, y = 398, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x49203A7466696853u64, w1 = 0x006563616C502D6Eu64, x = 24, y = 414, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x654E203A67617244u64, w1 = 0x0000746F6C532077u64, x = 24, y = 430, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+
+        // Right index card: Default Compartments (links 6..9 at x=204..370, y=248 + k*26) + Start Guided Tour (y=452..482)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 200, a1 = 220, a2 = 174, a3 = 272, rgba = pal.code_bg, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 200, a1 = 220, a2 = 174, a3 = 272, rgba = pal.hairline, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let _ = EmitText3(w = borrow! w, w0 = 0x20746C7561666544u64, w1 = 0x6D747261706D6F43u64, w2 = 0x0000000073746E65u64, x = 208, y = 228, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+
+        let _ = EmitText3(w = borrow! w, w0 = 0x26206D6574737953u64, w1 = 0x616E6F7372655020u64, w2 = 0x0000000000000073u64, x = 208, y = 254, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let _ = EmitText2(w = borrow! w, w0 = 0x726F746365726944u64, w1 = 0x706F724420262079u64, x = 208, y = 280, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let _ = EmitText3(w = borrow! w, w0 = 0x73746361746E6F43u64, w1 = 0x6F72746E49202620u64, w2 = 0x0000000000000073u64, x = 208, y = 306, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let _ = EmitText2(w = borrow! w, w0 = 0x2065746176697250u64, w1 = 0x0000007365746F4Eu64, x = 208, y = 332, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+
+        // Tactile "Start Guided Tour" button (x=208..364, y=452..482, exact parity with HitTestDocSurface!)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 208, a1 = 452, a2 = 156, a3 = 30, rgba = pal.content_well, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 208, a1 = 452, a2 = 156, a3 = 30, rgba = pal.border, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let tw_g = MeasureText3Px(w = borrow! w, w0 = 0x7547207472617453u64, w1 = 0x756F542064656469u64, w2 = 0x0000000000000072u64, gh = 9, step = 7)
+        let _ = EmitText3(w = borrow! w, w0 = 0x7547207472617453u64, w1 = 0x756F542064656469u64, w2 = 0x0000000000000072u64, x = 208 + ((156 - tw_g) / 2), y = 461, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        ret
+    end
+
+    // Detail Hypertext Mesh Page (page_id 1..9)
+    EmitDocPageFullTitle(w = borrow! w, page_id = active_page, x = 24, y = 40, gw = 8, gh = 13, step = 9, rgba = pal.primary_text)
+    // "< Overview" back link (x=24..116, y=66..84)
+    let _ = EmitText2(w = borrow! w, w0 = 0x69767265764F203Cu64, w1 = 0x0000000000007765u64, x = 24, y = 68, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 16, a1 = 84, a2 = 358, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+    // 4 editorial paragraphs with live left-gutter ○/● markers
+    DrawDocDetailParagraphs(w = borrow! w, pal = pal, page_id = active_page, ram_buf = ram_buf, live_ram = live_ram, vis_mask = vis_mask)
+
+    // Related Cross-Links Card (y=346..474, 3 links at y=374 + k*28)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = 346, a2 = 358, a3 = 128, rgba = pal.code_bg, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = 346, a2 = 358, a3 = 128, rgba = pal.hairline, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    let _ = EmitText2(w = borrow! w, w0 = 0x20646574616C6552u64, w1 = 0x0000007365676150u64, x = 24, y = 354, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+    var lk : u32 = 0u32
+    while lk < 3u32 do
+        let ly = 374 + (lk.ToI32() * 28)
+        let tgt = ir.DocRelatedLinkTarget(page_id = active_page, link_idx = lk)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 24, a1 = ly, a2 = 342, a3 = 22, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 24, a1 = ly, a2 = 342, a3 = 22, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        EmitDocPageFullTitle(w = borrow! w, page_id = tgt, x = 32, y = ly + 6, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        if w.cmd_count == 0u32 then lk = lk + 1u32 else lk = lk + 1u32 end
+    end
     ret
 end
 
-// Option C Skeleton: Full-height Contacts (390x520, 50/50 split: Contact table + Message tree + Composer)
+// Helper drawing the Offline Passphrase error / attempts line cleanly inside Contacts or Unintroduced view.
+func DrawOfflineIntroErrorLine
+    w : borrow! H3dcWriter
+    pal : ThemePalette
+    err_code : u32
+    attempts : u32
+    x : i32
+    y : i32
+yields None
+    if err_code == ir.OfflineErrTooShort() then
+        let _ = EmitText3(w = borrow! w, w0 = 0x726F6873206F6F54u64, w1 = 0x36206E696D282074u64, w2 = 0x0000000000000029u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.error_text)
+    elsif err_code == ir.OfflineErrMismatch() then
+        let _ = EmitText3(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x616D73696D206573u64, w2 = 0x0000000000686374u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.error_text)
+    elsif err_code == ir.OfflineErrBurned() then
+        let _ = EmitText3(w = borrow! w, w0 = 0x75622065636E6F4Eu64, w1 = 0x2F35282064656E72u64, w2 = 0x0000000000002935u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.error_text)
+    elsif err_code == ir.OfflineErrTableFull() then
+        let _ = EmitText2(w = borrow! w, w0 = 0x756620656C626154u64, w1 = 0x0000000000006C6Cu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.error_text)
+    else
+        let ax = EmitText2(w = borrow! w, w0 = 0x7374706D65747441u64, w1 = 0x000000000000203Au64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        w.use_mono = true
+        let ax2 = EmitU32Dec(w = borrow! w, val = attempts, x = ax, y = y, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+        let _ = EmitText1(w = borrow! w, w0 = 0x000000000000352Fu64, x = ax2, y = y, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        w.use_mono = false
+    end
+    ret
+end
+
+// Live Option C Full-Height Contacts Compartment (390x520, 50/50 split, exact parity with ir.HitTestContactsSurface!).
 func DrawAppContactsAtelier
     w : borrow! H3dcWriter
     pal : ThemePalette
+    ui : ShellUiRenderState
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
+    is_focused : bool
+    filter_contact_id : u32
 yields None
-    // Top half: search bar + sortable Contact/Domain/Tags/Note table
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 38, a2 = 366, a3 = 24, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 38, a2 = 366, a3 = 24, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText4(w = borrow! w, w0 = 0x6320686372616553u64, w1 = 0x2073746361746E6Fu64, w2 = 0x736761742320726Fu64, w3 = 0x00000000002E2E2Eu64, x = 20, y = 45, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    var live_ram : bool = false
+    if has_ram_buf then
+        if ram_buf.byte_length >= 40960u32 then
+            live_ram = true
+        end
+    end
 
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 70, a2 = 366, a3 = 20, rgba = pal.code_bg, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText1(w = borrow! w, w0 = 0x00746361746E6F43u64, x = 18, y = 75, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    let _ = EmitText1(w = borrow! w, w0 = 0x00006E69616D6F44u64, x = 92, y = 75, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000000073676154u64, x = 216, y = 75, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000000065746F4Eu64, x = 338, y = 75, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 90, a2 = 366, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    if not live_ram then
+        // Standalone fallback when rendered without 40 KiB os_ram
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 36, a2 = 366, a3 = 22, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 36, a2 = 366, a3 = 22, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let _ = EmitText4(w = borrow! w, w0 = 0x6320686372616553u64, w1 = 0x2073746361746E6Fu64, w2 = 0x736761742320726Fu64, w3 = 0x00000000002E2E2Eu64, x = 20, y = 42, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 10, a1 = 232, a2 = 370, a3 = 2, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        ret
+    end
 
-    // Contact row 1: Alice | gordon.personal | #core #ux | ● 1
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000006563696C41u64, x = 18, y = 100, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-    let _ = EmitText2(w = borrow! w, w0 = 0x2E7265696C657461u64, w1 = 0x00006F6964757473u64, x = 92, y = 100, gw = 6, gh = 9, step = 6, rgba = pal.secondary_text)
-    let _ = EmitText2(w = borrow! w, w0 = 0x75232065726F6323u64, w1 = 0x0000000000000078u64, x = 216, y = 100, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 352, cy = 105, count = 1u32)
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 122, a2 = 366, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    let vis_mask = ir.ActiveVisiblePersonaMask(ram = ram_buf)
+    let sel_cid = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 0u32)
+    let sel_mid = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 4u32)
+    let sort_col = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 8u32)
+    let sort_desc = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 12u32) != 0u32
+    let search_len = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 16u32)
+    let focus_f = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 20u32)
+    let from_slot = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 24u32)
+    let compose_len = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 28u32)
+    let tag_edit_cid = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 32u32)
+    let tag_edit_active = tag_edit_cid != 0u32
+    let tag_in_len = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 36u32)
+    let off_act = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 48u32)
 
-    // Contact row 2: Bob | lab.domain | #dsp | ○
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000000000626F42u64, x = 18, y = 132, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-    let _ = EmitText2(w = borrow! w, w0 = 0x616D6F642E62616Cu64, w1 = 0x0000000000006E69u64, x = 92, y = 132, gw = 6, gh = 9, step = 6, rgba = pal.secondary_text)
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000000070736423u64, x = 216, y = 132, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 352, cy = 137, count = 0u32)
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 154, a2 = 366, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    let cview = ir.BuildContactsViewRows(ram = ram_buf, vis_persona_mask = vis_mask, filter_contact_id = filter_contact_id)
+    let mview = ir.BuildVisibleMessagesView(ram = ram_buf, visible_contact_mask = cview.visible_contact_mask, vis_persona_mask = vis_mask)
 
-    // Contact row 3: Clara | hermjoll.core | #verdandi | ● 2
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000006172616C43u64, x = 18, y = 164, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-    let _ = EmitText2(w = borrow! w, w0 = 0x6C6C6F6A6D726568u64, w1 = 0x00000065726F632Eu64, x = 92, y = 164, gw = 6, gh = 9, step = 6, rgba = pal.secondary_text)
-    let _ = EmitText2(w = borrow! w, w0 = 0x646E616472657623u64, w1 = 0x0000000000000069u64, x = 216, y = 164, gw = 5, gh = 8, step = 6, rgba = pal.accent)
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 352, cy = 169, count = 2u32)
+    // 1. Top Half: Live Search Bar (x=12..378, y=36..58)
+    let search_foc = is_focused and (focus_f == ir.ContactsFocusSearch())
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 36, a2 = 366, a3 = 22, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    if search_foc then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 36, a2 = 366, a3 = 22, rgba = pal.accent, f0 = 4.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+    else
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 36, a2 = 366, a3 = 22, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    end
+    var sx_end : i32 = 18
+    if search_len > 0u32 then
+        sx_end = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamContactsSearchOff(), len = search_len, max_chars = 31u32, x = 18, y = 42, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        EmitMicroChar(w = borrow! w, ch = 120u8, x = 364, y = 42, gw = 5, gh = 8, rgba = pal.secondary_text)
+    else
+        let _ = EmitText4(w = borrow! w, w0 = 0x6320686372616553u64, w1 = 0x2073746361746E6Fu64, w2 = 0x736761742320726Fu64, w3 = 0x00000000002E2E2Eu64, x = 18, y = 42, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    end
+    if search_foc and ((ui.tick_seq % 30u32) < 22u32) then
+        if sx_end < 352 then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = sx_end + 1, a1 = 40, a2 = 2, a3 = 14, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
+    end
 
-    // 50/50 split divider
+    // 2. Sortable Column Headers (y=62..80)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 62, a2 = 366, a3 = 18, rgba = pal.code_bg, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    let h0 = EmitText1(w = borrow! w, w0 = 0x00746361746E6F43u64, x = 16, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    let h1 = EmitText1(w = borrow! w, w0 = 0x00006E69616D6F44u64, x = 108, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    let h2 = EmitText1(w = borrow! w, w0 = 0x0000000073676154u64, x = 198, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    let h3 = EmitText1(w = borrow! w, w0 = 0x0000000065746F4Eu64, x = 338, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    EmitSortArrow(w = borrow! w, pal = pal, end_x = h0, y = 66, is_active = sort_col == 0u32, sort_desc = sort_desc)
+    EmitSortArrow(w = borrow! w, pal = pal, end_x = h1, y = 66, is_active = sort_col == 1u32, sort_desc = sort_desc)
+    EmitSortArrow(w = borrow! w, pal = pal, end_x = h2, y = 66, is_active = sort_col == 2u32, sort_desc = sort_desc)
+    EmitSortArrow(w = borrow! w, pal = pal, end_x = h3, y = 66, is_active = sort_col == 3u32, sort_desc = sort_desc)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 80, a2 = 366, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+    // 3. Visible Contact Rows (y = 84 + r * 34, height = 34)
+    var max_cr : u32 = 4u32
+    if tag_edit_active then max_cr = 3u32 end
+    var vis_c : u32 = cview.count
+    if vis_c > max_cr then vis_c = max_cr end
+    if vis_c == 0u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x686374616D206F4Eu64, w1 = 0x746E6F6320676E69u64, w2 = 0x0000000073746361u64, x = 18, y = 98, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    end
+    var r : u32 = 0u32
+    while r < vis_c do
+        let ry = 84 + (r.ToI32() * 34)
+        let cslot = cview.slot_idx[r.ToI32()]
+        let cid = cview.contact_id[r.ToI32()]
+        let coff = ir.RamContactsTableOff() + (cslot * ir.ContactStride())
+        let plen = ram_buf.LoadU32(offset = coff + 24u32)
+        let dlen = ram_buf.LoadU32(offset = coff + 28u32)
+        let bal = ram_buf.LoadU64(offset = coff + 16u32).ToI64()
+        let tcnt = ram_buf.LoadU32(offset = coff + 80u32)
+
+        if cid == sel_cid then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = ry, a2 = 366, a3 = 33, rgba = pal.pill, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = coff + 32u32, len = plen, max_chars = 12u32, x = 16, y = ry + 4, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        let _ = EmitSignedEnergyCredit(w = borrow! w, balance_uj = bal, x = 16, y = ry + 19, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = coff + 56u32, len = dlen, max_chars = 14u32, x = 108, y = ry + 7, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+
+        // Tag pills (Tag0: 196..234, Tag1: 236..274, Tag2: 276..312) + inline [+] (314..332)
+        var ti : u32 = 0u32
+        while (ti < tcnt) and (ti < 3u32) do
+            let tx = 196 + (ti.ToI32() * 40)
+            var tw : i32 = 38
+            if ti == 2u32 then tw = 36 end
+            let tl = ram_buf.LoadU32(offset = (coff + 84u32) + (ti * 4u32))
+            let toff = (coff + 96u32) + (ti * 16u32)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = tx, a1 = ry + 4, a2 = tw, a3 = 15, rgba = pal.code_bg, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = tx, a1 = ry + 4, a2 = tw, a3 = 15, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+            EmitMicroChar(w = borrow! w, ch = 35u8, x = tx + 3, y = ry + 7, gw = 4, gh = 8, rgba = pal.accent)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = toff, len = tl, max_chars = 5u32, x = tx + 9, y = ry + 7, gw = 4, gh = 8, step = 5, rgba = pal.accent)
+            if w.cmd_count == 0u32 then ti = ti + 1u32 else ti = ti + 1u32 end
+        end
+        if tcnt < 3u32 then
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 314, a1 = ry + 4, a2 = 18, a3 = 15, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 314, a1 = ry + 4, a2 = 18, a3 = 15, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+            EmitMicroChar(w = borrow! w, ch = 43u8, x = 320, y = ry + 7, gw = 5, gh = 8, rgba = pal.primary_text)
+        end
+
+        let cac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindContact(), anchor_id = cid.ToU64())
+        DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 354, cy = ry + 16, count = cac)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = ry + 33, a2 = 366, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if w.cmd_count == 0u32 then r = r + 1u32 else r = r + 1u32 end
+    end
+
+    // Inline "+ tag" bar (y=204..228) when editing tags
+    if tag_edit_active then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 204, a2 = 270, a3 = 24, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 204, a2 = 270, a3 = 24, rgba = pal.accent, f0 = 4.0, f1 = 1.2, f2 = 0.0, f3 = 0.0)
+        let tx0 = EmitText1(w = borrow! w, w0 = 0x000023203A676154u64, x = 18, y = 211, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+        let tx1 = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamContactsTagInputOff(), len = tag_in_len, max_chars = 15u32, x = tx0, y = 211, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+        if is_focused and ((ui.tick_seq % 30u32) < 22u32) then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = tx1 + 1, a1 = 208, a2 = 2, a3 = 14, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 286, a1 = 204, a2 = 46, a3 = 24, rgba = pal.amber_btn, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let _ = EmitText1(w = borrow! w, w0 = 0x0000000000646441u64, x = 298, y = 211, gw = 5, gh = 8, step = 6, rgba = pal.btn_text)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 336, a1 = 204, a2 = 40, a3 = 24, rgba = pal.chrome, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 336, a1 = 204, a2 = 40, a3 = 24, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let _ = EmitText1(w = borrow! w, w0 = 0x0000000000637345u64, x = 346, y = 211, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+    end
+
+    // 4. 50/50 Split Divider
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 10, a1 = 232, a2 = 370, a3 = 2, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
-    // Bottom half: Netscape-style indented message tree with tabular mono timestamps & right-edge Note markers
-    let _ = EmitText4(w = borrow! w, w0 = 0x74696E49203A6552u64, w1 = 0x6C6C6147206C6169u64, w2 = 0x6F79616C20797265u64, w3 = 0x0000000000007475u64, x = 18, y = 248, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-    w.use_mono = true
-    let _ = EmitText1(w = borrow! w, w0 = 0x00000038343A3731u64, x = 300, y = 249, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    w.use_mono = false
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 352, cy = 253, count = 0u32)
+    // 5. Bottom Half: Indented Netscape-Style Threaded Message Tree (y = 240 + m * 30, height = 28)
+    var max_mr : u32 = 7u32
+    if off_act == 1u32 then max_mr = 4u32 end
+    var vis_m : u32 = mview.count
+    if vis_m > max_mr then vis_m = max_mr end
+    if vis_m == 0u32 then
+        let _ = EmitText3(w = borrow! w, w0 = 0x6269736976206F4Eu64, w1 = 0x617373656D20656Cu64, w2 = 0x0000000000736567u64, x = 18, y = 252, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    end
+    var m : u32 = 0u32
+    while m < vis_m do
+        let my = 240 + (m.ToI32() * 30)
+        let mslot = mview.slot_idx[m.ToI32()]
+        let mid = mview.msg_id[m.ToI32()]
+        let is_child = mview.is_child[m.ToI32()] != 0u8
+        let moff = ir.RamMessagesOff() + (mslot * ir.MessageStride())
+        let collapsed = ram_buf.LoadU32(offset = moff + 20u32) != 0u32
+        let dir = ram_buf.LoadU32(offset = moff + 24u32)
+        let hhmm = ram_buf.LoadU32(offset = moff + 32u32)
+        let blen = ram_buf.LoadU32(offset = moff + 36u32)
+        let slen = ram_buf.LoadU32(offset = moff + 136u32)
 
-    // Indented reply
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 26, a1 = 264, a2 = 1, a3 = 22, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText3(w = borrow! w, w0 = 0x6965682D666C6148u64, w1 = 0x7473795320746867u64, w2 = 0x726944202B206D65u64, x = 34, y = 274, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
-    w.use_mono = true
-    let _ = EmitText1(w = borrow! w, w0 = 0x00000031353A3731u64, x = 300, y = 275, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    w.use_mono = false
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 352, cy = 279, count = 1u32)
+        if mid == sel_mid then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = my, a2 = 366, a3 = 27, rgba = pal.pill, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
+        if dir == 2u32 then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = my + 3, a2 = 3, a3 = 21, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
 
-    // Second thread
-    let _ = EmitText4(w = borrow! w, w0 = 0x5344206F69647541u64, w1 = 0x6169746170732050u64, w2 = 0x6E6974756F72206Cu64, w3 = 0x0000000000000067u64, x = 18, y = 308, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-    w.use_mono = true
-    let _ = EmitText1(w = borrow! w, w0 = 0x00000030323A3631u64, x = 300, y = 309, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    w.use_mono = false
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 352, cy = 313, count = 1u32)
+        var text_x : i32 = 28
+        if is_child then
+            // Indented child reply branch lines
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 21, a1 = my, a2 = 1, a3 = 14, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 21, a1 = my + 13, a2 = 10, a3 = 1, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            text_x = 34
+        else
+            var tri_ch : u8 = 118u8 // 'v' expanded
+            if collapsed then tri_ch = 62u8 end // '>' collapsed
+            EmitMicroChar(w = borrow! w, ch = tri_ch, x = 16, y = my + 8, gw = 5, gh = 8, rgba = pal.accent)
+        end
 
-    // Bottom compose bar: [From: Gordon] [Message visible contacts...] [Send]
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 10, a1 = 468, a2 = 370, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 476, a2 = 90, a3 = 26, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 476, a2 = 90, a3 = 26, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let fx = EmitText1(w = borrow! w, w0 = 0x0000203A6D6F7246u64, x = 18, y = 484, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    let _ = EmitText1(w = borrow! w, w0 = 0x00006E6F64726F47u64, x = fx, y = 484, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+        var body_col : u32 = pal.primary_text
+        if dir == 2u32 then body_col = pal.accent end
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 40u32, len = blen, max_chars = 32u32, x = text_x, y = my + 3, gw = 5, gh = 9, step = 6, rgba = body_col)
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 140u32, len = slen, max_chars = 16u32, x = text_x, y = my + 15, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
 
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 106, a1 = 476, a2 = 216, a3 = 26, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 106, a1 = 476, a2 = 216, a3 = 26, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText4(w = borrow! w, w0 = 0x206567617373654Du64, w1 = 0x20656C6269736976u64, w2 = 0x73746361746E6F63u64, w3 = 0x00000000002E2E2Eu64, x = 112, y = 484, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        // Tabular monospace HH:MM timestamp
+        w.use_mono = true
+        let hh = (hhmm / 60u32) % 24u32
+        let mm = hhmm % 60u32
+        let tx_c = EmitTwoDigitDec(w = borrow! w, val = hh, x = 296, y = my + 8, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        let tx_m = EmitMicro8(w = borrow! w, word = 0x000000000000003Au64, x = tx_c, y = my + 8, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        let _ = EmitTwoDigitDec(w = borrow! w, val = mm, x = tx_m, y = my + 8, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        w.use_mono = false
 
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 326, a1 = 476, a2 = 52, a3 = 26, rgba = pal.chrome, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 326, a1 = 476, a2 = 52, a3 = 26, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let mac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindMessage(), anchor_id = mid.ToU64())
+        DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 354, cy = my + 13, count = mac)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = my + 28, a2 = 366, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if w.cmd_count == 0u32 then m = m + 1u32 else m = m + 1u32 end
+    end
+
+    // 6. Inline Offline Introduction Passphrase Drawer (sits cleanly above bottom compose bar at y=368..470!)
+    if off_act == 1u32 then
+        let t_nlen = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 64u32)
+        let pass_len = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 72u32)
+        let att = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 76u32)
+        let burned = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 80u32) != 0u32
+        let err_c = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 88u32)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 10, a1 = 368, a2 = 370, a3 = 102, rgba = pal.chrome, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 10, a1 = 368, a2 = 370, a3 = 102, rgba = pal.annot_amber, f0 = 6.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+        let ox = EmitText2(w = borrow! w, w0 = 0x20656E696C66664Fu64, w1 = 0x00203A6F72746E49u64, x = 18, y = 375, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamOfflineTargetNameOff(), len = t_nlen, max_chars = 18u32, x = ox, y = 375, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
+        DrawOfflineIntroErrorLine(w = borrow! w, pal = pal, err_code = err_c, attempts = att, x = 18, y = 392)
+
+        let pfoc = is_focused and (focus_f == ir.ContactsFocusOfflinePass())
+        DrawMaskedInputWell(w = borrow! w, pal = pal, x = 16, y = 408, bw = 358, bh = 24, dot_count = pass_len, focused = pfoc, disabled = burned, tick_seq = ui.tick_seq)
+        if pass_len == 0u32 then
+            let _ = EmitText4(w = borrow! w, w0 = 0x6973207265746E45u64, w1 = 0x6573752D656C676Eu64, w2 = 0x7268707373617020u64, w3 = 0x00002E2E2E657361u64, x = 24, y = 416, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        end
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = 439, a2 = 220, a3 = 24, rgba = pal.amber_btn, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let vw = MeasureText2Px(w = borrow! w, w0 = 0x4920796669726556u64, w1 = 0x000000006F72746Eu64, gh = 9, step = 7)
+        let _ = EmitText2(w = borrow! w, w0 = 0x4920796669726556u64, w1 = 0x000000006F72746Eu64, x = 16 + ((220 - vw) / 2), y = 446, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 244, a1 = 439, a2 = 130, a3 = 24, rgba = pal.content_well, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 244, a1 = 439, a2 = 130, a3 = 24, rgba = pal.border, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let cw = MeasureText1Px(w = borrow! w, w0 = 0x00006C65636E6143u64, gh = 9, step = 7)
+        let _ = EmitText1(w = borrow! w, w0 = 0x00006C65636E6143u64, x = 244 + ((130 - cw) / 2), y = 446, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+    end
+
+    // Compact Bottom Compose Bar (y=476..504): [From: <Persona>] [Input] [Send]
+    if off_act != 1u32 then
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 10, a1 = 468, a2 = 370, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    end
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 476, a2 = 94, a3 = 28, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 476, a2 = 94, a3 = 28, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    let fx = EmitText1(w = borrow! w, w0 = 0x0000203A6D6F7246u64, x = 16, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    if from_slot < 8u32 then
+        let feoff = CompRamLocalRosterOff() + (from_slot * CompRosterStride())
+        if ram_buf.LoadU32(offset = feoff) != 0u32 then
+            let fplen = ram_buf.LoadU32(offset = feoff + 8u32)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = feoff + 136u32, len = fplen, max_chars = 8u32, x = fx, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+        end
+    end
+
+    let cmp_foc = is_focused and (focus_f == ir.ContactsFocusCompose())
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    if cmp_foc then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.accent, f0 = 4.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+    else
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    end
+    var cx_end : i32 = 116
+    if compose_len > 0u32 then
+        cx_end = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamContactsComposeOff(), len = compose_len, max_chars = 28u32, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+    else
+        let _ = EmitText3(w = borrow! w, w0 = 0x206567617373654Du64, w1 = 0x2E656C6269736976u64, w2 = 0x0000000000002E2Eu64, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    end
+    if cmp_foc and ((ui.tick_seq % 30u32) < 22u32) then
+        if cx_end < 316 then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = cx_end + 1, a1 = 482, a2 = 2, a3 = 14, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
+    end
+
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 326, a1 = 476, a2 = 52, a3 = 28, rgba = pal.amber_btn, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     let sw_t = MeasureText1Px(w = borrow! w, w0 = 0x00000000646E6553u64, gh = 9, step = 7)
-    let _ = EmitText1(w = borrow! w, w0 = 0x00000000646E6553u64, x = 326 + ((52 - sw_t) / 2), y = 484, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+    let _ = EmitText1(w = borrow! w, w0 = 0x00000000646E6553u64, x = 326 + ((52 - sw_t) / 2), y = 485, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
     ret
 end
 
-// Option C Skeleton: Pinned Annotation Compartment on Layer 1
+// Live Option C Pinned Annotation Compartment on Layer 1 (renders live text & context from RamAnnotStoreOff!).
 func DrawAppAnnotationPinned
     w : borrow! H3dcWriter
     pal : ThemePalette
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
+    slot_idx : i32
     title_hash : u64
     surf_w : i32
     surf_h : i32
 yields None
-    let ax = EmitText2(w = borrow! w, w0 = 0x7265764F203A6E4Fu64, w1 = 0x0000000077656976u64, x = 14, y = 40, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
-    w.use_mono = true
-    let ax2 = EmitMicro8(w = borrow! w, word = 0x0000000000002320u64, x = ax, y = 40, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
-    let _ = EmitU32Dec(w = borrow! w, val = title_hash.ToU32(), x = ax2, y = 40, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
-    w.use_mono = false
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 56, a2 = surf_w - 24, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText4(w = borrow! w, w0 = 0x2065746176697250u64, w1 = 0x636E612065746F6Eu64, w2 = 0x6568206465726F68u64, w3 = 0x00000000002E6572u64, x = 14, y = 68, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+    var drew_live : bool = false
+    if has_ram_buf then
+        if ram_buf.byte_length >= 40960u32 then
+            if (slot_idx >= 0) and (slot_idx < 16) then
+                let aidx = ram_buf.LoadU32(offset = (ir.RamAnnotUiOff() + 80u32) + (slot_idx.ToU32() * 4u32))
+                let pinned_owner = ram_buf.LoadU8(offset = (ir.RamAnnotUiOff() + 160u32) + slot_idx.ToU32())
+                let vis_mask = ir.ActiveVisiblePersonaMask(ram = ram_buf)
+                var owner_vis : bool = false
+                if pinned_owner < 8u8 then
+                    if vis_mask.BitAnd(other = 1u32.Shl(bits = pinned_owner.ToU32())) != 0u32 then
+                        owner_vis = true
+                    end
+                end
+                if owner_vis and (aidx < ir.MaxAnnotations()) then
+                    let aoff = ir.RamAnnotStoreOff() + (aidx * ir.AnnotStride())
+                    if ram_buf.LoadU8(offset = aoff + 0u32) != 0u8 then
+                        if ram_buf.LoadU8(offset = aoff + 1u32) == pinned_owner then
+                            drew_live = true
+                            let clen = ram_buf.LoadU32(offset = aoff + 16u32)
+                            let tlen = ram_buf.LoadU32(offset = aoff + 4u32)
+                            let ox = EmitText1(w = borrow! w, w0 = 0x00000000203A6E4Fu64, x = 14, y = 40, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+                            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = aoff + 20u32, len = clen, max_chars = 12u32, x = ox, y = 40, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
+                            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 56, a2 = surf_w - 24, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                            var line : u32 = 0u32
+                            while line < 4u32 do
+                                let lstart = line * 32u32
+                                if lstart < tlen then
+                                    var lcnt : u32 = tlen - lstart
+                                    if lcnt > 32u32 then lcnt = 32u32 end
+                                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = (aoff + 32u32) + lstart, len = lcnt, max_chars = 32u32, x = 14, y = 68 + (line.ToI32() * 18), gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+                                end
+                                if w.cmd_count == 0u32 then line = line + 1u32 else line = line + 1u32 end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if not drew_live then
+        let ax = EmitText2(w = borrow! w, w0 = 0x7265764F203A6E4Fu64, w1 = 0x0000000077656976u64, x = 14, y = 40, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        w.use_mono = true
+        let ax2 = EmitMicro8(w = borrow! w, word = 0x0000000000002320u64, x = ax, y = 40, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
+        let _ = EmitU32Dec(w = borrow! w, val = title_hash.ToU32(), x = ax2, y = 40, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
+        w.use_mono = false
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 56, a2 = surf_w - 24, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let _ = EmitText4(w = borrow! w, w0 = 0x2065746176697250u64, w1 = 0x636E612065746F6Eu64, w2 = 0x6568206465726F68u64, w3 = 0x00000000002E6572u64, x = 14, y = 68, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+    end
     ret
+end
+
+// Checks whether an Unintroduced target domain has an Auto-Intro domain or mutual contact vouch path (parity with dca!).
+func CompHasMutualIntroPath
+    ram_buf : hw.UxDmaBuf
+    owner_slot : u32
+    dom_off : u32
+    dom_len : u32
+yields bool
+    if (ram_buf.byte_length < 40960u32) or (dom_len == 0u32) then
+        ret false
+    end
+    var d : u32 = 0u32
+    while d < 8u32 do
+        let doff = ir.RamDirDomainsOff() + (d * ir.DirEntryStride())
+        if ram_buf.LoadU32(offset = doff + 0u32) != 0u32 then
+            if ram_buf.LoadU32(offset = doff + 4u32) == 2u32 then
+                let dl = ram_buf.LoadU32(offset = doff + 28u32)
+                if dl == dom_len then
+                    if ir.IrCompareDmaStringsIgnoreCase(ram = ram_buf, a_off = doff + 32u32, a_len = dl, b_off = dom_off, b_len = dom_len) == 0 then
+                        ret true
+                    end
+                end
+            end
+        end
+        d = d + 1u32
+    end
+    var c : u32 = 0u32
+    while c < ir.MaxContacts() do
+        let coff = ir.RamContactsTableOff() + (c * ir.ContactStride())
+        if ram_buf.LoadU32(offset = coff + 0u32) != 0u32 then
+            if ram_buf.LoadU32(offset = coff + 8u32) == owner_slot then
+                let cl = ram_buf.LoadU32(offset = coff + 28u32)
+                if cl == dom_len then
+                    if ir.IrCompareDmaStringsIgnoreCase(ram = ram_buf, a_off = coff + 56u32, a_len = cl, b_off = dom_off, b_len = dom_len) == 0 then
+                        ret true
+                    end
+                end
+            end
+        end
+        c = c + 1u32
+    end
+    ret false
 end
 
 // Renders a spawned custom Hypertext Mesh or Unintroduced Contacts view when RamSpawnMetaOff is populated.
@@ -3176,28 +3919,93 @@ func DrawSpawnedUserMesh
     meta_off : u32
 yields None
     let mlen = ram_buf.LoadU32(offset = meta_off + 8u32)
+    let mtgt = ram_buf.LoadU32(offset = meta_off + 4u32)
     let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = meta_off + 12u32, len = mlen, max_chars = 24u32, x = 28, y = 44, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
-    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 84, count = 0u32)
+    var ac : u32 = 0u32
+    if ram_buf.byte_length >= 40960u32 then
+        let vis_mask = ir.ActiveVisiblePersonaMask(ram = ram_buf)
+        ac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindDirMesh(), anchor_id = 300u64 + mtgt.ToU64())
+    end
+    DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 20, cy = 84, count = ac)
     let _ = EmitText3(w = borrow! w, w0 = 0x48206D6F74737543u64, w1 = 0x7478657472657079u64, w2 = 0x0000006873654D20u64, x = 36, y = 78, gw = 6, gh = 10, step = 7, rgba = pal.accent)
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 16, a1 = 102, a2 = 358, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     let _ = EmitText4(w = borrow! w, w0 = 0x6F69736963657270u64, w1 = 0x616974617073206Eu64, w2 = 0x6C666B726F77206Cu64, w3 = 0x000000002E73776Fu64, x = 36, y = 116, gw = 6, gh = 10, step = 7, rgba = pal.secondary_text)
     ret
 end
 
+// Renders spawned Unintroduced Contacts view (ZERO compose bar allowed until introduced! Exact parity with HitTestContactsSurface!).
 func DrawSpawnedUnintroducedContacts
     w : borrow! H3dcWriter
     pal : ThemePalette
+    ui : ShellUiRenderState
     ram_buf : hw.UxDmaBuf
     meta_off : u32
+    is_focused : bool
 yields None
+    let mtarget = ram_buf.LoadU32(offset = meta_off + 4u32)
     let nlen = ram_buf.LoadU32(offset = meta_off + 8u32)
-    let _ = EmitText3(w = borrow! w, w0 = 0x646F72746E696E55u64, w1 = 0x6E6F432064656375u64, w2 = 0x0000000074636174u64, x = 18, y = 44, gw = 7, gh = 11, step = 8, rgba = pal.annot_amber)
-    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = meta_off + 12u32, len = nlen, max_chars = 24u32, x = 18, y = 66, gw = 8, gh = 12, step = 9, rgba = pal.primary_text)
-    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 16, a1 = 90, a2 = 358, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText4(w = borrow! w, w0 = 0x73656D206F72655Au64, w1 = 0x7520676E69676173u64, w2 = 0x746E69206C69746Eu64, w3 = 0x2E64656375646F72u64, x = 18, y = 108, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 140, a2 = 354, a3 = 32, rgba = pal.amber_btn, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    let pw = MeasureText4Px(w = borrow! w, w0 = 0x6574656C706D6F43u64, w1 = 0x656E696C66664F20u64, w2 = 0x7268707373615020u64, w3 = 0x0000000000657361u64, gh = 9, step = 7)
-    let _ = EmitText4(w = borrow! w, w0 = 0x6574656C706D6F43u64, w1 = 0x656E696C66664F20u64, w2 = 0x7268707373615020u64, w3 = 0x0000000000657361u64, x = 18 + ((354 - pw) / 2), y = 151, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+    let item_i = mtarget.BitAnd(other = 0xFFFFu32)
+    let is_rem = mtarget.Shr(bits = 16u32) != 0u32
+
+    var roff : u32 = CompRamLocalRosterOff() + (item_i * CompRosterStride())
+    if is_rem then roff = CompRamRemoteRosterOff() + (item_i * CompRosterStride()) end
+    var dlen : u32 = 0u32
+    var has_mutual : bool = false
+    if ram_buf.LoadU32(offset = roff) != 0u32 then
+        dlen = ram_buf.LoadU32(offset = roff + 12u32)
+        if dlen > 24u32 then dlen = 24u32 end
+        let owner_s = ram_buf.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+        has_mutual = CompHasMutualIntroPath(ram_buf = ram_buf, owner_slot = owner_s, dom_off = roff + 168u32, dom_len = dlen)
+    end
+
+    let _ = EmitText3(w = borrow! w, w0 = 0x646F72746E696E55u64, w1 = 0x7265502064656375u64, w2 = 0x00000000616E6F73u64, x = 18, y = 42, gw = 7, gh = 11, step = 8, rgba = pal.annot_amber)
+    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = meta_off + 12u32, len = nlen, max_chars = 24u32, x = 18, y = 64, gw = 8, gh = 12, step = 9, rgba = pal.primary_text)
+    if dlen > 0u32 then
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = roff + 168u32, len = dlen, max_chars = 24u32, x = 18, y = 82, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    end
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 16, a1 = 98, a2 = 358, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    let _ = EmitText5(w = borrow! w, w0 = 0x6E6967617373654Du64, w1 = 0x6C62617369642067u64, w2 = 0x6C69746E75206465u64, w3 = 0x75646F72746E6920u64, w4 = 0x000000002E646563u64, x = 18, y = 112, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+
+    var off_act : u32 = 0u32
+    if ram_buf.byte_length >= 40960u32 then
+        off_act = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 48u32)
+    end
+
+    if off_act == 2u32 then
+        let pass_len = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 72u32)
+        let att = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 76u32)
+        let burned = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 80u32) != 0u32
+        let err_c = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 88u32)
+        let focus_f = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 20u32)
+
+        let _ = EmitText3(w = borrow! w, w0 = 0x664F207265746E45u64, w1 = 0x615020656E696C66u64, w2 = 0x6573617268707373u64, x = 18, y = 190, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        DrawMaskedInputWell(w = borrow! w, pal = pal, x = 18, y = 214, bw = 354, bh = 26, dot_count = pass_len, focused = is_focused and (focus_f == ir.ContactsFocusOfflinePass()), disabled = burned, tick_seq = ui.tick_seq)
+        DrawOfflineIntroErrorLine(w = borrow! w, pal = pal, err_code = err_c, attempts = att, x = 18, y = 248)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 266, a2 = 218, a3 = 28, rgba = pal.amber_btn, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let vw = MeasureText2Px(w = borrow! w, w0 = 0x4920796669726556u64, w1 = 0x000000006F72746Eu64, gh = 9, step = 7)
+        let _ = EmitText2(w = borrow! w, w0 = 0x4920796669726556u64, w1 = 0x000000006F72746Eu64, x = 18 + ((218 - vw) / 2), y = 275, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 244, a1 = 266, a2 = 128, a3 = 28, rgba = pal.content_well, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 244, a1 = 266, a2 = 128, a3 = 28, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let cw = MeasureText1Px(w = borrow! w, w0 = 0x00006C65636E6143u64, gh = 9, step = 7)
+        let _ = EmitText1(w = borrow! w, w0 = 0x00006C65636E6143u64, x = 244 + ((128 - cw) / 2), y = 275, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        ret
+    end
+
+    if has_mutual then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 140, a2 = 354, a3 = 30, rgba = pal.accent, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let mw = MeasureText3Px(w = borrow! w, w0 = 0x2074736575716552u64, w1 = 0x49206C617574754Du64, w2 = 0x000000006F72746Eu64, gh = 9, step = 7)
+        let _ = EmitText3(w = borrow! w, w0 = 0x2074736575716552u64, w1 = 0x49206C617574754Du64, w2 = 0x000000006F72746Eu64, x = 18 + ((354 - mw) / 2), y = 150, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 180, a2 = 354, a3 = 30, rgba = pal.amber_btn, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let pw = MeasureText3Px(w = borrow! w, w0 = 0x664F207265746E45u64, w1 = 0x615020656E696C66u64, w2 = 0x6573617268707373u64, gh = 9, step = 7)
+        let _ = EmitText3(w = borrow! w, w0 = 0x664F207265746E45u64, w1 = 0x615020656E696C66u64, w2 = 0x6573617268707373u64, x = 18 + ((354 - pw) / 2), y = 190, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+    else
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 140, a2 = 354, a3 = 32, rgba = pal.amber_btn, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let pw = MeasureText3Px(w = borrow! w, w0 = 0x664F207265746E45u64, w1 = 0x615020656E696C66u64, w2 = 0x6573617268707373u64, gh = 9, step = 7)
+        let _ = EmitText3(w = borrow! w, w0 = 0x664F207265746E45u64, w1 = 0x615020656E696C66u64, w2 = 0x6573617268707373u64, x = 18 + ((354 - pw) / 2), y = 151, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+    end
     ret
 end
 
@@ -3275,16 +4083,23 @@ yields None
             if meta_kind == ir.SpawnMetaUserMesh() then
                 DrawSpawnedUserMesh(w = borrow! w, pal = pal, ram_buf = ram_buf, meta_off = meta_off)
             else
-                DrawAppDocumentationAtelier(w = borrow! w, pal = pal)
+                var mtgt : u32 = 0u32
+                if meta_kind == ir.SpawnMetaDocPage() then
+                    mtgt = ram_buf.LoadU32(offset = meta_off + 4u32)
+                end
+                DrawAppDocumentationAtelier(w = borrow! w, pal = pal, ram_buf = ram_buf, has_ram_buf = has_ram_buf, meta_kind = meta_kind, meta_target = mtgt)
             end
         elsif app_kind == sg.AppKindContactsV2() then
             if meta_kind == ir.SpawnMetaContactsUnintroduced() then
-                DrawSpawnedUnintroducedContacts(w = borrow! w, pal = pal, ram_buf = ram_buf, meta_off = meta_off)
+                DrawSpawnedUnintroducedContacts(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, meta_off = meta_off, is_focused = is_focused)
+            elsif meta_kind == ir.SpawnMetaContactsIntroduced() then
+                let fcid = ram_buf.LoadU32(offset = meta_off + 4u32)
+                DrawAppContactsAtelier(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, has_ram_buf = has_ram_buf, is_focused = is_focused, filter_contact_id = fcid)
             else
-                DrawAppContactsAtelier(w = borrow! w, pal = pal)
+                DrawAppContactsAtelier(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, has_ram_buf = has_ram_buf, is_focused = is_focused, filter_contact_id = 0u32)
             end
         else
-            DrawAppAnnotationPinned(w = borrow! w, pal = pal, title_hash = title_hash, surf_w = surf_w, surf_h = surf_h)
+            DrawAppAnnotationPinned(w = borrow! w, pal = pal, ram_buf = ram_buf, has_ram_buf = has_ram_buf, slot_idx = slot_idx, title_hash = title_hash, surf_w = surf_w, surf_h = surf_h)
         end
     else
         DrawCompartmentHeaderChrome(w = borrow! w, pal = pal, app_kind = app_kind, title_hash = title_hash)
@@ -4099,17 +4914,23 @@ yields None
             let sh = scene.sheet_h[s]
             let skind = scene.sheet_kind[s]
             if skind == sg.SheetKindAnnotation() then
-                DrawLayer2AnnotationSheet(
-                    w = borrow! w,
-                    pal = pal,
-                    sx = sx,
-                    sy = sy,
-                    sw = sw,
-                    sh = sh,
-                    anchor_kind = scene.annot_anchor_kind,
-                    anchor_id = scene.annot_anchor_id,
-                    persona_id = scene.annot_owning_persona,
-                    is_private = scene.annot_is_private)
+                let annot_pid = scene.annot_owning_persona
+                if scene.IsPersonaVisible(pid = annot_pid) then
+                    DrawLayer2AnnotationSheet(
+                        w = borrow! w,
+                        pal = pal,
+                        ram_buf = ram_buf,
+                        has_ram_buf = has_ram_buf,
+                        tick_seq = ui.tick_seq,
+                        sx = sx,
+                        sy = sy,
+                        sw = sw,
+                        sh = sh,
+                        anchor_kind = scene.annot_anchor_kind,
+                        anchor_id = scene.annot_anchor_id,
+                        persona_id = scene.annot_owning_persona,
+                        is_private = scene.annot_is_private)
+                end
             else
                 if not pal.is_high_contrast then
                     w.EmitRaw(opcode = OpDrawDropShadowQuad(), flags = 0u16, a0 = sx, a1 = sy, a2 = sw, a3 = sh, rgba = pal.shadow, f0 = 8.0, f1 = 10.0, f2 = 0.0, f3 = 4.0)
@@ -4155,12 +4976,78 @@ yields None
         end
     end
 
-    if scene.guide_overlay_active then
+    // Exclusive TransientOverlayCap 4-step Guided Tour coach-mark (Layer 2; strictly subordinate to VaultLock & AttenuationCard!)
+    if (not scene.vault_locked) and (not scene.attenuation_card_active) then
+        if has_ram_buf then
+            if ram_buf.byte_length >= 40960u32 then
+                if (ram_buf.LoadU32(offset = ir.RamDocUiOff() + 20u32) != 0u32) and (ram_buf.LoadU32(offset = ir.RamDocUiOff() + 12u32) != 0u32) then
+                    let step = ram_buf.LoadU32(offset = ir.RamDocUiOff() + 16u32)
+                    var target_cid : u64 = 1u64
+                    if step == 1u32 then target_cid = 2u64
+                    elsif step == 2u32 then target_cid = 4u64
+                    elsif step >= 3u32 then target_cid = 3u64
+                    end
+                    let tidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = target_cid)
+                    if (tidx >= 0) and (tidx < 16) then
+                        let proj = scene.ProjectSlot(slot_index = tidx, vp_w = vp_w, vp_h = vp_h)
+                        if proj.visible then
+                            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = proj.screen_x - 3, a1 = proj.screen_y - 3, a2 = proj.screen_w + 6, a3 = proj.screen_h + 6, rgba = pal.annot_amber, f0 = 12.0, f1 = 3.0, f2 = 0.0, f3 = 0.0)
+                        end
+                    end
+
+                    let (cx, cy, cw, ch) = ir.ComputeGuidedTourCardRect(vp_w = vp_w, vp_h = vp_h)
+                    if not pal.is_high_contrast then
+                        w.EmitRaw(opcode = OpDrawDropShadowQuad(), flags = 0u16, a0 = cx, a1 = cy, a2 = cw, a3 = ch, rgba = pal.shadow, f0 = 8.0, f1 = 10.0, f2 = 0.0, f3 = 4.0)
+                        w.shadow_cmds_emitted = w.shadow_cmds_emitted + 1u32
+                    end
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = cx, a1 = cy, a2 = cw, a3 = ch, rgba = pal.chrome, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = cx, a1 = cy, a2 = cw, a3 = ch, rgba = pal.annot_amber, f0 = 8.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
+                    let _ = EmitText2(w = borrow! w, w0 = 0x5420646564697547u64, w1 = 0x000000000072756Fu64, x = cx + 14, y = cy + 10, gw = 6, gh = 10, step = 7, rgba = pal.annot_amber)
+
+                    if step == 0u32 then
+                        let x1 = EmitText5(w = borrow! w, w0 = 0x7473795320342F31u64, w1 = 0x73726550203A6D65u64, w2 = 0x6162202C73616E6Fu64, w3 = 0x202C7365636E616Cu64, w4 = 0x614D20262074654Eu64, x = cx + 14, y = cy + 28, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                        let _ = EmitText1(w = borrow! w, w0 = 0x000000656E696863u64, x = x1, y = cy + 28, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                    elsif step == 1u32 then
+                        let x1 = EmitText5(w = borrow! w, w0 = 0x6572694420342F32u64, w1 = 0x44203A79726F7463u64, w2 = 0x202C736E69616D6Fu64, w3 = 0x202C73656873654Du64, w4 = 0x202620736C6F6F54u64, x = cx + 14, y = cy + 28, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                        let _ = EmitText1(w = borrow! w, w0 = 0x0000000067617244u64, x = x1, y = cy + 28, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                    elsif step == 2u32 then
+                        let x1 = EmitText5(w = borrow! w, w0 = 0x746E6F4320342F33u64, w1 = 0x7423203A73746361u64, w2 = 0x726874202C736761u64, w3 = 0x6920262073646165u64, w4 = 0x746375646F72746Eu64, x = cx + 14, y = cy + 28, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                        let _ = EmitText1(w = borrow! w, w0 = 0x00000000736E6F69u64, x = x1, y = cy + 28, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                    else
+                        let x1 = EmitText5(w = borrow! w, w0 = 0x6F6E6E4120342F34u64, w1 = 0x3A736E6F69746174u64, w2 = 0x61206B63696C4320u64, w3 = 0x6C6372696320796Eu64, w4 = 0x6F6E20726F662065u64, x = cx + 14, y = cy + 28, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                        let _ = EmitText1(w = borrow! w, w0 = 0x0000000000736574u64, x = x1, y = cy + 28, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                    end
+
+                    // Buttons matching ir.HitTestGuidedTourOverlay exact coords:
+                    //   [Next]/[Finish]: (cx + cw - 150, cy + ch - 30, 68, 22)
+                    //   [Done]:          (cx + cw - 76, cy + ch - 30, 64, 22)
+                    let btn_y = (cy + ch) - 30
+                    let nxt_x = (cx + cw) - 150
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = nxt_x, a1 = btn_y, a2 = 68, a3 = 22, rgba = pal.amber_btn, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    if step >= 3u32 then
+                        let fw = MeasureText1Px(w = borrow! w, w0 = 0x00006873696E6946u64, gh = 8, step = 6)
+                        let _ = EmitText1(w = borrow! w, w0 = 0x00006873696E6946u64, x = nxt_x + ((68 - fw) / 2), y = btn_y + 6, gw = 5, gh = 8, step = 6, rgba = pal.btn_text)
+                    else
+                        let nw = MeasureText1Px(w = borrow! w, w0 = 0x000000007478654Eu64, gh = 8, step = 6)
+                        let _ = EmitText1(w = borrow! w, w0 = 0x000000007478654Eu64, x = nxt_x + ((68 - nw) / 2), y = btn_y + 6, gw = 5, gh = 8, step = 6, rgba = pal.btn_text)
+                    end
+                    let dn_x = (cx + cw) - 76
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = dn_x, a1 = btn_y, a2 = 64, a3 = 22, rgba = pal.content_well, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = dn_x, a1 = btn_y, a2 = 64, a3 = 22, rgba = pal.border, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+                    let dw = MeasureText1Px(w = borrow! w, w0 = 0x00000000656E6F44u64, gh = 8, step = 6)
+                    let _ = EmitText1(w = borrow! w, w0 = 0x00000000656E6F44u64, x = dn_x + ((64 - dw) / 2), y = btn_y + 6, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+                end
+            end
+        end
+    end
+
+    if scene.guide_overlay_active and (not scene.attenuation_card_active) then
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 48, a1 = vp_h - 92, a2 = 300, a3 = 68, rgba = pal.chrome, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 48, a1 = vp_h - 92, a2 = 300, a3 = 68, rgba = pal.accent, f0 = 8.0, f1 = 2.0, f2 = 0.0, f3 = 0.0)
         let _ = EmitText4(w = borrow! w, w0 = 0x4D203A4544495547u64, w1 = 0x52442D454C444449u64, w2 = 0x524F204F54204741u64, w3 = 0x0000000000544942u64, x = 62, y = vp_h - 64, gw = 6, gh = 10, step = 8, rgba = pal.primary_text)
     end
 
+    // Unspoofable Layer-2 CapabilityAttenuationCard (exact parity with ir.HitTestAttenuationCardButton!)
     if scene.attenuation_card_active then
         let veil = PackRgba(r = 0u32, g = 0u32, b = 0u32, a = 120u32)
         w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 0, a1 = 0, a2 = vp_w, a3 = vp_h, rgba = veil, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
@@ -4168,8 +5055,64 @@ yields None
         let ay = (vp_h - 240) / 2
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax, a1 = ay, a2 = 360, a3 = 240, rgba = pal.chrome, f0 = 12.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax, a1 = ay, a2 = 360, a3 = 240, rgba = pal.attention_glow, f0 = 12.0, f1 = 2.5, f2 = 0.0, f3 = 0.0)
-        let _ = EmitText3(w = borrow! w, w0 = 0x494C494241504143u64, w1 = 0x4E45545441205954u64, w2 = 0x00004E4F49544155u64, x = ax + 24, y = ay + 24, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
-        let _ = EmitText2(w = borrow! w, w0 = 0x204F54204353455Bu64, w1 = 0x00005D45534F4C43u64, x = ax + 24, y = ay + 206, gw = 6, gh = 9, step = 8, rgba = pal.secondary_text)
+
+        var pkind : u32 = 0u32
+        var scope : u32 = 0u32
+        if has_ram_buf then
+            if ram_buf.byte_length >= 40960u32 then
+                pkind = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 96u32)
+                scope = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 108u32)
+            end
+        end
+
+        let _ = EmitText3(w = borrow! w, w0 = 0x696C696261706143u64, w1 = 0x6E65747441207974u64, w2 = 0x00006E6F69746175u64, x = ax + 20, y = ay + 20, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = ax + 20, a1 = ay + 40, a2 = 320, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+        if pkind == ir.AttenPendingShareAnnot() then
+            let _ = EmitText3(w = borrow! w, w0 = 0x7270206572616853u64, w1 = 0x6E41206574617669u64, w2 = 0x6E6F697461746F6Eu64, x = ax + 20, y = ay + 54, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        else
+            let _ = EmitText4(w = borrow! w, w0 = 0x616320746E617247u64, w1 = 0x7974696C69626170u64, w2 = 0x746E6F43206F7420u64, w3 = 0x0000000000746361u64, x = ax + 20, y = ay + 54, gw = 6, gh = 10, step = 7, rgba = pal.primary_text)
+        end
+        let _ = EmitText3(w = borrow! w, w0 = 0x656E6172626D654Du64, w1 = 0x655228204E4F203Au64, w2 = 0x29656C6261636F76u64, x = ax + 20, y = ay + 80, gw = 6, gh = 9, step = 7, rgba = pal.accent)
+
+        // Interactive scope pills (y = ay + 122 .. ay + 146)
+        var s0_bg : u32 = pal.pill
+        var s0_fg : u32 = pal.secondary_text
+        var s1_bg : u32 = pal.pill
+        var s1_fg : u32 = pal.secondary_text
+        var s2_bg : u32 = pal.pill
+        var s2_fg : u32 = pal.secondary_text
+        if scope == 0u32 then
+            s0_bg = pal.accent
+            s0_fg = pal.btn_text
+        elsif scope == 1u32 then
+            s1_bg = pal.accent
+            s1_fg = pal.btn_text
+        else
+            s2_bg = pal.accent
+            s2_fg = pal.btn_text
+        end
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax + 20, a1 = ay + 122, a2 = 102, a3 = 24, rgba = s0_bg, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let w0_s = MeasureText2Px(w = borrow! w, w0 = 0x6C6E4F2D64616552u64, w1 = 0x0000000000000079u64, gh = 8, step = 6)
+        let _ = EmitText2(w = borrow! w, w0 = 0x6C6E4F2D64616552u64, w1 = 0x0000000000000079u64, x = (ax + 20) + ((102 - w0_s) / 2), y = ay + 129, gw = 5, gh = 8, step = 6, rgba = s0_fg)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax + 128, a1 = ay + 122, a2 = 102, a3 = 24, rgba = s1_bg, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let w1_s = MeasureText1Px(w = borrow! w, w0 = 0x00746E656D6D6F43u64, gh = 8, step = 6)
+        let _ = EmitText1(w = borrow! w, w0 = 0x00746E656D6D6F43u64, x = (ax + 128) + ((102 - w1_s) / 2), y = ay + 129, gw = 5, gh = 8, step = 6, rgba = s1_fg)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax + 236, a1 = ay + 122, a2 = 104, a3 = 24, rgba = s2_bg, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let w2_s = MeasureText2Px(w = borrow! w, w0 = 0x5720262064616552u64, w1 = 0x0000000065746972u64, gh = 8, step = 6)
+        let _ = EmitText2(w = borrow! w, w0 = 0x5720262064616552u64, w1 = 0x0000000065746972u64, x = (ax + 236) + ((104 - w2_s) / 2), y = ay + 129, gw = 5, gh = 8, step = 6, rgba = s2_fg)
+
+        // Action buttons (y = ay + 184 .. ay + 216)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax + 20, a1 = ay + 184, a2 = 196, a3 = 32, rgba = pal.amber_btn, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let gw_b = MeasureText2Px(w = borrow! w, w0 = 0x202620746E617247u64, w1 = 0x00000000646E6553u64, gh = 9, step = 7)
+        let _ = EmitText2(w = borrow! w, w0 = 0x202620746E617247u64, w1 = 0x00000000646E6553u64, x = (ax + 20) + ((196 - gw_b) / 2), y = ay + 195, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax + 226, a1 = ay + 184, a2 = 114, a3 = 32, rgba = pal.content_well, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = ax + 226, a1 = ay + 184, a2 = 114, a3 = 32, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let cw_b = MeasureText1Px(w = borrow! w, w0 = 0x00006C65636E6143u64, gh = 9, step = 7)
+        let _ = EmitText1(w = borrow! w, w0 = 0x00006C65636E6143u64, x = (ax + 226) + ((114 - cw_b) / 2), y = ay + 195, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
     end
 
     let arrow_y = (vp_h / 2) - 28
@@ -4492,6 +5435,8 @@ yields FrameComposeSummary
                                     let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006873654D20u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
                                 elsif gtag == ir.DragTagTool() then
                                     let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006C6F6F5420u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                                elsif gtag == ir.DragTagDocLink() then
+                                    let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006B6E694C20u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
                                 else
                                     let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x006E69616D6F4420u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
                                 end
