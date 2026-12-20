@@ -241,6 +241,12 @@ has
     glyph_cmds_emitted : u32
     compartment_cards_emitted : u32
     has_error : bool
+    atlas_buf : hw.UxDmaBuf
+    has_sans_atlas : bool
+    sans_atlas : typo.HsdfAtlasView
+    has_mono_atlas : bool
+    mono_atlas : typo.HsdfAtlasView
+    use_mono : bool
 
     mut func EmitRaw
         opcode : u16
@@ -314,6 +320,40 @@ has
         ret
     end
 
+    // Fast-path H3DC DrawSdfGlyph (0x04) emitter for 32x32 HSDF glyphs in 5 StoreU64 writes:
+    //   f1 = 32.0f (0x42000000), f2 = 32.0f (0x42000000), f3 = 0.5f (0x3F000000).
+    mut func EmitHsdfGlyph32Fast
+        x : i32
+        y : i32
+        gw : i32
+        gh : i32
+        rgba : u32
+        rel_off_f32_bits : u32
+    yields None
+        if has_error or (cmd_count >= max_cmds) then
+            has_error = true
+            ret
+        end
+        let off = H3dcHeaderBytes() + (cmd_count * H3dcCommandBytes())
+        let w0 = 4u64.BitOr(other = x.ToU32().ToU64().Shl(bits = 32u32))
+        let w1 = y.ToU32().ToU64().BitOr(other = gw.ToU32().ToU64().Shl(bits = 32u32))
+        let w2 = gh.ToU32().ToU64().BitOr(other = rgba.ToU64().Shl(bits = 32u32))
+        let w3 = rel_off_f32_bits.ToU64().BitOr(other = 0x4200_0000_0000_0000u64)
+        let s0 = buf.StoreU64(offset = off + 0u32, value = w0)
+        let s1 = buf.StoreU64(offset = off + 8u32, value = w1)
+        let s2 = buf.StoreU64(offset = off + 16u32, value = w2)
+        let s3 = buf.StoreU64(offset = off + 24u32, value = w3)
+        let s4 = buf.StoreU64(offset = off + 32u32, value = 0x3F00_0000_4200_0000u64)
+        let err = ((s0 + s1) + (s2 + s3)) + s4
+        if err != 0u64 then
+            has_error = true
+            ret
+        end
+        cmd_count = cmd_count + 1u32
+        glyph_cmds_emitted = glyph_cmds_emitted + 1u32
+        ret
+    end
+
     mut func AllocPayload
         nbytes : u32
     yields (bool, u32, u32)
@@ -370,6 +410,9 @@ func NewH3dcWriter
     clear_rgba : u32
 yields mut H3dcWriter
     var stage_base : u32 = (buf.byte_length / 4u32) * 3u32
+    if buf.byte_length >= 262_144u32 then
+        stage_base = buf.byte_length / 2u32
+    end
     var c_base : u32 = 0u32
     var p_cap : u32 = 0u32
     var init_err : bool = false
@@ -405,7 +448,343 @@ yields mut H3dcWriter
         glyph_cmds_emitted = 0u32
         compartment_cards_emitted = 0u32
         has_error = init_err
+        atlas_buf = buf
+        has_sans_atlas = false
+        sans_atlas = typo.EmptyHsdfAtlasView()
+        has_mono_atlas = false
+        mono_atlas = typo.EmptyHsdfAtlasView()
+        use_mono = false
     end
+end
+
+func AttachHsdfAtlases
+    w : borrow! H3dcWriter
+    atlas_buf : hw.UxDmaBuf
+    sans_atlas : typo.HsdfAtlasView
+    mono_atlas : typo.HsdfAtlasView
+yields None
+    w.atlas_buf = atlas_buf
+    w.has_sans_atlas = sans_atlas.valid
+    w.sans_atlas = sans_atlas
+    w.has_mono_atlas = mono_atlas.valid
+    w.mono_atlas = mono_atlas
+    w.use_mono = false
+    ret
+end
+
+func HsdfEmPxFromGh
+    gh : i32
+yields i32
+    if gh >= 16 then
+        ret 23
+    elsif gh >= 14 then
+        ret 20
+    elsif gh >= 12 then
+        ret 15
+    elsif gh >= 11 then
+        ret 14
+    elsif gh >= 10 then
+        ret 13
+    end
+    ret 12
+end
+
+func HsdfBaselineFromTop
+    y : i32
+    gh : i32
+    em_px : i32
+yields i32
+    let cap_h = (em_px * 714) / 1000
+    ret y + ((gh + cap_h) / 2)
+end
+
+func HasActiveHsdf
+    w : borrow! H3dcWriter
+yields bool
+    if w.use_mono and w.has_mono_atlas then
+        ret true
+    end
+    if w.has_sans_atlas then
+        ret true
+    end
+    ret w.has_mono_atlas
+end
+
+// Emits a single glyph from the active pre-baked "HSDF" v1 atlas (Noto Sans proportional or Noto Sans Mono)
+// with DMA-tail glyph deduplication, exact 1:1 square-texel aspect ratio, baseline alignment, and 1/256 px pen advance!
+func EmitHsdfChar
+    w : borrow! H3dcWriter
+    ch : u8
+    pen_x_fp : i32
+    baseline_y : i32
+    em_px : i32
+    rgba : u32
+yields i32
+    var is_mono : bool = false
+    var atlas = typo.EmptyHsdfAtlasView()
+    if w.use_mono and w.has_mono_atlas then
+        is_mono = true
+        atlas = w.mono_atlas
+    elsif w.has_sans_atlas then
+        is_mono = false
+        atlas = w.sans_atlas
+    elsif w.has_mono_atlas then
+        is_mono = true
+        atlas = w.mono_atlas
+    else
+        ret pen_x_fp
+    end
+    if (not atlas.valid) or (em_px <= 0) then
+        ret pen_x_fp
+    end
+
+    let slot = typo.MapAsciiToHsdfSlot(ch = ch)
+    if slot < 0 then
+        ret pen_x_fp
+    end
+    let met = typo.ReadHsdfGlyphMetrics(buf = w.atlas_buf, atlas = atlas, slot = slot)
+    if not met.valid then
+        ret pen_x_fp
+    end
+    let upem = atlas.units_per_em.ToI32()
+    if upem <= 0 then
+        ret pen_x_fp
+    end
+
+    if met.has_ink then
+        var c_slot : u32 = slot.ToU32()
+        if is_mono then
+            c_slot = 128u32 + slot.ToU32()
+        end
+        var rel_f32_bits : u32 = 0u32
+        var rel_u32 : u32 = 0u32
+        var cached : bool = false
+        let use_cache = (w.cache_base != 0u32) and (c_slot < 256u32)
+        if use_cache then
+            let c_off = w.cache_base + (c_slot * 4u32)
+            let c_val = w.buf.LoadU32(offset = c_off)
+            if c_val != 0u32 then
+                rel_f32_bits = c_val.BitAnd(other = 0x7FFF_FFFFu32)
+                cached = true
+            end
+        end
+
+        if not cached then
+            let tile_bytes = atlas.tile_size * atlas.tile_size
+            let (ok, new_rel, abs_off) = w.AllocPayload(nbytes = tile_bytes)
+            if not ok then
+                ret pen_x_fp
+            end
+            let src_tile_off = atlas.tiles_off + (met.tile_index * tile_bytes)
+            var cp_err : u64 = 0u64
+            let n_qwords = tile_bytes / 8u32
+            var qi : u32 = 0u32
+            while (qi + 4u32) <= n_qwords do
+                let s_off = src_tile_off + (qi * 8u32)
+                let d_off = abs_off + (qi * 8u32)
+                let v0 = w.atlas_buf.LoadU64(offset = s_off + 0u32)
+                let v1 = w.atlas_buf.LoadU64(offset = s_off + 8u32)
+                let v2 = w.atlas_buf.LoadU64(offset = s_off + 16u32)
+                let v3 = w.atlas_buf.LoadU64(offset = s_off + 24u32)
+                let lf = (v0.BitXor(other = v1)).BitXor(other = (v2.BitXor(other = v3)))
+                if (lf == 0u64) or (lf != 0u64) then
+                    let e0 = w.buf.StoreU64(offset = d_off + 0u32, value = v0)
+                    let e1 = w.buf.StoreU64(offset = d_off + 8u32, value = v1)
+                    let e2 = w.buf.StoreU64(offset = d_off + 16u32, value = v2)
+                    let e3 = w.buf.StoreU64(offset = d_off + 24u32, value = v3)
+                    cp_err = cp_err.BitOr(other = (e0.BitOr(other = e1)).BitOr(other = (e2.BitOr(other = e3))))
+                end
+                if cp_err == 0u64 then
+                    qi = qi + 4u32
+                else
+                    qi = qi + 4u32
+                end
+            end
+            while qi < n_qwords do
+                let s_off = src_tile_off + (qi * 8u32)
+                let d_off = abs_off + (qi * 8u32)
+                let v = w.atlas_buf.LoadU64(offset = s_off)
+                if (v == 0u64) or (v != 0u64) then
+                    cp_err = cp_err.BitOr(other = w.buf.StoreU64(offset = d_off, value = v))
+                end
+                if cp_err == 0u64 then
+                    qi = qi + 1u32
+                else
+                    qi = qi + 1u32
+                end
+            end
+            var bi : u32 = n_qwords * 8u32
+            while bi < tile_bytes do
+                let bv = w.atlas_buf.LoadU8(offset = src_tile_off + bi)
+                if (bv == 0u8) or (bv != 0u8) then
+                    cp_err = cp_err.BitOr(other = w.buf.StoreU8(offset = abs_off + bi, value = bv))
+                end
+                if cp_err == 0u64 then
+                    bi = bi + 1u32
+                else
+                    bi = bi + 1u32
+                end
+            end
+            if cp_err != 0u64 then
+                w.has_error = true
+                ret pen_x_fp
+            end
+            rel_u32 = new_rel
+            rel_f32_bits = hw.F64ToF32Bits(val = new_rel.ToF64())
+            if use_cache then
+                let c_off = w.cache_base + (c_slot * 4u32)
+                let wc = w.buf.StoreU32(offset = c_off, value = rel_f32_bits.BitOr(other = 0x8000_0000u32))
+                if wc != 0u64 then
+                    w.has_error = true
+                end
+            end
+        end
+
+        let x0_fp = ((met.tile_x0_fu * em_px) * 256) / upem
+        let dst_x = typo.RoundDiv256(fp = pen_x_fp + x0_fp)
+        let dst_y = baseline_y - typo.ScaleFuRounded(fu = met.tile_y_top_fu, em_px = em_px, upem = upem)
+        var dst_w : i32 = typo.ScaleFuRounded(fu = met.tile_w_fu, em_px = em_px, upem = upem)
+        var dst_h : i32 = typo.ScaleFuRounded(fu = met.tile_h_fu, em_px = em_px, upem = upem)
+        if dst_w < 1 then dst_w = 1 end
+        if dst_h < 1 then dst_h = 1 end
+
+        if atlas.tile_size == 32u32 then
+            w.EmitHsdfGlyph32Fast(x = dst_x, y = dst_y, gw = dst_w, gh = dst_h, rgba = rgba, rel_off_f32_bits = rel_f32_bits)
+        else
+            let rel_f = hw.F32BitsToF64(bits = rel_f32_bits)
+            w.EmitRaw(
+                opcode = OpDrawSdfGlyph(), flags = 0u16,
+                a0 = dst_x, a1 = dst_y, a2 = dst_w, a3 = dst_h,
+                rgba = rgba, f0 = rel_f, f1 = atlas.tile_size.ToF64(), f2 = atlas.tile_size.ToF64(), f3 = 0.5)
+            w.glyph_cmds_emitted = w.glyph_cmds_emitted + 1u32
+        end
+    end
+
+    var adv_fp : i32 = 0
+    if met.advance_fu > 0 then
+        adv_fp = (((met.advance_fu * em_px) * 256) + (upem / 2)) / upem
+    end
+    ret pen_x_fp + adv_fp
+end
+
+func EmitHsdfWordFp
+    w : borrow! H3dcWriter
+    word : u64
+    pen_x_fp : i32
+    baseline_y : i32
+    em_px : i32
+    rgba : u32
+yields i32
+    var cur_fp : i32 = pen_x_fp
+    var k : i32 = 0
+    while k < 8 do
+        let ch = word.Shr(bits = (k * 8).ToU32()).BitAnd(other = 0xFFu64).ToU8()
+        if ch == 0u8 then
+            ret cur_fp
+        end
+        cur_fp = EmitHsdfChar(w = borrow! w, ch = ch, pen_x_fp = cur_fp, baseline_y = baseline_y, em_px = em_px, rgba = rgba)
+        if w.cmd_count == 0u32 then
+            k = k + 1
+        else
+            k = k + 1
+        end
+    end
+    ret cur_fp
+end
+
+func CountWordChars
+    word : u64
+yields i32
+    var k : i32 = 0
+    while k < 8 do
+        if word.Shr(bits = (k * 8).ToU32()).BitAnd(other = 0xFFu64) == 0u64 then
+            ret k
+        end
+        k = k + 1
+    end
+    ret 8
+end
+
+func MeasureWordActiveFp
+    w : borrow! H3dcWriter
+    word : u64
+    em_px : i32
+yields i32
+    if w.use_mono and w.has_mono_atlas then
+        ret typo.MeasureHsdfWordFp(buf = w.atlas_buf, atlas = w.mono_atlas, word = word, em_px = em_px)
+    elsif w.has_sans_atlas then
+        ret typo.MeasureHsdfWordFp(buf = w.atlas_buf, atlas = w.sans_atlas, word = word, em_px = em_px)
+    elsif w.has_mono_atlas then
+        ret typo.MeasureHsdfWordFp(buf = w.atlas_buf, atlas = w.mono_atlas, word = word, em_px = em_px)
+    end
+    ret 0
+end
+
+func MeasureText1Px
+    w : borrow! H3dcWriter
+    w0 : u64
+    gh : i32
+    step : i32
+yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        ret typo.RoundDiv256(fp = MeasureWordActiveFp(w = borrow! w, word = w0, em_px = em))
+    end
+    ret CountWordChars(word = w0) * step
+end
+
+func MeasureText2Px
+    w : borrow! H3dcWriter
+    w0 : u64
+    w1 : u64
+    gh : i32
+    step : i32
+yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let fp0 = MeasureWordActiveFp(w = borrow! w, word = w0, em_px = em)
+        let fp1 = MeasureWordActiveFp(w = borrow! w, word = w1, em_px = em)
+        ret typo.RoundDiv256(fp = fp0 + fp1)
+    end
+    ret (CountWordChars(word = w0) + CountWordChars(word = w1)) * step
+end
+
+func MeasureText3Px
+    w : borrow! H3dcWriter
+    w0 : u64
+    w1 : u64
+    w2 : u64
+    gh : i32
+    step : i32
+yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let fp0 = MeasureWordActiveFp(w = borrow! w, word = w0, em_px = em)
+        let fp1 = MeasureWordActiveFp(w = borrow! w, word = w1, em_px = em)
+        let fp2 = MeasureWordActiveFp(w = borrow! w, word = w2, em_px = em)
+        ret typo.RoundDiv256(fp = (fp0 + fp1) + fp2)
+    end
+    ret ((CountWordChars(word = w0) + CountWordChars(word = w1)) + CountWordChars(word = w2)) * step
+end
+
+func MeasureText4Px
+    w : borrow! H3dcWriter
+    w0 : u64
+    w1 : u64
+    w2 : u64
+    w3 : u64
+    gh : i32
+    step : i32
+yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let fp0 = MeasureWordActiveFp(w = borrow! w, word = w0, em_px = em)
+        let fp1 = MeasureWordActiveFp(w = borrow! w, word = w1, em_px = em)
+        let fp2 = MeasureWordActiveFp(w = borrow! w, word = w2, em_px = em)
+        let fp3 = MeasureWordActiveFp(w = borrow! w, word = w3, em_px = em)
+        ret typo.RoundDiv256(fp = (fp0 + fp1) + (fp2 + fp3))
+    end
+    ret (((CountWordChars(word = w0) + CountWordChars(word = w1)) + CountWordChars(word = w2)) + CountWordChars(word = w3)) * step
 end
 
 // Lean micro-SDF character emitter (ZERO font_buf / font struct arguments!) with DMA-tail deduplication!
@@ -418,6 +797,12 @@ func EmitMicroChar
     gh : i32
     rgba : u32
 yields None
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        let _ = EmitHsdfChar(w = borrow! w, ch = ch, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+        ret
+    end
     if ch == 32u8 then
         ret
     end
@@ -459,8 +844,8 @@ yields None
     ret
 end
 
-// Emits a single ASCII character via DrawSdfGlyph (0x04), using real HVGF contours if `use_hvgf_font` is true
-// or EmitMicroChar otherwise.
+// Emits a single ASCII character via DrawSdfGlyph (0x04), using HSDF atlas if active,
+// real HVGF contours if `use_hvgf_font` is true, or EmitMicroChar otherwise.
 func EmitCharSdf
     w : borrow! H3dcWriter
     font_buf : hw.UxDmaBuf
@@ -473,6 +858,12 @@ func EmitCharSdf
     gh : i32
     rgba : u32
 yields None
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        let _ = EmitHsdfChar(w = borrow! w, ch = ch, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+        ret
+    end
     if ch == 32u8 then
         ret
     end
@@ -527,7 +918,7 @@ yields None
     ret
 end
 
-// Emits up to 8 little-endian packed ASCII bytes from `word` using lean EmitMicroChar with strict SWI barrier!
+// Emits up to 8 little-endian packed ASCII bytes from `word` using HSDF proportional/mono atlas or micro fallback!
 func EmitMicro8
     w : borrow! H3dcWriter
     word : u64
@@ -538,6 +929,12 @@ func EmitMicro8
     step : i32
     rgba : u32
 yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        let end_fp = EmitHsdfWordFp(w = borrow! w, word = word, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+        ret typo.RoundDiv256(fp = end_fp)
+    end
     var cx : i32 = x
     var k : i32 = 0
     while k < 8 do
@@ -582,6 +979,13 @@ func EmitText2
     step : i32
     rgba : u32
 yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        let fp1 = EmitHsdfWordFp(w = borrow! w, word = w0, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp2 = EmitHsdfWordFp(w = borrow! w, word = w1, pen_x_fp = fp1, baseline_y = base_y, em_px = em, rgba = rgba)
+        ret typo.RoundDiv256(fp = fp2)
+    end
     let x1 = EmitMicro8(w = borrow! w, word = w0, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
     ret EmitMicro8(w = borrow! w, word = w1, x = x1, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
 end
@@ -598,6 +1002,14 @@ func EmitText3
     step : i32
     rgba : u32
 yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        let fp1 = EmitHsdfWordFp(w = borrow! w, word = w0, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp2 = EmitHsdfWordFp(w = borrow! w, word = w1, pen_x_fp = fp1, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp3 = EmitHsdfWordFp(w = borrow! w, word = w2, pen_x_fp = fp2, baseline_y = base_y, em_px = em, rgba = rgba)
+        ret typo.RoundDiv256(fp = fp3)
+    end
     let x1 = EmitMicro8(w = borrow! w, word = w0, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
     let x2 = EmitMicro8(w = borrow! w, word = w1, x = x1, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
     ret EmitMicro8(w = borrow! w, word = w2, x = x2, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
@@ -616,6 +1028,15 @@ func EmitText4
     step : i32
     rgba : u32
 yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        let fp1 = EmitHsdfWordFp(w = borrow! w, word = w0, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp2 = EmitHsdfWordFp(w = borrow! w, word = w1, pen_x_fp = fp1, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp3 = EmitHsdfWordFp(w = borrow! w, word = w2, pen_x_fp = fp2, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp4 = EmitHsdfWordFp(w = borrow! w, word = w3, pen_x_fp = fp3, baseline_y = base_y, em_px = em, rgba = rgba)
+        ret typo.RoundDiv256(fp = fp4)
+    end
     let x1 = EmitMicro8(w = borrow! w, word = w0, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
     let x2 = EmitMicro8(w = borrow! w, word = w1, x = x1, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
     let x3 = EmitMicro8(w = borrow! w, word = w2, x = x2, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
@@ -636,6 +1057,16 @@ func EmitText5
     step : i32
     rgba : u32
 yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        let fp1 = EmitHsdfWordFp(w = borrow! w, word = w0, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp2 = EmitHsdfWordFp(w = borrow! w, word = w1, pen_x_fp = fp1, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp3 = EmitHsdfWordFp(w = borrow! w, word = w2, pen_x_fp = fp2, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp4 = EmitHsdfWordFp(w = borrow! w, word = w3, pen_x_fp = fp3, baseline_y = base_y, em_px = em, rgba = rgba)
+        let fp5 = EmitHsdfWordFp(w = borrow! w, word = w4, pen_x_fp = fp4, baseline_y = base_y, em_px = em, rgba = rgba)
+        ret typo.RoundDiv256(fp = fp5)
+    end
     let x1 = EmitMicro8(w = borrow! w, word = w0, x = x, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
     let x2 = EmitMicro8(w = borrow! w, word = w1, x = x1, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
     let x3 = EmitMicro8(w = borrow! w, word = w2, x = x2, y = y, gw = gw, gh = gh, step = step, rgba = rgba)
@@ -661,18 +1092,43 @@ yields i32
     if count > max_chars then
         count = max_chars
     end
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        var pen_fp : i32 = x * 256
+        var i : u32 = 0u32
+        while i < count do
+            if offset < src.byte_length then
+                if i < (src.byte_length - offset) then
+                    let ch = src.LoadU8(offset = offset + i)
+                    if ch == 0u8 then
+                        ret typo.RoundDiv256(fp = pen_fp)
+                    end
+                    pen_fp = EmitHsdfChar(w = borrow! w, ch = ch, pen_x_fp = pen_fp, baseline_y = base_y, em_px = em, rgba = rgba)
+                end
+            end
+            if w.cmd_count == 0u32 then
+                i = i + 1u32
+            else
+                i = i + 1u32
+            end
+        end
+        ret typo.RoundDiv256(fp = pen_fp)
+    end
     var cx : i32 = x
     var i : u32 = 0u32
     while i < count do
-        if (offset + i) < src.byte_length then
-            let ch = src.LoadU8(offset = offset + i)
-            if ch == 0u8 then
-                ret cx
+        if offset < src.byte_length then
+            if i < (src.byte_length - offset) then
+                let ch = src.LoadU8(offset = offset + i)
+                if ch == 0u8 then
+                    ret cx
+                end
+                if ch != 32u8 then
+                    EmitMicroChar(w = borrow! w, ch = ch, x = cx, y = y, gw = gw, gh = gh, rgba = rgba)
+                end
+                cx = cx + step
             end
-            if ch != 32u8 then
-                EmitMicroChar(w = borrow! w, ch = ch, x = cx, y = y, gw = gw, gh = gh, rgba = rgba)
-            end
-            cx = cx + step
         end
         if w.cmd_count == 0u32 then
             i = i + 1u32
@@ -803,7 +1259,14 @@ func EmitU32Dec
     step : i32
     rgba : u32
 yields i32
+    let use_hsdf = HasActiveHsdf(w = borrow! w)
+    let em = HsdfEmPxFromGh(gh = gh)
+    let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
     if val == 0u32 then
+        if use_hsdf then
+            let end_fp = EmitHsdfChar(w = borrow! w, ch = 48u8, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+            ret typo.RoundDiv256(fp = end_fp)
+        end
         EmitMicroChar(w = borrow! w, ch = 48u8, x = x, y = y, gw = gw, gh = gh, rgba = rgba)
         ret x + step
     end
@@ -816,6 +1279,19 @@ yields i32
         digs[idx] = d.AddWrap(other = 48u8)
         cur = cur / 10u32
         n = n + 1
+    end
+    if use_hsdf then
+        var pen_fp : i32 = x * 256
+        var i : i32 = n - 1
+        while i >= 0 do
+            pen_fp = EmitHsdfChar(w = borrow! w, ch = digs[i], pen_x_fp = pen_fp, baseline_y = base_y, em_px = em, rgba = rgba)
+            if w.cmd_count == 0u32 then
+                i = i - 1
+            else
+                i = i - 1
+            end
+        end
+        ret typo.RoundDiv256(fp = pen_fp)
     end
     var cx : i32 = x
     var i : i32 = n - 1
@@ -842,11 +1318,19 @@ func EmitI64Dec
     step : i32
     rgba : u32
 yields i32
+    let use_hsdf = HasActiveHsdf(w = borrow! w)
+    let em = HsdfEmPxFromGh(gh = gh)
+    let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+    var pen_fp : i32 = x * 256
     var cx : i32 = x
     var mag : u64 = 0u64
     if val < 0i64 then
-        EmitMicroChar(w = borrow! w, ch = 45u8, x = cx, y = y, gw = gw, gh = gh, rgba = rgba)
-        cx = cx + step
+        if use_hsdf then
+            pen_fp = EmitHsdfChar(w = borrow! w, ch = 45u8, pen_x_fp = pen_fp, baseline_y = base_y, em_px = em, rgba = rgba)
+        else
+            EmitMicroChar(w = borrow! w, ch = 45u8, x = cx, y = y, gw = gw, gh = gh, rgba = rgba)
+            cx = cx + step
+        end
         if val == (-9223372036854775807i64 - 1i64) then
             mag = 9223372036854775808u64
         else
@@ -856,6 +1340,10 @@ yields i32
         mag = val.ToU64()
     end
     if mag == 0u64 then
+        if use_hsdf then
+            pen_fp = EmitHsdfChar(w = borrow! w, ch = 48u8, pen_x_fp = pen_fp, baseline_y = base_y, em_px = em, rgba = rgba)
+            ret typo.RoundDiv256(fp = pen_fp)
+        end
         EmitMicroChar(w = borrow! w, ch = 48u8, x = cx, y = y, gw = gw, gh = gh, rgba = rgba)
         ret cx + step
     end
@@ -868,6 +1356,18 @@ yields i32
         digs[idx] = d.AddWrap(other = 48u8)
         cur = cur / 10u64
         n = n + 1
+    end
+    if use_hsdf then
+        var i : i32 = n - 1
+        while i >= 0 do
+            pen_fp = EmitHsdfChar(w = borrow! w, ch = digs[i], pen_x_fp = pen_fp, baseline_y = base_y, em_px = em, rgba = rgba)
+            if w.cmd_count == 0u32 then
+                i = i - 1
+            else
+                i = i - 1
+            end
+        end
+        ret typo.RoundDiv256(fp = pen_fp)
     end
     var i : i32 = n - 1
     while i >= 0 do
@@ -893,6 +1393,27 @@ func EmitHex32
     step : i32
     rgba : u32
 yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        var pen_fp : i32 = x * 256
+        var i : i32 = 0
+        while i < 8 do
+            let shift = ((7 - i) * 4).ToU32()
+            let nib = val.Shr(bits = shift).BitAnd(other = 0xFu32).ToU8()
+            var ch : u8 = 48u8.AddWrap(other = nib)
+            if nib >= 10u8 then
+                ch = 55u8.AddWrap(other = nib)
+            end
+            pen_fp = EmitHsdfChar(w = borrow! w, ch = ch, pen_x_fp = pen_fp, baseline_y = base_y, em_px = em, rgba = rgba)
+            if w.cmd_count == 0u32 then
+                i = i + 1
+            else
+                i = i + 1
+            end
+        end
+        ret typo.RoundDiv256(fp = pen_fp)
+    end
     var cx : i32 = x
     var i : i32 = 0
     while i < 8 do
@@ -993,19 +1514,23 @@ yields None
 
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 164, a1 = 8, a2 = 52, a3 = 22, rgba = pal.pill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 164, a1 = 8, a2 = 52, a3 = 22, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000005345544F4Eu64, x = 172, y = 14, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    let notes_w = MeasureText1Px(w = borrow! w, w0 = 0x0000005345544F4Eu64, gh = 9, step = 7)
+    let _ = EmitText1(w = borrow! w, w0 = 0x0000005345544F4Eu64, x = 164 + ((52 - notes_w) / 2), y = 14, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
 
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 220, a1 = 8, a2 = 44, a3 = 22, rgba = pal.pill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 220, a1 = 8, a2 = 44, a3 = 22, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000000000474F4Cu64, x = 232, y = 14, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    let log_w = MeasureText1Px(w = borrow! w, w0 = 0x0000000000474F4Cu64, gh = 9, step = 7)
+    let _ = EmitText1(w = borrow! w, w0 = 0x0000000000474F4Cu64, x = 220 + ((44 - log_w) / 2), y = 14, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
 
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 268, a1 = 8, a2 = 48, a3 = 22, rgba = pal.pill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 268, a1 = 8, a2 = 48, a3 = 22, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000000045444F43u64, x = 278, y = 14, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    let code_w = MeasureText1Px(w = borrow! w, w0 = 0x0000000045444F43u64, gh = 9, step = 7)
+    let _ = EmitText1(w = borrow! w, w0 = 0x0000000045444F43u64, x = 268 + ((48 - code_w) / 2), y = 14, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
 
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 320, a1 = 8, a2 = 48, a3 = 22, rgba = pal.pill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 320, a1 = 8, a2 = 48, a3 = 22, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000000054534948u64, x = 330, y = 14, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+    let hist_w = MeasureText1Px(w = borrow! w, w0 = 0x0000000054534948u64, gh = 9, step = 7)
+    let _ = EmitText1(w = borrow! w, w0 = 0x0000000054534948u64, x = 320 + ((48 - hist_w) / 2), y = 14, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
 
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 8, a1 = 38, a2 = 374, a3 = 1, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 8, a1 = 44, a2 = 374, a3 = 468, rgba = pal.content_well, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
@@ -1044,11 +1569,15 @@ yields None
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 22, a1 = 80, a2 = 346, a3 = 2, rgba = pal.chrome, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
     let bx = EmitText1(w = borrow! w, w0 = 0x0023203A544F4F42u64, x = 22, y = 98, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    w.use_mono = true
     let _ = EmitU32Dec(w = borrow! w, val = ui.boot_count, x = bx, y = 98, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+    w.use_mono = false
 
     let nx = EmitText1(w = borrow! w, w0 = 0x0000203A45444F4Eu64, x = 22, y = 132, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
     let node_prefix = ui.node_id_hi.Shr(bits = 32u32).ToU32()
+    w.use_mono = true
     let _ = EmitHex32(w = borrow! w, val = node_prefix, x = nx, y = 132, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+    w.use_mono = false
 
     let px0 = EmitText2(w = borrow! w, w0 = 0x3A414E4F53524550u64, w1 = 0x0000000000000020u64, x = 22, y = 166, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
     if has_ram_buf and (ui.local_persona_count > 0u32) then
@@ -1067,24 +1596,45 @@ yields None
     end
 
     let ex0 = EmitText2(w = borrow! w, w0 = 0x44454C4C4F524E45u64, w1 = 0x000000000000203Au64, x = 22, y = 234, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    w.use_mono = true
     let _ = EmitU32Dec(w = borrow! w, val = ui.local_persona_count, x = ex0, y = 234, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+    w.use_mono = false
 
     let fx = EmitText2(w = borrow! w, w0 = 0x4545502050494C46u64, w1 = 0x00000000203A5352u64, x = 22, y = 268, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    w.use_mono = true
     let _ = EmitU32Dec(w = borrow! w, val = ui.flip_peers, x = fx, y = 268, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    w.use_mono = false
 
     let hx = EmitText2(w = borrow! w, w0 = 0x4F4C4220424F4A48u64, w1 = 0x203A585220534B43u64, x = 22, y = 302, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    w.use_mono = true
     let _ = EmitU32Dec(w = borrow! w, val = ui.hjob_blocks_rx, x = hx, y = 302, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
 
     let (utc_len, utc_bytes) = FormatGregorianUtcLabel(jd = jd)
-    var ui_c : i32 = 0
-    while ui_c < utc_len do
-        EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 22 + (ui_c * 9), y = 342, gw = 7, gh = 11, rgba = pal.secondary_text)
-        if w.cmd_count == 0u32 then
-            ui_c = ui_c + 1
-        else
-            ui_c = ui_c + 1
+    if HasActiveHsdf(w = borrow! w) then
+        let utc_em = HsdfEmPxFromGh(gh = 11)
+        let utc_base = HsdfBaselineFromTop(y = 342, gh = 11, em_px = utc_em)
+        var utc_fp : i32 = 22 * 256
+        var ui_c : i32 = 0
+        while ui_c < utc_len do
+            utc_fp = EmitHsdfChar(w = borrow! w, ch = utc_bytes[ui_c], pen_x_fp = utc_fp, baseline_y = utc_base, em_px = utc_em, rgba = pal.secondary_text)
+            if w.cmd_count == 0u32 then
+                ui_c = ui_c + 1
+            else
+                ui_c = ui_c + 1
+            end
+        end
+    else
+        var ui_c : i32 = 0
+        while ui_c < utc_len do
+            EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 22 + (ui_c * 9), y = 342, gw = 7, gh = 11, rgba = pal.secondary_text)
+            if w.cmd_count == 0u32 then
+                ui_c = ui_c + 1
+            else
+                ui_c = ui_c + 1
+            end
         end
     end
+    w.use_mono = false
 
     DrawFooterBadge3(w = borrow! w, pill_col = pal.pill, border_col = pal.border, txt_col = pal.secondary_text, w0 = 0x5020444952425948u64, w1 = 0x5620544F4F422051u64, w2 = 0x0044454946495245u64)
     ret
@@ -1096,10 +1646,12 @@ func DrawAppJournalMesh
     ui : ShellUiRenderState
 yields None
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 56, a2 = 88, a3 = 26, rgba = pal.accent, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000005345544F4Eu64, x = 44, y = 64, gw = 7, gh = 10, step = 8, rgba = pal.btn_text)
+    let jn_w = MeasureText1Px(w = borrow! w, w0 = 0x0000005345544F4Eu64, gh = 10, step = 8)
+    let _ = EmitText1(w = borrow! w, w0 = 0x0000005345544F4Eu64, x = 22 + ((88 - jn_w) / 2), y = 64, gw = 7, gh = 10, step = 8, rgba = pal.btn_text)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 118, a1 = 56, a2 = 112, a3 = 26, rgba = pal.pill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 118, a1 = 56, a2 = 112, a3 = 26, rgba = pal.border, f0 = 6.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText2(w = borrow! w, w0 = 0x454546204853454Du64, w1 = 0x0000000000000044u64, x = 136, y = 64, gw = 7, gh = 10, step = 8, rgba = pal.secondary_text)
+    let jm_w = MeasureText2Px(w = borrow! w, w0 = 0x454546204853454Du64, w1 = 0x0000000000000044u64, gh = 10, step = 8)
+    let _ = EmitText2(w = borrow! w, w0 = 0x454546204853454Du64, w1 = 0x0000000000000044u64, x = 118 + ((112 - jm_w) / 2), y = 64, gw = 7, gh = 10, step = 8, rgba = pal.secondary_text)
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 22, a1 = 92, a2 = 346, a3 = 2, rgba = pal.chrome, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
     let _ = EmitText3(w = borrow! w, w0 = 0x4554505952434E45u64, w1 = 0x494C462D51502044u64, w2 = 0x00004853454D2050u64, x = 22, y = 112, gw = 7, gh = 11, step = 9, rgba = pal.accent)
@@ -1264,23 +1816,30 @@ yields None
 
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 96, a2 = 346, a3 = 152, rgba = pal.code_bg, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 96, a2 = 346, a3 = 152, rgba = pal.border, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    w.use_mono = true
     let _ = EmitText3(w = borrow! w, w0 = 0x49414D20434E5546u64, w1 = 0x53444C454959204Eu64, w2 = 0x0000000032334920u64, x = 36, y = 114, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
     let _ = EmitText2(w = borrow! w, w0 = 0x20412054454C2020u64, w1 = 0x0037202A2036203Du64, x = 36, y = 146, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
     let _ = EmitText2(w = borrow! w, w0 = 0x2041205445522020u64, w1 = 0x000000003835202Bu64, x = 36, y = 178, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
     let _ = EmitText1(w = borrow! w, w0 = 0x0000000000444E45u64, x = 36, y = 210, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+    w.use_mono = false
 
     if ui.live_code_runs > 0u32 then
         let rx1 = EmitText1(w = borrow! w, w0 = 0x0000203A534E5552u64, x = 22, y = 272, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+        w.use_mono = true
         let rx2 = EmitU32Dec(w = borrow! w, val = ui.live_code_runs, x = rx1, y = 272, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+        w.use_mono = false
         let rx3 = EmitText1(w = borrow! w, w0 = 0x00203A5345522020u64, x = rx2, y = 272, gw = 7, gh = 11, step = 9, rgba = pal.primary_text)
+        w.use_mono = true
         let _ = EmitI64Dec(w = borrow! w, val = ui.live_code_last_result, x = rx3, y = 272, gw = 7, gh = 11, step = 9, rgba = pal.accent)
+        w.use_mono = false
     else
         let _ = EmitText2(w = borrow! w, w0 = 0x5552204B43494C43u64, w1 = 0x00574F4C4542204Eu64, x = 22, y = 272, gw = 7, gh = 11, step = 9, rgba = pal.secondary_text)
     end
 
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 316, a2 = 346, a3 = 48, rgba = pal.amber_btn, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 22, a1 = 316, a2 = 346, a3 = 48, rgba = pal.border, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let _ = EmitText3(w = borrow! w, w0 = 0x4C204E4F204E5552u64, w1 = 0x4320524441524541u64, w2 = 0x0000000000504948u64, x = 104, y = 335, gw = 7, gh = 11, step = 9, rgba = pal.btn_text)
+    let run_w = MeasureText3Px(w = borrow! w, w0 = 0x4C204E4F204E5552u64, w1 = 0x4320524441524541u64, w2 = 0x0000000000504948u64, gh = 11, step = 9)
+    let _ = EmitText3(w = borrow! w, w0 = 0x4C204E4F204E5552u64, w1 = 0x4320524441524541u64, w2 = 0x0000000000504948u64, x = 22 + ((346 - run_w) / 2), y = 335, gw = 7, gh = 11, step = 9, rgba = pal.btn_text)
 
     DrawFooterBadge3(w = borrow! w, pill_col = pal.pill, border_col = pal.border, txt_col = pal.secondary_text, w0 = 0x444554414C4F5349u64, w1 = 0x584F42444E415320u64, w2 = 0x0000005049484320u64)
     ret
@@ -1336,7 +1895,7 @@ yields None
     ret
 end
 
-// Emits a single HVGF-capable 8-byte word (used only for Vault title when use_hvgf_font=true).
+// Emits a single HVGF-capable 8-byte word (routes through HSDF when active, or HVGF/micro otherwise).
 func EmitHvgfOrMicro8
     w : borrow! H3dcWriter
     font_buf : hw.UxDmaBuf
@@ -1350,6 +1909,12 @@ func EmitHvgfOrMicro8
     step : i32
     rgba : u32
 yields i32
+    if HasActiveHsdf(w = borrow! w) then
+        let em = HsdfEmPxFromGh(gh = gh)
+        let base_y = HsdfBaselineFromTop(y = y, gh = gh, em_px = em)
+        let end_fp = EmitHsdfWordFp(w = borrow! w, word = word, pen_x_fp = x * 256, baseline_y = base_y, em_px = em, rgba = rgba)
+        ret typo.RoundDiv256(fp = end_fp)
+    end
     var cx : i32 = x
     var k : i32 = 0
     while k < 8 do
@@ -1409,18 +1974,40 @@ yields None
     var shown : i32 = dot_count.ToI32()
     if shown > max_dots then shown = max_dots end
     if shown < 0 then shown = 0 end
-    let dot_y = y + ((bh - 12) / 2)
-    var d : i32 = 0
-    while d < shown do
-        EmitMicroChar(w = borrow! w, ch = 7u8, x = (x + 10) + (d * 11), y = dot_y, gw = 8, gh = 12, rgba = dot_col)
-        if w.cmd_count == 0u32 then
-            d = d + 1
-        else
-            d = d + 1
+    var caret_x : i32 = x + 11
+    if HasActiveHsdf(w = borrow! w) then
+        let dot_em = 15
+        let dot_base = y + ((bh + 8) / 2)
+        var pen_fp : i32 = (x + 10) * 256
+        var d : i32 = 0
+        while d < shown do
+            let next_fp = EmitHsdfChar(w = borrow! w, ch = 7u8, pen_x_fp = pen_fp, baseline_y = dot_base, em_px = dot_em, rgba = dot_col)
+            if (next_fp - pen_fp) < (10 * 256) then
+                pen_fp = pen_fp + (10 * 256)
+            else
+                pen_fp = next_fp + 256
+            end
+            if w.cmd_count == 0u32 then
+                d = d + 1
+            else
+                d = d + 1
+            end
         end
+        caret_x = typo.RoundDiv256(fp = pen_fp) + 1
+    else
+        let dot_y = y + ((bh - 12) / 2)
+        var d : i32 = 0
+        while d < shown do
+            EmitMicroChar(w = borrow! w, ch = 7u8, x = (x + 10) + (d * 11), y = dot_y, gw = 8, gh = 12, rgba = dot_col)
+            if w.cmd_count == 0u32 then
+                d = d + 1
+            else
+                d = d + 1
+            end
+        end
+        caret_x = (x + 10) + (shown * 11) + 1
     end
     if ((not disabled) and focused) and ((tick_seq % 30u32) < 22u32) then
-        let caret_x = (x + 10) + (shown * 11) + 1
         if caret_x < ((x + bw) - 8) then
             w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = caret_x, a1 = y + 6, a2 = 2, a3 = bh - 12, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         end
@@ -1484,22 +2071,42 @@ yields None
 
     // Subtle top-left monospace live UTC clock (starting at x=24 so (16,16) stays pure backdrop!)
     let (utc_len, utc_bytes) = FormatGregorianUtcLabel(jd = jd)
-    var ui_c : i32 = 0
-    while (ui_c < utc_len) and ((24 + (ui_c * 9)) < (vp_w - 255)) do
-        EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 24 + (ui_c * 9), y = 12, gw = 8, gh = 12, rgba = pal.secondary_text)
-        if w.cmd_count == 0u32 then
-            ui_c = ui_c + 1
-        else
-            ui_c = ui_c + 1
+    w.use_mono = true
+    if HasActiveHsdf(w = borrow! w) then
+        let clk_em = HsdfEmPxFromGh(gh = 12)
+        let clk_base = HsdfBaselineFromTop(y = 12, gh = 12, em_px = clk_em)
+        var clk_fp : i32 = 24 * 256
+        let clk_lim_fp = (vp_w - 255) * 256
+        var ui_c : i32 = 0
+        while (ui_c < utc_len) and (clk_fp < clk_lim_fp) do
+            clk_fp = EmitHsdfChar(w = borrow! w, ch = utc_bytes[ui_c], pen_x_fp = clk_fp, baseline_y = clk_base, em_px = clk_em, rgba = pal.secondary_text)
+            if w.cmd_count == 0u32 then
+                ui_c = ui_c + 1
+            else
+                ui_c = ui_c + 1
+            end
+        end
+    else
+        var ui_c : i32 = 0
+        while (ui_c < utc_len) and ((24 + (ui_c * 9)) < (vp_w - 255)) do
+            EmitMicroChar(w = borrow! w, ch = utc_bytes[ui_c], x = 24 + (ui_c * 9), y = 12, gw = 8, gh = 12, rgba = pal.secondary_text)
+            if w.cmd_count == 0u32 then
+                ui_c = ui_c + 1
+            else
+                ui_c = ui_c + 1
+            end
         end
     end
+    w.use_mono = false
 
     // Subtle top-right hardware/mesh readiness badge ("Laeradr 16x16 - FLIP Mesh" / "Laeradr 8x8 - FLIP Mesh")
     if vp_w >= 640 then
         if ui.tile_count == 64u32 then
-            let _ = EmitText3(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x4C46202D20387838u64, w2 = 0x006873654D205049u64, x = vp_w - 230, y = 12, gw = 8, gh = 12, step = 9, rgba = pal.secondary_text)
+            let bw8 = MeasureText3Px(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x4C46202D20387838u64, w2 = 0x006873654D205049u64, gh = 12, step = 9)
+            let _ = EmitText3(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x4C46202D20387838u64, w2 = 0x006873654D205049u64, x = (vp_w - 24) - bw8, y = 12, gw = 8, gh = 12, step = 9, rgba = pal.secondary_text)
         else
-            let _ = EmitText4(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x202D203631783631u64, w2 = 0x73654D2050494C46u64, w3 = 0x0000000000000068u64, x = vp_w - 248, y = 12, gw = 8, gh = 12, step = 9, rgba = pal.secondary_text)
+            let bw16 = MeasureText4Px(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x202D203631783631u64, w2 = 0x73654D2050494C46u64, w3 = 0x0000000000000068u64, gh = 12, step = 9)
+            let _ = EmitText4(w = borrow! w, w0 = 0x207264617265614Cu64, w1 = 0x202D203631783631u64, w2 = 0x73654D2050494C46u64, w3 = 0x0000000000000068u64, x = (vp_w - 24) - bw16, y = 12, gw = 8, gh = 12, step = 9, rgba = pal.secondary_text)
         end
     end
 
@@ -1578,7 +2185,7 @@ yields None
     end
 
     // LOCAL Section Header
-    let _ = EmitText1(w = borrow! w, w0 = 0x0000004C41434F4Cu64, x = lay.lx + 2, y = lay.list_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+    let _ = EmitText1(w = borrow! w, w0 = 0x0000004C41434F4Cu64, x = lay.lx + 2, y = lay.list_y - 16, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
 
     var cur_y : i32 = lay.list_y
     let list_bottom = lay.new_btn_y - 8
@@ -1691,7 +2298,8 @@ yields None
                     // Subtle "Remote" pill
                     let pill_x = (lay.lx + lay.lw) - 60
                     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = pill_x, a1 = cur_y + 4, a2 = 56, a3 = 16, rgba = pal.chrome, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-                    let _ = EmitText1(w = borrow! w, w0 = 0x000065746F6D6552u64, x = pill_x + 4, y = cur_y + 7, gw = 7, gh = 10, step = 8, rgba = r_pill_fg)
+                    let rem_w = MeasureText1Px(w = borrow! w, w0 = 0x000065746F6D6552u64, gh = 10, step = 8)
+                    let _ = EmitText1(w = borrow! w, w0 = 0x000065746F6D6552u64, x = pill_x + ((56 - rem_w) / 2), y = cur_y + 7, gw = 7, gh = 10, step = 8, rgba = r_pill_fg)
                     cur_y = cur_y + lay.row_step
                 end
                 if w.cmd_count == 0u32 then
@@ -1719,7 +2327,8 @@ yields None
     end
     let nb_ty = lay.new_btn_y + ((lay.new_btn_h - 12) / 2)
     // "+ New Persona"
-    let _ = EmitText2(w = borrow! w, w0 = 0x65502077654E202Bu64, w1 = 0x000000616E6F7372u64, x = lay.lx + 14, y = nb_ty, gw = 8, gh = 12, step = 9, rgba = new_btn_txt)
+    let nb_w = MeasureText2Px(w = borrow! w, w0 = 0x65502077654E202Bu64, w1 = 0x000000616E6F7372u64, gh = 12, step = 9)
+    let _ = EmitText2(w = borrow! w, w0 = 0x65502077654E202Bu64, w1 = 0x000000616E6F7372u64, x = lay.lx + ((lay.lw - nb_w) / 2), y = nb_ty, gw = 8, gh = 12, step = 9, rgba = new_btn_txt)
 
     // =========================================================================
     // RIGHT PANE: Mode 0 (Unlock Local) | Mode 1 (Enroll Remote) | Mode 2 (Create New Persona)
@@ -1729,9 +2338,13 @@ yields None
         var title_y : i32 = lay.cy + 14
         if lay.compact then title_y = lay.cy + 8 end
         // "Create New Persona"
-        let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x4E20657461657243u64, x = lay.px, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
-        let tx1 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x6F73726550207765u64, x = tx0, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
-        let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x000000000000616Eu64, x = tx1, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+        if HasActiveHsdf(w = borrow! w) then
+            let _ = EmitText3(w = borrow! w, w0 = 0x4E20657461657243u64, w1 = 0x6F73726550207765u64, w2 = 0x000000000000616Eu64, x = lay.px, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+        else
+            let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x4E20657461657243u64, x = lay.px, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+            let tx1 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x6F73726550207765u64, x = tx0, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+            let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x000000000000616Eu64, x = tx1, y = title_y, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+        end
 
         if (not lay.compact) and (ui.local_persona_count == 0u32) then
             // "First Persona receives Machine Admin"
@@ -1739,7 +2352,7 @@ yields None
         end
 
         // 1. Persona Name Field
-        let _ = EmitText2(w = borrow! w, w0 = 0x20616E6F73726550u64, w1 = 0x00000000656D614Eu64, x = lay.px, y = lay.c_name_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x20616E6F73726550u64, w1 = 0x00000000656D614Eu64, x = lay.px, y = lay.c_name_y - 16, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         let name_foc = (not is_busy) and (ui.login_focus == LoginFocusCreateName())
         var name_bg : u32 = pal.content_well
         var name_brd : u32 = pal.border
@@ -1768,7 +2381,7 @@ yields None
         end
 
         // 2. Owning Domain Segmented Toggle ("New Personal" vs "Join Domain")
-        let _ = EmitText2(w = borrow! w, w0 = 0x4420676E696E774Fu64, w1 = 0x0000006E69616D6Fu64, x = lay.px, y = lay.c_dom_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x4420676E696E774Fu64, w1 = 0x0000006E69616D6Fu64, x = lay.px, y = lay.c_dom_y - 16, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         let dom_foc = (not is_busy) and (ui.login_focus == LoginFocusCreateDomain())
         let half_w = (lay.pw - 6) / 2
         let is_pers = ui.create_domain_mode == 0u32
@@ -1798,17 +2411,19 @@ yields None
         end
         let d_ty = lay.c_dom_y + ((lay.field_h - 11) / 2)
         // "New Personal" / "Join Domain"
-        let dl_x = lay.px + ((half_w - 108) / 2)
-        let dr_x = ((lay.px + half_w) + 6) + ((((lay.pw - half_w) - 6) - 99) / 2)
+        let dl_w = MeasureText2Px(w = borrow! w, w0 = 0x737265502077654Eu64, w1 = 0x000000006C616E6Fu64, gh = 11, step = 9)
+        let dr_w = MeasureText2Px(w = borrow! w, w0 = 0x6D6F44206E696F4Au64, w1 = 0x00000000006E6961u64, gh = 11, step = 9)
+        let dl_x = lay.px + ((half_w - dl_w) / 2)
+        let dr_x = ((lay.px + half_w) + 6) + ((((lay.pw - half_w) - 6) - dr_w) / 2)
         let _ = EmitText2(w = borrow! w, w0 = 0x737265502077654Eu64, w1 = 0x000000006C616E6Fu64, x = dl_x, y = d_ty, gw = 8, gh = 11, step = 9, rgba = fg_l)
         let _ = EmitText2(w = borrow! w, w0 = 0x6D6F44206E696F4Au64, w1 = 0x00000000006E6961u64, x = dr_x, y = d_ty, gw = 8, gh = 11, step = 9, rgba = fg_r)
 
         // 3. Passphrase Field
-        let _ = EmitText2(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x0000000000006573u64, x = lay.px, y = lay.c_pass_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x0000000000006573u64, x = lay.px, y = lay.c_pass_y - 16, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.c_pass_y, bw = lay.pw, bh = lay.field_h, dot_count = ui.pass_len, focused = ui.login_focus == LoginFocusCreatePass(), disabled = is_busy, tick_seq = ui.tick_seq)
 
         // 4. Confirm Passphrase Field
-        let _ = EmitText3(w = borrow! w, w0 = 0x206D7269666E6F43u64, w1 = 0x6172687073736150u64, w2 = 0x0000000000006573u64, x = lay.px, y = lay.c_conf_y - 14, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+        let _ = EmitText3(w = borrow! w, w0 = 0x206D7269666E6F43u64, w1 = 0x6172687073736150u64, w2 = 0x0000000000006573u64, x = lay.px, y = lay.c_conf_y - 16, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.c_conf_y, bw = lay.pw, bh = lay.field_h, dot_count = ui.confirm_pass_len, focused = ui.login_focus == LoginFocusCreateConfirm(), disabled = is_busy, tick_seq = ui.tick_seq)
 
         // Inline Red Validation Error
@@ -1828,11 +2443,13 @@ yields None
         let cb_ty = lay.c_btn_y + ((lay.c_btn_h - 12) / 2)
         if is_busy then
             // "Creating Vault..."
-            let cb_lx = lay.px + ((lay.pw - 153) / 2)
+            let cb_w = MeasureText3Px(w = borrow! w, w0 = 0x676E697461657243u64, w1 = 0x2E2E746C75615620u64, w2 = 0x000000000000002Eu64, gh = 12, step = 9)
+            let cb_lx = lay.px + ((lay.pw - cb_w) / 2)
             let _ = EmitText3(w = borrow! w, w0 = 0x676E697461657243u64, w1 = 0x2E2E746C75615620u64, w2 = 0x000000000000002Eu64, x = cb_lx, y = cb_ty, gw = 8, gh = 12, step = 9, rgba = cbtn_fg)
         else
             // "Create Persona & Unlock"
-            let cb_lx = lay.px + ((lay.pw - 207) / 2)
+            let cb_w = MeasureText3Px(w = borrow! w, w0 = 0x5020657461657243u64, w1 = 0x2620616E6F737265u64, w2 = 0x006B636F6C6E5520u64, gh = 12, step = 9)
+            let cb_lx = lay.px + ((lay.pw - cb_w) / 2)
             let _ = EmitText3(w = borrow! w, w0 = 0x5020657461657243u64, w1 = 0x2620616E6F737265u64, w2 = 0x006B636F6C6E5520u64, x = cb_lx, y = cb_ty, gw = 8, gh = 12, step = 9, rgba = cbtn_fg)
         end
 
@@ -1869,7 +2486,19 @@ yields None
                 mono_ch = first_b
             end
         end
-        EmitMicroChar(w = borrow! w, ch = mono_ch, x = lay.px + 15, y = hdr_y + 13, gw = 12, gh = 16, rgba = pal.btn_text)
+        if HasActiveHsdf(w = borrow! w) then
+            let av_em = 23
+            var av_atlas = w.sans_atlas
+            if not w.has_sans_atlas then
+                av_atlas = w.mono_atlas
+            end
+            let av_adv_fp = typo.HsdfCharAdvanceFp(buf = w.atlas_buf, atlas = av_atlas, ch = mono_ch, em_px = av_em)
+            let av_x_fp = ((lay.px + 21) * 256) - (av_adv_fp / 2)
+            let av_base = (hdr_y + 21) + ((av_em * 714) / 2000)
+            let _ = EmitHsdfChar(w = borrow! w, ch = mono_ch, pen_x_fp = av_x_fp, baseline_y = av_base, em_px = av_em, rgba = pal.btn_text)
+        else
+            EmitMicroChar(w = borrow! w, ch = mono_ch, x = lay.px + 15, y = hdr_y + 13, gw = 12, gh = 16, rgba = pal.btn_text)
+        end
 
         if valid_sel then
             let plen = ram_buf.LoadU32(offset = eoff + 8u32)
@@ -1879,11 +2508,17 @@ yields None
             let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = eoff + 168u32, len = dlen, max_chars = 28u32, x = lay.px + 54, y = hdr_y + 20, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
             // "id: "
             let idx_x = EmitText1(w = borrow! w, w0 = 0x00000000203A6469u64, x = lay.px + 54, y = hdr_y + 35, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+            w.use_mono = true
             let _ = EmitHex32(w = borrow! w, val = id_w0.Shr(bits = 32u32).ToU32(), x = idx_x, y = hdr_y + 35, gw = 8, gh = 11, step = 9, rgba = pal.accent)
+            w.use_mono = false
         else
             // "HermjollOS Vault"
-            let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x6C6C6F6A6D726548u64, x = lay.px + 54, y = hdr_y + 10, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
-            let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x746C75615620534Fu64, x = tx0, y = hdr_y + 10, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+            if HasActiveHsdf(w = borrow! w) then
+                let _ = EmitText2(w = borrow! w, w0 = 0x6C6C6F6A6D726548u64, w1 = 0x746C75615620534Fu64, x = lay.px + 54, y = hdr_y + 10, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+            else
+                let tx0 = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x6C6C6F6A6D726548u64, x = lay.px + 54, y = hdr_y + 10, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+                let _ = EmitHvgfOrMicro8(w = borrow! w, font_buf = font_buf, font = font, use_hvgf = use_hvgf_font, word = 0x746C75615620534Fu64, x = tx0, y = hdr_y + 10, gw = 10, gh = 14, step = 11, rgba = pal.primary_text)
+            end
         end
 
         if is_remote then
@@ -1899,7 +2534,7 @@ yields None
         end
 
         // Passphrase Label & Masked Input Field
-        let _ = EmitText2(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x0000000000006573u64, x = lay.px, y = lay.unlock_pass_y - 15, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
+        let _ = EmitText2(w = borrow! w, w0 = 0x6172687073736150u64, w1 = 0x0000000000006573u64, x = lay.px, y = lay.unlock_pass_y - 17, gw = 8, gh = 11, step = 9, rgba = pal.secondary_text)
         DrawMaskedInputWell(w = borrow! w, pal = pal, x = lay.px, y = lay.unlock_pass_y, bw = lay.pw, bh = lay.unlock_pass_h, dot_count = ui.pass_len, focused = ui.login_focus == LoginFocusUnlockPass(), disabled = is_busy, tick_seq = ui.tick_seq)
 
         // Inline Red Error (or subtle vault-fetched status for remote enrollment)
@@ -1928,22 +2563,23 @@ yields None
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = lay.px, a1 = lay.unlock_btn_y, a2 = lay.pw, a3 = lay.unlock_btn_h, rgba = ubtn_brd, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
         let ub_ty = lay.unlock_btn_y + ((lay.unlock_btn_h - 12) / 2)
         if is_busy then
-            let lbl_x = lay.px + ((lay.pw - 108) / 2)
             if ui.busy_submit_op == PendingSubmitEnrollRemote() then
                 // "Enrolling..."
-                let _ = EmitText2(w = borrow! w, w0 = 0x6E696C6C6F726E45u64, w1 = 0x000000002E2E2E67u64, x = lbl_x, y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
+                let lbl_w = MeasureText2Px(w = borrow! w, w0 = 0x6E696C6C6F726E45u64, w1 = 0x000000002E2E2E67u64, gh = 12, step = 9)
+                let _ = EmitText2(w = borrow! w, w0 = 0x6E696C6C6F726E45u64, w1 = 0x000000002E2E2E67u64, x = lay.px + ((lay.pw - lbl_w) / 2), y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
             else
                 // "Unlocking..."
-                let _ = EmitText2(w = borrow! w, w0 = 0x6E696B636F6C6E55u64, w1 = 0x000000002E2E2E67u64, x = lbl_x, y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
+                let lbl_w = MeasureText2Px(w = borrow! w, w0 = 0x6E696B636F6C6E55u64, w1 = 0x000000002E2E2E67u64, gh = 12, step = 9)
+                let _ = EmitText2(w = borrow! w, w0 = 0x6E696B636F6C6E55u64, w1 = 0x000000002E2E2E67u64, x = lay.px + ((lay.pw - lbl_w) / 2), y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
             end
         elsif is_remote then
             // "Unlock & Enroll Device"
-            let lbl_x = lay.px + ((lay.pw - 198) / 2)
-            let _ = EmitText3(w = borrow! w, w0 = 0x26206B636F6C6E55u64, w1 = 0x206C6C6F726E4520u64, w2 = 0x0000656369766544u64, x = lbl_x, y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
+            let lbl_w = MeasureText3Px(w = borrow! w, w0 = 0x26206B636F6C6E55u64, w1 = 0x206C6C6F726E4520u64, w2 = 0x0000656369766544u64, gh = 12, step = 9)
+            let _ = EmitText3(w = borrow! w, w0 = 0x26206B636F6C6E55u64, w1 = 0x206C6C6F726E4520u64, w2 = 0x0000656369766544u64, x = lay.px + ((lay.pw - lbl_w) / 2), y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
         else
             // "Unlock Vault"
-            let lbl_x = lay.px + ((lay.pw - 108) / 2)
-            let _ = EmitText2(w = borrow! w, w0 = 0x56206B636F6C6E55u64, w1 = 0x00000000746C7561u64, x = lbl_x, y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
+            let lbl_w = MeasureText2Px(w = borrow! w, w0 = 0x56206B636F6C6E55u64, w1 = 0x00000000746C7561u64, gh = 12, step = 9)
+            let _ = EmitText2(w = borrow! w, w0 = 0x56206B636F6C6E55u64, w1 = 0x00000000746C7561u64, x = lay.px + ((lay.pw - lbl_w) / 2), y = ub_ty, gw = 8, gh = 12, step = 9, rgba = ubtn_fg)
         end
 
         if not lay.compact then
@@ -2046,7 +2682,9 @@ yields None
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = hud_pill.pill_x, a1 = hud_pill.pill_y, a2 = hud_pill.pill_w, a3 = hud_pill.pill_h, rgba = pal.pill, f0 = 10.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = hud_pill.pill_x, a1 = hud_pill.pill_y, a2 = hud_pill.pill_w, a3 = hud_pill.pill_h, rgba = pal.border, f0 = 10.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
     // "Primary Gallery"
-    let _ = EmitText2(w = borrow! w, w0 = 0x207972616D697250u64, w1 = 0x007972656C6C6147u64, x = hud_pill.pill_x + 14, y = hud_pill.pill_y + 8, gw = 6, gh = 9, step = 8, rgba = pal.primary_text)
+    let pg_w = MeasureText2Px(w = borrow! w, w0 = 0x207972616D697250u64, w1 = 0x007972656C6C6147u64, gh = 9, step = 8)
+    let pg_span = hud_pill.divider_x - hud_pill.pill_x
+    let _ = EmitText2(w = borrow! w, w0 = 0x207972616D697250u64, w1 = 0x007972656C6C6147u64, x = hud_pill.pill_x + ((pg_span - pg_w) / 2), y = hud_pill.pill_y + 8, gw = 6, gh = 9, step = 8, rgba = pal.primary_text)
     // Thin vertical divider inside pill
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = hud_pill.divider_x, a1 = hud_pill.pill_y + 4, a2 = 1, a3 = hud_pill.pill_h - 8, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     // Integrated tactile "Lock" button (distinct warm-stone/slate tint + crisp border per U4)
@@ -2063,7 +2701,8 @@ yields None
     if (hud_pill.lock_btn_w > 0) and (hud_pill.lock_btn_h > 0) then
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = hud_pill.lock_btn_x, a1 = hud_pill.lock_btn_y, a2 = hud_pill.lock_btn_w, a3 = hud_pill.lock_btn_h, rgba = lock_bg, f0 = 7.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = hud_pill.lock_btn_x, a1 = hud_pill.lock_btn_y, a2 = hud_pill.lock_btn_w, a3 = hud_pill.lock_btn_h, rgba = lock_brd, f0 = 7.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-        let lock_tx = hud_pill.lock_btn_x + ((hud_pill.lock_btn_w - 30) / 2)
+        let lock_w = MeasureText1Px(w = borrow! w, w0 = 0x000000006B636F4Cu64, gh = 9, step = 8)
+        let lock_tx = hud_pill.lock_btn_x + ((hud_pill.lock_btn_w - lock_w) / 2)
         // "Lock"
         let _ = EmitText1(w = borrow! w, w0 = 0x000000006B636F4Cu64, x = lock_tx, y = hud_pill.lock_btn_y + 5, gw = 6, gh = 9, step = 8, rgba = pal.primary_text)
     end
@@ -2077,16 +2716,34 @@ yields None
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 8, a2 = clk_w, a3 = 24, rgba = pal.pill, f0 = 8.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 8, a2 = clk_w, a3 = 24, rgba = pal.border, f0 = 8.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
             let (lbl_len, lbl_bytes) = FormatGregorianUtcLabel(jd = jd)
-            var ci : i32 = 0
-            while (ci < lbl_len) and ((18 + (ci * 8)) < ((12 + clk_w) - 6)) do
-                let ch = lbl_bytes[ci]
-                EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = ch, x = 18 + (ci * 8), y = 14, gw = 7, gh = 11, rgba = pal.primary_text)
-                if w.cmd_count == 0u32 then
-                    ci = ci + 1
-                else
-                    ci = ci + 1
+            w.use_mono = true
+            if HasActiveHsdf(w = borrow! w) then
+                let clk_em = HsdfEmPxFromGh(gh = 10)
+                let clk_base = HsdfBaselineFromTop(y = 14, gh = 11, em_px = clk_em)
+                var clk_fp : i32 = 22 * 256
+                let clk_lim_fp = ((12 + clk_w) - 8) * 256
+                var ci : i32 = 0
+                while (ci < lbl_len) and (clk_fp < clk_lim_fp) do
+                    clk_fp = EmitHsdfChar(w = borrow! w, ch = lbl_bytes[ci], pen_x_fp = clk_fp, baseline_y = clk_base, em_px = clk_em, rgba = pal.primary_text)
+                    if w.cmd_count == 0u32 then
+                        ci = ci + 1
+                    else
+                        ci = ci + 1
+                    end
+                end
+            else
+                var ci : i32 = 0
+                while (ci < lbl_len) and ((18 + (ci * 8)) < ((12 + clk_w) - 6)) do
+                    let ch = lbl_bytes[ci]
+                    EmitCharSdf(w = borrow! w, font_buf = font_buf, font = font, use_hvgf_font = use_hvgf_font, ch = ch, x = 18 + (ci * 8), y = 14, gw = 7, gh = 11, rgba = pal.primary_text)
+                    if w.cmd_count == 0u32 then
+                        ci = ci + 1
+                    else
+                        ci = ci + 1
+                    end
                 end
             end
+            w.use_mono = false
         end
     end
     ret
@@ -2106,8 +2763,8 @@ has
     vault_blank_mode : bool
 end
 
-// Full-featured native H3DC v1 compositor accepting live `ShellUiRenderState` + `ram_buf` from os_ram.
-func ComposeFrameToH3dcEx
+// Full-featured native H3DC v1 compositor accepting live `ShellUiRenderState`, `ram_buf`, and optional pre-baked "HSDF" atlases!
+func ComposeFrameToH3dcWithAtlas
     scene : sg.GalleryScene
     a11y : ir.AccessibilitySettings
     jd : math.JulianDate
@@ -2118,11 +2775,17 @@ func ComposeFrameToH3dcEx
     font_buf : hw.UxDmaBuf
     font : typo.HvgfFontView
     use_hvgf_font : bool
+    atlas_buf : hw.UxDmaBuf
+    sans_atlas : typo.HsdfAtlasView
+    mono_atlas : typo.HsdfAtlasView
     vp_w : i32
     vp_h : i32
 yields FrameComposeSummary
     let pal = PaletteForTheme(theme_kind = scene.theme_kind, high_contrast_override = a11y.high_contrast)
     var w = NewH3dcWriter(buf = cmd_buf, width = vp_w.ToU32(), height = vp_h.ToU32(), clear_rgba = pal.backdrop)
+    if sans_atlas.valid or mono_atlas.valid then
+        AttachHsdfAtlases(w = borrow! w, atlas_buf = atlas_buf, sans_atlas = sans_atlas, mono_atlas = mono_atlas)
+    end
 
     w.EmitRaw(opcode = OpSetClipRect(), flags = 0u16, a0 = 0, a1 = 0, a2 = vp_w, a3 = vp_h, rgba = 0u32, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpClear(), flags = 0u16, a0 = 0, a1 = 0, a2 = 0, a3 = 0, rgba = pal.backdrop, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
@@ -2266,6 +2929,39 @@ yields FrameComposeSummary
     end
 end
 
+// Backwards-compatible wrapper for callers without pre-baked "HSDF" atlases.
+func ComposeFrameToH3dcEx
+    scene : sg.GalleryScene
+    a11y : ir.AccessibilitySettings
+    jd : math.JulianDate
+    ui : ShellUiRenderState
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
+    cmd_buf : hw.UxDmaBuf
+    font_buf : hw.UxDmaBuf
+    font : typo.HvgfFontView
+    use_hvgf_font : bool
+    vp_w : i32
+    vp_h : i32
+yields FrameComposeSummary
+    ret ComposeFrameToH3dcWithAtlas(
+        scene = scene,
+        a11y = a11y,
+        jd = jd,
+        ui = ui,
+        ram_buf = ram_buf,
+        has_ram_buf = has_ram_buf,
+        cmd_buf = cmd_buf,
+        font_buf = font_buf,
+        font = font,
+        use_hvgf_font = use_hvgf_font,
+        atlas_buf = font_buf,
+        sans_atlas = typo.EmptyHsdfAtlasView(),
+        mono_atlas = typo.EmptyHsdfAtlasView(),
+        vp_w = vp_w,
+        vp_h = vp_h)
+end
+
 // Backwards-compatible entry point preserving the original signature for existing tests & benchmarks!
 func ComposeFrameToH3dc
     scene : sg.GalleryScene
@@ -2293,8 +2989,8 @@ yields FrameComposeSummary
         vp_h = vp_h)
 end
 
-// End-to-end native compose + live DisplayEdgeActor.SubmitCommandList (0x0106) presentation with live OS UI state!
-func ComposeAndPresentFrameEx
+// End-to-end native compose + live DisplayEdgeActor.SubmitCommandList (0x0106) with pre-baked "HSDF" atlases!
+func ComposeAndPresentFrameWithAtlas
     display_cap : u64
     scene : sg.GalleryScene
     a11y : ir.AccessibilitySettings
@@ -2307,10 +3003,13 @@ func ComposeAndPresentFrameEx
     font_buf : hw.UxDmaBuf
     font : typo.HvgfFontView
     use_hvgf_font : bool
+    atlas_buf : hw.UxDmaBuf
+    sans_atlas : typo.HsdfAtlasView
+    mono_atlas : typo.HsdfAtlasView
     vp_w : i32
     vp_h : i32
 yields FrameComposeSummary
-    let composed = ComposeFrameToH3dcEx(
+    let composed = ComposeFrameToH3dcWithAtlas(
         scene = scene,
         a11y = a11y,
         jd = jd,
@@ -2321,6 +3020,9 @@ yields FrameComposeSummary
         font_buf = font_buf,
         font = font,
         use_hvgf_font = use_hvgf_font,
+        atlas_buf = atlas_buf,
+        sans_atlas = sans_atlas,
+        mono_atlas = mono_atlas,
         vp_w = vp_w,
         vp_h = vp_h)
     if not composed.ok then
@@ -2343,6 +3045,43 @@ yields FrameComposeSummary
         glyph_commands = composed.glyph_commands
         vault_blank_mode = composed.vault_blank_mode
     end
+end
+
+// End-to-end native compose + live DisplayEdgeActor.SubmitCommandList (0x0106) presentation with live OS UI state!
+func ComposeAndPresentFrameEx
+    display_cap : u64
+    scene : sg.GalleryScene
+    a11y : ir.AccessibilitySettings
+    jd : math.JulianDate
+    ui : ShellUiRenderState
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
+    cmd_buf : hw.UxDmaBuf
+    fb_buf : hw.UxDmaBuf
+    font_buf : hw.UxDmaBuf
+    font : typo.HvgfFontView
+    use_hvgf_font : bool
+    vp_w : i32
+    vp_h : i32
+yields FrameComposeSummary
+    ret ComposeAndPresentFrameWithAtlas(
+        display_cap = display_cap,
+        scene = scene,
+        a11y = a11y,
+        jd = jd,
+        ui = ui,
+        ram_buf = ram_buf,
+        has_ram_buf = has_ram_buf,
+        cmd_buf = cmd_buf,
+        fb_buf = fb_buf,
+        font_buf = font_buf,
+        font = font,
+        use_hvgf_font = use_hvgf_font,
+        atlas_buf = font_buf,
+        sans_atlas = typo.EmptyHsdfAtlasView(),
+        mono_atlas = typo.EmptyHsdfAtlasView(),
+        vp_w = vp_w,
+        vp_h = vp_h)
 end
 
 // Backwards-compatible end-to-end native compose + present!

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Reflection;
 using System.Text;
 using Hermjoll.Native.Apps;
@@ -657,5 +658,273 @@ public sealed class NativeUxShellTests
         Assert.Equal(0, highContrast.Pixels[1]);
         Assert.Equal(0, highContrast.Pixels[2]);
         Assert.Equal(255, highContrast.Pixels[3]);
+    }
+
+    [Fact]
+    public void HsdfAtlas_ParseValidation_NegativeControls_ProportionalMetrics_And_BilinearRender_On_8x8_Chip()
+    {
+        // Build deterministic canonical 99,872-byte "HSDF" v1 proportional & monospace atlases with smooth 32x32 SDF tiles.
+        static byte[] BuildSyntheticHsdfAtlas(bool monospace)
+        {
+            const uint magic = 0x4644_5348u; // "HSDF"
+            const ushort tileSize = 32;
+            const ushort upem = 1000;
+            const ushort glyphCount = 96;
+            const uint metricsOff = 32u;
+            const uint tilesOff = 32u + (glyphCount * 16u);
+            const uint totalBytes = tilesOff + (glyphCount * tileSize * tileSize);
+
+            var data = new byte[totalBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0, 4), magic);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(4, 2), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(6, 2), tileSize);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(8, 2), upem);
+            BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(10, 2), 1069);
+            BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(12, 2), -293);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(14, 2), glyphCount);
+            BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(16, 4), 6.0f);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(20, 4), metricsOff);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(24, 4), tilesOff);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(28, 4), totalBytes);
+
+            for (var slot = 0; slot < glyphCount; slot++)
+            {
+                var cp = slot < 95 ? 32 + slot : 0x2022;
+                short adv = monospace
+                    ? (short)600
+                    : cp switch
+                    {
+                        'i' or 'l' or '!' or '.' => (short)258,
+                        'm' => (short)880,
+                        'W' => (short)942,
+                        ' ' => (short)260,
+                        _ => (short)560,
+                    };
+
+                var mOff = (int)(metricsOff + ((uint)slot * 16u));
+                if (cp == ' ')
+                {
+                    BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(mOff + 0, 2), adv);
+                    BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(mOff + 12, 4), 0xFFFF_FFFFu);
+                    continue;
+                }
+
+                BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(mOff + 0, 2), adv);
+                BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(mOff + 2, 2), -80);
+                BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(mOff + 4, 2), 820);
+                BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(mOff + 6, 2), 960);
+                BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(mOff + 8, 2), 960);
+                BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(mOff + 10, 2), 1);
+                BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(mOff + 12, 4), (uint)slot);
+
+                // Smooth circular analytical SDF inside 32x32 tile (radius 9.5 texels, px_range 6.0).
+                var tOff = (int)(tilesOff + ((uint)slot * tileSize * tileSize));
+                for (var ty = 0; ty < tileSize; ty++)
+                {
+                    var dy = (ty + 0.5) - 16.0;
+                    for (var tx = 0; tx < tileSize; tx++)
+                    {
+                        var dx = (tx + 0.5) - 16.0;
+                        var signedTexels = 9.5 - Math.Sqrt((dx * dx) + (dy * dy));
+                        var norm = Math.Clamp(0.5 + (signedTexels / 6.0), 0.0, 1.0);
+                        data[tOff + (ty * tileSize) + tx] = (byte)Math.Clamp((int)Math.Round(norm * 255.0), 0, 255);
+                    }
+                }
+            }
+
+            return data;
+        }
+
+        var sansAtlas = BuildSyntheticHsdfAtlas(monospace: false);
+        var monoAtlas = BuildSyntheticHsdfAtlas(monospace: true);
+
+        const string driver = """
+            import std/math as math
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/hvgf_typography as typo
+            import ux/h3dc_compositor as comp
+
+            func RunHsdfSuite
+                display_cap : u64
+                clock_cap : u64
+                atlas_cap : u64
+                atlas_id : u32
+                atlas_gen : u32
+                atlas_len : u32
+                cmd_cap : u64
+                cmd_id : u32
+                cmd_gen : u32
+                fb_cap : u64
+                fb_id : u32
+                fb_gen : u32
+                fb_bytes : u32
+            yields u64
+                let abuf = hw.MakeUxDmaBuf(
+                    cap_handle = atlas_cap, buffer_id = atlas_id, generation = atlas_gen,
+                    byte_length = atlas_len, permissions = 24u16, owner_actor_id = 0u32)
+                let cmd_buf = hw.MakeUxDmaBuf(
+                    cap_handle = cmd_cap, buffer_id = cmd_id, generation = cmd_gen,
+                    byte_length = 262144u32, permissions = 24u16, owner_actor_id = 0u32)
+                let fb_buf = hw.MakeUxDmaBuf(
+                    cap_handle = fb_cap, buffer_id = fb_id, generation = fb_gen,
+                    byte_length = fb_bytes, permissions = 24u16, owner_actor_id = 0u32)
+
+                let stride = 99872u32
+                let sans = typo.ParseHsdfAtlas(buf = abuf, base_off = 0u32, byte_len = stride)
+                let mono = typo.ParseHsdfAtlas(buf = abuf, base_off = stride, byte_len = stride)
+
+                // 1. Valid parse & proportional vs monospace metric checks!
+                let adv_i_sans = typo.HsdfCharAdvanceFp(buf = abuf, atlas = sans, ch = 105u8, em_px = 16)
+                let adv_m_sans = typo.HsdfCharAdvanceFp(buf = abuf, atlas = sans, ch = 109u8, em_px = 16)
+                let adv_l_sans = typo.HsdfCharAdvanceFp(buf = abuf, atlas = sans, ch = 108u8, em_px = 16)
+                let adv_W_sans = typo.HsdfCharAdvanceFp(buf = abuf, atlas = sans, ch = 87u8, em_px = 16)
+
+                let adv_i_mono = typo.HsdfCharAdvanceFp(buf = abuf, atlas = mono, ch = 105u8, em_px = 16)
+                let adv_m_mono = typo.HsdfCharAdvanceFp(buf = abuf, atlas = mono, ch = 109u8, em_px = 16)
+                let adv_W_mono = typo.HsdfCharAdvanceFp(buf = abuf, atlas = mono, ch = 87u8, em_px = 16)
+
+                let ok_valid = sans.valid and mono.valid
+                let ok_prop = (adv_i_sans > 0) and ((adv_i_sans < adv_m_sans) and (adv_l_sans < adv_W_sans))
+                let ok_mono = (adv_i_mono > 0) and ((adv_i_mono == adv_m_mono) and (adv_m_mono == adv_W_mono))
+
+                // 2. Render full Flow B screen with HSDF atlases via DisplayEdgeActor!
+                var scene = sg.NewGalleryScene()
+                scene.SetVaultLocked(locked = true)
+                let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
+                let (_, live_jd, _) = hw.ClockReadJulianNow(clock_cap = clock_cap)
+                let fr = comp.ComposeAndPresentFrameWithAtlas(
+                    display_cap = display_cap,
+                    scene = scene,
+                    a11y = a11y,
+                    jd = live_jd,
+                    ui = comp.DefaultShellUiRenderState(),
+                    ram_buf = cmd_buf,
+                    has_ram_buf = false,
+                    cmd_buf = cmd_buf,
+                    fb_buf = fb_buf,
+                    font_buf = abuf,
+                    font = typo.EmptyFontView(),
+                    use_hvgf_font = false,
+                    atlas_buf = abuf,
+                    sans_atlas = sans,
+                    mono_atlas = mono,
+                    vp_w = 640,
+                    vp_h = 360)
+                let ok_render = fr.ok and (fr.glyph_commands > 30u32)
+
+                // 3. Negative controls (strictly AFTER render completes via SWI barrier on fr.ok):
+                var ok_neg : bool = false
+                if ok_render or (not ok_render) then
+                    // (a) Truncated byte_len
+                    let n_trunc = typo.ParseHsdfAtlas(buf = abuf, base_off = 0u32, byte_len = stride - 1u32)
+                    // (b) Out-of-bounds offset overflow
+                    let n_oob = typo.ParseHsdfAtlas(buf = abuf, base_off = 0xFFFF_FFF0u32, byte_len = stride)
+                    // (c) Bad magic (mutate byte 0 of sans copy in scratch region at offset 2*stride)
+                    let bad_off = stride * 2u32
+                    let c1 = abuf.CopyRange(dst_offset = bad_off, src_offset = 0u32, length = stride)
+                    var ok_c1 : bool = false
+                    if c1 == 0u64 then
+                        let m1 = abuf.StoreU32(offset = bad_off + 0u32, value = 0xDEAD_BEEFu32)
+                        if m1 == 0u64 then
+                            let n_magic = typo.ParseHsdfAtlas(buf = abuf, base_off = bad_off, byte_len = stride)
+                            // Restore magic, corrupt version = 2
+                            let m2 = abuf.StoreU32(offset = bad_off + 0u32, value = typo.HsdfMagic()).BitOr(other = abuf.StoreU16Le(offset = bad_off + 4u32, value = 2u16))
+                            if m2 == 0u64 then
+                                let n_ver = typo.ParseHsdfAtlas(buf = abuf, base_off = bad_off, byte_len = stride)
+                                // Restore version, corrupt tile_size = 4 (< 8)
+                                let m3 = abuf.StoreU16Le(offset = bad_off + 4u32, value = 1u16).BitOr(other = abuf.StoreU16Le(offset = bad_off + 6u32, value = 4u16))
+                                if m3 == 0u64 then
+                                    let n_ts = typo.ParseHsdfAtlas(buf = abuf, base_off = bad_off, byte_len = stride)
+                                    // Restore tile_size, corrupt slot 1 tile_index = 96 (>= glyph_count)
+                                    let m4 = abuf.StoreU16Le(offset = bad_off + 6u32, value = 32u16).BitOr(other = abuf.StoreU32(offset = (bad_off + 32u32) + 28u32, value = 96u32))
+                                    if m4 == 0u64 then
+                                        let n_tidx = typo.ParseHsdfAtlas(buf = abuf, base_off = bad_off, byte_len = stride)
+                                        ok_c1 = ((not n_magic.valid) and (not n_ver.valid)) and ((not n_ts.valid) and (not n_tidx.valid))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    ok_neg = ((not n_trunc.valid) and (not n_oob.valid)) and ok_c1
+                end
+
+                var mask : u64 = 0u64
+                if ok_valid then mask = mask + 1u64 end
+                if ok_prop then mask = mask + 2u64 end
+                if ok_mono then mask = mask + 4u64 end
+                if ok_render then mask = mask + 8u64 end
+                if ok_neg then mask = mask + 16u64 end
+                ret mask
+            end
+
+            func Main yields u64
+                ret 0u64
+            end
+            """;
+
+        var linked = NativeUxShellCatalog.CompileAndLinkWithUxShell(
+            driver,
+            driverNamespace: "ux_hsdf_test",
+            extraRootTemplates: ["Main", "RunHsdfSuite"]);
+        var container = linked.Container!;
+        var tplIdx = FindTemplate(container, "RunHsdfSuite");
+
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 30_000_000, enableSpilling: false);
+        var sim = new ChipSimulator(container, cfg);
+        sim.ClockActor.SetUtcSource(static () => JulianDate.FromDateTimeOffset(new DateTimeOffset(2026, 12, 19, 23, 30, 0, TimeSpan.Zero)));
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        var display = new DisplayEdgeActor(
+            bus.Directory.AllocatePeripheralActorId(),
+            bus.Buffers,
+            sim.ClockActor,
+            features: DisplayFeatures.CommandList | DisplayFeatures.DirtyRect | DisplayFeatures.Mailbox | DisplayFeatures.DynamicResize | DisplayFeatures.HotplugConnector);
+        var dispDesc = bus.AttachPeripheral(display);
+        _ = bus.Send(bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, dispDesc.DeviceId);
+        Assert.True(display.SetDynamicViewportSize(640, 360));
+
+        var atlasStride = (uint)sansAtlas.Length;
+        var atlasTotal = atlasStride * 3u; // sans + mono + scratch copy for negative controls
+        var fbSize = (ulong)display.ActiveMode.StrideBytes * display.ActiveMode.Height;
+        Assert.True(bus.Buffers.TryAllocate(0, atlasTotal, CapPermissions.Read | CapPermissions.Write, 16 * 1024 * 1024, out var atlasCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 262144, CapPermissions.Read | CapPermissions.Write, 16 * 1024 * 1024, out var cmdCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, fbSize, CapPermissions.Read | CapPermissions.Write, 16 * 1024 * 1024, out var fbCap, out _));
+        Assert.True(bus.Buffers.TryWriteComputeBytes(atlasCap, 0, sansAtlas, out _));
+        Assert.True(bus.Buffers.TryWriteComputeBytes(atlasCap, (int)atlasStride, monoAtlas, out _));
+
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBootCapability(0, display.ActorId, CapPermissions.All),
+            sim.CreateBootCapability(0, sim.ClockActor.ActorId, CapPermissions.All),
+            sim.CreateBufferCapability(0, atlasCap.BufferId, atlasCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(atlasCap.BufferId),
+            tile0.AllocateImmU32Node(atlasCap.Generation),
+            tile0.AllocateImmU32Node((uint)atlasCap.ByteLength),
+            sim.CreateBufferCapability(0, cmdCap.BufferId, cmdCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(cmdCap.BufferId),
+            tile0.AllocateImmU32Node(cmdCap.Generation),
+            sim.CreateBufferCapability(0, fbCap.BufferId, fbCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(fbCap.BufferId),
+            tile0.AllocateImmU32Node(fbCap.Generation),
+            tile0.AllocateImmU32Node((uint)fbCap.ByteLength),
+        ]);
+        tile0.LoadTemplateWithRoots(tplIdx, [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+
+        var res = sim.RunParallel(maxSteps: 30_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"HSDF suite did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(31UL, val.AsU64());
+
+        // Verify the rendered framebuffer actually contains smooth bilinear anti-aliased intermediate colors!
+        display.CopyFrontBufferSnapshot(out _, out var pixels);
+        var distinctR = new HashSet<byte>();
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            distinctR.Add(pixels[i]);
+        }
+
+        Assert.True(distinctR.Count >= 24, $"Expected smooth bilinear anti-aliased glyph pixels (>= 24 distinct R values), got {distinctR.Count}.");
     }
 }

@@ -45,6 +45,8 @@ public static class NativeOsBootImageBuilder
     public const string OsRuntimeNamespace = "boot/os_runtime";
     public const string NotoSansAssetId = "NotoSans-Hermjoll.hvgf";
     public const string NotoSansMonoAssetId = "NotoSansMono-Hermjoll.hvgf";
+    public const string NotoSansSdfAtlasAssetId = "NotoSans-SdfAtlas.hsdf";
+    public const string NotoSansMonoSdfAtlasAssetId = "NotoSansMono-SdfAtlas.hsdf";
 
     private static readonly Lazy<string> LazyBootHwBridge = new(() => LoadEmbedded("Hermjoll.Native.BootImage.Sources.os_hw_bridge.vrd"));
     private static readonly Lazy<string> LazyOsRuntime = new(() => LoadEmbedded("Hermjoll.Native.BootImage.Sources.os_runtime.vrd"));
@@ -263,19 +265,32 @@ public static class NativeOsBootImageBuilder
     private static ImmutableArray<HnbiAssetPayload> LoadFontAssets(string? assetsDirectory)
     {
         var dir = string.IsNullOrWhiteSpace(assetsDirectory) ? LocateDefaultFontAssetsDirectory() : assetsDirectory;
-        var builder = ImmutableArray.CreateBuilder<HnbiAssetPayload>(2);
+        var builder = ImmutableArray.CreateBuilder<HnbiAssetPayload>(4);
 
-        string[] assetIds = [NotoSansAssetId, NotoSansMonoAssetId];
-        foreach (var id in assetIds)
+        (string HvgfId, string HsdfId)[] fontPairs =
+        [
+            (NotoSansAssetId, NotoSansSdfAtlasAssetId),
+            (NotoSansMonoAssetId, NotoSansMonoSdfAtlasAssetId),
+        ];
+
+        var loadedHvgfs = new List<(string HsdfId, byte[] HvgfBytes)>(fontPairs.Length);
+        foreach (var (hvgfId, hsdfId) in fontPairs)
         {
-            var path = Path.Combine(dir, id);
+            var path = Path.Combine(dir, hvgfId);
             if (!File.Exists(path))
             {
-                throw new FileNotFoundException($"Required immutable HVGF font asset '{id}' not found at '{path}'.", path);
+                throw new FileNotFoundException($"Required immutable HVGF font asset '{hvgfId}' not found at '{path}'.", path);
             }
 
             var bytes = File.ReadAllBytes(path);
-            builder.Add(new HnbiAssetPayload(id, bytes, ContentHash.ComputeSha256(bytes)));
+            builder.Add(new HnbiAssetPayload(hvgfId, bytes, ContentHash.ComputeSha256(bytes)));
+            loadedHvgfs.Add((hsdfId, bytes));
+        }
+
+        foreach (var (hsdfId, hvgfBytes) in loadedHvgfs)
+        {
+            var hsdfBytes = HsdfAtlasBaker.BakeFromHvgfBytes(hvgfBytes);
+            builder.Add(new HnbiAssetPayload(hsdfId, hsdfBytes, ContentHash.ComputeSha256(hsdfBytes)));
         }
 
         return builder.MoveToImmutable();

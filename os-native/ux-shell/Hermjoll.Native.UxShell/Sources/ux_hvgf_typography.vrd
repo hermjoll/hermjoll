@@ -1520,3 +1520,327 @@ yields u32
     end
     ret 48u32
 end
+
+// ============================================================================
+// Pre-Baked "HSDF" v1 High-Resolution Signed Distance Field Atlas Reader
+// ============================================================================
+func HsdfMagic yields u32 ret 0x4644_5348u32 end // "HSDF" LE
+func HsdfVersion1 yields u16 ret 1u16 end
+func HsdfHeaderBytes yields u32 ret 32u32 end
+func HsdfMetricBytes yields u32 ret 16u32 end
+func HsdfExpectedGlyphCount yields u32 ret 96u32 end
+
+// Scalar-only zero-copy view over a validated "HSDF" v1 atlas inside UxDmaBuf.
+struct HsdfAtlasView
+has
+    valid : bool
+    base_off : u32
+    byte_len : u32
+    tile_size : u32
+    units_per_em : u32
+    ascender : i32
+    descender : i32
+    glyph_count : u32
+    metrics_off : u32
+    tiles_off : u32
+end
+
+// Per-glyph proportional placement and advance metrics in font units (Y-up).
+struct HsdfGlyphMetrics
+has
+    valid : bool
+    has_ink : bool
+    advance_fu : i32
+    tile_x0_fu : i32
+    tile_y_top_fu : i32
+    tile_w_fu : i32
+    tile_h_fu : i32
+    tile_index : u32
+end
+
+func EmptyHsdfAtlasView yields HsdfAtlasView
+    ret HsdfAtlasView with
+        valid = false
+        base_off = 0u32
+        byte_len = 0u32
+        tile_size = 32u32
+        units_per_em = 1000u32
+        ascender = 1069
+        descender = -293
+        glyph_count = 0u32
+        metrics_off = 0u32
+        tiles_off = 0u32
+    end
+end
+
+func EmptyHsdfGlyphMetrics yields HsdfGlyphMetrics
+    ret HsdfGlyphMetrics with
+        valid = false
+        has_ink = false
+        advance_fu = 0
+        tile_x0_fu = 0
+        tile_y_top_fu = 0
+        tile_w_fu = 0
+        tile_h_fu = 0
+        tile_index = 0xFFFF_FFFFu32
+    end
+end
+
+// Fail-closed "HSDF" v1 container parser & validator (subtraction-safe 64-bit bounds, eager-safe nested ifs).
+func ParseHsdfAtlas
+    buf : hw.UxDmaBuf
+    base_off : u32
+    byte_len : u32
+yields HsdfAtlasView
+    let empty = EmptyHsdfAtlasView()
+    if byte_len < HsdfHeaderBytes() then
+        ret empty
+    end
+    if not hw.UxDmaCheckRange(byte_length = buf.byte_length, offset = base_off, width = byte_len) then
+        ret empty
+    end
+
+    let magic = buf.LoadU32(offset = base_off + 0u32)
+    let version = buf.LoadU16Le(offset = base_off + 4u32)
+    let tile_sz = buf.LoadU16Le(offset = base_off + 6u32)
+    let upem = buf.LoadU16Le(offset = base_off + 8u32)
+    let asc = buf.LoadI16Le(offset = base_off + 10u32)
+    let desc = buf.LoadI16Le(offset = base_off + 12u32)
+    let g_count = buf.LoadU16Le(offset = base_off + 14u32)
+    let px_bits = buf.LoadU32(offset = base_off + 16u32)
+    let metrics_rel = buf.LoadU32(offset = base_off + 20u32)
+    let tiles_rel = buf.LoadU32(offset = base_off + 24u32)
+    let total_bytes = buf.LoadU32(offset = base_off + 28u32)
+
+    if magic != HsdfMagic() then
+        ret empty
+    end
+    if version != HsdfVersion1() then
+        ret empty
+    end
+    if (tile_sz < 8u16) or (tile_sz > 64u16) then
+        ret empty
+    end
+    if (upem < 64u16) or (upem > 16384u16) then
+        ret empty
+    end
+    if asc <= desc then
+        ret empty
+    end
+    if g_count.ToU32() != HsdfExpectedGlyphCount() then
+        ret empty
+    end
+    if not hw.IsFiniteF32Bits(bits = px_bits) then
+        ret empty
+    end
+    let px_range = hw.F32BitsToF64(bits = px_bits)
+    if px_range <= 0.0 then
+        ret empty
+    end
+    if metrics_rel != HsdfHeaderBytes() then
+        ret empty
+    end
+
+    let g_count64 = g_count.ToU64()
+    let tile_sz64 = tile_sz.ToU64()
+    let metrics_end64 = 32u64 + (g_count64 * 16u64)
+    if tiles_rel.ToU64() != metrics_end64 then
+        ret empty
+    end
+    let expected_total64 = metrics_end64 + (g_count64 * (tile_sz64 * tile_sz64))
+    if (total_bytes.ToU64() != expected_total64) or (byte_len.ToU64() != expected_total64) then
+        ret empty
+    end
+
+    let metrics_abs = base_off + metrics_rel
+    let tiles_abs = base_off + tiles_rel
+
+    // Validate every metric record's advance, tile dimensions, and tile_index bounds.
+    var i : u32 = 0u32
+    while i < g_count.ToU32() do
+        let moff = metrics_abs + (i * HsdfMetricBytes())
+        let adv = buf.LoadI16Le(offset = moff + 0u32)
+        let tw = buf.LoadU16Le(offset = moff + 6u32)
+        let th = buf.LoadU16Le(offset = moff + 8u32)
+        let flags = buf.LoadU16Le(offset = moff + 10u32)
+        let tidx = buf.LoadU32(offset = moff + 12u32)
+        if adv < 0 then
+            ret empty
+        end
+        if flags.BitAnd(other = 1u16) != 0u16 then
+            if (tidx >= g_count.ToU32()) or ((tw == 0u16) or (th == 0u16)) then
+                ret empty
+            end
+        end
+        i = i + 1u32
+    end
+
+    ret HsdfAtlasView with
+        valid = true
+        base_off = base_off
+        byte_len = byte_len
+        tile_size = tile_sz.ToU32()
+        units_per_em = upem.ToU32()
+        ascender = asc
+        descender = desc
+        glyph_count = g_count.ToU32()
+        metrics_off = metrics_abs
+        tiles_off = tiles_abs
+    end
+end
+
+// Maps printable ASCII (32..126 -> 0..94) and passphrase bullet (7u8 / 149u8 -> 95); returns -1 if unsupported.
+func MapAsciiToHsdfSlot
+    ch : u8
+yields i32
+    if (ch >= 32u8) and (ch <= 126u8) then
+        ret ch.ToI32() - 32
+    end
+    if (ch == 7u8) or (ch == 149u8) then
+        ret 95
+    end
+    ret -1
+end
+
+// O(1) per-glyph metric lookup directly in UxDmaBuf.
+func ReadHsdfGlyphMetrics
+    buf : hw.UxDmaBuf
+    atlas : HsdfAtlasView
+    slot : i32
+yields HsdfGlyphMetrics
+    if not atlas.valid then
+        ret EmptyHsdfGlyphMetrics()
+    end
+    if slot < 0 then
+        ret EmptyHsdfGlyphMetrics()
+    end
+    let slot_u = slot.ToU32()
+    if slot_u >= atlas.glyph_count then
+        ret EmptyHsdfGlyphMetrics()
+    end
+    let moff = atlas.metrics_off + (slot_u * HsdfMetricBytes())
+    let adv = buf.LoadI16Le(offset = moff + 0u32)
+    let tx0 = buf.LoadI16Le(offset = moff + 2u32)
+    let tytop = buf.LoadI16Le(offset = moff + 4u32)
+    let tw = buf.LoadU16Le(offset = moff + 6u32).ToI32()
+    let th = buf.LoadU16Le(offset = moff + 8u32).ToI32()
+    let flags = buf.LoadU16Le(offset = moff + 10u32)
+    let tidx = buf.LoadU32(offset = moff + 12u32)
+    let ink = flags.BitAnd(other = 1u16) != 0u16
+    ret HsdfGlyphMetrics with
+        valid = true
+        has_ink = ink
+        advance_fu = adv
+        tile_x0_fu = tx0
+        tile_y_top_fu = tytop
+        tile_w_fu = tw
+        tile_h_fu = th
+        tile_index = tidx
+    end
+end
+
+func ScaleFuRounded
+    fu : i32
+    em_px : i32
+    upem : i32
+yields i32
+    if upem <= 0 then
+        ret 0
+    end
+    let num = fu * em_px
+    let half = upem / 2
+    if num >= 0 then
+        ret (num + half) / upem
+    end
+    ret -(((-num) + half) / upem)
+end
+
+func RoundDiv256
+    fp : i32
+yields i32
+    if fp >= 0 then
+        ret (fp + 128) / 256
+    end
+    ret -(((-fp) + 128) / 256)
+end
+
+// Computes a single character's proportional advance in 1/256 px fixed-point units.
+func HsdfCharAdvanceFp
+    buf : hw.UxDmaBuf
+    atlas : HsdfAtlasView
+    ch : u8
+    em_px : i32
+yields i32
+    if (not atlas.valid) or (em_px <= 0) then
+        ret 0
+    end
+    let slot = MapAsciiToHsdfSlot(ch = ch)
+    if slot < 0 then
+        ret 0
+    end
+    let slot_u = slot.ToU32()
+    if slot_u >= atlas.glyph_count then
+        ret 0
+    end
+    let moff = atlas.metrics_off + (slot_u * HsdfMetricBytes())
+    let adv = buf.LoadI16Le(offset = moff)
+    if adv <= 0 then
+        ret 0
+    end
+    let upem = atlas.units_per_em.ToI32()
+    if upem <= 0 then
+        ret 0
+    end
+    ret (((adv * em_px) * 256) + (upem / 2)) / upem
+end
+
+// Measures up to 8 packed LE ASCII bytes in 1/256 px fixed-point units (stopping at NUL).
+func MeasureHsdfWordFp
+    buf : hw.UxDmaBuf
+    atlas : HsdfAtlasView
+    word : u64
+    em_px : i32
+yields i32
+    var total_fp : i32 = 0
+    var k : i32 = 0
+    while k < 8 do
+        let ch = word.Shr(bits = (k * 8).ToU32()).BitAnd(other = 0xFFu64).ToU8()
+        if ch == 0u8 then
+            ret total_fp
+        end
+        total_fp = total_fp + HsdfCharAdvanceFp(buf = buf, atlas = atlas, ch = ch, em_px = em_px)
+        k = k + 1
+    end
+    ret total_fp
+end
+
+// Measures a DMA ASCII byte slice in 1/256 px fixed-point units.
+func MeasureHsdfDmaAsciiFp
+    atlas_buf : hw.UxDmaBuf
+    atlas : HsdfAtlasView
+    src : hw.UxDmaBuf
+    offset : u32
+    len : u32
+    max_chars : u32
+    em_px : i32
+yields i32
+    var count : u32 = len
+    if count > max_chars then
+        count = max_chars
+    end
+    var total_fp : i32 = 0
+    var i : u32 = 0u32
+    while i < count do
+        if offset < src.byte_length then
+            if i < (src.byte_length - offset) then
+                let ch = src.LoadU8(offset = offset + i)
+                if ch == 0u8 then
+                    ret total_fp
+                end
+                total_fp = total_fp + HsdfCharAdvanceFp(buf = atlas_buf, atlas = atlas, ch = ch, em_px = em_px)
+            end
+        end
+        i = i + 1u32
+    end
+    ret total_fp
+end

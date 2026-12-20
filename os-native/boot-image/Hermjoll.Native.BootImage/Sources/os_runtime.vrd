@@ -67,6 +67,10 @@ func RamUnlockedBeaconTicksOff yields u32 ret 400u32 end // 4B unlocked tick cou
 func RamTileCountOff yields u32 ret 404u32 end         // 4B active hardware tile count (e.g. 64 or 256)
 func RamFontCacheOff yields u32 ret 512u32 end         // 80B cached HvgfFontView
 func RamLockCycleGenOff yields u32 ret 600u32 end      // 4B volatile Lock+Re-Unlock cycle counter for wire FLIP boot_epoch
+func RamSansAtlasOffOff yields u32 ret 608u32 end      // 4B cached BootRom offset for NotoSans-SdfAtlas.hsdf
+func RamSansAtlasLenOff yields u32 ret 612u32 end      // 4B cached BootRom byte length for NotoSans-SdfAtlas.hsdf
+func RamMonoAtlasOffOff yields u32 ret 616u32 end      // 4B cached BootRom offset for NotoSansMono-SdfAtlas.hsdf
+func RamMonoAtlasLenOff yields u32 ret 620u32 end      // 4B cached BootRom byte length for NotoSansMono-SdfAtlas.hsdf
 func RamPassInputOff yields u32 ret 640u32 end         // 256B volatile passphrase typing buffer
 func RamTransientUxOff yields u32 ret 960u32 end       // 64B transient UX state
 func RamHgalOff yields u32 ret 1024u32 end             // 2048B HGAL snapshot (active persona only, wiped on lock!)
@@ -204,25 +208,13 @@ end
 // ============================================================================
 // 1. HNBI Boot ROM Asset Locator (Full 32-byte ID + 64-bit Bounds) & Font Cache
 // ============================================================================
-// Verifies ALL 32 bytes of fixed-width asset ID: "NotoSans-Hermjoll.hvgf" (22B) + 10 NUL bytes!
-func MatchNotoSansAssetId
+// Verifies ALL 32 bytes of a fixed-width asset ID inside the "HNBI" asset directory.
+func FindAssetInBootRom
     rom_buf : uxhw.UxDmaBuf
-    entry_off : u32
-yields bool
-    // LE u64 words for "NotoSans" | "-Hermjol" | "l.hvgf\0\0" | "\0\0\0\0\0\0\0\0"
-    let w0 = rom_buf.LoadU64(offset = entry_off + 0u32)
-    let w1 = rom_buf.LoadU64(offset = entry_off + 8u32)
-    let w2 = rom_buf.LoadU64(offset = entry_off + 16u32)
-    let w3 = rom_buf.LoadU64(offset = entry_off + 24u32)
-    let m0 = (w0 == 0x736E_6153_6F74_6F4Eu64) // "NotoSans"
-    let m1 = (w1 == 0x6C6F_6A6D_7265_482Du64) // "-Hermjol"
-    let m2 = (w2 == 0x0000_6667_7668_2E6Cu64) // "l.hvgf\0\0"
-    let m3 = (w3 == 0u64)                     // "\0\0\0\0\0\0\0\0"
-    ret (m0 and m1) and (m2 and m3)
-end
-
-func FindNotoSansInBootRom
-    rom_buf : uxhw.UxDmaBuf
+    exp_w0 : u64
+    exp_w1 : u64
+    exp_w2 : u64
+    exp_w3 : u64
 yields (bool, u32, u32)
     if rom_buf.byte_length < 64u32 then
         ret (false, 0u32, 0u32)
@@ -243,7 +235,11 @@ yields (bool, u32, u32)
         let eoff64 = asset_dir_base.ToU64() + (i.ToU64() * 80u64)
         if (eoff64 + 80u64) <= rom_len64 then
             let eoff = eoff64.ToU32()
-            if MatchNotoSansAssetId(rom_buf = rom_buf, entry_off = eoff) then
+            let w0 = rom_buf.LoadU64(offset = eoff + 0u32)
+            let w1 = rom_buf.LoadU64(offset = eoff + 8u32)
+            let w2 = rom_buf.LoadU64(offset = eoff + 16u32)
+            let w3 = rom_buf.LoadU64(offset = eoff + 24u32)
+            if ((w0 == exp_w0) and (w1 == exp_w1)) and ((w2 == exp_w2) and (w3 == exp_w3)) then
                 // Strict 64-bit bounds validation BEFORE any truncation to u32!
                 let a_off64 = rom_buf.LoadU64(offset = eoff + 64u32)
                 let a_len32 = rom_buf.LoadU32(offset = eoff + 72u32)
@@ -259,6 +255,117 @@ yields (bool, u32, u32)
         i = i + 1u32
     end
     ret (false, 0u32, 0u32)
+end
+
+// "NotoSans-Hermjoll.hvgf" (22B) + 10 NULs
+func FindNotoSansInBootRom
+    rom_buf : uxhw.UxDmaBuf
+yields (bool, u32, u32)
+    ret FindAssetInBootRom(
+        rom_buf = rom_buf,
+        exp_w0 = 0x736E_6153_6F74_6F4Eu64,
+        exp_w1 = 0x6C6F_6A6D_7265_482Du64,
+        exp_w2 = 0x0000_6667_7668_2E6Cu64,
+        exp_w3 = 0u64)
+end
+
+// "NotoSans-SdfAtlas.hsdf" (22B) + 10 NULs
+func FindNotoSansSdfAtlasInBootRom
+    rom_buf : uxhw.UxDmaBuf
+yields (bool, u32, u32)
+    ret FindAssetInBootRom(
+        rom_buf = rom_buf,
+        exp_w0 = 0x736E_6153_6F74_6F4Eu64,
+        exp_w1 = 0x616C_7441_6664_532Du64,
+        exp_w2 = 0x0000_6664_7368_2E73u64,
+        exp_w3 = 0u64)
+end
+
+// "NotoSansMono-SdfAtlas.hsdf" (26B) + 6 NULs
+func FindNotoSansMonoSdfAtlasInBootRom
+    rom_buf : uxhw.UxDmaBuf
+yields (bool, u32, u32)
+    ret FindAssetInBootRom(
+        rom_buf = rom_buf,
+        exp_w0 = 0x736E_6153_6F74_6F4Eu64,
+        exp_w1 = 0x6664_532D_6F6E_6F4Du64,
+        exp_w2 = 0x7368_2E73_616C_7441u64,
+        exp_w3 = 0x0000_0000_0000_6664u64)
+end
+
+// O(1) fail-closed header reconstruction for an immutable BootRom "HSDF" atlas already fully validated during OsColdBoot.
+func LoadValidatedHsdfHeader
+    rom_buf : uxhw.UxDmaBuf
+    base_off : u32
+    byte_len : u32
+yields typo.HsdfAtlasView
+    let empty = typo.EmptyHsdfAtlasView()
+    if byte_len < typo.HsdfHeaderBytes() then
+        ret empty
+    end
+    if not uxhw.UxDmaCheckRange(byte_length = rom_buf.byte_length, offset = base_off, width = byte_len) then
+        ret empty
+    end
+    let magic = rom_buf.LoadU32(offset = base_off + 0u32)
+    let version = rom_buf.LoadU16Le(offset = base_off + 4u32)
+    let tile_sz = rom_buf.LoadU16Le(offset = base_off + 6u32)
+    let upem = rom_buf.LoadU16Le(offset = base_off + 8u32)
+    let asc = rom_buf.LoadI16Le(offset = base_off + 10u32)
+    let desc = rom_buf.LoadI16Le(offset = base_off + 12u32)
+    let g_count = rom_buf.LoadU16Le(offset = base_off + 14u32)
+    let px_bits = rom_buf.LoadU32(offset = base_off + 16u32)
+    let metrics_rel = rom_buf.LoadU32(offset = base_off + 20u32)
+    let tiles_rel = rom_buf.LoadU32(offset = base_off + 24u32)
+    let total_bytes = rom_buf.LoadU32(offset = base_off + 28u32)
+
+    if (magic != typo.HsdfMagic()) or (version != typo.HsdfVersion1()) then
+        ret empty
+    end
+    if (tile_sz < 8u16) or (tile_sz > 64u16) then
+        ret empty
+    end
+    if (upem < 64u16) or (upem > 16384u16) then
+        ret empty
+    end
+    if asc <= desc then
+        ret empty
+    end
+    if g_count.ToU32() != typo.HsdfExpectedGlyphCount() then
+        ret empty
+    end
+    if not uxhw.IsFiniteF32Bits(bits = px_bits) then
+        ret empty
+    end
+    if uxhw.F32BitsToF64(bits = px_bits) <= 0.0 then
+        ret empty
+    end
+    if metrics_rel != typo.HsdfHeaderBytes() then
+        ret empty
+    end
+
+    let g_count64 = g_count.ToU64()
+    let tile_sz64 = tile_sz.ToU64()
+    let metrics_end64 = 32u64 + (g_count64 * 16u64)
+    if tiles_rel.ToU64() != metrics_end64 then
+        ret empty
+    end
+    let expected_total64 = metrics_end64 + (g_count64 * (tile_sz64 * tile_sz64))
+    if (total_bytes.ToU64() != expected_total64) or (byte_len.ToU64() != expected_total64) then
+        ret empty
+    end
+
+    ret typo.HsdfAtlasView with
+        valid = true
+        base_off = base_off
+        byte_len = byte_len
+        tile_size = tile_sz.ToU32()
+        units_per_em = upem.ToU32()
+        ascender = asc
+        descender = desc
+        glyph_count = g_count.ToU32()
+        metrics_off = base_off + metrics_rel
+        tiles_off = base_off + tiles_rel
+    end
 end
 
 func StoreFontViewToRam
@@ -4766,7 +4873,7 @@ yields u64
     boot_w = boot_w.BitOr(other = ram.StoreU32(offset = 212u32, value = bal_uj.ToU32()))
     boot_w = boot_w.BitOr(other = ram.StoreU32(offset = 216u32, value = bal_uj.Shr(bits = 32u32).ToU32()))
 
-    // 2. Locate and parse "NotoSans-Hermjoll.hvgf" ONCE directly from read-only BootRomBufferCap ("HNBI")!
+    // 2. Locate and parse "NotoSans-Hermjoll.hvgf" + pre-baked "HSDF" atlases ONCE from read-only BootRomBufferCap ("HNBI")!
     let (found_font, font_off, font_len) = FindNotoSansInBootRom(rom_buf = rom_buf)
     var font = typo.EmptyFontView()
     if found_font then
@@ -4779,6 +4886,28 @@ yields u64
         end
     end
     boot_w = boot_w.BitOr(other = StoreFontViewToRam(ram = ram, fv = font))
+
+    let (found_sans_atlas, sans_atlas_off, sans_atlas_len) = FindNotoSansSdfAtlasInBootRom(rom_buf = rom_buf)
+    var sans_atlas = typo.EmptyHsdfAtlasView()
+    if found_sans_atlas then
+        let parsed_sa = typo.ParseHsdfAtlas(buf = rom_buf, base_off = sans_atlas_off, byte_len = sans_atlas_len)
+        if parsed_sa.valid then
+            sans_atlas = parsed_sa
+            boot_w = boot_w.BitOr(other = ram.StoreU32(offset = RamSansAtlasOffOff(), value = sans_atlas_off))
+            boot_w = boot_w.BitOr(other = ram.StoreU32(offset = RamSansAtlasLenOff(), value = sans_atlas_len))
+        end
+    end
+
+    let (found_mono_atlas, mono_atlas_off, mono_atlas_len) = FindNotoSansMonoSdfAtlasInBootRom(rom_buf = rom_buf)
+    var mono_atlas = typo.EmptyHsdfAtlasView()
+    if found_mono_atlas then
+        let parsed_ma = typo.ParseHsdfAtlas(buf = rom_buf, base_off = mono_atlas_off, byte_len = mono_atlas_len)
+        if parsed_ma.valid then
+            mono_atlas = parsed_ma
+            boot_w = boot_w.BitOr(other = ram.StoreU32(offset = RamMonoAtlasOffOff(), value = mono_atlas_off))
+            boot_w = boot_w.BitOr(other = ram.StoreU32(offset = RamMonoAtlasLenOff(), value = mono_atlas_len))
+        end
+    end
 
     // 3. Probe dual-slot "HDSK" Superblocks A (Block 0) and B (Block 1) on live DiskEdgeActor!
     let (ok_a, ep_a, bc_a, hl_a, hc_a, lpc_a, las_a) = ReadSuperblockSlot(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, block_idx = DiskBlockSuperA(), stage_off = 8192u32)
@@ -4982,7 +5111,7 @@ yields u64
     else
         ui_boot = BuildShellUiRenderState(ram = ram, lbc_buf = lbc_buf, tick_seq = 0u32)
     end
-    let frame_res = comp.ComposeAndPresentFrameEx(
+    let frame_res = comp.ComposeAndPresentFrameWithAtlas(
         display_cap = display_cap,
         scene = scene,
         a11y = a11y,
@@ -4995,6 +5124,9 @@ yields u64
         font_buf = rom_buf,
         font = font,
         use_hvgf_font = font.valid,
+        atlas_buf = rom_buf,
+        sans_atlas = sans_atlas,
+        mono_atlas = mono_atlas,
         vp_w = vp_w,
         vp_h = vp_h)
 
@@ -5489,7 +5621,14 @@ yields u64
     else
         ui_state = BuildShellUiRenderState(ram = ram, lbc_buf = lbc_buf, tick_seq = tick_seq)
     end
-    let frame_res = comp.ComposeAndPresentFrameEx(
+    let sans_off = ram.LoadU32(offset = RamSansAtlasOffOff())
+    let sans_len = ram.LoadU32(offset = RamSansAtlasLenOff())
+    let mono_off = ram.LoadU32(offset = RamMonoAtlasOffOff())
+    let mono_len = ram.LoadU32(offset = RamMonoAtlasLenOff())
+    let sans_atlas = LoadValidatedHsdfHeader(rom_buf = rom_buf, base_off = sans_off, byte_len = sans_len)
+    let mono_atlas = LoadValidatedHsdfHeader(rom_buf = rom_buf, base_off = mono_off, byte_len = mono_len)
+
+    let frame_res = comp.ComposeAndPresentFrameWithAtlas(
         display_cap = display_cap,
         scene = scene,
         a11y = a11y,
@@ -5502,6 +5641,9 @@ yields u64
         font_buf = rom_buf,
         font = font,
         use_hvgf_font = use_hvgf_now,
+        atlas_buf = rom_buf,
+        sans_atlas = sans_atlas,
+        mono_atlas = mono_atlas,
         vp_w = vp_w,
         vp_h = vp_h)
 

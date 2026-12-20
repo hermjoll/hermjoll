@@ -408,8 +408,11 @@ public sealed class NativeOsAcceptanceTests
         Assert.NotNull(parsed.Image);
         Assert.Equal(HnbiBundleKind.TcbLasm, parsed.Image!.Bundles[0].Kind);
         Assert.Contains(parsed.Image.Manifest.Services, static s => s.ServiceName == NativeOsBootImageBuilder.RuntimeServiceName);
+        Assert.Equal(4, parsed.Image.Assets.Length);
         Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansAssetId && a.Data.Length > 100_000);
         Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansMonoAssetId && a.Data.Length > 100_000);
+        Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansSdfAtlasAssetId && a.Data.Length == (int)HsdfAtlasBaker.TotalBytes);
+        Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansMonoSdfAtlasAssetId && a.Data.Length == (int)HsdfAtlasBaker.TotalBytes);
 
         // 2. Negative control (a): 1-bit flip inside the .lbc runtime bundle MUST fail closed!
         var bundleDirOff = NativeBootImageCodec.HnbiHeaderSize + NativeBootImageCodec.BundleDirEntrySize;
@@ -2067,6 +2070,287 @@ public sealed class NativeOsAcceptanceTests
         Assert.Equal(postRecoveryLowerLocalSid, postRecoveryHigherRemoteSid);
         Assert.NotEqual(preLockHigherSid, postRecoveryHigherLocalSid);
         Assert.NotEqual(preLockLowerSid, postRecoveryLowerLocalSid);
+    }
+
+    // =========================================================================
+    // GATE 11: R8-07 True Proportional Noto Sans + Noto Sans Mono "HSDF" Atlases
+    //          & Bilinear H3DC SDF Rasterization Acceptance Gate
+    // =========================================================================
+    [Fact]
+    public void NativeTypography_ProportionalNotoSansAndMono_HsdfAtlases_BilinearSdf_And_ProportionalSpan_OnChip()
+    {
+        var built = SharedImage;
+
+        // 1. Verify all 4 immutable assets (2 HVGF + 2 baked 32x32 HSDF atlases) are embedded & SHA-256 verified in "HNBI".
+        var parsed = NativeBootImageCodec.VerifyAndParse(built.SignedHnbiBytes.Span, built.TrustAnchor);
+        Assert.True(parsed.Succeeded, parsed.ErrorReason);
+        Assert.Equal(4, parsed.Image!.Assets.Length);
+        var sansHsdf = Assert.Single(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansSdfAtlasAssetId);
+        var monoHsdf = Assert.Single(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansMonoSdfAtlasAssetId);
+        Assert.Equal((int)HsdfAtlasBaker.TotalBytes, sansHsdf.Data.Length);
+        Assert.Equal((int)HsdfAtlasBaker.TotalBytes, monoHsdf.Data.Length);
+
+        // Verify real Noto Sans proportional advances vs Noto Sans Mono equal advances directly in the baked HSDF headers/metrics!
+        static short ReadHsdfAdvance(ReadOnlySpan<byte> hsdf, char c)
+        {
+            var slot = c - 32;
+            var mOff = (int)HsdfAtlasBaker.MetricsOffset + (slot * (int)HsdfAtlasBaker.MetricRecordBytes);
+            return BinaryPrimitives.ReadInt16LittleEndian(hsdf.Slice(mOff, 2));
+        }
+
+        var sansAdvI = ReadHsdfAdvance(sansHsdf.Data.Span, 'i');
+        var sansAdvL = ReadHsdfAdvance(sansHsdf.Data.Span, 'l');
+        var sansAdvM = ReadHsdfAdvance(sansHsdf.Data.Span, 'm');
+        var sansAdvW = ReadHsdfAdvance(sansHsdf.Data.Span, 'W');
+        Assert.True(sansAdvI > 0 && sansAdvI < sansAdvM, $"Expected Noto Sans advance('i')={sansAdvI} < advance('m')={sansAdvM}.");
+        Assert.True(sansAdvL > 0 && sansAdvL < sansAdvW, $"Expected Noto Sans advance('l')={sansAdvL} < advance('W')={sansAdvW}.");
+
+        var monoAdvI = ReadHsdfAdvance(monoHsdf.Data.Span, 'i');
+        var monoAdvM = ReadHsdfAdvance(monoHsdf.Data.Span, 'm');
+        var monoAdvW = ReadHsdfAdvance(monoHsdf.Data.Span, 'W');
+        Assert.True(monoAdvI > 0 && monoAdvI == monoAdvM && monoAdvM == monoAdvW,
+            $"Expected Noto Sans Mono equal advances, got i={monoAdvI}, m={monoAdvM}, W={monoAdvW}.");
+
+        // 2. Boot native machine at 1280x720 and verify os_runtime discovered & cached BOTH "HSDF" atlases in os_ram[608..623]!
+        const int vpW = 1280;
+        const int vpH = 720;
+        using var host = new NativeMachineHost(new NativeMachineConfig(
+            Profile: ChipProfileKind.DesktopNative,
+            DeterministicEntropySeed: 0x0080_0700_0000_0001UL,
+            UtcClockSource: FixedClockSource,
+            InitialWidth: vpW,
+            InitialHeight: vpH));
+
+        var boot = host.BootFromSignedImage(built.SignedHnbiBytes.Span, built.TrustAnchor);
+        Assert.True(boot.Succeeded, boot.ErrorReason);
+        Assert.True(ReadRamU32(host, 80) > 0u); // Initial commands_emitted > 0
+
+        var sansOff = ReadRamU32(host, 608);
+        var sansLen = ReadRamU32(host, 612);
+        var monoOff = ReadRamU32(host, 616);
+        var monoLen = ReadRamU32(host, 620);
+        Assert.True(sansOff > 0u, "Expected os_runtime to cache non-zero NotoSans-SdfAtlas.hsdf offset in os_ram[608].");
+        Assert.Equal(HsdfAtlasBaker.TotalBytes, sansLen);
+        Assert.True(monoOff > 0u, "Expected os_runtime to cache non-zero NotoSansMono-SdfAtlas.hsdf offset in os_ram[616].");
+        Assert.Equal(HsdfAtlasBaker.TotalBytes, monoLen);
+
+        // 3. Measure rendered proportional pixel span of "iiiiii" vs "WWWWWW" inside the Flow B Persona Name input!
+        static (int SpanPx, int AntiAliasedLevels) MeasurePersonaNameInk(NativeMachineHost h, int w, int ht)
+        {
+            h.Display.CopyFrontBufferSnapshot(out var mode, out var pixels);
+            var stride = (int)mode.StrideBytes;
+            var cw = Math.Clamp((w * 88) / 100, 320, 720);
+            var ch = Math.Clamp((ht * 82) / 100, 240, 410);
+            var cx = (w - cw) / 2;
+            var cy = (ht - ch) / 2;
+            var railW = (cw * 38) / 100;
+            var px0 = cx + railW + 22 + 4;
+            var px1 = cx + railW + 22 + (cw - railW - 44) - 4;
+            var py0 = cy + 66 + 4;
+            var py1 = cy + 66 + 28;
+
+            var minX = int.MaxValue;
+            var maxX = int.MinValue;
+            var levels = new HashSet<byte>();
+            for (var py = py0; py < py1; py++)
+            {
+                var row = py * stride;
+                for (var px = px0; px < px1; px++)
+                {
+                    var r = pixels[row + (px * 4)];
+                    var b = pixels[row + (px * 4) + 2];
+                    // Exclude light content-well background (>240) and blue accent caret (b - r > 40).
+                    if (r < 235 && (b - r) < 40)
+                    {
+                        if (px < minX)
+                        {
+                            minX = px;
+                        }
+
+                        if (px > maxX)
+                        {
+                            maxX = px;
+                        }
+
+                        if (r is > 45 and < 235)
+                        {
+                            levels.Add(r);
+                        }
+                    }
+                }
+            }
+
+            return (maxX >= minX ? (maxX - minX + 1) : 0, levels.Count);
+        }
+
+        // Initial focus is LoginFocusCreateName — type "iiiiii" and render!
+        TypeAscii(host, "iiiiii");
+        var iCmds = host.StepFrameTick();
+        Assert.True(iCmds > 0UL, "Flow B Lock Screen render failed (has_error) after typing 'iiiiii'.");
+        var (spanI, aaLevelsI) = MeasurePersonaNameInk(host, vpW, vpH);
+        Assert.True(spanI > 6, $"Expected non-empty rendered ink for 'iiiiii', got span={spanI}px.");
+        Assert.True(aaLevelsI >= 1, $"Expected anti-aliased edge levels (>= 1) for vertical-stem 'iiiiii', got {aaLevelsI}.");
+
+        // Backspace 6 times and type "WWWWWW"!
+        for (var k = 0; k < 6; k++)
+        {
+            host.InjectKeyEvent(8u, 0u, isPressed: true);
+        }
+
+        TypeAscii(host, "WWWWWW");
+        var wCmds = host.StepFrameTick();
+        Assert.True(wCmds > 0UL, "Flow B Lock Screen render failed (has_error) after typing 'WWWWWW'.");
+        var (spanW, aaLevelsW) = MeasurePersonaNameInk(host, vpW, vpH);
+        Assert.True(spanW > spanI * 2,
+            $"Expected proportional Noto Sans 'WWWWWW' ({spanW}px) to be > 2x wider than 'iiiiii' ({spanI}px)!");
+        Assert.True(aaLevelsW >= 15, $"Expected smooth bilinear anti-aliased ink levels (>= 15) for diagonal 'WWWWWW', got {aaLevelsW}.");
+
+        // 4. Clear name, create a real Persona via Flow B, unlock into 3D Gallery, and verify smooth bilinear rendering
+        //    with zero H3DC errors across 1280x720, 1920x1080, and compact 640x360!
+        for (var k = 0; k < 6; k++)
+        {
+            host.InjectKeyEvent(8u, 0u, isPressed: true);
+        }
+
+        _ = host.StepFrameTick();
+        CreatePersonaViaFlowB(host, "Gordon", "typography-pass-1");
+        Assert.Equal(0u, ReadRamU32(host, 8)); // Unlocked!
+        Assert.True(ReadRamU32(host, 80) > 0u); // commands_emitted > 0
+        Assert.True(ReadRamU32(host, 84) > 50u); // glyph_commands > 50
+
+        // Verify unlocked 3D Gallery framebuffer has smooth anti-aliased pixels!
+        host.Display.CopyFrontBufferSnapshot(out _, out var galPixels);
+        var galLevels = new HashSet<byte>();
+        for (var p = 0; p < galPixels.Length; p += 16)
+        {
+            galLevels.Add(galPixels[p]);
+        }
+
+        Assert.True(galLevels.Count >= 40, $"Expected smooth anti-aliased unlocked 3D Gallery pixels (>= 40 distinct R values), got {galLevels.Count}.");
+
+        // Verify zero H3DC errors on 1920x1080 AND compact 640x360!
+        Assert.True(host.ResizeDisplay(1920, 1080));
+        Assert.True(host.StepFrameTick() > 0UL, "Unlocked 3D Gallery failed at 1920x1080.");
+        Assert.True(host.ResizeDisplay(640, 360));
+        Assert.True(host.StepFrameTick() > 0UL, "Unlocked 3D Gallery failed at compact 640x360.");
+    }
+
+    [Fact]
+    public void HsdfAtlasBaker_MalformedHvgfNegativeControls_SyntheticBullet_And_CacheIsolation()
+    {
+        // Build a minimal self-contained valid HVGF v1 binary (2 glyphs: .notdef + 'A', NO U+2022 -> triggers synthetic bullet fallback!).
+        static byte[] BuildMinimalHvgf(
+            uint magic = 0x4647_5648u,
+            short glyph1Advance = 640,
+            int glyph1ContourStart = 0,
+            int glyph1ContourCount = 5,
+            byte contour0Kind = 1,
+            float contour1X1 = 500f)
+        {
+            const uint glyphCount = 2u;
+            const uint cmapEntries = 1u;
+            const uint totalContours = 5u;
+            const int headerBytes = 40;
+            const int cmapBytes = (int)(cmapEntries * 8u);
+            const int glyphsBytes = (int)(glyphCount * 24u);
+            const int contoursBytes = (int)(totalContours * 28u);
+            const int shapingHdrBytes = 12;
+            var buf = new byte[headerBytes + cmapBytes + glyphsBytes + contoursBytes + shapingHdrBytes];
+
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0, 4), magic);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(4, 2), 1); // version
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(6, 2), 1000); // units_per_em
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(8, 2), 1000); // ascender
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(10, 2), -250); // descender
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(16, 4), glyphCount);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(20, 4), cmapEntries);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(24, 4), 0u); // shaping rules
+            BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(32, 4), 4.0f);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(36, 4), totalContours);
+
+            // cmap[0]: 'A' (65) -> glyph 1
+            var cur = headerBytes;
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(cur, 4), (uint)'A');
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(cur + 4, 4), 1u);
+            cur += 8;
+
+            // glyph 0 (.notdef): empty
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(cur, 4), 0u);
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(cur + 4, 2), 500);
+            cur += 24;
+
+            // glyph 1 ('A'): square contour
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(cur, 4), 1u);
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(cur + 4, 2), glyph1Advance);
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(cur + 8, 2), 50);
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(cur + 10, 2), 0);
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(cur + 12, 2), 500);
+            BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(cur + 14, 2), 700);
+            BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(cur + 16, 4), glyph1ContourStart);
+            BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(cur + 20, 4), glyph1ContourCount);
+            cur += 24;
+
+            static void WriteContour(Span<byte> dst, byte kind, float x1, float y1, float x2 = 0f, float y2 = 0f, float x3 = 0f, float y3 = 0f)
+            {
+                dst[0] = kind;
+                BinaryPrimitives.WriteSingleLittleEndian(dst[4..8], x1);
+                BinaryPrimitives.WriteSingleLittleEndian(dst[8..12], y1);
+                BinaryPrimitives.WriteSingleLittleEndian(dst[12..16], x2);
+                BinaryPrimitives.WriteSingleLittleEndian(dst[16..20], y2);
+                BinaryPrimitives.WriteSingleLittleEndian(dst[20..24], x3);
+                BinaryPrimitives.WriteSingleLittleEndian(dst[24..28], y3);
+            }
+
+            WriteContour(buf.AsSpan(cur + (0 * 28), 28), contour0Kind, 50f, 0f);
+            WriteContour(buf.AsSpan(cur + (1 * 28), 28), 2, contour1X1, 0f);
+            WriteContour(buf.AsSpan(cur + (2 * 28), 28), 3, 500f, 350f, 500f, 700f);
+            WriteContour(buf.AsSpan(cur + (3 * 28), 28), 4, 350f, 700f, 200f, 700f, 50f, 700f);
+            WriteContour(buf.AsSpan(cur + (4 * 28), 28), 5, 0f, 0f);
+
+            return buf;
+        }
+
+        // 1. Valid minimal HVGF bakes cleanly, synthesizes U+2022 bullet (slot 95), and isolates memoized cache from caller mutation!
+        var validHvgf = BuildMinimalHvgf();
+        var baked1 = HsdfAtlasBaker.BakeFromHvgfBytes(validHvgf);
+        Assert.Equal((int)HsdfAtlasBaker.TotalBytes, baked1.Length);
+        Assert.Equal(HsdfAtlasBaker.HsdfMagic, BinaryPrimitives.ReadUInt32LittleEndian(baked1.AsSpan(0, 4)));
+
+        var bulletMetricOff = (int)HsdfAtlasBaker.MetricsOffset + (95 * (int)HsdfAtlasBaker.MetricRecordBytes);
+        Assert.Equal(HsdfAtlasBaker.FlagHasInk, BinaryPrimitives.ReadUInt16LittleEndian(baked1.AsSpan(bulletMetricOff + 10, 2)));
+        Assert.Equal(95u, BinaryPrimitives.ReadUInt32LittleEndian(baked1.AsSpan(bulletMetricOff + 12, 4)));
+        var bulletTileOff = (int)HsdfAtlasBaker.TilesOffset + (95 * (int)HsdfAtlasBaker.TileByteSize);
+        var bulletInsideCount = 0;
+        for (var i = 0; i < (int)HsdfAtlasBaker.TileByteSize; i++)
+        {
+            if (baked1[bulletTileOff + i] >= 128)
+            {
+                bulletInsideCount++;
+            }
+        }
+
+        Assert.True(bulletInsideCount > 20, $"Expected synthetic bullet SDF interior texels > 20, got {bulletInsideCount}.");
+
+        // Mutate returned byte[] in-place and confirm cached entry is completely unaffected!
+        var cleanSnapshot = (byte[])baked1.Clone();
+        baked1[0] ^= 0xFF;
+        baked1[bulletTileOff + 512] ^= 0xFF;
+        var baked2 = HsdfAtlasBaker.BakeFromHvgfBytes(validHvgf);
+        Assert.Equal(cleanSnapshot, baked2);
+
+        // 2. Malformed HVGF negative controls MUST all fail closed with InvalidDataException!
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(magic: 0x2144_4142u)));
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(validHvgf.AsSpan(0, validHvgf.Length - 20)));
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour1X1: float.NaN)));
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour1X1: float.PositiveInfinity)));
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour1X1: 50_000f)));
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour0Kind: 0)));
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour0Kind: 6)));
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour0Kind: 2))); // orphan LineTo before MoveTo
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour0Kind: 3))); // orphan QuadTo before MoveTo
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour0Kind: 4))); // orphan CubicTo before MoveTo
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(glyph1Advance: -1)));
+        Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(glyph1ContourStart: 3, glyph1ContourCount: 4)));
     }
 
     private static void StageRawCoprocessorRequest(NativeMachineHost host, byte[] lbcBytes)

@@ -741,7 +741,7 @@ public static class H3dcEdgeRasterizer
         int srcH,
         float edgeThreshold)
     {
-        if (dstW <= 0 || dstH <= 0)
+        if (dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0 || (long)srcW * srcH > sdf.Length)
         {
             return;
         }
@@ -765,21 +765,48 @@ public static class H3dcEdgeRasterizer
         }
 
         var threshold = Math.Clamp(edgeThreshold, 0.05f, 0.95f);
-        const float halfSmooth = 0.1f;
+        var scaleX = (float)srcW / dstW;
+        var scaleY = (float)srcH / dstH;
+        var texelsPerPx = MathF.Max(scaleX, scaleY);
+        var halfSmooth = Math.Clamp(0.0625f * texelsPerPx, 0.025f, 0.22f);
+        halfSmooth = MathF.Min(halfSmooth, MathF.Min(threshold, 1f - threshold));
+        var edge0 = threshold - halfSmooth;
+        var edge1 = threshold + halfSmooth;
+
+        var maxSrcX = srcW - 1;
+        var maxSrcY = srcH - 1;
+        const float inv255 = 1f / 255f;
 
         for (var py = ry0; py < ry1; py++)
         {
-            var v = ((py - dstY) + 0.5f) / dstH;
-            var sy = Math.Clamp((int)(v * srcH), 0, srcH - 1);
+            var fy = Math.Clamp((((py - dstY) + 0.5f) * scaleY) - 0.5f, 0f, maxSrcY);
+            var y0 = (int)fy;
+            var y1 = y0 < maxSrcY ? y0 + 1 : maxSrcY;
+            var ty = fy - y0;
+            var oneMinusTy = 1f - ty;
+
             var row = py * stride;
-            var srcRow = sy * srcW;
+            var srcRow0 = y0 * srcW;
+            var srcRow1 = y1 * srcW;
 
             for (var px = rx0; px < rx1; px++)
             {
-                var u = ((px - dstX) + 0.5f) / dstW;
-                var sx = Math.Clamp((int)(u * srcW), 0, srcW - 1);
-                var sample = sdf[srcRow + sx] * (1f / 255f);
-                var cov = SmoothStep(threshold - halfSmooth, threshold + halfSmooth, sample);
+                var fx = Math.Clamp((((px - dstX) + 0.5f) * scaleX) - 0.5f, 0f, maxSrcX);
+                var x0 = (int)fx;
+                var x1 = x0 < maxSrcX ? x0 + 1 : maxSrcX;
+                var tx = fx - x0;
+                var oneMinusTx = 1f - tx;
+
+                var s00 = sdf[srcRow0 + x0];
+                var s10 = sdf[srcRow0 + x1];
+                var s01 = sdf[srcRow1 + x0];
+                var s11 = sdf[srcRow1 + x1];
+
+                var top = (s00 * oneMinusTx) + (s10 * tx);
+                var bot = (s01 * oneMinusTx) + (s11 * tx);
+                var sample = ((top * oneMinusTy) + (bot * ty)) * inv255;
+
+                var cov = SmoothStep(edge0, edge1, sample);
                 var alpha = (byte)Math.Clamp((int)MathF.Round(baseA * cov), 0, 255);
                 if (alpha > 0)
                 {

@@ -866,4 +866,160 @@ public sealed class StorageEntropyCryptoAndH3dcTests
         Assert.Equal(1UL, grantResp.ScalarResult);
         Assert.Single(bus.DrainSinkEvents(91_001));
     }
+
+    [Fact]
+    public void H3dcEdgeRasterizer_BilinearSdfGlyph_SubPixelGradient_EdgeClamping_Determinism_And_ZeroAllocs()
+    {
+        // 1. Construct a 4x4 two-valued diagonal SDF (0 outside, 255 inside) upscaled to 64x64
+        //    AND an 8x8 smooth analytical diagonal SDF upscaled to 48x48.
+        //    Under nearest-neighbor, a binary 4x4 SDF can ONLY produce 0 or 255 (strictly ZERO intermediate values!).
+        //    Under true bilinear SDF interpolation with half-texel alignment, intermediate anti-aliased edge values
+        //    strictly between 1 and 254 emerge along the diagonal!
+        byte[] binaryDiagSdf =
+        [
+            0,   0,   0, 255,
+            0,   0, 255, 255,
+            0, 255, 255, 255,
+            255, 255, 255, 255,
+        ];
+
+        var smoothDiagSdf = new byte[8 * 8];
+        for (var y = 0; y < 8; y++)
+        {
+            for (var x = 0; x < 8; x++)
+            {
+                var signedDist = (x + y - 7.0) / Math.Sqrt(2.0);
+                var norm = Math.Clamp(0.5 + (signedDist / 6.0), 0.0, 1.0);
+                smoothDiagSdf[(y * 8) + x] = (byte)Math.Clamp((int)Math.Round(norm * 255.0), 0, 255);
+            }
+        }
+
+        const uint vpW = 128;
+        const uint vpH = 96;
+        var stride = (int)DisplayMode.ComputeAlignedStride(vpW, PixelFormat.Rgba8888Srgb);
+        var fbA = new byte[stride * vpH];
+        var fbB = new byte[stride * vpH];
+
+        var b = new H3dcCommandBufferBuilder(vpW, vpH, clearRgba: 0xFF000000u);
+        b.AddClear(0xFF000000u);
+        b.AddDrawSdfGlyph(4, 16, 60, 60, 0xFFFFFFFFu, 4, 4, binaryDiagSdf, edgeThreshold: 0.5f);
+        b.AddDrawSdfGlyph(72, 16, 48, 48, 0xFFFFFFFFu, 8, 8, smoothDiagSdf, edgeThreshold: 0.5f);
+        var cmdBytes = b.Build();
+
+        Assert.True(H3dcEdgeRasterizer.TryExecute(cmdBytes, fbA, out _, out _, out _, out var execA, out var errA));
+        Assert.Equal(3u, execA);
+        Assert.Equal((ushort)0, errA);
+
+        var binaryIntermediate = new HashSet<byte>();
+        var sawBlack = false;
+        var sawWhite = false;
+        for (var py = 16; py < 76; py++)
+        {
+            for (var px = 4; px < 64; px++)
+            {
+                var r = fbA[(py * stride) + (px * 4)];
+                if (r == 0)
+                {
+                    sawBlack = true;
+                }
+                else if (r == 255)
+                {
+                    sawWhite = true;
+                }
+                else
+                {
+                    binaryIntermediate.Add(r);
+                }
+            }
+        }
+
+        Assert.True(sawBlack, "Expected pure outside pixels (0) in upscaled binary diagonal SDF.");
+        Assert.True(sawWhite, "Expected pure inside pixels (255) in upscaled binary diagonal SDF.");
+        Assert.True(
+            binaryIntermediate.Count >= 3,
+            $"Expected bilinear sub-pixel anti-aliasing on binary SDF (>= 3 distinct intermediate levels, impossible under nearest-neighbor), got {binaryIntermediate.Count}.");
+
+        var smoothIntermediate = new HashSet<byte>();
+        for (var py = 16; py < 64; py++)
+        {
+            for (var px = 72; px < 120; px++)
+            {
+                var r = fbA[(py * stride) + (px * 4)];
+                if (r is > 0 and < 255)
+                {
+                    smoothIntermediate.Add(r);
+                }
+            }
+        }
+
+        Assert.True(
+            smoothIntermediate.Count >= 10,
+            $"Expected rich bilinear sub-pixel anti-aliasing on smooth 8x8 SDF (>= 10 distinct intermediate levels), got {smoothIntermediate.Count}.");
+
+        // 2. Determinism & zero steady-state heap allocations!
+        Assert.True(H3dcEdgeRasterizer.TryExecute(cmdBytes, fbB, out _, out _, out _, out _, out _));
+        Assert.Equal(fbA, fbB);
+
+        var allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (var iter = 0; iter < 16; iter++)
+        {
+            Assert.True(H3dcEdgeRasterizer.TryExecute(cmdBytes, fbB, out _, out _, out _, out _, out _));
+        }
+
+        var allocAfter = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Equal(0L, allocAfter - allocBefore);
+
+        // 3. Negative controls & boundary clamping:
+        //    zero/negative dst size, completely clipped-out glyph, 1x1 SDF, and extreme edge thresholds (0.0f / 1.0f / -10f / +10f).
+        byte[] singleZero = [0];
+        byte[] singleFull = [255];
+        var edgeCases = new H3dcCommandBufferBuilder(vpW, vpH, clearRgba: 0xFF000000u);
+        edgeCases.AddClear(0xFF000000u);
+        edgeCases.AddDrawSdfGlyph(4, 4, 0, 16, 0xFFFFFFFFu, 4, 4, binaryDiagSdf);
+        edgeCases.AddDrawSdfGlyph(4, 4, 16, 0, 0xFFFFFFFFu, 4, 4, binaryDiagSdf);
+        edgeCases.AddDrawSdfGlyph(4, 4, -8, 16, 0xFFFFFFFFu, 4, 4, binaryDiagSdf);
+        edgeCases.AddDrawSdfGlyph(-40, -40, 16, 16, 0xFFFFFFFFu, 4, 4, binaryDiagSdf);
+        edgeCases.AddDrawSdfGlyph(200, 200, 16, 16, 0xFFFFFFFFu, 4, 4, binaryDiagSdf);
+        // Zero SDF with minimum clamped threshold (0.0f -> 0.05f): MUST stay completely transparent (0)!
+        edgeCases.AddDrawSdfGlyph(8, 8, 8, 8, 0xFFFFFFFFu, 1, 1, singleZero, edgeThreshold: 0.0f);
+        // Full 255 SDF with maximum clamped threshold (10.0f -> 0.95f): MUST render solid white (255)!
+        edgeCases.AddDrawSdfGlyph(24, 8, 8, 8, 0xFFFFFFFFu, 1, 1, singleFull, edgeThreshold: 10.0f);
+        Assert.True(H3dcEdgeRasterizer.TryExecute(edgeCases.Build(), fbA, out _, out _, out _, out _, out _));
+        Assert.Equal((byte)0, fbA[(12 * stride) + (12 * 4)]);
+        Assert.Equal((byte)255, fbA[(12 * stride) + (28 * 4)]);
+
+        // 3b. Fail-closed non-finite edgeThreshold (NaN, +Infinity, -Infinity): MUST reject with ContractViolation and ZERO framebuffer mutation!
+        var fbSnapshot = (byte[])fbA.Clone();
+        foreach (var badThreshold in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity })
+        {
+            var bad = new H3dcCommandBufferBuilder(vpW, vpH, clearRgba: 0xFF112233u);
+            bad.AddClear(0xFF112233u);
+            bad.AddDrawSdfGlyph(8, 8, 8, 8, 0xFFFFFFFFu, 1, 1, singleFull, edgeThreshold: badThreshold);
+            Assert.False(H3dcEdgeRasterizer.TryExecute(bad.Build(), fbA, out _, out _, out _, out var badExec, out var badErr));
+            Assert.Equal(0u, badExec);
+            Assert.Equal(HardwareErrorCodes.ContractViolation, badErr);
+            Assert.Equal(fbSnapshot, fbA);
+        }
+
+        // 4. Curved-surface bilinear SDF glyph rendering inside BeginCurvedSurface / EndCurvedSurface!
+        var curved = new H3dcCommandBufferBuilder(128, 128, clearRgba: 0xFF000000u);
+        curved.AddClear(0xFF000000u);
+        curved.AddBeginCurvedSurface(64, 64, 0xFF000000u, cornerRadius: 4f);
+        curved.AddDrawSdfGlyph(8, 8, 48, 48, 0xFFFFFFFFu, 8, 8, smoothDiagSdf, edgeThreshold: 0.5f);
+        curved.AddEndCurvedSurface(128, 128, flags: 0, shadowRgba: 0u, relYawRad: 0f, slotArcRad: 0.25f, yCenterOffsetMeters: 0f, focalPx: 300f);
+        var curvedStride = (int)DisplayMode.ComputeAlignedStride(128, PixelFormat.Rgba8888Srgb);
+        var curvedFb = new byte[curvedStride * 128];
+        Assert.True(H3dcEdgeRasterizer.TryExecute(curved.Build(), curvedFb, out _, out _, out _, out _, out _));
+
+        var curvedIntermediate = 0;
+        for (var i = 0; i < curvedFb.Length; i += 4)
+        {
+            if (curvedFb[i] is > 0 and < 255)
+            {
+                curvedIntermediate++;
+            }
+        }
+
+        Assert.True(curvedIntermediate >= 10, $"Expected anti-aliased intermediate pixels on curved-surface SDF glyph, got {curvedIntermediate}.");
+    }
 }
