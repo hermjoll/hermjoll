@@ -1552,4 +1552,266 @@ public sealed class NativeUxShellTests
         Assert.Equal(SimValueKind.U64, val.Kind);
         Assert.Equal(63UL, val.AsU64());
     }
+
+    [Fact]
+    public void R8_10_SystemAndDirectory_HitTestParity_QuerySortFilter_DomainMeshForms_And_Notes_On_8x8_Chip()
+    {
+        const string driver = """
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/h3dc_compositor as comp
+            import apps/system_directory as sysdir
+
+            func RunStepSysAct
+                ram : hw.UxDmaBuf
+                scene : borrow! sg.GalleryScene
+            yields u64
+                let (w1, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 160.0 / 390.0, local_v = 40.0 / 244.0)
+                if w1 != 0u64 then ret 201u64 end
+                if ram.LoadU32(offset = ir.RamSysUiOff() + 0u32) != ir.SysTabMachine() then ret 202u64 end
+
+                let (w2, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 90.0 / 390.0, local_v = 172.0 / 244.0)
+                if w2 != 0u64 then ret 203u64 end
+                if scene.ActiveSheetCount() != 1 then ret 204u64 end
+                scene.CloseAllTransientSheets()
+
+                let (w3, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 40.0 / 390.0, local_v = 40.0 / 244.0)
+                if w3 != 0u64 then ret 205u64 end
+
+                let (w4, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 295.0 / 390.0, local_v = 74.0 / 244.0)
+                if w4 != 0u64 then ret 206u64 end
+                if scene.IsPersonaVisible(pid = 1u32) or (not scene.IsPersonaAudioMuted(pid = 1u32)) then ret 207u64 end
+
+                let (w5, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 295.0 / 390.0, local_v = 74.0 / 244.0)
+                if w5 != 0u64 then ret 208u64 end
+                if (not scene.IsPersonaVisible(pid = 1u32)) or scene.IsPersonaAudioMuted(pid = 1u32) then ret 209u64 end
+
+                let (_, lock_act) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 345.0 / 390.0, local_v = 74.0 / 244.0)
+                if lock_act != sysdir.SysActionLockAllSession() then ret 210u64 end
+
+                // Regression (Finding 2): open unlock prompt, stage passphrase, click Network tab -> prompt closed & 256 B wiped!
+                var wp : u64 = ram.StoreU32(offset = ir.RamSysUiOff() + 16u32, value = 1u32)
+                wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 4u32))
+                wp = wp.BitOr(other = ram.StoreU64(offset = ir.RamSysUnlockPassOff(), value = 0x0000000044434241u64))
+                if wp != 0u64 then ret 211u64 end
+                let (wt_net, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 40.0 / 244.0)
+                if wt_net != 0u64 then ret 212u64 end
+                if ram.LoadU32(offset = ir.RamSysUiOff() + 16u32) != 0u32 then ret 213u64 end
+                if ram.LoadU64(offset = ir.RamSysUnlockPassOff()) != 0u64 then ret 214u64 end
+                let (wt_p, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 40.0 / 390.0, local_v = 40.0 / 244.0)
+                if wt_p != 0u64 then ret 215u64 end
+                ret 0u64
+            end
+
+            func RunStepQuery
+                ram : hw.UxDmaBuf
+            yields u64
+                let rows_dom_all = ir.BuildDirectoryViewRows(ram = ram, tab = ir.DirTabDomains(), scope = ir.DirScopeAll(), sort_col = 0u32, sort_desc = false, search_off = ir.RamDirSearchOff(), search_len = 0u32)
+                if rows_dom_all.count != 3u32 then ret 301u64 end
+                if rows_dom_all.idx[0] != 1u32 then ret 302u64 end
+                let rows_dom_desc = ir.BuildDirectoryViewRows(ram = ram, tab = ir.DirTabDomains(), scope = ir.DirScopeAll(), sort_col = 0u32, sort_desc = true, search_off = ir.RamDirSearchOff(), search_len = 0u32)
+                if rows_dom_desc.idx[0] != 2u32 then ret 303u64 end
+                let rows_dom_mesh = ir.BuildDirectoryViewRows(ram = ram, tab = ir.DirTabDomains(), scope = ir.DirScopeMesh(), sort_col = 0u32, sort_desc = false, search_off = ir.RamDirSearchOff(), search_len = 0u32)
+                if rows_dom_mesh.count != 1u32 then ret 304u64 end
+                let ws_q = ram.StoreU64(offset = ir.RamDirSearchOff(), value = 0x007265696C657461u64) // "atelier"
+                if ws_q != 0u64 then ret 305u64 end
+                let rows_dom_search = ir.BuildDirectoryViewRows(ram = ram, tab = ir.DirTabDomains(), scope = ir.DirScopeAll(), sort_col = 0u32, sort_desc = false, search_off = ir.RamDirSearchOff(), search_len = 7u32)
+                if (rows_dom_search.count != 1u32) or (rows_dom_search.idx[0] != 1u32) then ret 306u64 end
+                ret ram.FillZero(offset = ir.RamDirSearchOff(), length = 32u32)
+            end
+
+            func RunStepDomains
+                ram : hw.UxDmaBuf
+                scene : borrow! sg.GalleryScene
+            yields u64
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 95.0 / 390.0, local_v = 40.0 / 244.0, screen_x = 100, screen_y = 600, vp_w = 1920, vp_h = 1080) != 0u64 then ret 401u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 345.0 / 390.0, local_v = 14.0 / 244.0, screen_x = 400, screen_y = 580, vp_w = 1920, vp_h = 1080) != 0u64 then ret 402u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 166.0 / 244.0, screen_x = 100, screen_y = 700, vp_w = 1920, vp_h = 1080) != 0u64 then ret 403u64 end
+                if ram.LoadU32(offset = ir.RamDirUiOff() + 40u32) != ir.DirFormErrNameRequired() then ret 404u64 end
+
+                if sysdir.HandleDirectoryKey(ram = ram, key_code = 68u16, codepoint = 100u32) != 0u64 then ret 405u64 end
+                if sysdir.HandleDirectoryKey(ram = ram, key_code = 69u16, codepoint = 101u32) != 0u64 then ret 406u64 end
+                if sysdir.HandleDirectoryKey(ram = ram, key_code = 86u16, codepoint = 118u32) != 0u64 then ret 407u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 116.0 / 244.0, screen_x = 100, screen_y = 660, vp_w = 1920, vp_h = 1080) != 0u64 then ret 408u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 280.0 / 390.0, local_v = 116.0 / 244.0, screen_x = 280, screen_y = 660, vp_w = 1920, vp_h = 1080) != 0u64 then ret 409u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 166.0 / 244.0, screen_x = 100, screen_y = 700, vp_w = 1920, vp_h = 1080) != 0u64 then ret 410u64 end
+                if ram.LoadU32(offset = ir.RamDirUiOff() + 44u32) != 4u32 then ret 411u64 end
+                let new_dom_off = ir.RamDirDomainsOff() + (3u32 * ir.DirEntryStride())
+                if ram.LoadU32(offset = new_dom_off + 20u32) != 1u32 then ret 412u64 end
+                if ram.LoadU32(offset = new_dom_off + 4u32) != 1u32 then ret 413u64 end
+
+                // Duplicate negative control: "dev.gordon.personal" again -> DirFormErrDuplicate (2)
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 345.0 / 390.0, local_v = 14.0 / 244.0, screen_x = 400, screen_y = 580, vp_w = 1920, vp_h = 1080) != 0u64 then ret 414u64 end
+                if sysdir.HandleDirectoryKey(ram = ram, key_code = 68u16, codepoint = 100u32) != 0u64 then ret 415u64 end
+                if sysdir.HandleDirectoryKey(ram = ram, key_code = 69u16, codepoint = 101u32) != 0u64 then ret 416u64 end
+                if sysdir.HandleDirectoryKey(ram = ram, key_code = 86u16, codepoint = 118u32) != 0u64 then ret 417u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 116.0 / 244.0, screen_x = 100, screen_y = 660, vp_w = 1920, vp_h = 1080) != 0u64 then ret 418u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 166.0 / 244.0, screen_x = 100, screen_y = 700, vp_w = 1920, vp_h = 1080) != 0u64 then ret 419u64 end
+                if ram.LoadU32(offset = ir.RamDirUiOff() + 40u32) != ir.DirFormErrDuplicate() then ret 420u64 end
+                if ram.LoadU32(offset = ir.RamDirUiOff() + 44u32) != 4u32 then ret 421u64 end
+
+                // Regression (Finding 7a): overlong sub-domain (>32 B with ".gordon.personal") rejects with DirFormErrNameTooLong!
+                let w_long = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = 20u32)
+                if w_long != 0u64 then ret 423u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 166.0 / 244.0, screen_x = 100, screen_y = 700, vp_w = 1920, vp_h = 1080) != 0u64 then ret 424u64 end
+                if ram.LoadU32(offset = ir.RamDirUiOff() + 40u32) != ir.DirFormErrNameTooLong() then ret 425u64 end
+                if ram.LoadU32(offset = ir.RamDirUiOff() + 44u32) != 4u32 then ret 426u64 end
+
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 300.0 / 390.0, local_v = 166.0 / 244.0, screen_x = 300, screen_y = 700, vp_w = 1920, vp_h = 1080) != 0u64 then ret 422u64 end
+                ret 0u64
+            end
+
+            func RunStepMeshAndTools
+                ram : hw.UxDmaBuf
+                scene : borrow! sg.GalleryScene
+            yields u64
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 155.0 / 390.0, local_v = 40.0 / 244.0, screen_x = 155, screen_y = 600, vp_w = 1920, vp_h = 1080) != 0u64 then ret 501u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 345.0 / 390.0, local_v = 14.0 / 244.0, screen_x = 400, screen_y = 580, vp_w = 1920, vp_h = 1080) != 0u64 then ret 502u64 end
+                if sysdir.HandleDirectoryKey(ram = ram, key_code = 77u16, codepoint = 77u32) != 0u64 then ret 503u64 end
+                if sysdir.HandleDirectoryKey(ram = ram, key_code = 49u16, codepoint = 49u32) != 0u64 then ret 504u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 190.0 / 390.0, local_v = 116.0 / 244.0, screen_x = 190, screen_y = 660, vp_w = 1920, vp_h = 1080) != 0u64 then ret 505u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 100.0 / 390.0, local_v = 166.0 / 244.0, screen_x = 100, screen_y = 700, vp_w = 1920, vp_h = 1080) != 0u64 then ret 506u64 end
+                if ram.LoadU32(offset = ir.RamDirUiOff() + 48u32) != 3u32 then ret 507u64 end
+
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 354.0 / 390.0, local_v = 114.0 / 244.0, screen_x = 354, screen_y = 680, vp_w = 1920, vp_h = 1080) != 0u64 then ret 508u64 end
+                if scene.annot_sheet_id == 0u64 then ret 509u64 end
+                let (_, c4, r4, sp4) = scene.GetCompartmentSlotWithSpan(target_comp_id = 4u64)
+                if (c4 != 1) or ((r4 != 0) or (sp4 != 2)) then ret 510u64 end
+
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 205.0 / 390.0, local_v = 40.0 / 244.0, screen_x = 205, screen_y = 600, vp_w = 1920, vp_h = 1080) != 0u64 then ret 511u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 312.0 / 390.0, local_v = 140.0 / 244.0, screen_x = 312, screen_y = 700, vp_w = 1920, vp_h = 1080) != 0u64 then ret 512u64 end
+                if scene.CompartmentCount() != 5 then ret 513u64 end
+                if scene.HasAnyPairwiseOverlap(gallery_id = 0u32) then ret 514u64 end
+
+                // Regression (Finding 6): Remote Persona Note uses slot 8..11 & anchor_id + 50 (no collision with local slot 4!)
+                let r0 = comp.CompRamRemoteRosterOff()
+                var wr : u64 = ram.StoreU32(offset = 380u32, value = 1u32)
+                wr = wr.BitOr(other = ram.StoreU32(offset = r0 + 0u32, value = 1u32))
+                wr = wr.BitOr(other = ram.StoreU32(offset = r0 + 8u32, value = 5u32))
+                wr = wr.BitOr(other = ram.StoreU32(offset = r0 + 12u32, value = 9u32))
+                wr = wr.BitOr(other = ram.StoreU64(offset = r0 + 136u32, value = 0x0000006172616C43u64)) // "Clara" (sorts first!)
+                wr = wr.BitOr(other = ram.StoreU64(offset = r0 + 168u32, value = 0x6F6C6C65682E616Du64))
+                if wr != 0u64 then ret 515u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 40.0 / 390.0, local_v = 40.0 / 244.0, screen_x = 40, screen_y = 600, vp_w = 1920, vp_h = 1080) != 0u64 then ret 516u64 end
+                if sysdir.HandleDirectorySurfaceClick(ram = ram, scene = borrow! scene, local_u = 354.0 / 390.0, local_v = 114.0 / 244.0, screen_x = 354, screen_y = 680, vp_w = 1920, vp_h = 1080) != 0u64 then ret 517u64 end
+                if ram.LoadU32(offset = ir.RamAnnotCountsOff() + (8u32 * 4u32)) != 1u32 then ret 518u64 end
+                if ram.LoadU32(offset = ir.RamAnnotCountsOff() + (4u32 * 4u32)) != 0u32 then ret 519u64 end
+                if scene.annot_anchor_id != 150u64 then ret 520u64 end
+
+                // Regression (Finding 7b): HitTestCompartmentChrome exact micro-pill parity
+                if ir.HitTestCompartmentChrome(local_u = 255.0 / 390.0, local_v = 14.0 / 244.0, surf_h = 244.0, show_notes_pill = true) != ir.ChromeNotes() then ret 521u64 end
+                if ir.HitTestCompartmentChrome(local_u = 255.0 / 390.0, local_v = 14.0 / 244.0, surf_h = 244.0, show_notes_pill = false) != ir.ChromeNone() then ret 522u64 end
+                if ir.HitTestCompartmentChrome(local_u = 294.0 / 390.0, local_v = 14.0 / 244.0, surf_h = 244.0, show_notes_pill = true) != ir.ChromeLog() then ret 523u64 end
+                if ir.HitTestCompartmentChrome(local_u = 328.0 / 390.0, local_v = 14.0 / 244.0, surf_h = 244.0, show_notes_pill = true) != ir.ChromeCode() then ret 524u64 end
+                if ir.HitTestCompartmentChrome(local_u = 366.0 / 390.0, local_v = 14.0 / 244.0, surf_h = 244.0, show_notes_pill = true) != ir.ChromeHist() then ret 525u64 end
+                ret 0u64
+            end
+
+            func RunTest
+                ram_cap : u64
+                ram_id : u32
+                ram_gen : u32
+                ram_len : u32
+            yields u64
+                let ram = hw.MakeUxDmaBuf(
+                    cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen,
+                    byte_length = ram_len, permissions = 24u16, owner_actor_id = 0u32)
+                let z0 = ram.FillZero(offset = 0u32, length = 24576u32)
+                if z0 != 0u64 then
+                    ret 100u64
+                end
+
+                // Seed 2 local enrolled Personas in RamLocalRosterOff (10240): slot 0 = "Gordon"/"gordon.personal" (Admin), slot 1 = "Research"/"lab.domain"
+                let e0 = comp.CompRamLocalRosterOff()
+                let e1 = comp.CompRamLocalRosterOff() + comp.CompRosterStride()
+                var w : u64 = ram.StoreU32(offset = 352u32, value = 2u32)
+                w = w.BitOr(other = ram.StoreU32(offset = 356u32, value = 0u32))
+                w = w.BitOr(other = ram.StoreU32(offset = 376u32, value = 1u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e0 + 0u32, value = 1u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e0 + 4u32, value = 1u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e0 + 8u32, value = 6u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e0 + 12u32, value = 15u32))
+                w = w.BitOr(other = ram.StoreU64(offset = e0 + 136u32, value = 0x00006E6F64726F47u64)) // "Gordon"
+                w = w.BitOr(other = ram.StoreU64(offset = e0 + 168u32, value = 0x702E6E6F64726F67u64)) // "gordon.p"
+                w = w.BitOr(other = ram.StoreU64(offset = e0 + 176u32, value = 0x006C616E6F737265u64)) // "ersonal"
+
+                w = w.BitOr(other = ram.StoreU32(offset = e1 + 0u32, value = 1u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e1 + 4u32, value = 0u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e1 + 8u32, value = 8u32))
+                w = w.BitOr(other = ram.StoreU32(offset = e1 + 12u32, value = 10u32))
+                w = w.BitOr(other = ram.StoreU64(offset = e1 + 136u32, value = 0x6863726165736552u64)) // "Research"
+                w = w.BitOr(other = ram.StoreU64(offset = e1 + 168u32, value = 0x616D6F642E62616Cu64)) // "lab.doma"
+                w = w.BitOr(other = ram.StoreU64(offset = e1 + 176u32, value = 0x0000000000006E69u64)) // "in"
+
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                if w != 0u64 then
+                    ret 101u64
+                end
+                let w_init = sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! scene, active_slot = 0u32, nic_hw_addr = 0x0248_4A00_0000_0001u64)
+                if w_init != 0u64 then
+                    ret 102u64
+                end
+
+                // 1. Hit-test parity for System
+                let (sh_t1, _) = ir.HitTestSystemSurface(local_u = 100.0 / 390.0, local_v = 40.0 / 244.0, active_tab = 0u32, prompt_active = 0u32, row_count = 1u32)
+                let (sh_t2, _) = ir.HitTestSystemSurface(local_u = 160.0 / 390.0, local_v = 40.0 / 244.0, active_tab = 0u32, prompt_active = 0u32, row_count = 1u32)
+                let (sh_tog, sh_ti) = ir.HitTestSystemSurface(local_u = 295.0 / 390.0, local_v = 74.0 / 244.0, active_tab = 0u32, prompt_active = 0u32, row_count = 1u32)
+                let (sh_lk, _) = ir.HitTestSystemSurface(local_u = 345.0 / 390.0, local_v = 74.0 / 244.0, active_tab = 0u32, prompt_active = 0u32, row_count = 1u32)
+                let (sh_log, _) = ir.HitTestSystemSurface(local_u = 90.0 / 390.0, local_v = 172.0 / 244.0, active_tab = 2u32, prompt_active = 0u32, row_count = 1u32)
+                let (sh_uadd, _) = ir.HitTestSystemSurface(local_u = 120.0 / 390.0, local_v = 164.0 / 244.0, active_tab = 0u32, prompt_active = 1u32, row_count = 1u32)
+                let (sh_ucan, _) = ir.HitTestSystemSurface(local_u = 300.0 / 390.0, local_v = 164.0 / 244.0, active_tab = 0u32, prompt_active = 1u32, row_count = 1u32)
+                let (sh_oob, _) = ir.HitTestSystemSurface(local_u = -0.1, local_v = 0.5, active_tab = 0u32, prompt_active = 0u32, row_count = 1u32)
+                let ok_sys_hit = (((((sh_t1 == ir.SysHitTabNetwork()) and (sh_t2 == ir.SysHitTabMachine())) and ((sh_tog == ir.SysHitPersonaToggle()) and (sh_ti == 0u32))) and ((sh_lk == ir.SysHitPersonaLock()) and (sh_log == ir.SysHitOpenSystemLog()))) and (((sh_uadd == ir.SysHitPromptUnlockBtn()) and (sh_ucan == ir.SysHitPromptCancelBtn())) and (sh_oob == ir.SysHitNone())))
+                if not ok_sys_hit then ret 103u64 end
+
+                let s2 = RunStepSysAct(ram = ram, scene = borrow! scene)
+                if s2 != 0u64 then ret s2 end
+                let s3 = RunStepQuery(ram = ram)
+                if s3 != 0u64 then ret s3 end
+                let s4 = RunStepDomains(ram = ram, scene = borrow! scene)
+                if s4 != 0u64 then ret s4 end
+                let s5 = RunStepMeshAndTools(ram = ram, scene = borrow! scene)
+                if s5 != 0u64 then ret s5 end
+                ret 63u64
+            end
+
+            func Main yields u64
+                ret 0u64
+            end
+            """;
+
+        var linked = NativeAppsCatalog.CompileAndLinkWithApps(
+            driver,
+            driverNamespace: "ux_r8_10_sysdir_test",
+            extraRootTemplates: ["Main", "RunTest"]);
+        var container = linked.Container!;
+        var vres = IsaValidator.Validate(container, new ValidationOptions(VerifyContentHashes: true, AllowPrivilegedCapConstruction: false));
+        Assert.True(vres.IsSuccess, string.Join("; ", vres.Diagnostics.Select(static d => $"{d.Code}: {d.Message}")));
+        var tplIdx = FindTemplate(container, "RunTest");
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 30_000_000, enableSpilling: true);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        Assert.True(bus.Buffers.TryAllocate(0, 65536, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var ramCap, out _));
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBufferCapability(0, ramCap.BufferId, ramCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(ramCap.BufferId),
+            tile0.AllocateImmU32Node(ramCap.Generation),
+            tile0.AllocateImmU32Node((uint)ramCap.ByteLength),
+        ]);
+        tile0.LoadTemplateWithRoots(tplIdx, [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+        var res = sim.RunParallel(maxSteps: 30_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"R8-10 SysDir test did not reach normal form (interactions={res.TotalInteractions}).");
+        var ramDump = new byte[24576];
+        Assert.True(bus.Buffers.TryReadComputeBytes(ramCap, 0, ramDump, out _));
+        uint Ru32(int off) => BinaryPrimitives.ReadUInt32LittleEndian(ramDump.AsSpan(off, 4));
+        var val = sim.ReadRootValue(0);
+        Assert.True(
+            val.Kind == SimValueKind.U64,
+            $"Expected U64, got {val.Kind} ({val}), interactions={res.TotalInteractions}, " +
+            $"mask={Ru32(16388)}, sysTab={Ru32(16384)}, logOpen={Ru32(16420)}, dirTab={Ru32(17664)}, domCnt={Ru32(17708)}, meshCnt={Ru32(17712)}, formErr={Ru32(17704)}, lastSpawn={Ru32(17724)}");
+        Assert.Equal(63UL, val.AsU64());
+    }
 }

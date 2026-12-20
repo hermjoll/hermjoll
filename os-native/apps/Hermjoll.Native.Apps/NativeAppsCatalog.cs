@@ -20,18 +20,23 @@ public static class NativeAppsCatalog
 {
     public const string VerdandiMiniCompilerNamespace = "apps/verdandi_mini_compiler";
     public const string CoreShellNamespace = "apps/core_shell";
+    public const string SystemDirectoryNamespace = "apps/system_directory";
 
     private static readonly Lazy<string> LazyMiniCompiler = new(() => LoadEmbedded("Hermjoll.Native.Apps.Sources.app_verdandi_mini_compiler.vrd"));
     private static readonly Lazy<string> LazyCoreShell = new(() => LoadEmbedded("Hermjoll.Native.Apps.Sources.app_core_shell.vrd"));
+    private static readonly Lazy<string> LazySystemDirectory = new(() => LoadEmbedded("Hermjoll.Native.Apps.Sources.app_system_directory.vrd"));
 
     public static string VerdandiMiniCompilerSource => LazyMiniCompiler.Value;
 
     public static string CoreShellSource => LazyCoreShell.Value;
 
+    public static string SystemDirectorySource => LazySystemDirectory.Value;
+
     public static IReadOnlyList<VerdandiSourceModule> AppModules =>
     [
         new VerdandiSourceModule(VerdandiMiniCompilerNamespace, VerdandiMiniCompilerSource, "app_verdandi_mini_compiler.vrd", AllowExternLasm: false, LbcBundleKind.App),
         new VerdandiSourceModule(CoreShellNamespace, CoreShellSource, "app_core_shell.vrd", AllowExternLasm: false, LbcBundleKind.App),
+        new VerdandiSourceModule(SystemDirectoryNamespace, SystemDirectorySource, "app_system_directory.vrd", AllowExternLasm: false, LbcBundleKind.App),
     ];
 
     public static IReadOnlyList<VerdandiSourceModule> AllUxAndAppModules =>

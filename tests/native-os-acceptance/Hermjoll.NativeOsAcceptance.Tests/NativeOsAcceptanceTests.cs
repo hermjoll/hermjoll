@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -2351,6 +2352,410 @@ public sealed class NativeOsAcceptanceTests
         Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(contour0Kind: 4))); // orphan CubicTo before MoveTo
         Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(glyph1Advance: -1)));
         Assert.Throws<InvalidDataException>(() => HsdfAtlasBaker.BakeFromHvgfBytes(BuildMinimalHvgf(glyph1ContourStart: 3, glyph1ContourCount: 4)));
+    }
+
+    // =========================================================================
+    // GATE 12: R8-10 Initial Gallery Option C Default, Interactive System
+    //          (3 Tabs + Multi-Persona Drag-to-Add Argon2id U3 + Partial Lock),
+    //          Interactive Directory (4 Tabs + Query/Sort/Forms/Notes/Tools/DnD),
+    //          & Full Volatile Zeroization on Real 16x16 Chip at 1920x1080
+    // =========================================================================
+    [Fact]
+    public void R8_10_InitialGalleryOptionC_SystemMultiPersonaArgon2id_DirectoryFormsToolsDragDrop_And_Zeroization_OnChip()
+    {
+        const int vpW = 1920;
+        const int vpH = 1080;
+        const string gordonPass = "GordonAtelier!10";
+        const string researchPass = "ResearchLab!10";
+        var diskPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r810-{Guid.NewGuid():N}.hdsk");
+
+        static (int X, int Y, int W, int H) ProjectOptionCSlot(int col, int row, int span, int w, int h)
+        {
+            const double radius = 5.0;
+            const double slotPitchDeg = 16.0;
+            const double slotWidth = 1.222;
+            const double slotHeight = 1.62;
+            const double halfRowH = 0.76;
+            const double halfRowGap = 0.10;
+            const double halfRowPitch = 0.86;
+            const double fovDeg = 48.0;
+
+            var relRad = (col * slotPitchDeg) * (Math.PI / 180.0);
+            var vx = radius * Math.Sin(relRad);
+            var vz = radius * Math.Cos(relRad);
+            var halfW = w * 0.5;
+            var halfH = h * 0.5;
+            var focal = halfW / Math.Tan((fovDeg * 0.5) * (Math.PI / 180.0));
+            var cx = halfW + ((vx / vz) * focal);
+            var projW = (slotWidth / vz) * focal;
+            var slotH = (halfRowH * span) + (halfRowGap * (span - 1));
+            var hh = slotH * 0.5;
+            var yTop = (slotHeight * 0.5) - (row * halfRowPitch);
+            var yc = yTop - hh;
+            var yTopPx = halfH - (((yc + hh) / vz) * focal);
+            var yBotPx = halfH - (((yc - hh) / vz) * focal);
+            return (
+                (int)Math.Floor(cx - (projW * 0.5)),
+                (int)Math.Floor(yTopPx),
+                Math.Max(24, (int)Math.Floor(projW)),
+                Math.Max(24, (int)Math.Floor(yBotPx - yTopPx)));
+        }
+
+        static (int X, int Y) SurfacePx((int X, int Y, int W, int H) rect, double surfX, double surfY, double surfH = 244.0) =>
+            (rect.X + (int)Math.Round((surfX / 390.0) * rect.W),
+             rect.Y + (int)Math.Round((surfY / surfH) * rect.H));
+
+        static void ClickAt(NativeMachineHost h, (int X, int Y) pt)
+        {
+            h.InjectPointerEvent(NativeMachineHost.EventPointerDown, pt.X, pt.Y, buttons: 1u);
+            h.InjectPointerEvent(NativeMachineHost.EventPointerUp, pt.X, pt.Y, buttons: 0u);
+            _ = h.StepFrameTick();
+        }
+
+        static void DragBetween(NativeMachineHost h, (int X, int Y) from, (int X, int Y) to)
+        {
+            h.InjectPointerEvent(NativeMachineHost.EventPointerDown, from.X, from.Y, buttons: 1u);
+            _ = h.StepFrameTick();
+            var midX = (from.X + to.X) / 2;
+            var midY = (from.Y + to.Y) / 2;
+            h.InjectPointerEvent(NativeMachineHost.EventPointerMove, midX, midY, buttons: 1u);
+            _ = h.StepFrameTick();
+            h.InjectPointerEvent(NativeMachineHost.EventPointerMove, to.X, to.Y, buttons: 1u);
+            _ = h.StepFrameTick();
+            h.InjectPointerEvent(NativeMachineHost.EventPointerUp, to.X, to.Y, buttons: 0u);
+            _ = h.StepFrameTick();
+        }
+
+        try
+        {
+            var sysRect = ProjectOptionCSlot(-1, 0, 1, vpW, vpH);
+            var dirRect = ProjectOptionCSlot(-1, 1, 1, vpW, vpH);
+            var contactsRect = ProjectOptionCSlot(1, 0, 2, vpW, vpH);
+            var flowB = ComputeFlowBGeometry(vpW, vpH);
+
+            // 1. Fresh boot on 16x16 at 1920x1080: enroll Gordon (Admin, slot 0) + Research (Standard, slot 1)!
+            using (var host1 = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.HighScale,
+                DiskImagePath: diskPath,
+                DiskBlockCount: 256,
+                DeterministicEntropySeed: 0x008A_0010_1616_1080UL,
+                UtcClockSource: FixedClockSource,
+                InitialWidth: vpW,
+                InitialHeight: vpH)))
+            {
+                var boot1 = host1.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor);
+                Assert.True(boot1.Succeeded, boot1.ErrorReason);
+
+                CreatePersonaViaFlowB(host1, "Gordon", gordonPass);
+                Assert.Equal(0u, ReadRamU32(host1, 8)); // Unlocked!
+                Assert.Equal(4u, ReadRamU32(host1, 88)); // Canonical 4-compartment Option C Gallery!
+                Assert.Equal(3u, ReadRamU32(host1, 116)); // Documentation (comp_id=3) focused!
+                Assert.True(ReadRamU32(host1, 84) > 200u, $"Expected rich Atelier Option C glyphs (>200), got {ReadRamU32(host1, 84)}.");
+
+                // Lock via Super+L -> click "+ New Persona" -> enroll 2nd local Persona "Research"!
+                host1.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u);
+                _ = host1.StepFrameTick();
+                Assert.Equal(1u, ReadRamU32(host1, 8));
+
+                ClickAt(host1, (flowB.NewPersonaBtnCenterX, flowB.NewPersonaBtnCenterY));
+                Assert.Equal(2u, ReadRamU32(host1, 364)); // LoginModeCreateNew
+                CreatePersonaViaFlowB(host1, "Research", researchPass);
+                Assert.Equal(0u, ReadRamU32(host1, 8));
+                Assert.Equal(2u, ReadRamU32(host1, 352)); // 2 local Personas persisted!
+            }
+
+            // 2. Cold reboot from .hdsk: unlock "Gordon" (slot 0) and verify Option C HGAL v2 persistence + full System/Directory workflows!
+            using var host = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.HighScale,
+                DiskImagePath: diskPath,
+                DiskBlockCount: 256,
+                DeterministicEntropySeed: 0x008A_0010_1616_2080UL,
+                UtcClockSource: FixedClockSource,
+                InitialWidth: vpW,
+                InitialHeight: vpH));
+
+            var boot2 = host.BootFromSignedImage(SharedImage.SignedHnbiBytes.Span, SharedImage.TrustAnchor);
+            Assert.True(boot2.Succeeded, boot2.ErrorReason);
+            Assert.Equal(2u, ReadRamU32(host, 4));   // ColdReboot
+            Assert.Equal(2u, ReadRamU32(host, 352)); // 2 local Personas
+            Assert.Equal(1u, ReadRamU32(host, 8));   // Strictly locked on reboot
+
+            // Select slot 0 ("Gordon") in Flow B left rail (last active before reboot was "Research" slot 1)
+            ClickAt(host, (flowB.Row0CenterX, flowB.Row0CenterY));
+            Assert.Equal(0u, ReadRamU32(host, 360));   // Slot 0 ("Gordon") selected
+            TypePassphraseAndSubmit(host, gordonPass);
+            Assert.Equal(0u, ReadRamU32(host, 8));     // Unlocked Gordon!
+            Assert.Equal(4u, ReadRamU32(host, 88));    // Persisted Option C 4-compartment Gallery!
+            Assert.Equal(3u, ReadRamU32(host, 116));   // Documentation focused!
+            Assert.Equal(1u, ReadRamU32(host, 16388)); // active_persona_mask == bit 0 (Gordon)
+            Assert.Equal(1u, ReadRamU32(host, 16392)); // active_persona_count == 1
+            Assert.Equal(0u, ReadRamU32(host, 16396)); // default_creation_slot == 0
+
+            // 3. System 3 Tabs (Personas -> Network -> Machine) + Open System Log Layer-2 Sheet!
+            ClickAt(host, SurfacePx(sysRect, 100.0, 40.0)); // Network tab
+            Assert.Equal(1u, ReadRamU32(host, 16384));
+            ClickAt(host, SurfacePx(sysRect, 160.0, 40.0)); // Machine tab
+            Assert.Equal(2u, ReadRamU32(host, 16384));
+            ClickAt(host, SurfacePx(sysRect, 90.0, 172.0)); // Open System Log button
+            Assert.Equal(1u, ReadRamU32(host, 100));        // Layer-2 SystemLog sheet open!
+            Assert.Equal(1u, ReadRamU32(host, 16420));      // sys_log_open == 1
+            host.InjectKeyEvent(27u, 0u, isPressed: true);  // Esc closes transient sheet
+            _ = host.StepFrameTick();
+            Assert.Equal(0u, ReadRamU32(host, 100));        // Sheet closed!
+            ClickAt(host, SurfacePx(sysRect, 40.0, 40.0));  // Back to Personas tab
+            Assert.Equal(0u, ReadRamU32(host, 16384));
+
+            // 4. Multi-Persona Drag-from-Directory -> System: Fail-Closed Argon2id U3 Unlock!
+            //    Directory -> Personas default ascending sort: row 0 = Gordon, row 1 = Research (y = 128..153 -> center 140)
+            DragBetween(host, SurfacePx(dirRect, 120.0, 140.0), SurfacePx(sysRect, 195.0, 120.0));
+            Assert.Equal(1u, ReadRamU32(host, 16400)); // sys_unlock_prompt_active == 1 (Local)
+            Assert.Equal(1u, ReadRamU32(host, 16404)); // sys_unlock_target_slot == 1 ("Research")
+            Assert.Equal(0u, ReadRamU32(host, 16412)); // no error yet
+
+            // 4-pre. Regression (Finding 2): typing passphrase then clicking Network tab MUST close prompt & zeroize all 256 B!
+            TypeAscii(host, "wipe-on-tab-switch");
+            _ = host.StepFrameTick();
+            Assert.Equal(18u, ReadRamU32(host, 16408)); // prompt_pass_len == 18
+            ClickAt(host, SurfacePx(sysRect, 100.0, 40.0)); // Switch to Network tab
+            Assert.Equal(1u, ReadRamU32(host, 16384));      // Network tab active
+            Assert.Equal(0u, ReadRamU32(host, 16400));      // Unlock prompt closed!
+            Assert.Equal(0u, ReadRamU32(host, 16408));      // Pass len reset to 0!
+            Assert.All(ReadRamSlice(host, 16640, 256), static b => Assert.Equal(0, b)); // 256 B RamSysUnlockPassOff wiped!
+            ClickAt(host, SurfacePx(sysRect, 40.0, 40.0));  // Back to Personas tab
+            DragBetween(host, SurfacePx(dirRect, 120.0, 140.0), SurfacePx(sysRect, 195.0, 120.0));
+            Assert.Equal(1u, ReadRamU32(host, 16400));
+            Assert.Equal(1u, ReadRamU32(host, 16404));
+
+            // 4a. Negative control: wrong passphrase -> U3 Tick N busy, Tick N+1 rejected + passphrase wiped!
+            TypeAscii(host, "wrong-research-pass");
+            host.InjectKeyEvent(13u, 0u, isPressed: true); // Enter
+            _ = host.StepFrameTick(); // Tick N: busy-disabled
+            Assert.Equal(4u, ReadRamU32(host, 396));   // PendingSubmitSystemAddLocal
+            Assert.Equal(1u, ReadRamU32(host, 16416)); // prompt_busy == 1
+            _ = host.StepFrameTick(); // Tick N+1: Argon2id/AEAD verify fails closed!
+            Assert.Equal(0u, ReadRamU32(host, 396));
+            Assert.Equal(0u, ReadRamU32(host, 16416));
+            Assert.Equal(1u, ReadRamU32(host, 16412)); // AuthErrWrongPassphrase (1)
+            Assert.Equal(1u, ReadRamU32(host, 16392)); // Still ONLY 1 active Persona!
+            Assert.Equal(1u, ReadRamU32(host, 16388)); // Mask still bit 0 only!
+            Assert.All(ReadRamSlice(host, 16640, 256), static b => Assert.Equal(0, b)); // Passphrase buffer wiped!
+            Assert.All(ReadRamSlice(host, 16960, 64), static b => Assert.Equal(0, b));  // Slot 1 key slot remains zero!
+
+            // 4b. Positive control: real Research passphrase -> U3 Tick N busy, Tick N+1 cryptographically adds Research!
+            TypeAscii(host, researchPass);
+            host.InjectKeyEvent(13u, 0u, isPressed: true); // Enter
+            _ = host.StepFrameTick(); // Tick N: busy-disabled
+            Assert.Equal(4u, ReadRamU32(host, 396));   // PendingSubmitSystemAddLocal
+            _ = host.StepFrameTick(); // Tick N+1: real Argon2id + ChaCha20-Poly1305 unseal succeeds!
+            Assert.Equal(0u, ReadRamU32(host, 396));
+            Assert.Equal(0u, ReadRamU32(host, 16400)); // Prompt closed
+            Assert.Equal(2u, ReadRamU32(host, 16392)); // active_persona_count == 2!
+            Assert.Equal(3u, ReadRamU32(host, 16388)); // active_persona_mask == bits 0 & 1!
+            Assert.All(ReadRamSlice(host, 16640, 256), static b => Assert.Equal(0, b)); // Passphrase buffer wiped!
+            Assert.Contains(ReadRamSlice(host, 16960, 64), static b => b != 0);         // Slot 1 Ed25519 key loaded!
+
+            // Optional 1920x1080 live visual preview PNG export for human/agent inspection!
+            var previewPath = Environment.GetEnvironmentVariable("HERMJOLL_SAVE_R810_PREVIEW");
+            if (!string.IsNullOrWhiteSpace(previewPath))
+            {
+                host.Display.CopyFrontBufferSnapshot(out var mode, out var rgba);
+                WriteRgbaPng(previewPath, (int)mode.Width, (int)mode.Height, rgba);
+            }
+
+            // 4c. System row controls: toggle [ON]/[OFF] on row 1 (Research), select default creation Persona,
+            //     and Regression (Finding 1 CRITICAL): Lock PRIMARY Persona (row 0 = Gordon) while Research stays active ->
+            //     verifies Gordon's key is zeroed in os_ram AND vault_dma[5120..6144] is wiped & synced to Research's key!
+            ClickAt(host, SurfacePx(sysRect, 295.0, 108.0)); // Row 1 [ON] -> [OFF]
+            Assert.Equal(0u, ReadRamU32(host, 16384 + 128 + 4));
+            ClickAt(host, SurfacePx(sysRect, 295.0, 108.0)); // Row 1 [OFF] -> [ON]
+            Assert.Equal(1u, ReadRamU32(host, 16384 + 128 + 4));
+            ClickAt(host, SurfacePx(sysRect, 80.0, 108.0));  // Select Research as default creation Persona
+            Assert.Equal(1u, ReadRamU32(host, 16396));
+
+            var gordonKey = ReadRamSlice(host, 16896, 64);
+            var researchKey = ReadRamSlice(host, 16960, 64);
+            Assert.NotEqual(gordonKey, researchKey);
+            ClickAt(host, SurfacePx(sysRect, 345.0, 74.0));  // Lock PRIMARY Persona (row 0 = Gordon)!
+            Assert.Equal(0u, ReadRamU32(host, 8));           // Session stays unlocked (Research still active)!
+            Assert.Equal(1u, ReadRamU32(host, 16392));       // 1 active Persona (Research)
+            Assert.Equal(2u, ReadRamU32(host, 16388));       // Mask == bit 1 only!
+            Assert.Equal(1u, ReadRamU32(host, 356));         // active_slot == 1 (Research)
+            Assert.Equal(1u, ReadRamU32(host, 408));         // last_active_slot == 1 (Research)
+            Assert.Equal(1u, ReadRamU32(host, 16396));       // default_creation_slot == 1 (Research)
+            Assert.Equal(0u, ReadRamU32(host, 376));         // MachineAdminCapSet dropped cleanly when Admin Gordon locked!
+            Assert.All(ReadRamSlice(host, 16896, 64), static b => Assert.Equal(0, b));     // Gordon's key slot zeroized!
+            Assert.Equal(researchKey, ReadRamSlice(host, 288, 64));                        // RamActiveEd25519Off == Research!
+            Assert.Equal(researchKey, ReadVaultDmaSlice(host, 5120, 64));                  // vault_dma OffsetActiveKeySlot == Research!
+            Assert.All(ReadVaultDmaSlice(host, 5184, 960), static b => Assert.Equal(0, b)); // Remaining 960 B of OffsetActiveKeySlot zeroed!
+
+            // Re-unlock Gordon (row 0 in Directory -> Personas) and then Lock Research so Gordon is primary again!
+            DragBetween(host, SurfacePx(dirRect, 120.0, 114.0), SurfacePx(sysRect, 195.0, 120.0));
+            Assert.Equal(1u, ReadRamU32(host, 16400));
+            Assert.Equal(0u, ReadRamU32(host, 16404)); // Gordon (slot 0)
+            TypeAscii(host, gordonPass);
+            host.InjectKeyEvent(13u, 0u, isPressed: true);
+            _ = host.StepFrameTick(); // U3 Tick N
+            _ = host.StepFrameTick(); // U3 Tick N+1
+            Assert.Equal(2u, ReadRamU32(host, 16392)); // Both active again!
+            Assert.Equal(3u, ReadRamU32(host, 16388));
+            Assert.Equal(1u, ReadRamU32(host, 376));   // MachineAdminCapSet restored!
+            ClickAt(host, SurfacePx(sysRect, 345.0, 108.0)); // Lock Research (row 1) -> primary falls back to Gordon (slot 0)!
+            Assert.Equal(0u, ReadRamU32(host, 8));
+            Assert.Equal(1u, ReadRamU32(host, 16392));
+            Assert.Equal(1u, ReadRamU32(host, 16388));
+            Assert.Equal(0u, ReadRamU32(host, 16396));
+            Assert.All(ReadRamSlice(host, 16960, 64), static b => Assert.Equal(0, b));
+            Assert.Equal(gordonKey, ReadVaultDmaSlice(host, 5120, 64));
+
+            // 5-pre. Regression (Finding 7b): Directory header micro-pill ("Log") on Personas tab opens Layer-2 companion sheet!
+            ClickAt(host, SurfacePx(dirRect, 294.0, 14.0));
+            Assert.Equal(1u, ReadRamU32(host, 100)); // Layer-2 Log sheet open!
+            host.InjectKeyEvent(27u, 0u, isPressed: true);
+            _ = host.StepFrameTick();
+            Assert.Equal(0u, ReadRamU32(host, 100));
+
+            // 5. Directory 4 Tabs: Domains (+ New Domain sub-domain + dup reject + Search/Scope/Sort + Note), Meshes (+ New Mesh), Tools (Open), Contacts DnD!
+            ClickAt(host, SurfacePx(dirRect, 95.0, 40.0));   // Domains tab
+            Assert.Equal(1u, ReadRamU32(host, 17664));
+            ClickAt(host, SurfacePx(dirRect, 345.0, 14.0));  // + Domain button
+            Assert.Equal(1u, ReadRamU32(host, 17688));       // DirFormNewDomain
+            ClickAt(host, SurfacePx(dirRect, 100.0, 166.0)); // Submit empty -> error
+            Assert.Equal(1u, ReadRamU32(host, 17704));       // DirFormErrNameRequired
+
+            TypeAscii(host, "dev");
+            _ = host.StepFrameTick();
+            ClickAt(host, SurfacePx(dirRect, 100.0, 116.0)); // Toggle parent -> gordon.personal
+            ClickAt(host, SurfacePx(dirRect, 280.0, 116.0)); // Toggle policy -> Mutual
+            ClickAt(host, SurfacePx(dirRect, 100.0, 166.0)); // Submit -> creates dev.gordon.personal!
+            Assert.Equal(0u, ReadRamU32(host, 17688));       // Form closed
+            Assert.Equal(4u, ReadRamU32(host, 17708));       // domain_count == 4!
+
+            // Live search + sort + scope toggle + right-edge Note glyph -> Layer-2 Annotation sheet!
+            ClickAt(host, SurfacePx(dirRect, 100.0, 66.0));  // Focus Search
+            TypeAscii(host, "atelier");
+            _ = host.StepFrameTick();
+            Assert.Equal(7u, ReadRamU32(host, 17680));       // search_len == 7
+            ClickAt(host, SurfacePx(dirRect, 366.0, 66.0));  // Clear Search ('x')
+            Assert.Equal(0u, ReadRamU32(host, 17680));
+            ClickAt(host, SurfacePx(dirRect, 340.0, 40.0));  // Cycle scope -> Local -> back to All (4 clicks total)
+            Assert.Equal(1u, ReadRamU32(host, 17668));
+            ClickAt(host, SurfacePx(dirRect, 340.0, 40.0));
+            ClickAt(host, SurfacePx(dirRect, 340.0, 40.0));
+            ClickAt(host, SurfacePx(dirRect, 340.0, 40.0));
+            Assert.Equal(0u, ReadRamU32(host, 17668));       // Back to All
+            ClickAt(host, SurfacePx(dirRect, 60.0, 88.0));   // Toggle sort desc on col 0
+            Assert.Equal(1u, ReadRamU32(host, 17676));
+            ClickAt(host, SurfacePx(dirRect, 60.0, 88.0));   // Toggle sort back asc
+            Assert.Equal(0u, ReadRamU32(host, 17676));
+            ClickAt(host, SurfacePx(dirRect, 356.0, 114.0)); // Click right-edge Note glyph -> Layer-2 Annotation!
+            Assert.Equal(1u, ReadRamU32(host, 100));         // Transient sheet open!
+            Assert.Equal(1u, ReadRamU32(host, 21568));       // Persisted Annotation active!
+            host.InjectKeyEvent(27u, 0u, isPressed: true);   // Esc closes Annotation sheet
+            _ = host.StepFrameTick();
+            Assert.Equal(0u, ReadRamU32(host, 100));
+
+            // Meshes tab: + New Mesh ("Chip Notes", Domain visibility)
+            ClickAt(host, SurfacePx(dirRect, 155.0, 40.0));  // Meshes tab
+            Assert.Equal(2u, ReadRamU32(host, 17664));
+            ClickAt(host, SurfacePx(dirRect, 345.0, 14.0));  // + Mesh button
+            TypeAscii(host, "Chip Notes");
+            _ = host.StepFrameTick();
+            ClickAt(host, SurfacePx(dirRect, 190.0, 116.0)); // Domain visibility
+            ClickAt(host, SurfacePx(dirRect, 100.0, 166.0)); // Create Mesh!
+            Assert.Equal(3u, ReadRamU32(host, 17712));       // mesh_count == 3!
+
+            // Tools tab: click [Open] on row 1 (Live Verdandi Code) -> spawns live compartment!
+            ClickAt(host, SurfacePx(dirRect, 205.0, 40.0));  // Tools tab
+            Assert.Equal(3u, ReadRamU32(host, 17664));
+            ClickAt(host, SurfacePx(dirRect, 312.0, 140.0)); // [Open] on Live Verdandi Code
+            Assert.Equal(5u, ReadRamU32(host, 17724));       // last_spawned_comp_id == 5!
+
+            // Personas tab: drag "Research" onto Contacts -> non-focus-stealing Notification Drawer (Offline Passphrase)!
+            ClickAt(host, SurfacePx(dirRect, 40.0, 40.0));   // Personas tab
+            DragBetween(host, SurfacePx(dirRect, 120.0, 140.0), SurfacePx(contactsRect, 195.0, 260.0, 520.0));
+            Assert.Equal(1u, ReadRamU32(host, 21592));                  // Notification drawer count == 1!
+            Assert.Equal(4u, ReadRamU32(host, 21600));                  // Anchored on Contacts (comp_id == 4)!
+            Assert.Equal(1u, ReadRamU32(host, 21612) & 0xFFFFu);        // NotifActionOfflinePassphrase (1)!
+
+            // Regression (Finding 4): clicking Notification Drawer Dismiss button handles ONLY the drawer (no click-through)!
+            // Contacts surf_h = 520: drawer y = 520 - 52 = 468, Dismiss button x in [318..374], y in [490..510]
+            ClickAt(host, SurfacePx(contactsRect, 346.0, 500.0, 520.0));
+            Assert.Equal(0u, ReadRamU32(host, 21592));                  // Notification drawer dismissed cleanly!
+
+            // 6. Super+L Lock: verify FULL zeroization of ALL 8192 bytes of os_ram[16384..24575] + active keys!
+            host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+            _ = host.StepFrameTick();
+            Assert.Equal(1u, ReadRamU32(host, 8)); // Strictly locked!
+            Assert.All(ReadRamSlice(host, 16384, 8192), static b => Assert.Equal(0, b)); // Full 8 KiB atelier wipe!
+            Assert.All(ReadRamSlice(host, 288, 64), static b => Assert.Equal(0, b));     // Active Ed25519 key wiped!
+            Assert.All(ReadRamSlice(host, 32, 32), static b => Assert.Equal(0, b));      // Active NodeId wiped!
+        }
+        finally
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+        }
+    }
+
+    private static void WriteRgbaPng(string path, int width, int height, ReadOnlySpan<byte> rgba)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+
+        static uint Crc32(ReadOnlySpan<byte> data)
+        {
+            var crc = 0xFFFF_FFFFu;
+            foreach (var b in data)
+            {
+                crc ^= b;
+                for (var k = 0; k < 8; k++)
+                {
+                    crc = (crc & 1u) != 0u ? (crc >> 1) ^ 0xEDB8_8320u : (crc >> 1);
+                }
+            }
+
+            return ~crc;
+        }
+
+        static void WriteChunk(Stream s, string type, ReadOnlySpan<byte> payload)
+        {
+            Span<byte> lenBuf = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(lenBuf, (uint)payload.Length);
+            s.Write(lenBuf);
+            var typeBytes = Encoding.ASCII.GetBytes(type);
+            var crcInput = new byte[4 + payload.Length];
+            typeBytes.CopyTo(crcInput, 0);
+            payload.CopyTo(crcInput.AsSpan(4));
+            s.Write(crcInput);
+            Span<byte> crcBuf = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(crcBuf, Crc32(crcInput));
+            s.Write(crcBuf);
+        }
+
+        using var ms = new MemoryStream();
+        using (var zlib = new ZLibStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            var rowStride = width * 4;
+            var scanline = new byte[1 + rowStride];
+            for (var y = 0; y < height; y++)
+            {
+                scanline[0] = 0; // Filter type None
+                rgba.Slice(y * rowStride, rowStride).CopyTo(scanline.AsSpan(1));
+                zlib.Write(scanline);
+            }
+        }
+
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        fs.Write([137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+        Span<byte> ihdr = stackalloc byte[13];
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr[0..4], (uint)width);
+        BinaryPrimitives.WriteUInt32BigEndian(ihdr[4..8], (uint)height);
+        ihdr[8] = 8; // 8-bit depth
+        ihdr[9] = 6; // RGBA
+        WriteChunk(fs, "IHDR", ihdr);
+        WriteChunk(fs, "IDAT", ms.ToArray());
+        WriteChunk(fs, "IEND", []);
     }
 
     private static void StageRawCoprocessorRequest(NativeMachineHost host, byte[] lbcBytes)

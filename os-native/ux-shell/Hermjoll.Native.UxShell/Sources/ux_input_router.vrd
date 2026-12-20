@@ -1312,3 +1312,760 @@ yields KeyRouteResult
         target_comp_id = scene.focused_comp_id
     end
 end
+
+// ============================================================================
+// Shared Option C System & Directory os_ram Layout Constants (16384..24575)
+// Strictly disjoint from 0..16383 and unconditionally wiped on Vault Lock!
+// ============================================================================
+func RamSysUiOff yields u32 ret 16384u32 end
+func RamSysUnlockPassOff yields u32 ret 16640u32 end
+func RamSysActiveKeysOff yields u32 ret 16896u32 end
+func RamDragStateOff yields u32 ret 17408u32 end
+func RamAnnotCountsOff yields u32 ret 17536u32 end
+func RamDirUiOff yields u32 ret 17664u32 end
+func RamDirSearchOff yields u32 ret 17920u32 end
+func RamDirFormNameOff yields u32 ret 17984u32 end
+func RamDirDomainsOff yields u32 ret 18432u32 end
+func RamDirMeshesOff yields u32 ret 19456u32 end
+func RamSpawnMetaOff yields u32 ret 20480u32 end
+func RamAtelierWipeLen yields u32 ret 8192u32 end
+
+func DirEntryStride yields u32 ret 128u32 end
+func SpawnMetaStride yields u32 ret 64u32 end
+
+// System compartment tab IDs.
+func SysTabPersonas yields u32 ret 0u32 end
+func SysTabNetwork yields u32 ret 1u32 end
+func SysTabMachine yields u32 ret 2u32 end
+
+// Directory compartment tab IDs (SPEC-UX-INITIAL-GALLERY Section 4.2).
+func DirTabPersonas yields u32 ret 0u32 end
+func DirTabDomains yields u32 ret 1u32 end
+func DirTabMeshes yields u32 ret 2u32 end
+func DirTabTools yields u32 ret 3u32 end
+
+// Directory scope filter modes.
+func DirScopeAll yields u32 ret 0u32 end
+func DirScopeLocal yields u32 ret 1u32 end
+func DirScopeDomains yields u32 ret 2u32 end
+func DirScopeMesh yields u32 ret 3u32 end
+
+// Directory inline form modes & validation errors.
+func DirFormNone yields u32 ret 0u32 end
+func DirFormNewDomain yields u32 ret 1u32 end
+func DirFormNewMesh yields u32 ret 2u32 end
+
+func DirFormErrNone yields u32 ret 0u32 end
+func DirFormErrNameRequired yields u32 ret 1u32 end
+func DirFormErrDuplicate yields u32 ret 2u32 end
+func DirFormErrTableFull yields u32 ret 3u32 end
+func DirFormErrNameTooLong yields u32 ret 4u32 end
+
+// Slim compartment header micro-pill hit targets (exact parity with DrawSlimCompartmentHeaderEx!).
+func ChromeNone yields u8 ret 0u8 end
+func ChromeNotes yields u8 ret 1u8 end
+func ChromeLog yields u8 ret 2u8 end
+func ChromeCode yields u8 ret 3u8 end
+func ChromeHist yields u8 ret 4u8 end
+
+func HitTestCompartmentChrome
+    local_u : f64
+    local_v : f64
+    surf_h : f64
+    show_notes_pill : bool
+yields u8
+    if (not hw.IsFiniteF64(v = local_u)) or (not hw.IsFiniteF64(v = local_v)) then
+        ret ChromeNone()
+    end
+    if not (((local_u >= 0.0) and (local_u <= 1.0)) and ((local_v >= 0.0) and (local_v <= 1.0))) then
+        ret ChromeNone()
+    end
+    if surf_h <= 0.0 then
+        ret ChromeNone()
+    end
+    let px = (local_u * 390.0).Floor().ToI32()
+    let py = (local_v * surf_h).Floor().ToI32()
+    if (py < 4) or (py > 24) then
+        ret ChromeNone()
+    end
+    // Exact geometry parity with DrawSlimCompartmentHeaderEx (surf_w = 390):
+    // Hist: 350..382, Code: 312..346, Log: 280..308, Notes: 238..276
+    if (px >= 350) and (px <= 382) then
+        ret ChromeHist()
+    elsif (px >= 312) and (px <= 346) then
+        ret ChromeCode()
+    elsif (px >= 280) and (px <= 308) then
+        ret ChromeLog()
+    elsif show_notes_pill then
+        if (px >= 238) and (px <= 276) then
+            ret ChromeNotes()
+        end
+    end
+    ret ChromeNone()
+end
+
+// Spawned compartment metadata kinds (RamSpawnMetaOff).
+func SpawnMetaNone yields u32 ret 0u32 end
+func SpawnMetaContactsUnintroduced yields u32 ret 1u32 end
+func SpawnMetaContactsIntroduced yields u32 ret 2u32 end
+func SpawnMetaUserMesh yields u32 ret 3u32 end
+func SpawnMetaClipboard yields u32 ret 4u32 end
+func SpawnMetaSystemLog yields u32 ret 5u32 end
+
+// System compartment surface hit-test targets (390x244 exact pixel parity with DrawAppSystemAtelier!).
+func SysHitNone yields u8 ret 0u8 end
+func SysHitTabPersonas yields u8 ret 1u8 end
+func SysHitTabNetwork yields u8 ret 2u8 end
+func SysHitTabMachine yields u8 ret 3u8 end
+func SysHitPersonaRow yields u8 ret 4u8 end
+func SysHitPersonaToggle yields u8 ret 5u8 end
+func SysHitPersonaLock yields u8 ret 6u8 end
+func SysHitPromptPassInput yields u8 ret 7u8 end
+func SysHitPromptUnlockBtn yields u8 ret 8u8 end
+func SysHitPromptCancelBtn yields u8 ret 9u8 end
+func SysHitOpenSystemLog yields u8 ret 10u8 end
+
+func HitTestSystemSurface
+    local_u : f64
+    local_v : f64
+    active_tab : u32
+    prompt_active : u32
+    row_count : u32
+yields (u8, u32)
+    if (not hw.IsFiniteF64(v = local_u)) or (not hw.IsFiniteF64(v = local_v)) then
+        ret (SysHitNone(), 0u32)
+    end
+    if not (((local_u >= 0.0) and (local_u <= 1.0)) and ((local_v >= 0.0) and (local_v <= 1.0))) then
+        ret (SysHitNone(), 0u32)
+    end
+    let px = (local_u * 390.0).Floor().ToI32()
+    let py = (local_v * 244.0).Floor().ToI32()
+
+    // 3-tab sub-bar (y in 30..52)
+    if (py >= 30) and (py <= 52) then
+        if (px >= 10) and (px <= 74) then
+            ret (SysHitTabPersonas(), 0u32)
+        elsif (px >= 76) and (px <= 136) then
+            ret (SysHitTabNetwork(), 1u32)
+        elsif (px >= 138) and (px <= 204) then
+            ret (SysHitTabMachine(), 2u32)
+        end
+        ret (SysHitNone(), 0u32)
+    end
+
+    if prompt_active != 0u32 then
+        if (py >= 98) and (py <= 124) then
+            if (px >= 20) and (px <= 370) then
+                ret (SysHitPromptPassInput(), 0u32)
+            end
+        elsif (py >= 152) and (py <= 178) then
+            if (px >= 20) and (px <= 226) then
+                ret (SysHitPromptUnlockBtn(), 0u32)
+            elsif (px >= 236) and (px <= 370) then
+                ret (SysHitPromptCancelBtn(), 0u32)
+            end
+        end
+        ret (SysHitNone(), 0u32)
+    end
+
+    if active_tab == SysTabPersonas() then
+        var eff_rows : u32 = row_count
+        if eff_rows > 4u32 then
+            eff_rows = 4u32
+        end
+        var r : u32 = 0u32
+        while r < eff_rows do
+            let ry = 58 + (r.ToI32() * 36)
+            if (py >= ry) and (py <= (ry + 32)) then
+                if (px >= 276) and (px <= 314) then
+                    if (py >= (ry + 5)) and (py <= (ry + 27)) then
+                        ret (SysHitPersonaToggle(), r)
+                    end
+                elsif (px >= 320) and (px <= 372) then
+                    if (py >= (ry + 5)) and (py <= (ry + 27)) then
+                        ret (SysHitPersonaLock(), r)
+                    end
+                end
+                if (px >= 12) and (px <= 378) then
+                    ret (SysHitPersonaRow(), r)
+                end
+            end
+            r = r + 1u32
+        end
+        ret (SysHitNone(), 0u32)
+    elsif active_tab == SysTabMachine() then
+        if (py >= 160) and (py <= 186) then
+            if (px >= 14) and (px <= 176) then
+                ret (SysHitOpenSystemLog(), 0u32)
+            end
+        end
+    end
+    ret (SysHitNone(), 0u32)
+end
+
+// Directory compartment surface hit-test targets (390x244 exact pixel parity with DrawAppDirectoryAtelier!).
+func DirHitNone yields u8 ret 0u8 end
+func DirHitHeaderNew yields u8 ret 1u8 end
+func DirHitTabPersonas yields u8 ret 2u8 end
+func DirHitTabDomains yields u8 ret 3u8 end
+func DirHitTabMeshes yields u8 ret 4u8 end
+func DirHitTabTools yields u8 ret 5u8 end
+func DirHitScopeToggle yields u8 ret 6u8 end
+func DirHitSearchInput yields u8 ret 7u8 end
+func DirHitSearchClear yields u8 ret 8u8 end
+func DirHitSortCol0 yields u8 ret 9u8 end
+func DirHitSortCol1 yields u8 ret 10u8 end
+func DirHitSortCol2 yields u8 ret 11u8 end
+func DirHitRowBody yields u8 ret 12u8 end
+func DirHitRowNote yields u8 ret 13u8 end
+func DirHitRowSpawn yields u8 ret 14u8 end
+func DirHitFormNameInput yields u8 ret 15u8 end
+func DirHitFormParentToggle yields u8 ret 16u8 end
+func DirHitFormPolicy0 yields u8 ret 17u8 end
+func DirHitFormPolicy1 yields u8 ret 18u8 end
+func DirHitFormPolicy2 yields u8 ret 19u8 end
+func DirHitFormSubmit yields u8 ret 20u8 end
+func DirHitFormCancel yields u8 ret 21u8 end
+
+func HitTestDirectorySurface
+    local_u : f64
+    local_v : f64
+    active_tab : u32
+    form_mode : u32
+    visible_rows : u32
+    search_len : u32
+yields (u8, u32)
+    if (not hw.IsFiniteF64(v = local_u)) or (not hw.IsFiniteF64(v = local_v)) then
+        ret (DirHitNone(), 0u32)
+    end
+    if not (((local_u >= 0.0) and (local_u <= 1.0)) and ((local_v >= 0.0) and (local_v <= 1.0))) then
+        ret (DirHitNone(), 0u32)
+    end
+    let px = (local_u * 390.0).Floor().ToI32()
+    let py = (local_v * 244.0).Floor().ToI32()
+
+    // Slim header "+ Domain" / "+ Mesh" button (y in 4..24, x in 308..382)
+    if (py >= 4) and (py <= 24) then
+        if (px >= 308) and (px <= 382) then
+            if (active_tab == DirTabDomains()) or (active_tab == DirTabMeshes()) then
+                ret (DirHitHeaderNew(), active_tab)
+            end
+        end
+        ret (DirHitNone(), 0u32)
+    end
+
+    // 4-tab bar + Scope filter pill (y in 30..50)
+    if (py >= 30) and (py <= 50) then
+        if (px >= 10) and (px <= 70) then
+            ret (DirHitTabPersonas(), 0u32)
+        elsif (px >= 72) and (px <= 130) then
+            ret (DirHitTabDomains(), 1u32)
+        elsif (px >= 132) and (px <= 186) then
+            ret (DirHitTabMeshes(), 2u32)
+        elsif (px >= 188) and (px <= 232) then
+            ret (DirHitTabTools(), 3u32)
+        elsif (px >= 296) and (px <= 380) then
+            ret (DirHitScopeToggle(), 0u32)
+        end
+        ret (DirHitNone(), 0u32)
+    end
+
+    // Inline "+ New Domain" or "+ New Mesh" form
+    if form_mode != DirFormNone() then
+        if (py >= 76) and (py <= 100) then
+            if (px >= 16) and (px <= 374) then
+                ret (DirHitFormNameInput(), 0u32)
+            end
+        elsif (py >= 106) and (py <= 128) then
+            if form_mode == DirFormNewDomain() then
+                if (px >= 16) and (px <= 190) then
+                    ret (DirHitFormParentToggle(), 0u32)
+                elsif (px >= 198) and (px <= 374) then
+                    ret (DirHitFormPolicy0(), 0u32)
+                end
+            else
+                if (px >= 16) and (px <= 132) then
+                    ret (DirHitFormPolicy0(), 0u32)
+                elsif (px >= 136) and (px <= 252) then
+                    ret (DirHitFormPolicy1(), 1u32)
+                elsif (px >= 256) and (px <= 374) then
+                    ret (DirHitFormPolicy2(), 2u32)
+                end
+            end
+        elsif (py >= 154) and (py <= 180) then
+            if (px >= 16) and (px <= 228) then
+                ret (DirHitFormSubmit(), 0u32)
+            elsif (px >= 236) and (px <= 374) then
+                ret (DirHitFormCancel(), 0u32)
+            end
+        end
+        ret (DirHitNone(), 0u32)
+    end
+
+    // Live search bar (y in 55..76, x in 12..378)
+    if (py >= 55) and (py <= 76) then
+        if (px >= 12) and (px <= 378) then
+            if (search_len > 0u32) and (px >= 356) then
+                ret (DirHitSearchClear(), 0u32)
+            end
+            ret (DirHitSearchInput(), 0u32)
+        end
+        ret (DirHitNone(), 0u32)
+    end
+
+    // Sortable column header row (y in 80..98)
+    if (py >= 80) and (py <= 98) then
+        if (px >= 12) and (px < 144) then
+            ret (DirHitSortCol0(), 0u32)
+        elsif (px >= 144) and (px < 242) then
+            ret (DirHitSortCol1(), 1u32)
+        elsif (px >= 242) and (px < 330) then
+            ret (DirHitSortCol2(), 2u32)
+        end
+        ret (DirHitNone(), 0u32)
+    end
+
+    // Data rows (5 visible rows at y = 102 + r * 26, height = 26)
+    var eff_rows : u32 = visible_rows
+    if eff_rows > 5u32 then
+        eff_rows = 5u32
+    end
+    var r : u32 = 0u32
+    while r < eff_rows do
+        let ry = 102 + (r.ToI32() * 26)
+        if (py >= ry) and (py < (ry + 26)) then
+            if (px >= 336) and (px <= 376) then
+                ret (DirHitRowNote(), r)
+            elsif (active_tab == DirTabTools()) and ((px >= 292) and (px <= 334)) then
+                ret (DirHitRowSpawn(), r)
+            elsif (px >= 12) and (px <= 335) then
+                ret (DirHitRowBody(), r)
+            end
+        end
+        r = r + 1u32
+    end
+    ret (DirHitNone(), 0u32)
+end
+
+// ============================================================================
+// Shared Directory IMetadataQueryView Filter & Multi-Column Sort Engine
+// Used identically by ux/h3dc_compositor, apps/system_directory, & boot/os_runtime!
+// ============================================================================
+func IrAsciiLower
+    b : u8
+yields u8
+    if (b >= 65u8) and (b <= 90u8) then
+        ret b.AddWrap(other = 32u8)
+    end
+    ret b
+end
+
+func IrDmaContainsIgnoreCase
+    ram : hw.UxDmaBuf
+    hay_off : u32
+    hay_len : u32
+    needle_off : u32
+    needle_len : u32
+yields bool
+    if needle_len == 0u32 then
+        ret true
+    end
+    if needle_len > hay_len then
+        ret false
+    end
+    let max_start = hay_len - needle_len
+    var s : u32 = 0u32
+    while s <= max_start do
+        var matched : bool = true
+        var j : u32 = 0u32
+        while j < needle_len do
+            if matched then
+                let hb = IrAsciiLower(b = ram.LoadU8(offset = (hay_off + s) + j))
+                let nb = IrAsciiLower(b = ram.LoadU8(offset = needle_off + j))
+                if hb != nb then
+                    matched = false
+                end
+            end
+            j = j + 1u32
+        end
+        if matched then
+            ret true
+        end
+        s = s + 1u32
+    end
+    ret false
+end
+
+func IrWordContainsIgnoreCase
+    ram : hw.UxDmaBuf
+    w0 : u64
+    w1 : u64
+    w2 : u64
+    word_len : u32
+    needle_off : u32
+    needle_len : u32
+yields bool
+    if needle_len == 0u32 then
+        ret true
+    end
+    if needle_len > word_len then
+        ret false
+    end
+    let max_start = word_len - needle_len
+    var s : u32 = 0u32
+    while s <= max_start do
+        var matched : bool = true
+        var j : u32 = 0u32
+        while j < needle_len do
+            if matched then
+                let pos = s + j
+                var ch : u8 = 0u8
+                if pos < 8u32 then
+                    ch = w0.Shr(bits = pos * 8u32).BitAnd(other = 0xFFu64).ToU8()
+                elsif pos < 16u32 then
+                    ch = w1.Shr(bits = (pos - 8u32) * 8u32).BitAnd(other = 0xFFu64).ToU8()
+                elsif pos < 24u32 then
+                    ch = w2.Shr(bits = (pos - 16u32) * 8u32).BitAnd(other = 0xFFu64).ToU8()
+                end
+                let nb = IrAsciiLower(b = ram.LoadU8(offset = needle_off + j))
+                if IrAsciiLower(b = ch) != nb then
+                    matched = false
+                end
+            end
+            j = j + 1u32
+        end
+        if matched then
+            ret true
+        end
+        s = s + 1u32
+    end
+    ret false
+end
+
+func IrCompareDmaStringsIgnoreCase
+    ram : hw.UxDmaBuf
+    a_off : u32
+    a_len : u32
+    b_off : u32
+    b_len : u32
+yields i32
+    var min_l : u32 = a_len
+    if b_len < min_l then
+        min_l = b_len
+    end
+    var i : u32 = 0u32
+    while i < min_l do
+        let ca = IrAsciiLower(b = ram.LoadU8(offset = a_off + i))
+        let cb = IrAsciiLower(b = ram.LoadU8(offset = b_off + i))
+        if ca < cb then
+            ret -1
+        elsif ca > cb then
+            ret 1
+        end
+        i = i + 1u32
+    end
+    if a_len < b_len then
+        ret -1
+    elsif a_len > b_len then
+        ret 1
+    end
+    ret 0
+end
+
+// Static metadata for the 4 built-in spawnable Tools (Tab 3):
+//   0: "Live Verdandi Code" | "Compiler" | Local (1)
+//   1: "Multi-Item Clipboard" | "Utility" | Local (1)
+//   2: "System Log" | "Monitor" | Local (1)
+//   3: "Journal Channel" | "Feed" | Mesh (3)
+func GetToolSortKeyChar
+    tool_idx : u32
+    sort_col : u32
+yields u32
+    if sort_col == 0u32 then
+        if tool_idx == 0u32 then ret 76u32 end // 'L' Live Verdandi Code
+        if tool_idx == 1u32 then ret 77u32 end // 'M' Multi-Item Clipboard
+        if tool_idx == 2u32 then ret 83u32 end // 'S' System Log
+        ret 74u32                              // 'J' Journal Channel
+    elsif sort_col == 1u32 then
+        if tool_idx == 0u32 then ret 67u32 end // 'C' Compiler
+        if tool_idx == 1u32 then ret 85u32 end // 'U' Utility
+        if tool_idx == 2u32 then ret 77u32 end // 'M' Monitor
+        ret 70u32                              // 'F' Feed
+    end
+    if tool_idx == 3u32 then ret DirScopeMesh() end
+    ret DirScopeLocal()
+end
+
+func ToolMatchesSearchAndScope
+    ram : hw.UxDmaBuf
+    tool_idx : u32
+    scope : u32
+    search_off : u32
+    search_len : u32
+yields bool
+    var t_scope : u32 = DirScopeLocal()
+    if tool_idx == 3u32 then
+        t_scope = DirScopeMesh()
+    end
+    if (scope != DirScopeAll()) and (scope != t_scope) then
+        ret false
+    end
+    if search_len == 0u32 then
+        ret true
+    end
+    if tool_idx == 0u32 then
+        // "Live Verdandi Code" (18) or "Compiler" (8)
+        let m1 = IrWordContainsIgnoreCase(ram = ram, w0 = 0x726556206576694Cu64, w1 = 0x6F432069646E6164u64, w2 = 0x0000000000006564u64, word_len = 18u32, needle_off = search_off, needle_len = search_len)
+        if m1 then ret true end
+        ret IrWordContainsIgnoreCase(ram = ram, w0 = 0x72656C69706D6F43u64, w1 = 0u64, w2 = 0u64, word_len = 8u32, needle_off = search_off, needle_len = search_len)
+    elsif tool_idx == 1u32 then
+        // "Multi-Item Clipboard" (20) or "Utility" (7)
+        let m1 = IrWordContainsIgnoreCase(ram = ram, w0 = 0x74492D69746C754Du64, w1 = 0x6270696C43206D65u64, w2 = 0x000000006472616Fu64, word_len = 20u32, needle_off = search_off, needle_len = search_len)
+        if m1 then ret true end
+        ret IrWordContainsIgnoreCase(ram = ram, w0 = 0x007974696C697455u64, w1 = 0u64, w2 = 0u64, word_len = 7u32, needle_off = search_off, needle_len = search_len)
+    elsif tool_idx == 2u32 then
+        // "System Log" (10) or "Monitor" (7)
+        let m1 = IrWordContainsIgnoreCase(ram = ram, w0 = 0x4C206D6574737953u64, w1 = 0x000000000000676Fu64, w2 = 0u64, word_len = 10u32, needle_off = search_off, needle_len = search_len)
+        if m1 then ret true end
+        ret IrWordContainsIgnoreCase(ram = ram, w0 = 0x00726F74696E6F4Du64, w1 = 0u64, w2 = 0u64, word_len = 7u32, needle_off = search_off, needle_len = search_len)
+    end
+    // "Journal Channel" (15) or "Feed" (4)
+    let m1 = IrWordContainsIgnoreCase(ram = ram, w0 = 0x206C616E72756F4Au64, w1 = 0x006C656E6E616843u64, w2 = 0u64, word_len = 15u32, needle_off = search_off, needle_len = search_len)
+    if m1 then ret true end
+    ret IrWordContainsIgnoreCase(ram = ram, w0 = 0x0000000064656546u64, w1 = 0u64, w2 = 0u64, word_len = 4u32, needle_off = search_off, needle_len = search_len)
+end
+
+struct DirectoryRowView
+has
+    count : u32
+    idx : Array[8, u32]
+    is_remote : Array[8, u8]
+end
+
+func CompareDirectoryItems
+    ram : hw.UxDmaBuf
+    tab : u32
+    sort_col : u32
+    a_idx : u32
+    a_rem : u8
+    b_idx : u32
+    b_rem : u8
+yields i32
+    if tab == DirTabPersonas() then
+        var a_off : u32 = 10240u32 + (a_idx * 320u32)
+        if a_rem != 0u8 then a_off = 13312u32 + (a_idx * 320u32) end
+        var b_off : u32 = 10240u32 + (b_idx * 320u32)
+        if b_rem != 0u8 then b_off = 13312u32 + (b_idx * 320u32) end
+        if sort_col == 0u32 then
+            ret IrCompareDmaStringsIgnoreCase(ram = ram, a_off = a_off + 136u32, a_len = ram.LoadU32(offset = a_off + 8u32), b_off = b_off + 136u32, b_len = ram.LoadU32(offset = b_off + 8u32))
+        elsif sort_col == 1u32 then
+            ret IrCompareDmaStringsIgnoreCase(ram = ram, a_off = a_off + 168u32, a_len = ram.LoadU32(offset = a_off + 12u32), b_off = b_off + 168u32, b_len = ram.LoadU32(offset = b_off + 12u32))
+        end
+        if a_rem < b_rem then ret -1 end
+        if a_rem > b_rem then ret 1 end
+        ret 0
+    elsif tab == DirTabDomains() then
+        let a_off = RamDirDomainsOff() + (a_idx * DirEntryStride())
+        let b_off = RamDirDomainsOff() + (b_idx * DirEntryStride())
+        if sort_col == 0u32 then
+            ret IrCompareDmaStringsIgnoreCase(ram = ram, a_off = a_off + 32u32, a_len = ram.LoadU32(offset = a_off + 28u32), b_off = b_off + 32u32, b_len = ram.LoadU32(offset = b_off + 28u32))
+        elsif sort_col == 1u32 then
+            let pa = ram.LoadU32(offset = a_off + 4u32)
+            let pb = ram.LoadU32(offset = b_off + 4u32)
+            if pa < pb then ret -1 end
+            if pa > pb then ret 1 end
+            ret 0
+        end
+        let ma = ram.LoadU32(offset = a_off + 12u32)
+        let mb = ram.LoadU32(offset = b_off + 12u32)
+        if ma < mb then ret -1 end
+        if ma > mb then ret 1 end
+        ret 0
+    elsif tab == DirTabMeshes() then
+        let a_off = RamDirMeshesOff() + (a_idx * DirEntryStride())
+        let b_off = RamDirMeshesOff() + (b_idx * DirEntryStride())
+        if sort_col == 0u32 then
+            ret IrCompareDmaStringsIgnoreCase(ram = ram, a_off = a_off + 32u32, a_len = ram.LoadU32(offset = a_off + 20u32), b_off = b_off + 32u32, b_len = ram.LoadU32(offset = b_off + 20u32))
+        elsif sort_col == 1u32 then
+            let ka = ram.LoadU32(offset = a_off + 12u32)
+            let kb = ram.LoadU32(offset = b_off + 12u32)
+            if ka < kb then ret -1 end
+            if ka > kb then ret 1 end
+            ret 0
+        end
+        ret IrCompareDmaStringsIgnoreCase(ram = ram, a_off = a_off + 68u32, a_len = ram.LoadU32(offset = a_off + 64u32), b_off = b_off + 68u32, b_len = ram.LoadU32(offset = b_off + 64u32))
+    end
+    let ka = GetToolSortKeyChar(tool_idx = a_idx, sort_col = sort_col)
+    let kb = GetToolSortKeyChar(tool_idx = b_idx, sort_col = sort_col)
+    if ka < kb then ret -1 end
+    if ka > kb then ret 1 end
+    ret 0
+end
+
+// Computes filtered & sorted Directory rows (up to 8 entries) with 100% parity between Compositor & Input/App dispatch!
+func BuildDirectoryViewRows
+    ram : hw.UxDmaBuf
+    tab : u32
+    scope : u32
+    sort_col : u32
+    sort_desc : bool
+    search_off : u32
+    search_len : u32
+yields DirectoryRowView
+    var out = mut DirectoryRowView with
+        count = 0u32
+        idx = [0u32; 8]
+        is_remote = [0u8; 8]
+    end
+    if ram.byte_length < 20480u32 then
+        ret out
+    end
+
+    if tab == DirTabPersonas() then
+        // Local enrolled Personas (scope = Local)
+        if (scope == DirScopeAll()) or (scope == DirScopeLocal()) then
+            var k : u32 = 0u32
+            while (k < 8u32) and (out.count < 8u32) do
+                let eoff = 10240u32 + (k * 320u32)
+                if ram.LoadU32(offset = eoff) != 0u32 then
+                    let plen = ram.LoadU32(offset = eoff + 8u32)
+                    let dlen = ram.LoadU32(offset = eoff + 12u32)
+                    var hit : bool = search_len == 0u32
+                    if not hit then
+                        if IrDmaContainsIgnoreCase(ram = ram, hay_off = eoff + 136u32, hay_len = plen, needle_off = search_off, needle_len = search_len) then
+                            hit = true
+                        elsif IrDmaContainsIgnoreCase(ram = ram, hay_off = eoff + 168u32, hay_len = dlen, needle_off = search_off, needle_len = search_len) then
+                            hit = true
+                        end
+                    end
+                    if hit then
+                        let c = out.count.ToI32()
+                        out.idx[c] = k
+                        out.is_remote[c] = 0u8
+                        out.count = out.count + 1u32
+                    end
+                end
+                k = k + 1u32
+            end
+        end
+        // Remote FLIP mesh Personas (scope = Mesh)
+        if (scope == DirScopeAll()) or (scope == DirScopeMesh()) then
+            let rcnt = ram.LoadU32(offset = 380u32)
+            var r : u32 = 0u32
+            while ((r < rcnt) and (r < 4u32)) and (out.count < 8u32) do
+                let roff = 13312u32 + (r * 320u32)
+                if ram.LoadU32(offset = roff) != 0u32 then
+                    let plen = ram.LoadU32(offset = roff + 8u32)
+                    let dlen = ram.LoadU32(offset = roff + 12u32)
+                    var hit : bool = search_len == 0u32
+                    if not hit then
+                        if IrDmaContainsIgnoreCase(ram = ram, hay_off = roff + 136u32, hay_len = plen, needle_off = search_off, needle_len = search_len) then
+                            hit = true
+                        elsif IrDmaContainsIgnoreCase(ram = ram, hay_off = roff + 168u32, hay_len = dlen, needle_off = search_off, needle_len = search_len) then
+                            hit = true
+                        end
+                    end
+                    if hit then
+                        let c = out.count.ToI32()
+                        out.idx[c] = r
+                        out.is_remote[c] = 1u8
+                        out.count = out.count + 1u32
+                    end
+                end
+                r = r + 1u32
+            end
+        end
+    elsif tab == DirTabDomains() then
+        var k : u32 = 0u32
+        while (k < 8u32) and (out.count < 8u32) do
+            let doff = RamDirDomainsOff() + (k * DirEntryStride())
+            if ram.LoadU32(offset = doff) != 0u32 then
+                let d_scope = ram.LoadU32(offset = doff + 8u32)
+                let scope_ok = (scope == DirScopeAll()) or (scope == d_scope)
+                if scope_ok then
+                    let nlen = ram.LoadU32(offset = doff + 28u32)
+                    if IrDmaContainsIgnoreCase(ram = ram, hay_off = doff + 32u32, hay_len = nlen, needle_off = search_off, needle_len = search_len) then
+                        let c = out.count.ToI32()
+                        out.idx[c] = k
+                        out.is_remote[c] = 0u8
+                        out.count = out.count + 1u32
+                    end
+                end
+            end
+            k = k + 1u32
+        end
+    elsif tab == DirTabMeshes() then
+        var k : u32 = 0u32
+        while (k < 8u32) and (out.count < 8u32) do
+            let moff = RamDirMeshesOff() + (k * DirEntryStride())
+            if ram.LoadU32(offset = moff) != 0u32 then
+                let m_scope = ram.LoadU32(offset = moff + 8u32)
+                let scope_ok = (scope == DirScopeAll()) or (scope == m_scope)
+                if scope_ok then
+                    let tlen = ram.LoadU32(offset = moff + 20u32)
+                    let olen = ram.LoadU32(offset = moff + 64u32)
+                    var hit : bool = search_len == 0u32
+                    if not hit then
+                        if IrDmaContainsIgnoreCase(ram = ram, hay_off = moff + 32u32, hay_len = tlen, needle_off = search_off, needle_len = search_len) then
+                            hit = true
+                        elsif IrDmaContainsIgnoreCase(ram = ram, hay_off = moff + 68u32, hay_len = olen, needle_off = search_off, needle_len = search_len) then
+                            hit = true
+                        end
+                    end
+                    if hit then
+                        let c = out.count.ToI32()
+                        out.idx[c] = k
+                        out.is_remote[c] = 0u8
+                        out.count = out.count + 1u32
+                    end
+                end
+            end
+            k = k + 1u32
+        end
+    else
+        // Tab 3: Tools (4 built-in spawnable tools)
+        var t : u32 = 0u32
+        while (t < 4u32) and (out.count < 8u32) do
+            if ToolMatchesSearchAndScope(ram = ram, tool_idx = t, scope = scope, search_off = search_off, search_len = search_len) then
+                let c = out.count.ToI32()
+                out.idx[c] = t
+                out.is_remote[c] = 0u8
+                out.count = out.count + 1u32
+            end
+            t = t + 1u32
+        end
+    end
+
+    // Deterministic insertion sort (max 8 entries)
+    let n = out.count.ToI32()
+    var i : i32 = 1
+    while i < n do
+        let key_idx = out.idx[i]
+        let key_rem = out.is_remote[i]
+        var j : i32 = i - 1
+        var shifting : bool = true
+        while (j >= 0) and shifting do
+            let cmp_raw = CompareDirectoryItems(
+                ram = ram, tab = tab, sort_col = sort_col,
+                a_idx = out.idx[j], a_rem = out.is_remote[j],
+                b_idx = key_idx, b_rem = key_rem)
+            var should_swap : bool = cmp_raw > 0
+            if sort_desc then
+                should_swap = cmp_raw < 0
+            end
+            if should_swap then
+                let jp1 = j + 1
+                out.idx[jp1] = out.idx[j]
+                out.is_remote[jp1] = out.is_remote[j]
+                j = j - 1
+            else
+                shifting = false
+            end
+        end
+        let dest = j + 1
+        out.idx[dest] = key_idx
+        out.is_remote[dest] = key_rem
+        i = i + 1
+    end
+    ret out
+end

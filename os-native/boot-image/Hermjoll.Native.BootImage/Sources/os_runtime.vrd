@@ -30,6 +30,7 @@ import ux/hvgf_typography as typo
 import ux/h3dc_compositor as comp
 import apps/verdandi_mini_compiler as mc
 import apps/core_shell as apps
+import apps/system_directory as sysdir
 import boot/hw_bridge as bhw
 
 // ============================================================================
@@ -131,6 +132,15 @@ func ForceU8
     b : u8
 yields bool
     if b == 0u8 then
+        ret true
+    end
+    ret true
+end
+
+func ForceU64
+    v : u64
+yields bool
+    if v == 0u64 then
         ret true
     end
     ret true
@@ -506,6 +516,25 @@ yields u64
         i = i + 1
     end
     w = w.BitOr(other = ram.StoreU32(offset = b + 8u32, value = sc))
+    // Persist Layer-2 Annotation metadata & per-compartment Notification Drawers inside 21568..21695 (wiped on Lock!).
+    let ext : u32 = 21568u32
+    w = w.BitOr(other = ram.StoreU32(offset = ext + 0u32, value = scene.annot_anchor_kind.ToU32()))
+    w = w.BitOr(other = ram.StoreU64(offset = ext + 8u32, value = scene.annot_anchor_id))
+    w = w.BitOr(other = ram.StoreU32(offset = ext + 16u32, value = scene.annot_owning_persona))
+    var n_cnt : u32 = 0u32
+    var ni : i32 = 0
+    while (ni < 4) and (n_cnt < 4u32) do
+        if scene.notif_active[ni] == 1u8 then
+            let noff = (ext + 32u32) + (n_cnt * 24u32)
+            w = w.BitOr(other = ram.StoreU64(offset = noff + 0u32, value = scene.notif_comp_id[ni]))
+            w = w.BitOr(other = ram.StoreU32(offset = noff + 8u32, value = scene.notif_severity[ni].ToU32()))
+            w = w.BitOr(other = ram.StoreU32(offset = noff + 12u32, value = scene.notif_action_kind[ni].ToU32().BitOr(other = scene.notif_code[ni].ToU32().Shl(bits = 16u32))))
+            w = w.BitOr(other = ram.StoreU64(offset = noff + 16u32, value = scene.notif_target_id[ni]))
+            n_cnt = n_cnt + 1u32
+        end
+        ni = ni + 1
+    end
+    w = w.BitOr(other = ram.StoreU32(offset = ext + 24u32, value = n_cnt))
     ret w
 end
 
@@ -521,6 +550,7 @@ yields None
         ret
     end
     scene.semantic_overlay_active = ram.LoadU32(offset = b + 0u32) != 0u32
+    let ext : u32 = 21568u32
     let sc = ram.LoadU32(offset = b + 8u32)
     var i : u32 = 0u32
     while (i < sc) and (i < 3u32) do
@@ -529,15 +559,46 @@ yields None
         let sx = ram.LoadI32(offset = soff + 4u32)
         let sy = ram.LoadI32(offset = soff + 8u32)
         let pid = ram.LoadU32(offset = soff + 12u32).ToU64()
-        let (_, _) = scene.OpenCompanionSheet(
-            parent_comp_id = pid,
-            kind = kind,
-            dock = sg.SheetDockBesideRight(),
-            x = sx,
-            y = sy,
-            w = 340,
-            h = 420)
+        if kind == sg.SheetKindAnnotation() then
+            let ak = ram.LoadU32(offset = ext + 0u32).ToU8()
+            let aid = ram.LoadU64(offset = ext + 8u32)
+            let aown = ram.LoadU32(offset = ext + 16u32)
+            let (_, _) = scene.OpenAnnotationSheet(
+                parent_comp_id = pid,
+                anchor_kind = ak,
+                anchor_id = aid,
+                owning_persona = aown,
+                dock = sg.SheetDockBesideRight(),
+                x = sx, y = sy, w = 310, h = 196)
+        elsif kind == sg.SheetKindSystemLog() then
+            let (_, _) = scene.OpenCompanionSheet(
+                parent_comp_id = pid,
+                kind = kind,
+                dock = sg.SheetDockOverParent(),
+                x = sx, y = sy, w = 440, h = 340)
+        else
+            let (_, _) = scene.OpenCompanionSheet(
+                parent_comp_id = pid,
+                kind = kind,
+                dock = sg.SheetDockBesideRight(),
+                x = sx, y = sy, w = 340, h = 420)
+        end
         i = i + 1u32
+    end
+    let n_cnt = ram.LoadU32(offset = ext + 24u32)
+    var ni : u32 = 0u32
+    while (ni < n_cnt) and (ni < 4u32) do
+        let noff = (ext + 32u32) + (ni * 24u32)
+        let n_cid = ram.LoadU64(offset = noff + 0u32)
+        let n_sev = ram.LoadU32(offset = noff + 8u32).ToU8()
+        let packed = ram.LoadU32(offset = noff + 12u32)
+        let n_act = packed.BitAnd(other = 0xFFFFu32).ToU8()
+        let n_code = packed.Shr(bits = 16u32).ToU16()
+        let n_tid = ram.LoadU64(offset = noff + 16u32)
+        let _ = scene.OpenNotificationDrawer(
+            target_comp_id = n_cid, severity = n_sev,
+            action_kind = n_act, code = n_code, target_id = n_tid)
+        ni = ni + 1u32
     end
     ret
 end
@@ -547,14 +608,7 @@ func PopulateDefaultGalleryScene
     owner_pid : u32
 yields None
     let _ = scene.SetPersonaFilter(pid = owner_pid, visible = true, audio_muted = false)
-    let _ = scene.PlaceCompartment(new_comp_id = 1u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppSystemStatus(), col = -3, row = 1, title_hash = 0x5354_4154u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 2u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppGuide(), col = -2, row = 1, title_hash = 0x4755_4944u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 3u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppPersonaPicker(), col = -1, row = 1, title_hash = 0x5045_5253u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 4u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppJournalMesh(), col = 0, row = 1, title_hash = 0x4A52_4E4Cu64)
-    let _ = scene.PlaceCompartment(new_comp_id = 5u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppContactsIntro(), col = 1, row = 1, title_hash = 0x434F_4E54u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 6u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppLiveVerdandiCode(), col = 2, row = 1, title_hash = 0x434F_4445u64)
-    let _ = scene.PlaceCompartment(new_comp_id = 7u64, gallery_id = 0u32, persona_id_val = owner_pid, app_kind = apps.AppSystemStatus(), col = 3, row = 1, title_hash = 0x534C_4F47u64)
-    scene.focused_comp_id = 4u64
+    let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = owner_pid)
     ret
 end
 
@@ -568,6 +622,8 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = 120u32, value = 0u32))
     w = w.BitOr(other = ram.FillZero(offset = RamConfirmPassOff(), length = 256u32))
     w = w.BitOr(other = ram.StoreU32(offset = 392u32, value = 0u32))
+    w = w.BitOr(other = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
     w = w.BitOr(other = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32))
     if w == 0u64 then
         ret 0u64
@@ -2328,7 +2384,14 @@ yields u64
     let is_locked = ram.LoadU32(offset = 8u32) != 0u32
     let mode = ram.LoadU32(offset = 364u32)
     let pending = ram.LoadU32(offset = 504u32)
-    if (not is_locked) or ((mode != comp.LoginModeEnrollRemote()) or (pending == 0u32)) then
+    var sys_rem_prompt : bool = false
+    if not is_locked then
+        if ram.LoadU32(offset = ir.RamSysUiOff() + 16u32) == 2u32 then
+            sys_rem_prompt = true
+        end
+    end
+    let flow_b_rem = is_locked and (mode == comp.LoginModeEnrollRemote())
+    if (pending == 0u32) or ((not flow_b_rem) and (not sys_rem_prompt)) then
         ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
     end
     let blob_len = net_rx_io.LoadU32(offset = pay_off + 4u32)
@@ -2339,7 +2402,10 @@ yields u64
         ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
     end
     let resp_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_rx_io, offset = pay_off + 8u32)
-    let ridx = ram.LoadU32(offset = 360u32)
+    var ridx : u32 = ram.LoadU32(offset = 360u32)
+    if sys_rem_prompt then
+        ridx = ram.LoadU32(offset = ir.RamSysUiOff() + 20u32)
+    end
     let rcnt = ram.LoadU32(offset = 380u32)
     if (ridx >= rcnt) or (ridx >= 4u32) then
         ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
@@ -4140,6 +4206,7 @@ yields u64
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamRemoteRosterOff(), length = 1280u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamRemoteVaultBlobOff(), length = 1024u32))
+        wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = ir.RamSysUiOff(), length = ir.RamAtelierWipeLen()))
         wipe_w = wipe_w.BitOr(other = lbc_buf.FillZero(offset = 0u32, length = 8192u32))
         wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 76u32, value = 0u32))
         wipe_w = wipe_w.BitOr(other = ram.StoreU32(offset = 8u32, value = 1u32))
@@ -4800,6 +4867,375 @@ yields u64
 end
 
 // ============================================================================
+// 4d. Multi-Persona Gallery Add (System -> Personas Drag-to-Unlock, U3 2-Phase)
+// ============================================================================
+// U3 Phase 1 (Tick N): Fast validation for System's inline Argon2id Add-Persona prompt.
+// Queues PendingSubmitSystemAddLocal (4) or PendingSubmitSystemAddRemote (5) so Tick N renders
+// Returns true if the remote roster entry at `ridx` matches ANY occupied local roster entry's
+// persona_id or ed25519_pub (preventing duplicate remote enrollment onto an already-enrolled Persona!).
+func RemoteMatchesAnyLocalPersona
+    ram : uxhw.UxDmaBuf
+    ridx : u32
+yields bool
+    if ridx >= 4u32 then
+        ret false
+    end
+    let roff = RamRemoteRosterOff() + (ridx * RosterStride())
+    if ram.LoadU32(offset = roff) == 0u32 then
+        ret false
+    end
+    let rpid = hjob.MakeHash256(
+        w0 = ram.LoadU64(offset = roff + 40u32), w1 = ram.LoadU64(offset = roff + 48u32),
+        w2 = ram.LoadU64(offset = roff + 56u32), w3 = ram.LoadU64(offset = roff + 64u32))
+    let rpub = hjob.MakeHash256(
+        w0 = ram.LoadU64(offset = roff + 104u32), w1 = ram.LoadU64(offset = roff + 112u32),
+        w2 = ram.LoadU64(offset = roff + 120u32), w3 = ram.LoadU64(offset = roff + 128u32))
+    var k : u32 = 0u32
+    while k < 8u32 do
+        let loff = RamLocalRosterOff() + (k * RosterStride())
+        if ram.LoadU32(offset = loff) != 0u32 then
+            let lpid = hjob.MakeHash256(
+                w0 = ram.LoadU64(offset = loff + 40u32), w1 = ram.LoadU64(offset = loff + 48u32),
+                w2 = ram.LoadU64(offset = loff + 56u32), w3 = ram.LoadU64(offset = loff + 64u32))
+            if rpid.Equals(other = lpid) then
+                ret true
+            end
+            let lpub = hjob.MakeHash256(
+                w0 = ram.LoadU64(offset = loff + 104u32), w1 = ram.LoadU64(offset = loff + 112u32),
+                w2 = ram.LoadU64(offset = loff + 120u32), w3 = ram.LoadU64(offset = loff + 128u32))
+            if rpub.Equals(other = lpub) then
+                ret true
+            end
+        end
+        k = k + 1u32
+    end
+    ret false
+end
+
+// the dimmed busy-disabled "Unlocking..." state BEFORE Argon2id/AEAD executes on Tick N+1!
+func QueueSystemAddPersonaSubmit
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+    nic_cap : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u64
+    let prompt_mode = ram.LoadU32(offset = ir.RamSysUiOff() + 16u32)
+    let tgt_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 20u32)
+    let plen = ram.LoadU32(offset = ir.RamSysUiOff() + 24u32)
+
+    if (plen == 0u32) or (plen > 200u32) then
+        var zw : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+        zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+        zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrPassRequired()))
+        ret zw
+    end
+
+    if prompt_mode == 1u32 then
+        if tgt_slot >= 8u32 then
+            var zw : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrInvalidPass()))
+            ret zw
+        end
+        let eoff = RamLocalRosterOff() + (tgt_slot * RosterStride())
+        if ram.LoadU32(offset = eoff) == 0u32 then
+            var zw : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrInvalidPass()))
+            ret zw
+        end
+        let mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
+        if mask.BitAnd(other = 1u32.Shl(bits = tgt_slot)) != 0u32 then
+            var zw : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrAlreadyActive()))
+            ret zw
+        end
+        var wq : u64 = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrNone())
+        wq = wq.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 32u32, value = 1u32))
+        wq = wq.BitOr(other = ram.StoreU32(offset = RamPendingSubmitOpOff(), value = comp.PendingSubmitSystemAddLocal()))
+        ret wq
+    elsif prompt_mode == 2u32 then
+        let local_cnt = ram.LoadU32(offset = 352u32)
+        let rcnt = ram.LoadU32(offset = 380u32)
+        let has_blob = ram.LoadU32(offset = 492u32) != 0u32
+        let blob_len = ram.LoadU32(offset = 496u32)
+        if local_cnt >= 8u32 then
+            var zw : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrRosterFull()))
+            ret zw
+        end
+        if (tgt_slot >= rcnt) or (tgt_slot >= 4u32) then
+            var zw : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrRemoteUnverifiable()))
+            ret zw
+        end
+        if RemoteMatchesAnyLocalPersona(ram = ram, ridx = tgt_slot) then
+            var zw : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrAlreadyActive()))
+            ret zw
+        end
+        if (not has_blob) or ((blob_len < 80u32) or (blob_len > 768u32)) then
+            let fst = SendVaultBlobFetch(nic_cap = nic_cap, ram = ram, ridx = tgt_slot, net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+            var zw : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+            zw = zw.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrRemoteUnverifiable()))
+            ret zw.BitOr(other = fst.ToU64())
+        end
+        var wq : u64 = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrNone())
+        wq = wq.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 32u32, value = 1u32))
+        wq = wq.BitOr(other = ram.StoreU32(offset = RamPendingSubmitOpOff(), value = comp.PendingSubmitSystemAddRemote()))
+        ret wq
+    end
+    ret sysdir.CancelSystemUnlockPrompt(ram = ram)
+end
+
+// U3 Phase 2 (Tick N+1): Runs real fail-closed Argon2id + ChaCha20-Poly1305 VaultGate unseal to add a 2nd..8th
+// Persona into the unlocked Gallery's active Persona set, ALWAYS wiping passphrase buffers unconditionally!
+func ExecuteSystemAddPersonaSubmit
+    pending_op : u32
+    ram : uxhw.UxDmaBuf
+    dma_ux : uxhw.UxDmaBuf
+    dma_id : idhw.DmaBuf
+    scene : borrow! sg.GalleryScene
+    crypto_cap : u64
+    disk_cap : u64
+    clock_cap : u64
+yields u64
+    let tgt_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 20u32)
+    let plen = ram.LoadU32(offset = ir.RamSysUiOff() + 24u32)
+    let plen_ok = (plen > 0u32) and (plen <= 200u32)
+
+    // Stage passphrase into Vault DMA and IMMEDIATELY zeroize RamSysUnlockPassOff under SWI barrier!
+    var wp : u64 = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32)
+    if (wp == 0u64) and plen_ok then
+        var pi : u32 = 0u32
+        while pi < plen do
+            let ch = ram.LoadU8(offset = ir.RamSysUnlockPassOff() + pi)
+            if ForceU8(b = ch) then
+                wp = wp.BitOr(other = dma_ux.StoreU8(offset = vault.OffsetPassphrase() + pi, value = ch))
+            end
+            pi = pi + 1u32
+        end
+    end
+    var z_ram : u64 = 0u64
+    if wp == 0u64 then
+        z_ram = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+    else
+        z_ram = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+    end
+    var w_res : u64 = z_ram
+    var added_ok : bool = false
+    var dup_remote : bool = false
+
+    if (wp == 0u64) and plen_ok then
+        if pending_op == comp.PendingSubmitSystemAddLocal() then
+            if tgt_slot < 8u32 then
+                let eoff = RamLocalRosterOff() + (tgt_slot * RosterStride())
+                if ram.LoadU32(offset = eoff) != 0u32 then
+                    var vg_add = vault.NewVaultGate(
+                        vault_disk_block = PersonaVaultBlock(slot = tgt_slot),
+                        max_attempts_before_lockout = 5u32,
+                        base_backoff_ticks = 10u64,
+                        idle_lock_timeout_ticks = 0u64)
+                    let u_st = vg_add.UnlockVaultFromDisk(
+                        crypto_cap = crypto_cap,
+                        disk_cap = disk_cap,
+                        clock_cap = clock_cap,
+                        dma_buf = dma_id,
+                        auth_factor = vault.AuthFactorPassphrase(),
+                        pass_len = plen,
+                        default_persona_id = tgt_slot + 1u32)
+                    if u_st == idh.IdOk() then
+                        let upub = hjob.MakeHash256(
+                            w0 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 0u32),
+                            w1 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 8u32),
+                            w2 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 16u32),
+                            w3 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 24u32))
+                        let epub = hjob.MakeHash256(
+                            w0 = ram.LoadU64(offset = eoff + 104u32),
+                            w1 = ram.LoadU64(offset = eoff + 112u32),
+                            w2 = ram.LoadU64(offset = eoff + 120u32),
+                            w3 = ram.LoadU64(offset = eoff + 128u32))
+                        if (vg_add.unlocked_payload_len >= 64u32) and upub.Equals(other = epub) then
+                            let wk = CopyUxQwords(dst = ram, dst_off = ir.RamSysActiveKeysOff() + (tgt_slot * 64u32), src = dma_ux, src_off = vault.OffsetActiveKeySlot(), qword_count = 8u32)
+                            if wk == 0u64 then
+                                let cur_mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
+                                let next_mask = cur_mask.BitOr(other = 1u32.Shl(bits = tgt_slot))
+                                let next_cnt = sysdir.CountActivePersonaBits(mask = next_mask)
+                                w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = next_mask))
+                                w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = next_cnt))
+                                w_res = w_res.BitOr(other = ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + (tgt_slot * 4u32), value = 1u32))
+                                w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 16u32, value = 0u32))
+                                w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrNone()))
+                                let _ = scene.SetPersonaFilter(pid = tgt_slot + 1u32, visible = true, audio_muted = false)
+                                if (w_res == 0u64) or (w_res != 0u64) then
+                                    w_res = w_res.BitOr(other = sysdir.RecomputeActiveAdminFlag(ram = ram))
+                                end
+                                added_ok = true
+                            end
+                        end
+                    end
+                end
+            end
+        elsif pending_op == comp.PendingSubmitSystemAddRemote() then
+            let rcnt = ram.LoadU32(offset = 380u32)
+            let local_cnt = ram.LoadU32(offset = 352u32)
+            let has_blob = ram.LoadU32(offset = 492u32) != 0u32
+            let blob_len = ram.LoadU32(offset = 496u32)
+            let new_slot = FindFirstFreeLocalSlot(ram = ram)
+            if (tgt_slot < rcnt) and (tgt_slot < 4u32) then
+                if RemoteMatchesAnyLocalPersona(ram = ram, ridx = tgt_slot) then
+                    dup_remote = true
+                end
+            end
+            if (not dup_remote) and (((tgt_slot < rcnt) and (tgt_slot < 4u32)) and ((local_cnt < 8u32) and ((new_slot < 8u32) and (has_blob and ((blob_len >= 80u32) and (blob_len <= 768u32)))))) then
+                let roff = RamRemoteRosterOff() + (tgt_slot * RosterStride())
+                let zb = dma_ux.FillZero(offset = vault.OffsetHvltBlock(), length = 4096u32)
+                var wb : u64 = zb
+                if zb == 0u64 then
+                    var bi : u32 = 0u32
+                    while bi < blob_len do
+                        let b = ram.LoadU8(offset = RamRemoteVaultBlobOff() + bi)
+                        if ForceU8(b = b) then
+                            wb = wb.BitOr(other = dma_ux.StoreU8(offset = vault.OffsetHvltBlock() + bi, value = b))
+                        end
+                        bi = bi + 1u32
+                    end
+                end
+                if wb == 0u64 then
+                    let (vh_st, _) = idhw.CryptoSha256Dma(crypto_cap = crypto_cap, buf = dma_id, in_offset = 0u32, in_length = blob_len, out_offset = 8000u32)
+                    if vh_st == 0u32 then
+                        let got_sha = hjob.MakeHash256(
+                            w0 = dma_ux.LoadU64(offset = 8000u32), w1 = dma_ux.LoadU64(offset = 8008u32),
+                            w2 = dma_ux.LoadU64(offset = 8016u32), w3 = dma_ux.LoadU64(offset = 8024u32))
+                        let exp_sha = hjob.MakeHash256(
+                            w0 = ram.LoadU64(offset = roff + 200u32), w1 = ram.LoadU64(offset = roff + 208u32),
+                            w2 = ram.LoadU64(offset = roff + 216u32), w3 = ram.LoadU64(offset = roff + 224u32))
+                        if got_sha.Equals(other = exp_sha) then
+                            let vault_lba = PersonaVaultBlock(slot = new_slot)
+                            let hgal_lba = PersonaHgalBlock(slot = new_slot)
+                            var vg_rem = vault.NewVaultGate(
+                                vault_disk_block = vault_lba,
+                                max_attempts_before_lockout = 5u32,
+                                base_backoff_ticks = 10u64,
+                                idle_lock_timeout_ticks = 0u64)
+                            let u_st = vg_rem.UnsealVaultFromBuffer(
+                                crypto_cap = crypto_cap,
+                                clock_cap = clock_cap,
+                                dma_buf = dma_id,
+                                auth_factor = vault.AuthFactorPassphrase(),
+                                pass_len = plen,
+                                target_persona_id = new_slot + 1u32)
+                            if u_st == idh.IdOk() then
+                                let upub = hjob.MakeHash256(
+                                    w0 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 0u32),
+                                    w1 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 8u32),
+                                    w2 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 16u32),
+                                    w3 = dma_ux.LoadU64(offset = vault.OffsetActiveKeySlot() + 24u32))
+                                let epub = hjob.MakeHash256(
+                                    w0 = ram.LoadU64(offset = roff + 104u32),
+                                    w1 = ram.LoadU64(offset = roff + 112u32),
+                                    w2 = ram.LoadU64(offset = roff + 120u32),
+                                    w3 = ram.LoadU64(offset = roff + 128u32))
+                                if (vg_rem.unlocked_payload_len >= 64u32) and upub.Equals(other = epub) then
+                                    // Permanently enroll remote encrypted HVLT onto local disk + HPRS + HDSK BEFORE staging volatile key!
+                                    let (wr_st, _) = idhw.DiskWriteBlocksDma(disk_cap = disk_cap, src_buf = dma_id, start_block = vault_lba, block_count = 1u32, buf_offset = vault.OffsetHvltBlock())
+                                    var fl_st : u32 = 1u32
+                                    if wr_st == 0u32 then
+                                        let (fst_d, _) = idhw.DiskFlushBarrierStatus(disk_cap = disk_cap)
+                                        fl_st = fst_d
+                                    end
+                                    if (wr_st == 0u32) and (fl_st == 0u32) then
+                                        let loff = RamLocalRosterOff() + (new_slot * RosterStride())
+                                        let wcp = CopyUxQwords(dst = ram, dst_off = loff, src = ram, src_off = roff, qword_count = 40u32)
+                                        var wr : u64 = wcp
+                                        if wcp == 0u64 then
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = loff + 0u32, value = 1u32))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = loff + 4u32, value = 0u32))
+                                            wr = wr.BitOr(other = ram.StoreU64(offset = loff + 24u32, value = vault_lba))
+                                            wr = wr.BitOr(other = ram.StoreU64(offset = loff + 32u32, value = hgal_lba))
+                                            wr = wr.BitOr(other = ram.StoreU64(offset = loff + 240u32, value = 0u64))
+                                            wr = wr.BitOr(other = ram.StoreU32(offset = 352u32, value = local_cnt + 1u32))
+                                        end
+                                        if wr == 0u64 then
+                                            let next_ep = ram.LoadU64(offset = 24u32) + 1u64
+                                            let wep = ram.StoreU64(offset = 24u32, value = next_ep)
+                                            if wep == 0u64 then
+                                                let hst = WriteHprsToDisk(disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram, epoch = next_ep)
+                                                if hst == 0u32 then
+                                                    let sbst = WriteSuperblockToDisk(
+                                                        disk_cap = disk_cap, dma_ux = dma_ux, dma_id = dma_id, ram = ram,
+                                                        epoch = next_ep, boot_count = ram.LoadU64(offset = 16u32),
+                                                        hgal_len = ram.LoadU32(offset = 76u32), hjob_count = ram.LoadU32(offset = 72u32),
+                                                        local_persona_count = local_cnt + 1u32, last_active_slot = ram.LoadU32(offset = 408u32))
+                                                    if sbst == 0u32 then
+                                                        let wk = CopyUxQwords(dst = ram, dst_off = ir.RamSysActiveKeysOff() + (new_slot * 64u32), src = dma_ux, src_off = vault.OffsetActiveKeySlot(), qword_count = 8u32)
+                                                        if wk == 0u64 then
+                                                            let cur_mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
+                                                            let next_mask = cur_mask.BitOr(other = 1u32.Shl(bits = new_slot))
+                                                            let next_cnt = sysdir.CountActivePersonaBits(mask = next_mask)
+                                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = next_mask))
+                                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = next_cnt))
+                                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + (new_slot * 4u32), value = 1u32))
+                                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 16u32, value = 0u32))
+                                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrNone()))
+                                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 492u32, value = 0u32))
+                                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
+                                                            w_res = w_res.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                                                            w_res = w_res.BitOr(other = ram.FillZero(offset = RamRemoteVaultBlobOff(), length = 1024u32))
+                                                            let _ = scene.SetPersonaFilter(pid = new_slot + 1u32, visible = true, audio_muted = false)
+                                                            added_ok = true
+                                                        else
+                                                            w_res = w_res.BitOr(other = ram.FillZero(offset = ir.RamSysActiveKeysOff() + (new_slot * 64u32), length = 64u32))
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not added_ok then
+        var err_c : u32 = comp.AuthErrInvalidPass()
+        if pending_op == comp.PendingSubmitSystemAddRemote() then
+            if dup_remote then
+                err_c = comp.AuthErrAlreadyActive()
+            else
+                err_c = comp.AuthErrRemoteUnverifiable()
+            end
+        end
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = err_c))
+    end
+
+    // Unconditionally wipe DMA passphrase buffer & full 1024 B OffsetActiveKeySlot BEFORE restoring primary keypair!
+    if ForceU64(v = w_res) then
+        let z_pass = dma_ux.FillZero(offset = vault.OffsetPassphrase(), length = 256u32)
+        let z_dma = z_pass.BitOr(other = dma_ux.FillZero(offset = vault.OffsetActiveKeySlot(), length = 1024u32))
+        w_res = w_res.BitOr(other = z_dma)
+        if ForceU64(v = z_dma) then
+            w_res = w_res.BitOr(other = CopyUxQwords(dst = dma_ux, dst_off = vault.OffsetActiveKeySlot(), src = ram, src_off = RamActiveEd25519Off(), qword_count = 8u32))
+        end
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 32u32, value = 0u32))
+        w_res = w_res.BitOr(other = ram.StoreU32(offset = RamPendingSubmitOpOff(), value = comp.PendingSubmitNone()))
+    end
+    ret w_res
+end
+
+// ============================================================================
 // 5. ENTRYPOINT 1: OsColdBoot (Hardware Reset -> Font + Disk + Locked Pre-3D Frame)
 // ============================================================================
 func OsColdBoot
@@ -4835,7 +5271,7 @@ yields u64
     let lbc_buf = LoadUxBufFromDesc(ev_buf = ev_buf, desc_off = DescLbcOutId(), cap_handle = lbc_out_cap, perms = 24u16)
 
     // Strict fail-closed RAM & coprocessor zeroization barrier BEFORE any subsequent store [C-4]!
-    let z_init = lbc_buf.FillZero(offset = 0u32, length = 64u32).BitOr(other = ram.FillZero(offset = 0u32, length = 16384u32))
+    let z_init = lbc_buf.FillZero(offset = 0u32, length = 64u32).BitOr(other = ram.FillZero(offset = 0u32, length = 24576u32))
     if z_init != 0u64 then
         let _ = net_tx_io.Release()
         let _ = net_rx_io.Release()
@@ -5275,12 +5711,38 @@ yields u64
                                 scene.SetVaultLocked(locked = false)
                             end
                         end
+                        let init_w = sysdir.InitUnlockedAtelierSessionState(
+                            ram = ram,
+                            scene = borrow! scene,
+                            active_slot = ram.LoadU32(offset = 356u32),
+                            nic_hw_addr = nic_hw_addr)
+                        tick_w = tick_w.BitOr(other = init_w)
                     end
                 end
+            elsif (pending_op == comp.PendingSubmitSystemAddLocal()) or (pending_op == comp.PendingSubmitSystemAddRemote()) then
+                suppress_hid = true
+                let add_w = ExecuteSystemAddPersonaSubmit(
+                    pending_op = pending_op,
+                    ram = ram,
+                    dma_ux = dma_ux,
+                    dma_id = dma_id,
+                    scene = borrow! scene,
+                    crypto_cap = crypto_cap,
+                    disk_cap = disk_cap,
+                    clock_cap = clock_cap)
+                tick_w = tick_w.BitOr(other = add_w)
             else
                 tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamPendingSubmitOpOff(), value = comp.PendingSubmitNone()))
             end
         end
+    end
+
+    // Refresh live System Network/Machine telemetry (NIC hardware address + monotonic chip ops tick counter) while unlocked!
+    if (not scene.vault_locked) and ((tick_w == 0u64) or (tick_w != 0u64)) then
+        let cur_ops = ram.LoadU32(offset = ir.RamSysUiOff() + 48u32)
+        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 48u32, value = cur_ops.AddWrap(other = 1u32)))
+        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 40u32, value = nic_hw_addr.ToU32()))
+        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 44u32, value = nic_hw_addr.Shr(bits = 32u32).ToU32()))
     end
 
     // Strict causal SWI barrier between Section 1 / Section 1.5 completion and Section 2 hardware event loop [C-4]!
@@ -5336,6 +5798,39 @@ yields u64
                     var empty_locked = sg.NewGalleryScene()
                     empty_locked.SetVaultLocked(locked = true)
                     scene = empty_locked
+                elsif k_res.action == ir.KeyActionCancelEsc() then
+                    tick_w = tick_w.BitOr(other = sysdir.CancelSystemUnlockPrompt(ram = ram))
+                    tick_w = tick_w.BitOr(other = ram.FillZero(offset = ir.RamDragStateOff(), length = 64u32))
+                    tick_w = tick_w.BitOr(other = ram.FillZero(offset = ir.RamDirFormNameOff(), length = 64u32))
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 20u32, value = 0u32))
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 24u32, value = ir.DirFormNone()))
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = 0u32))
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 36u32, value = 0u32))
+                elsif k_res.action == ir.KeyActionCompartmentKey() then
+                    let fidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = scene.focused_comp_id)
+                    if fidx >= 0 then
+                        let fak = scene.comp_app_kind[fidx]
+                        if fak == sg.AppKindSystem() then
+                            if ram.LoadU32(offset = ir.RamSysUiOff() + 16u32) != 0u32 then
+                                let (kw_s, do_sub) = sysdir.HandleSystemPromptKey(ram = ram, key_code = key_code, codepoint = codepoint)
+                                tick_w = tick_w.BitOr(other = kw_s)
+                                if do_sub and ((kw_s == 0u64) or (kw_s != 0u64)) then
+                                    let q_w = QueueSystemAddPersonaSubmit(
+                                        ram = ram, dma_ux = dma_ux, nic_cap = nic_cap,
+                                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                                    tick_w = tick_w.BitOr(other = q_w)
+                                    if (q_w == 0u64) or (q_w != 0u64) then
+                                        if ram.LoadU32(offset = RamPendingSubmitOpOff()) != comp.PendingSubmitNone() then
+                                            suppress_hid = true
+                                        end
+                                    end
+                                end
+                            end
+                        elsif fak == sg.AppKindDirectory() then
+                            let kw_d = sysdir.HandleDirectoryKey(ram = ram, key_code = key_code, codepoint = codepoint)
+                            tick_w = tick_w.BitOr(other = kw_d)
+                        end
+                    end
                 end
             end
         elsif ekind == EvPointerDown() then
@@ -5387,29 +5882,140 @@ yields u64
                             end
                         end
                         if not locked_via_hud then
-                            let (_, hit) = ir.DispatchPointerClick(
-                                scene = borrow! scene,
-                                screen_x = a0.ToF64(),
-                                screen_y = a1.ToF64(),
-                                vp_w = vp_w,
-                                vp_h = vp_h)
-                            if hit.hit and (hit.layer == sg.ZLayerGalleryCylinder()) then
-                                // Header pill click opens Layer 2 companion sheet; Live Verdandi Run button triggers on-chip compiler!
-                                if hit.local_v < 0.09 then
-                                    if (hit.local_u >= 0.42) and (hit.local_u < 0.55) then
-                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindNotes(), dock = sg.SheetDockBesideRight(), x = 420, y = 96, w = 340, h = 420)
-                                    elsif (hit.local_u >= 0.56) and (hit.local_u < 0.67) then
-                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindLog(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
-                                    elsif (hit.local_u >= 0.68) and (hit.local_u < 0.80) then
-                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindCode(), dock = sg.SheetDockOverParent(), x = 340, y = 90, w = 480, h = 440)
-                                    elsif (hit.local_u >= 0.81) and (hit.local_u <= 0.96) then
-                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindHistory(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                            // Check Layer-2 Annotation Sheet header micro-buttons (Pin / Share Cap / Close) first!
+                            let (abtn, asid) = ir.HitTestAnnotationSheetButton(scene = borrow! scene, screen_x = a0.ToF64(), screen_y = a1.ToF64())
+                            if abtn != ir.AnnotBtnNone() then
+                                if abtn == ir.AnnotBtnClose() then
+                                    let _ = scene.CloseCompanionSheet(target_sheet_id = asid)
+                                elsif abtn == ir.AnnotBtnShareCap() then
+                                    scene.attenuation_card_active = true
+                                    scene.revision = scene.revision + 1u64
+                                elsif abtn == ir.AnnotBtnPin() then
+                                    let fslot = sysdir.FindFreeGallerySlot(scene = borrow! scene, prefer_span2 = false)
+                                    if fslot.found then
+                                        let cid_u32 = ram.LoadU32(offset = ir.RamDirUiOff() + 52u32)
+                                        let p_st = scene.PinAnnotationSheetToSlot(new_comp_id = cid_u32.ToU64(), dest_col = fslot.col, dest_row = fslot.row, dest_row_span = fslot.row_span)
+                                        if p_st == sg.UxOk() then
+                                            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 52u32, value = cid_u32 + 1u32))
+                                        end
                                     end
-                                elsif ((hit.local_u >= 0.05) and (hit.local_u <= 0.95)) and ((hit.local_v >= 0.58) and (hit.local_v <= 0.74)) then
-                                    let cidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = hit.target_id)
-                                    if cidx >= 0 then
-                                        if scene.comp_app_kind[cidx] == apps.AppLiveVerdandiCode() then
-                                            tick_w = tick_w.BitOr(other = TriggerLiveCodeCompile(ram = ram, lbc_buf = lbc_buf))
+                                end
+                            else
+                                // Check Notification Drawer buttons BEFORE forwarding clicks into compartment surfaces (no click-through!).
+                                var handled_notif : bool = false
+                                let pre_hit = ir.HitTestScreen(
+                                    scene = borrow! scene,
+                                    screen_x = a0.ToF64(),
+                                    screen_y = a1.ToF64(),
+                                    vp_w = vp_w,
+                                    vp_h = vp_h)
+                                if pre_hit.hit and (pre_hit.layer == sg.ZLayerGalleryCylinder()) then
+                                    let nbtn = ir.HitTestNotificationDrawerButton(
+                                        scene = borrow! scene,
+                                        target_comp_id = pre_hit.target_id,
+                                        local_u = pre_hit.local_u,
+                                        local_v = pre_hit.local_v)
+                                    if nbtn != ir.NotifBtnNone() then
+                                        let (_, _) = ir.DispatchNotificationDrawerClick(
+                                            scene = borrow! scene,
+                                            target_comp_id = pre_hit.target_id,
+                                            local_u = pre_hit.local_u,
+                                            local_v = pre_hit.local_v)
+                                        handled_notif = true
+                                    end
+                                end
+                                if not handled_notif then
+                                    let (_, hit) = ir.DispatchPointerClick(
+                                        scene = borrow! scene,
+                                        screen_x = a0.ToF64(),
+                                        screen_y = a1.ToF64(),
+                                        vp_w = vp_w,
+                                        vp_h = vp_h)
+                                    if hit.hit and (hit.layer == sg.ZLayerGalleryCylinder()) then
+                                        let cidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = hit.target_id)
+                                        if cidx >= 0 then
+                                            let ak = scene.comp_app_kind[cidx]
+                                            if ak == sg.AppKindSystem() then
+                                                let s_chr = ir.HitTestCompartmentChrome(local_u = hit.local_u, local_v = hit.local_v, surf_h = 244.0, show_notes_pill = false)
+                                                if s_chr == ir.ChromeLog() then
+                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindSystemLog(), dock = sg.SheetDockOverParent(), x = 360, y = 100, w = 440, h = 340)
+                                                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 36u32, value = 1u32))
+                                                elsif s_chr == ir.ChromeCode() then
+                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindCode(), dock = sg.SheetDockOverParent(), x = 340, y = 90, w = 480, h = 440)
+                                                elsif s_chr == ir.ChromeHist() then
+                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindHistory(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                                                else
+                                                    let (sw_c, s_act) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = hit.local_u, local_v = hit.local_v)
+                                                    tick_w = tick_w.BitOr(other = sw_c)
+                                                    if s_act == sysdir.SysActionLockAllSession() then
+                                                        let wipe_w = LockSessionAndWipeVolatile(
+                                                            ram = ram, dma_ux = dma_ux, dma_id = dma_id, lbc_buf = lbc_buf, vg = borrow! vg)
+                                                        tick_w = tick_w.BitOr(other = wipe_w)
+                                                        var empty_locked = sg.NewGalleryScene()
+                                                        empty_locked.SetVaultLocked(locked = true)
+                                                        scene = empty_locked
+                                                    elsif s_act == sysdir.SysActionSyncPrimaryKey() then
+                                                        // Strict SWI barrier: zeroize full 1024 B OffsetActiveKeySlot BEFORE copying new primary keypair!
+                                                        if ForceU64(v = sw_c) then
+                                                            let z_vk = dma_ux.FillZero(offset = vault.OffsetActiveKeySlot(), length = 1024u32)
+                                                            tick_w = tick_w.BitOr(other = z_vk)
+                                                            if ForceU64(v = z_vk) then
+                                                                tick_w = tick_w.BitOr(other = CopyUxQwords(
+                                                                    dst = dma_ux, dst_off = vault.OffsetActiveKeySlot(),
+                                                                    src = ram, src_off = RamActiveEd25519Off(), qword_count = 8u32))
+                                                            end
+                                                        end
+                                                    elsif s_act == sysdir.SysActionSubmitAddPersona() then
+                                                        let q_w = QueueSystemAddPersonaSubmit(
+                                                            ram = ram, dma_ux = dma_ux, nic_cap = nic_cap,
+                                                            net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                                                        tick_w = tick_w.BitOr(other = q_w)
+                                                        if ForceU64(v = q_w) then
+                                                            if ram.LoadU32(offset = RamPendingSubmitOpOff()) != comp.PendingSubmitNone() then
+                                                                suppress_hid = true
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            elsif ak == sg.AppKindDirectory() then
+                                                let dir_tab_now = ram.LoadU32(offset = ir.RamDirUiOff() + 0u32)
+                                                var d_chr : u8 = ir.ChromeNone()
+                                                if (dir_tab_now == ir.DirTabPersonas()) or (dir_tab_now == ir.DirTabTools()) then
+                                                    d_chr = ir.HitTestCompartmentChrome(local_u = hit.local_u, local_v = hit.local_v, surf_h = 244.0, show_notes_pill = true)
+                                                end
+                                                if d_chr == ir.ChromeNotes() then
+                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindNotes(), dock = sg.SheetDockBesideRight(), x = 420, y = 96, w = 340, h = 420)
+                                                elsif d_chr == ir.ChromeLog() then
+                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindLog(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                                                elsif d_chr == ir.ChromeCode() then
+                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindCode(), dock = sg.SheetDockOverParent(), x = 340, y = 90, w = 480, h = 440)
+                                                elsif d_chr == ir.ChromeHist() then
+                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindHistory(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                                                else
+                                                    let dw_c = sysdir.HandleDirectorySurfaceClick(
+                                                        ram = ram, scene = borrow! scene,
+                                                        local_u = hit.local_u, local_v = hit.local_v,
+                                                        screen_x = a0, screen_y = a1, vp_w = vp_w, vp_h = vp_h)
+                                                    tick_w = tick_w.BitOr(other = dw_c)
+                                                end
+                                            else
+                                                // Header pill click opens Layer 2 companion sheet; Live Verdandi Run button triggers on-chip compiler!
+                                                if hit.local_v < 0.09 then
+                                                    if (hit.local_u >= 0.42) and (hit.local_u < 0.55) then
+                                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindNotes(), dock = sg.SheetDockBesideRight(), x = 420, y = 96, w = 340, h = 420)
+                                                    elsif (hit.local_u >= 0.56) and (hit.local_u < 0.67) then
+                                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindLog(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                                                    elsif (hit.local_u >= 0.68) and (hit.local_u < 0.80) then
+                                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindCode(), dock = sg.SheetDockOverParent(), x = 340, y = 90, w = 480, h = 440)
+                                                    elsif (hit.local_u >= 0.81) and (hit.local_u <= 0.96) then
+                                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindHistory(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                                                    end
+                                                elsif ((hit.local_u >= 0.05) and (hit.local_u <= 0.95)) and ((hit.local_v >= 0.58) and (hit.local_v <= 0.74)) then
+                                                    if ak == apps.AppLiveVerdandiCode() then
+                                                        tick_w = tick_w.BitOr(other = TriggerLiveCodeCompile(ram = ram, lbc_buf = lbc_buf))
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -5421,22 +6027,59 @@ yields u64
         elsif ekind == EvPointerMove() then
             if (not suppress_hid) and (not scene.vault_locked) then
                 let buttons = a2.ToU32()
-                let md_active = ram.LoadU32(offset = 124u32)
-                if (md_active != 0u32) or (buttons.BitAnd(other = 4u32) != 0u32) then
-                    var dx : i32 = a3
-                    var dy : i32 = a4
-                    if (dx == 0) and (dy == 0) then
-                        dx = a0 - ram.LoadI32(offset = 128u32)
-                        dy = a1 - ram.LoadI32(offset = 132u32)
+                if ram.LoadU32(offset = ir.RamDragStateOff() + 0u32) != 0u32 then
+                    let sx = ram.LoadI32(offset = ir.RamDragStateOff() + 20u32)
+                    let sy = ram.LoadI32(offset = ir.RamDragStateOff() + 24u32)
+                    var ddx : i32 = a0 - sx
+                    if ddx < 0 then ddx = -ddx end
+                    var ddy : i32 = a1 - sy
+                    if ddy < 0 then ddy = -ddy end
+                    tick_w = tick_w.BitOr(other = ram.StoreI32(offset = ir.RamDragStateOff() + 28u32, value = a0))
+                    tick_w = tick_w.BitOr(other = ram.StoreI32(offset = ir.RamDragStateOff() + 32u32, value = a1))
+                    if (ddx + ddy) >= 6 then
+                        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamDragStateOff() + 36u32, value = 1u32))
                     end
-                    tick_w = tick_w.BitOr(other = ram.StoreI32(offset = 128u32, value = a0))
-                    tick_w = tick_w.BitOr(other = ram.StoreI32(offset = 132u32, value = a1))
-                    scene.MiddleDragOrbitPan(dx_px = dx.ToF64(), dy_px = dy.ToF64())
+                else
+                    let md_active = ram.LoadU32(offset = 124u32)
+                    if (md_active != 0u32) or (buttons.BitAnd(other = 4u32) != 0u32) then
+                        var dx : i32 = a3
+                        var dy : i32 = a4
+                        if (dx == 0) and (dy == 0) then
+                            dx = a0 - ram.LoadI32(offset = 128u32)
+                            dy = a1 - ram.LoadI32(offset = 132u32)
+                        end
+                        tick_w = tick_w.BitOr(other = ram.StoreI32(offset = 128u32, value = a0))
+                        tick_w = tick_w.BitOr(other = ram.StoreI32(offset = 132u32, value = a1))
+                        scene.MiddleDragOrbitPan(dx_px = dx.ToF64(), dy_px = dy.ToF64())
+                    end
                 end
             end
         elsif ekind == EvPointerUp() then
             if not suppress_hid then
                 tick_w = tick_w.BitOr(other = ram.StoreU32(offset = 124u32, value = 0u32))
+                if not scene.vault_locked then
+                    if ram.LoadU32(offset = ir.RamDragStateOff() + 0u32) != 0u32 then
+                        let (dw_drop, fetch_ridx) = sysdir.CommitTypedDragDrop(
+                            ram = ram, scene = borrow! scene,
+                            screen_x = a0, screen_y = a1, vp_w = vp_w, vp_h = vp_h)
+                        tick_w = tick_w.BitOr(other = dw_drop)
+                        if fetch_ridx < 4u32 then
+                            if ForceU64(v = dw_drop) then
+                                var w_clr : u64 = ram.StoreU32(offset = 492u32, value = 0u32)
+                                w_clr = w_clr.BitOr(other = ram.StoreU32(offset = 496u32, value = 0u32))
+                                w_clr = w_clr.BitOr(other = ram.StoreU32(offset = 504u32, value = 0u32))
+                                w_clr = w_clr.BitOr(other = ram.FillZero(offset = RamRemoteVaultBlobOff(), length = 1024u32))
+                                tick_w = tick_w.BitOr(other = w_clr)
+                                if ForceU64(v = w_clr) then
+                                    let fst = SendVaultBlobFetch(
+                                        nic_cap = nic_cap, ram = ram, ridx = fetch_ridx,
+                                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                                    tick_w = tick_w.BitOr(other = fst.ToU64())
+                                end
+                            end
+                        end
+                    end
+                end
             end
         elsif ekind == EvPointerWheel() then
             if (not suppress_hid) and (not scene.vault_locked) then

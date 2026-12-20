@@ -1,0 +1,1405 @@
+// HermjollOS Native Option C System & Directory Compartments (apps/system_directory)
+// Pure unprivileged Verdandi (AllowExternLasm = false).
+// Implements the full interactive state machines, multi-Persona Gallery set management,
+// System drag-to-unlock prompt, Directory IMetadataQueryView filtering/sorting/forms,
+// private-by-default Annotation sheet triggers, and typed Drag-and-Drop dispatch
+// per SPEC-UX-INITIAL-GALLERY Sections 3, 4.1, and 4.2.
+
+import ux/hw_bridge as hw
+import ux/scene_graph as sg
+import ux/input_router as ir
+import ux/h3dc_compositor as comp
+import apps/core_shell as apps
+
+// System click return actions for boot/os_runtime orchestration.
+func SysActionNone yields u8 ret 0u8 end
+func SysActionLockAllSession yields u8 ret 1u8 end
+func SysActionSubmitAddPersona yields u8 ret 2u8 end
+func SysActionSyncPrimaryKey yields u8 ret 3u8 end
+
+// Interaction-net strict leaf-forcing helpers.
+func SdForceU8
+    b : u8
+yields bool
+    if b == 0u8 then
+        ret true
+    end
+    ret true
+end
+
+func SdForceU64
+    v : u64
+yields bool
+    if v == 0u64 then
+        ret true
+    end
+    ret true
+end
+
+func CopyRamQwords
+    ram : hw.UxDmaBuf
+    dst_off : u32
+    src_off : u32
+    qword_count : u32
+yields u64
+    var w : u64 = 0u64
+    var i : u32 = 0u32
+    while i < qword_count do
+        let q = ram.LoadU64(offset = src_off + (i * 8u32))
+        if SdForceU64(v = q) then
+            w = w.BitOr(other = ram.StoreU64(offset = dst_off + (i * 8u32), value = q))
+        end
+        if w == 0u64 then
+            i = i + 1u32
+        else
+            i = i + 1u32
+        end
+    end
+    ret w
+end
+
+func CopyRamBytes
+    ram : hw.UxDmaBuf
+    dst_off : u32
+    src_off : u32
+    byte_count : u32
+yields u64
+    var w : u64 = 0u64
+    var i : u32 = 0u32
+    while i < byte_count do
+        let b = ram.LoadU8(offset = src_off + i)
+        if SdForceU8(b = b) then
+            w = w.BitOr(other = ram.StoreU8(offset = dst_off + i, value = b))
+        end
+        if w == 0u64 then
+            i = i + 1u32
+        else
+            i = i + 1u32
+        end
+    end
+    ret w
+end
+
+func StorePackedAscii2
+    ram : hw.UxDmaBuf
+    dst_off : u32
+    w0 : u64
+    w1 : u64
+yields u64
+    var w : u64 = ram.StoreU64(offset = dst_off + 0u32, value = w0)
+    w = w.BitOr(other = ram.StoreU64(offset = dst_off + 8u32, value = w1))
+    ret w
+end
+
+func CountActivePersonaBits
+    mask : u32
+yields u32
+    var n : u32 = 0u32
+    var k : u32 = 0u32
+    while k < 8u32 do
+        if mask.BitAnd(other = 1u32.Shl(bits = k)) != 0u32 then
+            n = n + 1u32
+        end
+        k = k + 1u32
+    end
+    ret n
+end
+
+func GetNthActivePersonaSlot
+    ram : hw.UxDmaBuf
+    mask : u32
+    row_idx : u32
+yields u32
+    var seen : u32 = 0u32
+    var k : u32 = 0u32
+    while k < 8u32 do
+        if mask.BitAnd(other = 1u32.Shl(bits = k)) != 0u32 then
+            let eoff = comp.CompRamLocalRosterOff() + (k * comp.CompRosterStride())
+            if ram.LoadU32(offset = eoff) != 0u32 then
+                if seen == row_idx then
+                    ret k
+                end
+                seen = seen + 1u32
+            end
+        end
+        k = k + 1u32
+    end
+    ret 0xFFFF_FFFFu32
+end
+
+func FindLowestActivePersonaSlot
+    ram : hw.UxDmaBuf
+    mask : u32
+yields u32
+    ret GetNthActivePersonaSlot(ram = ram, mask = mask, row_idx = 0u32)
+end
+
+func RecomputeActiveAdminFlag
+    ram : hw.UxDmaBuf
+yields u64
+    let mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
+    var has_adm : u32 = 0u32
+    var k : u32 = 0u32
+    while k < 8u32 do
+        if mask.BitAnd(other = 1u32.Shl(bits = k)) != 0u32 then
+            let eoff = comp.CompRamLocalRosterOff() + (k * comp.CompRosterStride())
+            if ram.LoadU32(offset = eoff) != 0u32 then
+                if ram.LoadU32(offset = eoff + 4u32) != 0u32 then
+                    has_adm = 1u32
+                end
+            end
+        end
+        k = k + 1u32
+    end
+    ret ram.StoreU32(offset = 376u32, value = has_adm)
+end
+
+// Case-insensitive exact string equality over two DMA byte slices.
+func DmaStringsEqualIgnoreCase
+    ram : hw.UxDmaBuf
+    a_off : u32
+    a_len : u32
+    b_off : u32
+    b_len : u32
+yields bool
+    if a_len != b_len then
+        ret false
+    end
+    ret ir.IrCompareDmaStringsIgnoreCase(ram = ram, a_off = a_off, a_len = a_len, b_off = b_off, b_len = b_len) == 0
+end
+
+// Checks whether a domain name at `cand_off[0..cand_len]` already exists in RamDirDomainsOff.
+func DomainNameExistsInRam
+    ram : hw.UxDmaBuf
+    cand_off : u32
+    cand_len : u32
+yields bool
+    var k : u32 = 0u32
+    while k < 8u32 do
+        let doff = ir.RamDirDomainsOff() + (k * ir.DirEntryStride())
+        if ram.LoadU32(offset = doff) != 0u32 then
+            let dlen = ram.LoadU32(offset = doff + 28u32)
+            if DmaStringsEqualIgnoreCase(ram = ram, a_off = doff + 32u32, a_len = dlen, b_off = cand_off, b_len = cand_len) then
+                ret true
+            end
+        end
+        k = k + 1u32
+    end
+    ret false
+end
+
+// Checks whether a mesh title at `cand_off[0..cand_len]` already exists in RamDirMeshesOff.
+func MeshTitleExistsInRam
+    ram : hw.UxDmaBuf
+    cand_off : u32
+    cand_len : u32
+yields bool
+    var k : u32 = 0u32
+    while k < 8u32 do
+        let moff = ir.RamDirMeshesOff() + (k * ir.DirEntryStride())
+        if ram.LoadU32(offset = moff) != 0u32 then
+            let tlen = ram.LoadU32(offset = moff + 20u32)
+            if DmaStringsEqualIgnoreCase(ram = ram, a_off = moff + 32u32, a_len = tlen, b_off = cand_off, b_len = cand_len) then
+                ret true
+            end
+        end
+        k = k + 1u32
+    end
+    ret false
+end
+
+// Computes next free compartment ID strictly greater than all currently active scene comp_ids (>= 5).
+func ComputeNextCompId
+    scene : borrow! sg.GalleryScene
+yields u32
+    var max_id : u32 = 4u32
+    var i : i32 = 0
+    while i < 16 do
+        if scene.comp_active[i] == 1u8 then
+            let cid = scene.comp_id[i].ToU32()
+            if cid > max_id then
+                max_id = cid
+            end
+        end
+        i = i + 1
+    end
+    ret max_id + 1u32
+end
+
+// Initializes ALL unlocked Option C System & Directory state in os_ram[16384..24575] upon Vault Unlock!
+func InitUnlockedAtelierSessionState
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    active_slot : u32
+    nic_hw_addr : u64
+yields u64
+    if ram.byte_length < 24576u32 then
+        ret 1u64
+    end
+    var eff_slot : u32 = active_slot
+    if eff_slot >= 8u32 then
+        eff_slot = 0u32
+    end
+
+    // Zeroize entire 8 KiB atelier session region first with strict SWI barrier!
+    let z = ram.FillZero(offset = ir.RamSysUiOff(), length = ir.RamAtelierWipeLen())
+    if z != 0u64 then
+        ret z
+    end
+
+    var w : u64 = 0u64
+    // 1. System state (RamSysUiOff)
+    let mask = 1u32.Shl(bits = eff_slot)
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabPersonas()))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = mask))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = 1u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 12u32, value = eff_slot))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 40u32, value = nic_hw_addr.ToU32()))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 44u32, value = nic_hw_addr.Shr(bits = 32u32).ToU32()))
+
+    // Seed deterministic EnergyCredit balances (uJ) & default visibility flags [ON] for slots 0..7
+    var s : u32 = 0u32
+    while s < 8u32 do
+        var bal : u64 = 420_000u64
+        if s == 1u32 then
+            bal = 85_000u64
+        elsif s == 2u32 then
+            bal = 1_250_000u64
+        elsif s > 2u32 then
+            bal = 420_000u64 + (s.ToU64() * 75_000u64)
+        end
+        w = w.BitOr(other = ram.StoreU64(offset = (ir.RamSysUiOff() + 64u32) + (s * 8u32), value = bal))
+        w = w.BitOr(other = ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + (s * 4u32), value = 1u32))
+        if w == 0u64 then
+            s = s + 1u32
+        else
+            s = s + 1u32
+        end
+    end
+    let _ = scene.SetPersonaFilter(pid = eff_slot + 1u32, visible = true, audio_muted = false)
+
+    // Copy active Persona's 64B Ed25519 keypair from ram[288..352] into RamSysActiveKeysOff + eff_slot * 64!
+    w = w.BitOr(other = CopyRamQwords(
+        ram = ram,
+        dst_off = ir.RamSysActiveKeysOff() + (eff_slot * 64u32),
+        src_off = 288u32,
+        qword_count = 8u32))
+
+    // 2. Directory UI state (RamDirUiOff)
+    let next_cid = ComputeNextCompId(scene = borrow! scene)
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 0u32, value = ir.DirTabPersonas()))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 4u32, value = ir.DirScopeAll()))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 8u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 12u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 32u32, value = 0xFFFF_FFFFu32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 52u32, value = next_cid))
+
+    // 3. Seed Directory -> Domains (active Persona's personal domain + any other local Persona domains + community domains)
+    var d_cnt : u32 = 0u32
+    let act_eoff = comp.CompRamLocalRosterOff() + (eff_slot * comp.CompRosterStride())
+    if ram.LoadU32(offset = act_eoff) != 0u32 then
+        let dlen = ram.LoadU32(offset = act_eoff + 12u32)
+        if (dlen >= 1u32) and (dlen <= 32u32) then
+            let doff = ir.RamDirDomainsOff() + (d_cnt * ir.DirEntryStride())
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 0u32, value = 1u32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 4u32, value = 0u32)) // Private
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 8u32, value = ir.DirScopeLocal()))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 12u32, value = 1u32)) // 1 member
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 16u32, value = eff_slot))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 20u32, value = 0u32)) // Root
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 24u32, value = 0xFFFF_FFFFu32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 28u32, value = dlen))
+            w = w.BitOr(other = CopyRamBytes(ram = ram, dst_off = doff + 32u32, src_off = act_eoff + 168u32, byte_count = dlen))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 64u32, value = 1u32)) // Administered by active Persona
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 68u32, value = 1u32)) // 1 private note indicator
+            d_cnt = d_cnt + 1u32
+        end
+    end
+
+    // Seed community domain "atelier.studio" (Auto-Intro, Domains scope, 4 members)
+    if (w == 0u64) or (w != 0u64) then
+        if d_cnt < 6u32 then
+            let doff = ir.RamDirDomainsOff() + (d_cnt * ir.DirEntryStride())
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 0u32, value = 1u32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 4u32, value = 2u32)) // Auto-Intro
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 8u32, value = ir.DirScopeDomains()))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 12u32, value = 4u32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 16u32, value = 0xFFFF_FFFFu32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 24u32, value = 0xFFFF_FFFFu32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 28u32, value = 14u32))
+            w = w.BitOr(other = StorePackedAscii2(ram = ram, dst_off = doff + 32u32, w0 = 0x2E7265696C657461u64, w1 = 0x00006F6964757473u64))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 64u32, value = 0u32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 68u32, value = 2u32))
+            d_cnt = d_cnt + 1u32
+        end
+    end
+    // Seed community domain "hermjoll.core" (Mutual Vouch, Mesh scope, 18 members)
+    if (w == 0u64) or (w != 0u64) then
+        if d_cnt < 7u32 then
+            let doff = ir.RamDirDomainsOff() + (d_cnt * ir.DirEntryStride())
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 0u32, value = 1u32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 4u32, value = 1u32)) // Mutual
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 8u32, value = ir.DirScopeMesh()))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 12u32, value = 18u32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 16u32, value = 0xFFFF_FFFFu32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 24u32, value = 0xFFFF_FFFFu32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 28u32, value = 13u32))
+            w = w.BitOr(other = StorePackedAscii2(ram = ram, dst_off = doff + 32u32, w0 = 0x6C6C6F6A6D726568u64, w1 = 0x00000065726F632Eu64))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 64u32, value = 0u32))
+            w = w.BitOr(other = ram.StoreU32(offset = doff + 68u32, value = 0u32))
+            d_cnt = d_cnt + 1u32
+        end
+    end
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 44u32, value = d_cnt))
+
+    // 4. Seed Directory -> Meshes: Entry 0 = "Documentation" (hermjoll/mesh), Entry 1 = "Atelier Journal" (active Persona)
+    var m_cnt : u32 = 0u32
+    let m0 = ir.RamDirMeshesOff()
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 0u32, value = 1u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 4u32, value = 2u32)) // Public
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 8u32, value = ir.DirScopeLocal()))
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 12u32, value = 2u32)) // Docs
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 16u32, value = 0xFFFF_FFFFu32))
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 20u32, value = 13u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 24u32, value = 1u32)) // 1 note
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 28u32, value = 0x444F_4353u32))
+    // "Documentation"
+    w = w.BitOr(other = StorePackedAscii2(ram = ram, dst_off = m0 + 32u32, w0 = 0x746E656D75636F44u64, w1 = 0x0000006E6F697461u64))
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 64u32, value = 13u32))
+    // "hermjoll/mesh"
+    w = w.BitOr(other = StorePackedAscii2(ram = ram, dst_off = m0 + 68u32, w0 = 0x6C6C6F6A6D726568u64, w1 = 0x0000006873656D2Fu64))
+    m_cnt = 1u32
+
+    let m1 = ir.RamDirMeshesOff() + ir.DirEntryStride()
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 0u32, value = 1u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 4u32, value = 0u32)) // Private
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 8u32, value = ir.DirScopeLocal()))
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 12u32, value = 1u32)) // Journal
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 16u32, value = eff_slot))
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 20u32, value = 15u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 24u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 28u32, value = 0x4A52_4E4Cu32))
+    // "Atelier Journal"
+    w = w.BitOr(other = StorePackedAscii2(ram = ram, dst_off = m1 + 32u32, w0 = 0x207265696C657441u64, w1 = 0x006C616E72756F4Au64))
+    if ram.LoadU32(offset = act_eoff) != 0u32 then
+        let plen = ram.LoadU32(offset = act_eoff + 8u32)
+        var eff_p : u32 = plen
+        if eff_p > 32u32 then eff_p = 32u32 end
+        w = w.BitOr(other = ram.StoreU32(offset = m1 + 64u32, value = eff_p))
+        w = w.BitOr(other = CopyRamBytes(ram = ram, dst_off = m1 + 68u32, src_off = act_eoff + 136u32, byte_count = eff_p))
+    end
+    m_cnt = 2u32
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 48u32, value = m_cnt))
+    ret w
+end
+
+struct FreeSlotResult
+has
+    found : bool
+    col : i32
+    row : i32
+    row_span : i32
+end
+
+struct SpawnResult
+has
+    write_err : u64
+    status : u16
+    comp_id : u64
+end
+
+// Finds a non-overlapping free Gallery grid slot (preferring col +2, -2, +3, -3, then rows 2..3).
+func FindFreeGallerySlot
+    scene : borrow! sg.GalleryScene
+    prefer_span2 : bool
+yields FreeSlotResult
+    var pref_sp : i32 = 1
+    if prefer_span2 and (scene.row_count >= 2) then
+        pref_sp = 2
+    end
+    let g = scene.active_gallery_id
+    var out = mut FreeSlotResult with
+        found = false
+        col = 0
+        row = 0
+        row_span = 1
+    end
+    var i : i32 = 0
+    while (i < 7) and (not out.found) do
+        var c : i32 = 2
+        var r : i32 = 0
+        if i == 1 then
+            c = -2
+        elsif i == 2 then
+            c = 3
+        elsif i == 3 then
+            c = -3
+        elsif i == 4 then
+            c = 0
+            r = 2
+        elsif i == 5 then
+            c = 1
+            r = 2
+        elsif i == 6 then
+            c = -1
+            r = 2
+        end
+        if (r + pref_sp) <= scene.row_count then
+            let occ = sg.FindOverlappingCompartment(
+                active = scene.comp_active, galleries = scene.comp_gallery_id,
+                cols = scene.comp_col, rows = scene.comp_row, spans = scene.comp_row_span,
+                gallery_id = g, col = c, row = r, row_span = pref_sp,
+                ignore_idx_a = -1, ignore_idx_b = -1)
+            if occ < 0 then
+                out.found = true
+                out.col = c
+                out.row = r
+                out.row_span = pref_sp
+            end
+        end
+        i = i + 1
+    end
+    // Fallback: try row_span = 1 in any slot
+    i = 0
+    while (i < 7) and (not out.found) do
+        var c : i32 = 2
+        var r : i32 = 0
+        if i == 1 then
+            c = -2
+        elsif i == 2 then
+            c = 3
+        elsif i == 3 then
+            c = -3
+        elsif i == 4 then
+            c = 0
+            r = 2
+        elsif i == 5 then
+            c = 1
+            r = 2
+        elsif i == 6 then
+            c = -1
+            r = 2
+        end
+        if r < scene.row_count then
+            let occ = sg.FindOverlappingCompartment(
+                active = scene.comp_active, galleries = scene.comp_gallery_id,
+                cols = scene.comp_col, rows = scene.comp_row, spans = scene.comp_row_span,
+                gallery_id = g, col = c, row = r, row_span = 1,
+                ignore_idx_a = -1, ignore_idx_b = -1)
+            if occ < 0 then
+                out.found = true
+                out.col = c
+                out.row = r
+                out.row_span = 1
+            end
+        end
+        i = i + 1
+    end
+    ret out
+end
+
+// Spawns a live compartment at (col, row, row_span) owned by owner_pid and records optional RamSpawnMetaOff label.
+func SpawnCompartmentWithMeta
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    app_kind : u8
+    col : i32
+    row : i32
+    row_span : i32
+    owner_pid : u32
+    title_hash : u64
+    meta_kind : u32
+    meta_target : u32
+    label_src_off : u32
+    label_len : u32
+yields SpawnResult
+    var cid_u32 : u32 = ram.LoadU32(offset = ir.RamDirUiOff() + 52u32)
+    if cid_u32 < 5u32 then
+        cid_u32 = ComputeNextCompId(scene = borrow! scene)
+    end
+    let new_cid = cid_u32.ToU64()
+    let gid = scene.active_gallery_id
+    let st = scene.PlaceCompartmentWithSpan(
+        new_comp_id = new_cid,
+        gallery_id = gid,
+        persona_id_val = owner_pid,
+        app_kind = app_kind,
+        col = col,
+        row = row,
+        row_span = row_span,
+        title_hash = title_hash)
+    if st != sg.UxOk() then
+        ret SpawnResult with
+            write_err = 0u64
+            status = st
+            comp_id = 0u64
+        end
+    end
+    var w : u64 = ram.StoreU32(offset = ir.RamDirUiOff() + 52u32, value = cid_u32 + 1u32)
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 60u32, value = cid_u32))
+    let sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = new_cid)
+    if (sidx >= 0) and (sidx < 16) then
+        let moff = ir.RamSpawnMetaOff() + (sidx.ToU32() * ir.SpawnMetaStride())
+        let zm = ram.FillZero(offset = moff, length = ir.SpawnMetaStride())
+        if zm == 0u64 then
+            w = w.BitOr(other = ram.StoreU32(offset = moff + 0u32, value = meta_kind))
+            w = w.BitOr(other = ram.StoreU32(offset = moff + 4u32, value = meta_target))
+            var eff_l : u32 = label_len
+            if eff_l > 32u32 then eff_l = 32u32 end
+            w = w.BitOr(other = ram.StoreU32(offset = moff + 8u32, value = eff_l))
+            if (eff_l > 0u32) and (label_src_off > 0u32) then
+                w = w.BitOr(other = CopyRamBytes(ram = ram, dst_off = moff + 12u32, src_off = label_src_off, byte_count = eff_l))
+            end
+        else
+            w = w.BitOr(other = zm)
+        end
+    end
+    scene.focused_comp_id = new_cid
+    ret SpawnResult with
+        write_err = w
+        status = sg.UxOk()
+        comp_id = new_cid
+    end
+end
+
+// Spawns one of the 4 built-in Tools (0=Live Verdandi Code, 1=Clipboard, 2=System Log, 3=Journal Channel).
+func SpawnToolAtSlot
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    tool_idx : u32
+    col : i32
+    row : i32
+    row_span : i32
+yields u64
+    let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+    let owner_pid = owner_slot + 1u32
+    if tool_idx == 0u32 then
+        let res = SpawnCompartmentWithMeta(
+            ram = ram, scene = borrow! scene, app_kind = apps.AppLiveVerdandiCode(),
+            col = col, row = row, row_span = row_span, owner_pid = owner_pid,
+            title_hash = 0x434F_4445u64, meta_kind = ir.SpawnMetaNone(),
+            meta_target = 0u32, label_src_off = 0u32, label_len = 0u32)
+        ret res.write_err
+    elsif tool_idx == 1u32 then
+        let res = SpawnCompartmentWithMeta(
+            ram = ram, scene = borrow! scene, app_kind = apps.AppJournalMesh(),
+            col = col, row = row, row_span = row_span, owner_pid = owner_pid,
+            title_hash = 0x434C_4950u64, meta_kind = ir.SpawnMetaClipboard(),
+            meta_target = 1u32, label_src_off = 0u32, label_len = 0u32)
+        ret res.write_err
+    elsif tool_idx == 2u32 then
+        let res = SpawnCompartmentWithMeta(
+            ram = ram, scene = borrow! scene, app_kind = apps.AppSystemStatus(),
+            col = col, row = row, row_span = row_span, owner_pid = owner_pid,
+            title_hash = 0x534C_4F47u64, meta_kind = ir.SpawnMetaSystemLog(),
+            meta_target = 2u32, label_src_off = 0u32, label_len = 0u32)
+        ret res.write_err
+    end
+    let res = SpawnCompartmentWithMeta(
+        ram = ram, scene = borrow! scene, app_kind = apps.AppJournalMesh(),
+        col = col, row = row, row_span = row_span, owner_pid = owner_pid,
+        title_hash = 0x4A52_4E4Cu64, meta_kind = ir.SpawnMetaNone(),
+        meta_target = 3u32, label_src_off = 0u32, label_len = 0u32)
+    ret res.write_err
+end
+
+// Validates and creates a new Domain in RamDirDomainsOff (supports Root vs Sub-domain + AutoIntroPolicy!).
+func CreateNewDomainInRam
+    ram : hw.UxDmaBuf
+yields u64
+    let raw_len = ram.LoadU32(offset = ir.RamDirUiOff() + 28u32)
+    let parent_idx = ram.LoadU32(offset = ir.RamDirUiOff() + 32u32)
+    let policy = ram.LoadU32(offset = ir.RamDirUiOff() + 36u32)
+    let d_cnt = ram.LoadU32(offset = ir.RamDirUiOff() + 44u32)
+    let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+
+    if (raw_len == 0u32) or (raw_len > 32u32) then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNameRequired())
+    end
+    if d_cnt >= 8u32 then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrTableFull())
+    end
+
+    // Find free domain slot in 0..7
+    var free_slot : u32 = 8u32
+    var k : u32 = 0u32
+    while (k < 8u32) and (free_slot >= 8u32) do
+        let doff = ir.RamDirDomainsOff() + (k * ir.DirEntryStride())
+        if ram.LoadU32(offset = doff) == 0u32 then
+            free_slot = k
+        end
+        k = k + 1u32
+    end
+    if free_slot >= 8u32 then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrTableFull())
+    end
+
+    // Stage composed full domain name in scratch ram[21504..21536] (lowercase; append ".<parent>" if sub-domain!)
+    let scr : u32 = 21504u32
+    let zs = ram.FillZero(offset = scr, length = 64u32)
+    if zs != 0u64 then
+        ret zs
+    end
+    var ws : u64 = 0u64
+    var full_len : u32 = 0u32
+    var i : u32 = 0u32
+    while (i < raw_len) and (full_len < 32u32) do
+        let ch = ir.IrAsciiLower(b = ram.LoadU8(offset = ir.RamDirFormNameOff() + i))
+        if SdForceU8(b = ch) then
+            var out_c : u8 = ch
+            if out_c == 32u8 then out_c = 45u8 end
+            ws = ws.BitOr(other = ram.StoreU8(offset = scr + full_len, value = out_c))
+            full_len = full_len + 1u32
+        end
+        if ws == 0u64 then
+            i = i + 1u32
+        else
+            i = i + 1u32
+        end
+    end
+
+    var is_sub : u32 = 0u32
+    if parent_idx < 8u32 then
+        let poff = ir.RamDirDomainsOff() + (parent_idx * ir.DirEntryStride())
+        var parent_ok : bool = false
+        var pnlen : u32 = 0u32
+        if ram.LoadU32(offset = poff) != 0u32 then
+            if ram.LoadU32(offset = poff + 64u32) != 0u32 then
+                pnlen = ram.LoadU32(offset = poff + 28u32)
+                if (pnlen >= 1u32) and (full_len < 31u32) then
+                    let rem_budget = 31u32 - full_len
+                    if pnlen <= rem_budget then
+                        parent_ok = true
+                    end
+                end
+            end
+        end
+        if not parent_ok then
+            var zerr : u64 = ws
+            if SdForceU64(v = ws) then
+                zerr = zerr.BitOr(other = ram.FillZero(offset = scr, length = 64u32))
+            end
+            ret zerr.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNameTooLong()))
+        end
+        ws = ws.BitOr(other = ram.StoreU8(offset = scr + full_len, value = 46u8)) // '.'
+        full_len = full_len + 1u32
+        var pi : u32 = 0u32
+        while (pi < pnlen) and (full_len < 32u32) do
+            let pc = ram.LoadU8(offset = (poff + 32u32) + pi)
+            if SdForceU8(b = pc) then
+                ws = ws.BitOr(other = ram.StoreU8(offset = scr + full_len, value = pc))
+                full_len = full_len + 1u32
+            end
+            if ws == 0u64 then
+                pi = pi + 1u32
+            else
+                pi = pi + 1u32
+            end
+        end
+        is_sub = 1u32
+    end
+
+    // Strict SWI barrier on ws before checking duplicate or copying from scr!
+    if SdForceU64(v = ws) then
+        if DomainNameExistsInRam(ram = ram, cand_off = scr, cand_len = full_len) then
+            let zc = ram.FillZero(offset = scr, length = 64u32)
+            ret ws.BitOr(other = zc).BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrDuplicate()))
+        end
+
+        let doff = ir.RamDirDomainsOff() + (free_slot * ir.DirEntryStride())
+        let zd = ram.FillZero(offset = doff, length = ir.DirEntryStride())
+        if zd != 0u64 then
+            ret zd
+        end
+        var wd : u64 = ws
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 0u32, value = 1u32))
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 4u32, value = policy % 3u32))
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 8u32, value = ir.DirScopeLocal()))
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 12u32, value = 1u32))
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 16u32, value = owner_slot))
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 20u32, value = is_sub))
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 24u32, value = parent_idx))
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 28u32, value = full_len))
+        wd = wd.BitOr(other = CopyRamBytes(ram = ram, dst_off = doff + 32u32, src_off = scr, byte_count = full_len))
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 64u32, value = 1u32)) // Administered
+        wd = wd.BitOr(other = ram.StoreU32(offset = doff + 68u32, value = 0u32))
+        if SdForceU64(v = wd) then
+            wd = wd.BitOr(other = ram.FillZero(offset = scr, length = 64u32))
+            wd = wd.BitOr(other = ram.FillZero(offset = ir.RamDirFormNameOff(), length = 64u32))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 24u32, value = ir.DirFormNone()))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = 0u32))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 44u32, value = d_cnt + 1u32))
+        end
+        ret wd
+    end
+    ret ws
+end
+
+// Validates and creates a new Hypertext Mesh in RamDirMeshesOff (owned by default creation Persona + Visibility).
+func CreateNewMeshInRam
+    ram : hw.UxDmaBuf
+yields u64
+    let raw_len = ram.LoadU32(offset = ir.RamDirUiOff() + 28u32)
+    let vis = ram.LoadU32(offset = ir.RamDirUiOff() + 36u32) % 3u32
+    let m_cnt = ram.LoadU32(offset = ir.RamDirUiOff() + 48u32)
+    let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+
+    if (raw_len == 0u32) or (raw_len > 32u32) then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNameRequired())
+    end
+    if m_cnt >= 8u32 then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrTableFull())
+    end
+    if MeshTitleExistsInRam(ram = ram, cand_off = ir.RamDirFormNameOff(), cand_len = raw_len) then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrDuplicate())
+    end
+
+    var free_slot : u32 = 8u32
+    var k : u32 = 0u32
+    while (k < 8u32) and (free_slot >= 8u32) do
+        let moff = ir.RamDirMeshesOff() + (k * ir.DirEntryStride())
+        if ram.LoadU32(offset = moff) == 0u32 then
+            free_slot = k
+        end
+        k = k + 1u32
+    end
+    if free_slot >= 8u32 then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrTableFull())
+    end
+
+    var m_scope : u32 = ir.DirScopeLocal()
+    if vis == 1u32 then
+        m_scope = ir.DirScopeDomains()
+    elsif vis == 2u32 then
+        m_scope = ir.DirScopeMesh()
+    end
+
+    let moff = ir.RamDirMeshesOff() + (free_slot * ir.DirEntryStride())
+    let zm = ram.FillZero(offset = moff, length = ir.DirEntryStride())
+    if zm != 0u64 then
+        ret zm
+    end
+    var wm : u64 = 0u64
+    wm = wm.BitOr(other = ram.StoreU32(offset = moff + 0u32, value = 1u32))
+    wm = wm.BitOr(other = ram.StoreU32(offset = moff + 4u32, value = vis))
+    wm = wm.BitOr(other = ram.StoreU32(offset = moff + 8u32, value = m_scope))
+    wm = wm.BitOr(other = ram.StoreU32(offset = moff + 12u32, value = 0u32)) // Kind = Mesh
+    wm = wm.BitOr(other = ram.StoreU32(offset = moff + 16u32, value = owner_slot))
+    wm = wm.BitOr(other = ram.StoreU32(offset = moff + 20u32, value = raw_len))
+    wm = wm.BitOr(other = ram.StoreU32(offset = moff + 24u32, value = 0u32))
+    wm = wm.BitOr(other = ram.StoreU32(offset = moff + 28u32, value = 0x4D45_5348u32 + free_slot))
+    wm = wm.BitOr(other = CopyRamBytes(ram = ram, dst_off = moff + 32u32, src_off = ir.RamDirFormNameOff(), byte_count = raw_len))
+
+    if owner_slot < 8u32 then
+        let oeoff = comp.CompRamLocalRosterOff() + (owner_slot * comp.CompRosterStride())
+        if ram.LoadU32(offset = oeoff) != 0u32 then
+            let oplen = ram.LoadU32(offset = oeoff + 8u32)
+            var eff_o : u32 = oplen
+            if eff_o > 32u32 then eff_o = 32u32 end
+            wm = wm.BitOr(other = ram.StoreU32(offset = moff + 64u32, value = eff_o))
+            wm = wm.BitOr(other = CopyRamBytes(ram = ram, dst_off = moff + 68u32, src_off = oeoff + 136u32, byte_count = eff_o))
+        end
+    end
+
+    if (wm == 0u64) or (wm != 0u64) then
+        wm = wm.BitOr(other = ram.FillZero(offset = ir.RamDirFormNameOff(), length = 64u32))
+        wm = wm.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 24u32, value = ir.DirFormNone()))
+        wm = wm.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = 0u32))
+        wm = wm.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
+        wm = wm.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 48u32, value = m_cnt + 1u32))
+    end
+    ret wm
+end
+
+// Cycles parent domain selection in "+ New Domain" form across Root (0xFFFF_FFFF) and all administered domains!
+func CycleDomainFormParent
+    ram : hw.UxDmaBuf
+yields u64
+    let cur = ram.LoadU32(offset = ir.RamDirUiOff() + 32u32)
+    var start : u32 = 0u32
+    if cur < 8u32 then
+        start = cur + 1u32
+    end
+    var k : u32 = start
+    while k < 8u32 do
+        let doff = ir.RamDirDomainsOff() + (k * ir.DirEntryStride())
+        if ram.LoadU32(offset = doff) != 0u32 then
+            if ram.LoadU32(offset = doff + 64u32) != 0u32 then
+                ret ram.StoreU32(offset = ir.RamDirUiOff() + 32u32, value = k)
+            end
+        end
+        k = k + 1u32
+    end
+    ret ram.StoreU32(offset = ir.RamDirUiOff() + 32u32, value = 0xFFFF_FFFFu32)
+end
+
+// Unconditionally wipes the System drag-to-unlock volatile passphrase buffer and closes the prompt.
+func CancelSystemUnlockPrompt
+    ram : hw.UxDmaBuf
+yields u64
+    var w : u64 = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32)
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 16u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrNone()))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 32u32, value = 0u32))
+    ret w
+end
+
+// Handles a left-click inside the System compartment (exact parity with ir.HitTestSystemSurface!).
+func HandleSystemSurfaceClick
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    local_u : f64
+    local_v : f64
+yields (u64, u8)
+    let active_tab = ram.LoadU32(offset = ir.RamSysUiOff() + 0u32)
+    let mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
+    let active_cnt = ram.LoadU32(offset = ir.RamSysUiOff() + 8u32)
+    let prompt_act = ram.LoadU32(offset = ir.RamSysUiOff() + 16u32)
+    let (hit_kind, hit_idx) = ir.HitTestSystemSurface(
+        local_u = local_u, local_v = local_v,
+        active_tab = active_tab, prompt_active = prompt_act, row_count = active_cnt)
+
+    if hit_kind == ir.SysHitNone() then
+        ret (0u64, SysActionNone())
+    elsif hit_kind == ir.SysHitTabPersonas() then
+        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabPersonas()))
+        ret (wt, SysActionNone())
+    elsif hit_kind == ir.SysHitTabNetwork() then
+        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabNetwork()))
+        ret (wt, SysActionNone())
+    elsif hit_kind == ir.SysHitTabMachine() then
+        let wt = CancelSystemUnlockPrompt(ram = ram).BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabMachine()))
+        ret (wt, SysActionNone())
+    elsif hit_kind == ir.SysHitPromptCancelBtn() then
+        ret (CancelSystemUnlockPrompt(ram = ram), SysActionNone())
+    elsif hit_kind == ir.SysHitPromptUnlockBtn() then
+        ret (0u64, SysActionSubmitAddPersona())
+    elsif hit_kind == ir.SysHitOpenSystemLog() then
+        let (st, _) = scene.OpenCompanionSheet(
+            parent_comp_id = 1u64, kind = sg.SheetKindSystemLog(),
+            dock = sg.SheetDockOverParent(), x = 360, y = 100, w = 440, h = 340)
+        if st == sg.UxOk() then
+            ret (ram.StoreU32(offset = ir.RamSysUiOff() + 36u32, value = 1u32), SysActionNone())
+        end
+        ret (0u64, SysActionNone())
+    elsif hit_kind == ir.SysHitPersonaRow() then
+        let slot = GetNthActivePersonaSlot(ram = ram, mask = mask, row_idx = hit_idx)
+        if slot < 8u32 then
+            ret (ram.StoreU32(offset = ir.RamSysUiOff() + 12u32, value = slot), SysActionNone())
+        end
+        ret (0u64, SysActionNone())
+    elsif hit_kind == ir.SysHitPersonaToggle() then
+        let slot = GetNthActivePersonaSlot(ram = ram, mask = mask, row_idx = hit_idx)
+        if slot < 8u32 then
+            let f_off = (ir.RamSysUiOff() + 128u32) + (slot * 4u32)
+            let cur_vis = ram.LoadU32(offset = f_off) != 0u32
+            let next_vis = not cur_vis
+            var next_u32 : u32 = 0u32
+            if next_vis then next_u32 = 1u32 end
+            let _ = scene.SetPersonaFilter(pid = slot + 1u32, visible = next_vis, audio_muted = not next_vis)
+            ret (ram.StoreU32(offset = f_off, value = next_u32), SysActionNone())
+        end
+        ret (0u64, SysActionNone())
+    elsif hit_kind == ir.SysHitPersonaLock() then
+        let slot = GetNthActivePersonaSlot(ram = ram, mask = mask, row_idx = hit_idx)
+        if slot < 8u32 then
+            if active_cnt <= 1u32 then
+                // Locking the last active Persona triggers full LockSessionAndWipeVolatile!
+                ret (0u64, SysActionLockAllSession())
+            end
+            // Unload ONLY this Persona from the Gallery active set, zeroize its volatile key slot, and hide its compartments!
+            let bit = 1u32.Shl(bits = slot)
+            let next_mask = mask.BitAnd(other = bit.BitXor(other = 0xFFFF_FFFFu32))
+            let next_cnt = CountActivePersonaBits(mask = next_mask)
+            var w : u64 = ram.FillZero(offset = ir.RamSysActiveKeysOff() + (slot * 64u32), length = 64u32)
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = next_mask))
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = next_cnt))
+            w = w.BitOr(other = ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + (slot * 4u32), value = 0u32))
+            let _ = scene.SetPersonaFilter(pid = slot + 1u32, visible = false, audio_muted = true)
+
+            let fallback = FindLowestActivePersonaSlot(ram = ram, mask = next_mask)
+            if fallback >= 8u32 then
+                // Fail closed if no valid active fallback slot exists: trigger full session lock & volatile wipe!
+                ret (w, SysActionLockAllSession())
+            end
+            var sync_primary : bool = false
+            let cur_def = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+            if cur_def == slot then
+                w = w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 12u32, value = fallback))
+            end
+            let cur_act = ram.LoadU32(offset = 356u32)
+            if cur_act == slot then
+                w = w.BitOr(other = ram.StoreU32(offset = 356u32, value = fallback))
+                w = w.BitOr(other = ram.StoreU32(offset = 408u32, value = fallback))
+                w = w.BitOr(other = ram.StoreU32(offset = 64u32, value = fallback + 1u32))
+                w = w.BitOr(other = ram.StoreU32(offset = 68u32, value = fallback + 1u32))
+                w = w.BitOr(other = CopyRamQwords(ram = ram, dst_off = 288u32, src_off = ir.RamSysActiveKeysOff() + (fallback * 64u32), qword_count = 8u32))
+                let feoff = comp.CompRamLocalRosterOff() + (fallback * comp.CompRosterStride())
+                w = w.BitOr(other = CopyRamQwords(ram = ram, dst_off = 32u32, src_off = feoff + 40u32, qword_count = 4u32))
+                // Hand off Gallery-level System & Directory shells to the remaining active primary Persona
+                // so the unlocked session remains controllable while all locked-Persona content stays hidden!
+                var ci : i32 = 0
+                while ci < 16 do
+                    if scene.comp_active[ci] == 1u8 then
+                        let cak = scene.comp_app_kind[ci]
+                        if (cak == sg.AppKindSystem()) or (cak == sg.AppKindDirectory()) then
+                            if scene.comp_persona_id[ci] == (slot + 1u32) then
+                                scene.comp_persona_id[ci] = fallback + 1u32
+                            end
+                        end
+                    end
+                    ci = ci + 1
+                end
+                sync_primary = true
+            end
+            if SdForceU64(v = w) then
+                w = w.BitOr(other = RecomputeActiveAdminFlag(ram = ram))
+            end
+            if sync_primary then
+                ret (w, SysActionSyncPrimaryKey())
+            end
+            ret (w, SysActionNone())
+        end
+    end
+    ret (0u64, SysActionNone())
+end
+
+// Handles keyboard input when System's inline Argon2id Add-Persona prompt is active and focused.
+func HandleSystemPromptKey
+    ram : hw.UxDmaBuf
+    key_code : u16
+    codepoint : u32
+yields (u64, bool)
+    let no_cp = codepoint == 0u32
+    let is_enter = (key_code == ir.KeyEnter()) and (no_cp or (codepoint == 13u32))
+    let is_esc = (key_code == ir.KeyEscape()) and (no_cp or (codepoint == 27u32))
+    let is_back = (key_code == ir.KeyBackspace()) and (no_cp or (codepoint == 8u32))
+
+    if is_esc then
+        ret (CancelSystemUnlockPrompt(ram = ram), false)
+    elsif is_enter then
+        ret (0u64, true)
+    elsif is_back then
+        let plen = ram.LoadU32(offset = ir.RamSysUiOff() + 24u32)
+        if plen > 0u32 then
+            let np = plen - 1u32
+            var wb : u64 = ram.StoreU8(offset = ir.RamSysUnlockPassOff() + np, value = 0u8)
+            wb = wb.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = np))
+            wb = wb.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrNone()))
+            ret (wb, false)
+        end
+        ret (0u64, false)
+    end
+    var eff_cp : u32 = codepoint
+    if eff_cp == 0u32 then
+        if key_code == 143u16 then eff_cp = 45u32
+        elsif key_code == 144u16 then eff_cp = 46u32
+        end
+    end
+    if (eff_cp >= 32u32) and (eff_cp <= 126u32) then
+        let plen = ram.LoadU32(offset = ir.RamSysUiOff() + 24u32)
+        if plen < 200u32 then
+            var wc : u64 = ram.StoreU8(offset = ir.RamSysUnlockPassOff() + plen, value = eff_cp.ToU8())
+            wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = plen + 1u32))
+            wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrNone()))
+            ret (wc, false)
+        end
+    end
+    ret (0u64, false)
+end
+
+// Handles a left-click inside the Directory compartment (tabs, scope, search, sort, Note, forms, Tool spawn, & drag arm!).
+func HandleDirectorySurfaceClick
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    local_u : f64
+    local_v : f64
+    screen_x : i32
+    screen_y : i32
+    vp_w : i32
+    vp_h : i32
+yields u64
+    let active_tab = ram.LoadU32(offset = ir.RamDirUiOff() + 0u32)
+    let scope = ram.LoadU32(offset = ir.RamDirUiOff() + 4u32)
+    let sort_col = ram.LoadU32(offset = ir.RamDirUiOff() + 8u32)
+    let sort_desc = ram.LoadU32(offset = ir.RamDirUiOff() + 12u32) != 0u32
+    let search_len = ram.LoadU32(offset = ir.RamDirUiOff() + 16u32)
+    let form_mode = ram.LoadU32(offset = ir.RamDirUiOff() + 24u32)
+
+    let rows = ir.BuildDirectoryViewRows(
+        ram = ram, tab = active_tab, scope = scope,
+        sort_col = sort_col, sort_desc = sort_desc,
+        search_off = ir.RamDirSearchOff(), search_len = search_len)
+
+    let (hit_kind, hit_idx) = ir.HitTestDirectorySurface(
+        local_u = local_u, local_v = local_v,
+        active_tab = active_tab, form_mode = form_mode,
+        visible_rows = rows.count, search_len = search_len)
+
+    if hit_kind == ir.DirHitNone() then
+        ret 0u64
+    elsif hit_kind == ir.DirHitHeaderNew() then
+        var target_form : u32 = ir.DirFormNewDomain()
+        if active_tab == ir.DirTabMeshes() then
+            target_form = ir.DirFormNewMesh()
+        end
+        var wn : u64 = ram.FillZero(offset = ir.RamDirFormNameOff(), length = 64u32)
+        wn = wn.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 20u32, value = 0u32))
+        wn = wn.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 24u32, value = target_form))
+        wn = wn.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = 0u32))
+        wn = wn.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 32u32, value = 0xFFFF_FFFFu32))
+        wn = wn.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 36u32, value = 0u32))
+        wn = wn.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
+        ret wn
+    elsif (hit_kind >= ir.DirHitTabPersonas()) and (hit_kind <= ir.DirHitTabTools()) then
+        var wt : u64 = ram.StoreU32(offset = ir.RamDirUiOff() + 0u32, value = hit_idx)
+        wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 24u32, value = ir.DirFormNone()))
+        wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
+        wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 56u32, value = 0u32))
+        ret wt
+    elsif hit_kind == ir.DirHitScopeToggle() then
+        let next_sc = (scope + 1u32) % 4u32
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 4u32, value = next_sc)
+    elsif hit_kind == ir.DirHitFormCancel() then
+        var wc : u64 = ram.FillZero(offset = ir.RamDirFormNameOff(), length = 64u32)
+        wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 24u32, value = ir.DirFormNone()))
+        wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = 0u32))
+        wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
+        ret wc
+    elsif hit_kind == ir.DirHitFormParentToggle() then
+        ret CycleDomainFormParent(ram = ram)
+    elsif hit_kind == ir.DirHitFormPolicy0() then
+        if form_mode == ir.DirFormNewDomain() then
+            let cur_p = ram.LoadU32(offset = ir.RamDirUiOff() + 36u32)
+            ret ram.StoreU32(offset = ir.RamDirUiOff() + 36u32, value = (cur_p + 1u32) % 3u32)
+        end
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 36u32, value = 0u32)
+    elsif hit_kind == ir.DirHitFormPolicy1() then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 36u32, value = 1u32)
+    elsif hit_kind == ir.DirHitFormPolicy2() then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 36u32, value = 2u32)
+    elsif hit_kind == ir.DirHitFormSubmit() then
+        if form_mode == ir.DirFormNewDomain() then
+            ret CreateNewDomainInRam(ram = ram)
+        end
+        ret CreateNewMeshInRam(ram = ram)
+    elsif hit_kind == ir.DirHitSearchInput() then
+        ret ram.StoreU32(offset = ir.RamDirUiOff() + 20u32, value = 1u32)
+    elsif hit_kind == ir.DirHitSearchClear() then
+        var wcl : u64 = ram.FillZero(offset = ir.RamDirSearchOff(), length = 64u32)
+        wcl = wcl.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 16u32, value = 0u32))
+        wcl = wcl.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 20u32, value = 1u32))
+        ret wcl
+    elsif (hit_kind >= ir.DirHitSortCol0()) and (hit_kind <= ir.DirHitSortCol2()) then
+        if sort_col == hit_idx then
+            var next_desc : u32 = 1u32
+            if sort_desc then next_desc = 0u32 end
+            ret ram.StoreU32(offset = ir.RamDirUiOff() + 12u32, value = next_desc)
+        end
+        var ws : u64 = ram.StoreU32(offset = ir.RamDirUiOff() + 8u32, value = hit_idx)
+        ws = ws.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 12u32, value = 0u32))
+        ret ws
+    elsif hit_kind == ir.DirHitRowNote() then
+        if hit_idx < rows.count then
+            let r_i = rows.idx[hit_idx.ToI32()]
+            let r_rem = rows.is_remote[hit_idx.ToI32()]
+            var anchor_id : u64 = ((active_tab.ToU64() + 1u64) * 100u64) + r_i.ToU64()
+            if r_rem != 0u8 then
+                anchor_id = anchor_id + 50u64
+            end
+            var wa : u64 = 0u64
+            if active_tab == ir.DirTabDomains() then
+                let doff = ir.RamDirDomainsOff() + (r_i * ir.DirEntryStride())
+                let cur_a = ram.LoadU32(offset = doff + 68u32)
+                wa = ram.StoreU32(offset = doff + 68u32, value = cur_a + 1u32)
+            elsif active_tab == ir.DirTabMeshes() then
+                let moff = ir.RamDirMeshesOff() + (r_i * ir.DirEntryStride())
+                let cur_a = ram.LoadU32(offset = moff + 24u32)
+                wa = ram.StoreU32(offset = moff + 24u32, value = cur_a + 1u32)
+            elsif active_tab == ir.DirTabPersonas() then
+                var aslot : u32 = r_i % 8u32
+                if r_rem != 0u8 then aslot = 8u32 + (r_i % 4u32) end
+                let aoff = ir.RamAnnotCountsOff() + (aslot * 4u32)
+                wa = ram.StoreU32(offset = aoff, value = ram.LoadU32(offset = aoff) + 1u32)
+            else
+                let aoff = ir.RamAnnotCountsOff() + ((24u32 + (r_i % 4u32)) * 4u32)
+                wa = ram.StoreU32(offset = aoff, value = ram.LoadU32(offset = aoff) + 1u32)
+            end
+            let owner_pid = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32) + 1u32
+            let sx = (vp_w * 34) / 100
+            let sy = (vp_h * 46) / 100
+            let (_, _) = scene.OpenAnnotationSheet(
+                parent_comp_id = 2u64,
+                anchor_kind = sg.AnchorKindDirectoryItem(),
+                anchor_id = anchor_id,
+                owning_persona = owner_pid,
+                dock = sg.SheetDockBesideRight(),
+                x = sx, y = sy, w = 310, h = 196)
+            ret wa
+        end
+        ret 0u64
+    elsif hit_kind == ir.DirHitRowSpawn() then
+        if hit_idx < rows.count then
+            let tool_idx = rows.idx[hit_idx.ToI32()]
+            if tool_idx == 2u32 then
+                // System Log tool opens Layer-2 SystemLog sheet immediately
+                let (_, _) = scene.OpenCompanionSheet(
+                    parent_comp_id = 2u64, kind = sg.SheetKindSystemLog(),
+                    dock = sg.SheetDockOverParent(), x = 360, y = 100, w = 440, h = 340)
+                ret ram.StoreU32(offset = ir.RamSysUiOff() + 36u32, value = 1u32)
+            end
+            let slot_res = FindFreeGallerySlot(scene = borrow! scene, prefer_span2 = true)
+            if slot_res.found then
+                let wt = SpawnToolAtSlot(ram = ram, scene = borrow! scene, tool_idx = tool_idx, col = slot_res.col, row = slot_res.row, row_span = slot_res.row_span)
+                ret wt
+            end
+        end
+        ret 0u64
+    elsif hit_kind == ir.DirHitRowBody() then
+        if hit_idx < rows.count then
+            let r_i = rows.idx[hit_idx.ToI32()]
+            let r_rem = rows.is_remote[hit_idx.ToI32()]
+            var dtag : u32 = ir.DragTagPersona().ToU32()
+            if active_tab == ir.DirTabDomains() then
+                dtag = ir.DragTagDomain().ToU32()
+            elsif active_tab == ir.DirTabMeshes() then
+                dtag = ir.DragTagMesh().ToU32()
+            elsif active_tab == ir.DirTabTools() then
+                dtag = ir.DragTagTool().ToU32()
+            end
+            var wd : u64 = ram.StoreU32(offset = ir.RamDirUiOff() + 20u32, value = 0u32)
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 56u32, value = hit_idx))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDragStateOff() + 0u32, value = 1u32))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDragStateOff() + 4u32, value = dtag))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDragStateOff() + 8u32, value = active_tab))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDragStateOff() + 12u32, value = r_i))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDragStateOff() + 16u32, value = r_rem.ToU32()))
+            wd = wd.BitOr(other = ram.StoreI32(offset = ir.RamDragStateOff() + 20u32, value = screen_x))
+            wd = wd.BitOr(other = ram.StoreI32(offset = ir.RamDragStateOff() + 24u32, value = screen_y))
+            wd = wd.BitOr(other = ram.StoreI32(offset = ir.RamDragStateOff() + 28u32, value = screen_x))
+            wd = wd.BitOr(other = ram.StoreI32(offset = ir.RamDragStateOff() + 32u32, value = screen_y))
+            wd = wd.BitOr(other = ram.StoreU32(offset = ir.RamDragStateOff() + 36u32, value = 0u32))
+            wd = wd.BitOr(other = ram.StoreU64(offset = ir.RamDragStateOff() + 40u32, value = ((active_tab.ToU64() + 1u64) * 100u64) + r_i.ToU64()))
+            ret wd
+        end
+    end
+    ret 0u64
+end
+
+// Handles keyboard input when Directory is focused and either an inline form or the live search input is active!
+func HandleDirectoryKey
+    ram : hw.UxDmaBuf
+    key_code : u16
+    codepoint : u32
+yields u64
+    let form_mode = ram.LoadU32(offset = ir.RamDirUiOff() + 24u32)
+    let search_foc = ram.LoadU32(offset = ir.RamDirUiOff() + 20u32) != 0u32
+    let no_cp = codepoint == 0u32
+    let is_enter = (key_code == ir.KeyEnter()) and (no_cp or (codepoint == 13u32))
+    let is_esc = (key_code == ir.KeyEscape()) and (no_cp or (codepoint == 27u32))
+    let is_back = (key_code == ir.KeyBackspace()) and (no_cp or (codepoint == 8u32))
+
+    if form_mode != ir.DirFormNone() then
+        if is_esc then
+            var wc : u64 = ram.FillZero(offset = ir.RamDirFormNameOff(), length = 64u32)
+            wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 24u32, value = ir.DirFormNone()))
+            wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = 0u32))
+            wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
+            ret wc
+        elsif is_enter then
+            if form_mode == ir.DirFormNewDomain() then
+                ret CreateNewDomainInRam(ram = ram)
+            end
+            ret CreateNewMeshInRam(ram = ram)
+        elsif is_back then
+            let flen = ram.LoadU32(offset = ir.RamDirUiOff() + 28u32)
+            if flen > 0u32 then
+                let nf = flen - 1u32
+                var wb : u64 = ram.StoreU8(offset = ir.RamDirFormNameOff() + nf, value = 0u8)
+                wb = wb.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = nf))
+                wb = wb.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
+                ret wb
+            end
+            ret 0u64
+        end
+        var eff_cp : u32 = codepoint
+        if eff_cp == 0u32 then
+            if key_code == 143u16 then eff_cp = 45u32
+            elsif key_code == 144u16 then eff_cp = 46u32
+            end
+        end
+        if (eff_cp >= 32u32) and (eff_cp <= 126u32) then
+            let flen = ram.LoadU32(offset = ir.RamDirUiOff() + 28u32)
+            if flen < 32u32 then
+                var wf : u64 = ram.StoreU8(offset = ir.RamDirFormNameOff() + flen, value = eff_cp.ToU8())
+                wf = wf.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 28u32, value = flen + 1u32))
+                wf = wf.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 40u32, value = ir.DirFormErrNone()))
+                ret wf
+            end
+        end
+        ret 0u64
+    end
+
+    if search_foc then
+        if is_esc then
+            ret ram.StoreU32(offset = ir.RamDirUiOff() + 20u32, value = 0u32)
+        elsif is_back then
+            let slen = ram.LoadU32(offset = ir.RamDirUiOff() + 16u32)
+            if slen > 0u32 then
+                let ns = slen - 1u32
+                var wb : u64 = ram.StoreU8(offset = ir.RamDirSearchOff() + ns, value = 0u8)
+                wb = wb.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 16u32, value = ns))
+                ret wb
+            end
+            ret 0u64
+        end
+        var eff_cp : u32 = codepoint
+        if eff_cp == 0u32 then
+            if key_code == 143u16 then eff_cp = 45u32
+            elsif key_code == 144u16 then eff_cp = 46u32
+            end
+        end
+        if (eff_cp >= 32u32) and (eff_cp <= 126u32) then
+            let slen = ram.LoadU32(offset = ir.RamDirUiOff() + 16u32)
+            if slen < 32u32 then
+                var ws : u64 = ram.StoreU8(offset = ir.RamDirSearchOff() + slen, value = eff_cp.ToU8())
+                ws = ws.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 16u32, value = slen + 1u32))
+                ret ws
+            end
+        end
+    end
+    ret 0u64
+end
+
+// Commits a completed typed drag-and-drop from Directory onto System, Contacts, or an empty Gallery grid slot!
+// Returns (write_barrier, remote_ridx_to_fetch_or_0xFFFFFFFF).
+func CommitTypedDragDrop
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    screen_x : i32
+    screen_y : i32
+    vp_w : i32
+    vp_h : i32
+yields (u64, u32)
+    let is_active_u = ram.LoadU32(offset = ir.RamDragStateOff() + 0u32)
+    let moved_u = ram.LoadU32(offset = ir.RamDragStateOff() + 36u32)
+    let drag_tag_u = ram.LoadU32(offset = ir.RamDragStateOff() + 4u32)
+    let item_idx = ram.LoadU32(offset = ir.RamDragStateOff() + 12u32)
+    let is_remote_u = ram.LoadU32(offset = ir.RamDragStateOff() + 16u32)
+    let item_id = ram.LoadU64(offset = ir.RamDragStateOff() + 40u32)
+    let is_active = is_active_u != 0u32
+    let moved = moved_u != 0u32
+    let drag_tag = drag_tag_u.ToU8()
+    let is_remote = is_remote_u != 0u32
+
+    // Strict SWI barrier forcing all 6 drag loads BEFORE zeroing RamDragStateOff!
+    let d_tok0 = item_id.BitOr(other = is_active_u.ToU64()).BitOr(other = moved_u.ToU64())
+    let drag_loaded_tok = d_tok0.BitOr(other = drag_tag_u.ToU64()).BitOr(other = item_idx.ToU64()).BitOr(other = is_remote_u.ToU64())
+    var z_drag : u64 = 0u64
+    if SdForceU64(v = drag_loaded_tok) then
+        z_drag = ram.FillZero(offset = ir.RamDragStateOff(), length = 64u32)
+    end
+    if (not is_active) or (not moved) then
+        ret (z_drag, 0xFFFF_FFFFu32)
+    end
+
+    let res = ir.ResolveTypedDropAtScreen(
+        scene = borrow! scene,
+        drag_tag = drag_tag,
+        screen_x = screen_x.ToF64(),
+        screen_y = screen_y.ToF64(),
+        vp_w = vp_w,
+        vp_h = vp_h,
+        target_is_introduced = false)
+    if not res.allowed then
+        ret (z_drag, 0xFFFF_FFFFu32)
+    end
+
+    let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+    let owner_pid = owner_slot + 1u32
+
+    if res.action == ir.DropActionUnlockAddPersona() then
+        // Open fail-closed Argon2id Passphrase Prompt inside System -> Personas!
+        var wp : u64 = z_drag.BitOr(other = ram.FillZero(offset = ir.RamSysUnlockPassOff(), length = 256u32))
+        wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 0u32, value = ir.SysTabPersonas()))
+        wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 20u32, value = item_idx))
+        wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 24u32, value = 0u32))
+        wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 32u32, value = 0u32))
+        scene.focused_comp_id = res.target_comp_id
+        if is_remote then
+            wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 16u32, value = 2u32))
+            wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = comp.AuthErrNone()))
+            ret (wp, item_idx)
+        end
+        let mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
+        var err_c : u32 = comp.AuthErrNone()
+        if item_idx < 8u32 then
+            if mask.BitAnd(other = 1u32.Shl(bits = item_idx)) != 0u32 then
+                err_c = comp.AuthErrAlreadyActive()
+            end
+        end
+        wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 16u32, value = 1u32))
+        wp = wp.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 28u32, value = err_c))
+        ret (wp, 0xFFFF_FFFFu32)
+    elsif res.action == ir.DropActionIntroduceContact() then
+        // Open non-focus-stealing Notification Drawer on Contacts with Offline Passphrase fallback (Invariant U2!)
+        let _ = scene.OpenNotificationDrawer(
+            target_comp_id = res.target_comp_id,
+            severity = sg.NotifSeverityWarn(),
+            action_kind = sg.NotifActionOfflinePassphrase(),
+            code = 0x8410u16,
+            target_id = item_id)
+        ret (z_drag, 0xFFFF_FFFFu32)
+    elsif res.action == ir.DropActionSpawnFilteredContacts() then
+        var span : i32 = 1
+        if (res.dest_row + 2) <= scene.row_count then
+            let occ2 = sg.FindOverlappingCompartment(
+                active = scene.comp_active, galleries = scene.comp_gallery_id,
+                cols = scene.comp_col, rows = scene.comp_row, spans = scene.comp_row_span,
+                gallery_id = scene.active_gallery_id, col = res.dest_col, row = res.dest_row, row_span = 2,
+                ignore_idx_a = -1, ignore_idx_b = -1)
+            if occ2 < 0 then span = 2 end
+        end
+        var roff : u32 = comp.CompRamLocalRosterOff() + (item_idx * comp.CompRosterStride())
+        if is_remote then roff = comp.CompRamRemoteRosterOff() + (item_idx * comp.CompRosterStride()) end
+        let plen = ram.LoadU32(offset = roff + 8u32)
+        let sp_res = SpawnCompartmentWithMeta(
+            ram = ram, scene = borrow! scene, app_kind = sg.AppKindContactsV2(),
+            col = res.dest_col, row = res.dest_row, row_span = span, owner_pid = owner_pid,
+            title_hash = 0x434F_4E54u64, meta_kind = ir.SpawnMetaContactsUnintroduced(),
+            meta_target = item_idx, label_src_off = roff + 136u32, label_len = plen)
+        var wout : u64 = z_drag.BitOr(other = sp_res.write_err)
+        if sp_res.status == sg.UxOk() then
+            let cur_u = ram.LoadU32(offset = ir.RamDirUiOff() + 64u32)
+            wout = wout.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 64u32, value = cur_u + 1u32))
+        end
+        ret (wout, 0xFFFF_FFFFu32)
+    elsif res.action == ir.DropActionSpawnCompartment() then
+        var span : i32 = 1
+        if (res.dest_row + 2) <= scene.row_count then
+            let occ2 = sg.FindOverlappingCompartment(
+                active = scene.comp_active, galleries = scene.comp_gallery_id,
+                cols = scene.comp_col, rows = scene.comp_row, spans = scene.comp_row_span,
+                gallery_id = scene.active_gallery_id, col = res.dest_col, row = res.dest_row, row_span = 2,
+                ignore_idx_a = -1, ignore_idx_b = -1)
+            if occ2 < 0 then span = 2 end
+        end
+        if drag_tag == ir.DragTagMesh() then
+            let moff = ir.RamDirMeshesOff() + (item_idx * ir.DirEntryStride())
+            let tlen = ram.LoadU32(offset = moff + 20u32)
+            let th = ram.LoadU32(offset = moff + 28u32).ToU64()
+            let sp_res = SpawnCompartmentWithMeta(
+                ram = ram, scene = borrow! scene, app_kind = sg.AppKindDocumentation(),
+                col = res.dest_col, row = res.dest_row, row_span = span, owner_pid = owner_pid,
+                title_hash = th, meta_kind = ir.SpawnMetaUserMesh(),
+                meta_target = item_idx, label_src_off = moff + 32u32, label_len = tlen)
+            ret (z_drag.BitOr(other = sp_res.write_err), 0xFFFF_FFFFu32)
+        elsif drag_tag == ir.DragTagTool() then
+            let wt = SpawnToolAtSlot(ram = ram, scene = borrow! scene, tool_idx = item_idx, col = res.dest_col, row = res.dest_row, row_span = span)
+            ret (z_drag.BitOr(other = wt), 0xFFFF_FFFFu32)
+        end
+    end
+    ret (z_drag, 0xFFFF_FFFFu32)
+end
