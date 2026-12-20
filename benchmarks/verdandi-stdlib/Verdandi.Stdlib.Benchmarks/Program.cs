@@ -209,7 +209,7 @@ internal static class Program
                     let rb = col.NewRingBuf16()
                     var i : i32 = 0
                     while i < {{size}} do
-                        let angle = (i.ToF64() * 0.05)
+                        let angle = ((i % 16).ToF64() * 0.35)
                         let s = math.Sin(angle = angle)
                         let c = math.Cos(angle = angle)
                         let jd = math.JulianDateFromUnixNs(unix_ns = (i.ToI64() * 86_400_000_000_000i64))
@@ -219,10 +219,8 @@ internal static class Program
                         let (dec, _) = codec.DecodeVarintU64(buf = buf, offset = 0)
                         let hash = codec.Fnv1aHash64(buf = buf, length = n)
                         let _ = rb.Push(value = dec.BitXor(other = hash))
-                        if rb.IsFull() then
-                            let (_, popped) = rb.Pop()
-                            acc = acc.AddWrap(other = popped)
-                        end
+                        let (_, popped) = rb.Pop()
+                        acc = acc.AddWrap(other = popped)
                         i = i + 1
                     end
                     ret acc
