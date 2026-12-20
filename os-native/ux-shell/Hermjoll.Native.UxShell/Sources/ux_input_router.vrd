@@ -271,13 +271,90 @@ func KeyActionOpenHistorySheet yields u8 ret 9u8 end
 func KeyActionBlockedLocked yields u8 ret 10u8 end
 func KeyActionAttenuationCard yields u8 ret 11u8 end
 
-// Two-phase Typed Drag-and-Drop ontology tags (bitmask-compatible).
+// Two-phase Typed Drag-and-Drop ontology tags (bitmask-compatible legacy u16).
 func DragTagNone yields u16 ret 0u16 end
 func DragTagCapabilityCard yields u16 ret 1u16 end
 func DragTagJournalNote yields u16 ret 2u16 end
 func DragTagPersonaRef yields u16 ret 4u16 end
 func DragTagCodeModule yields u16 ret 8u16 end
 func DragTagTextSnippet yields u16 ret 16u16 end
+
+// SPEC-UX-INITIAL-GALLERY Section 4.2 typed Drag-and-Drop source tags (u8).
+func DragTagPersona yields u8 ret 1u8 end
+func DragTagDomain yields u8 ret 2u8 end
+func DragTagMesh yields u8 ret 3u8 end
+func DragTagTool yields u8 ret 4u8 end
+func DragTagCapCard yields u8 ret 5u8 end
+func DragTagDocLink yields u8 ret 6u8 end
+
+// Drop target categories for semantic DnD resolution.
+func DropTargetNone yields u8 ret 0u8 end
+func DropTargetSystem yields u8 ret 1u8 end
+func DropTargetContacts yields u8 ret 2u8 end
+func DropTargetEmptySlot yields u8 ret 3u8 end
+func DropTargetOtherCompartment yields u8 ret 4u8 end
+
+// Normative DropAction outcomes (SPEC-UX-INITIAL-GALLERY Section 4.2).
+func DropActionReject yields u8 ret 0u8 end
+func DropActionUnlockAddPersona yields u8 ret 1u8 end
+func DropActionIntroduceContact yields u8 ret 2u8 end
+func DropActionSpawnFilteredContacts yields u8 ret 3u8 end
+func DropActionSpawnCompartment yields u8 ret 4u8 end
+func DropActionAttenuationSend yields u8 ret 5u8 end
+
+// Layer-2 Annotation Sheet header micro-buttons (matching DrawLayer2AnnotationSheet).
+func AnnotBtnNone yields u8 ret 0u8 end
+func AnnotBtnPin yields u8 ret 1u8 end
+func AnnotBtnShareCap yields u8 ret 2u8 end
+func AnnotBtnClose yields u8 ret 3u8 end
+
+// Per-compartment Notification Drawer buttons (matching DrawCompartmentNotificationDrawer, zero focus steal U2).
+func NotifBtnNone yields u8 ret 0u8 end
+func NotifBtnPrimaryAction yields u8 ret 1u8 end
+func NotifBtnDismiss yields u8 ret 2u8 end
+func NotifBtnBody yields u8 ret 3u8 end
+
+// Result of empty Gallery grid slot raycast.
+struct EmptySlotHit
+has
+    hit : bool
+    col : i32
+    row : i32
+    max_row_span : i32
+end
+
+// Result of semantic typed drag-and-drop resolution (SPEC-UX-INITIAL-GALLERY Section 4.2).
+struct TypedDropResolution
+has
+    allowed : bool
+    status : u16
+    action : u8
+    target_kind : u8
+    target_comp_id : u64
+    dest_col : i32
+    dest_row : i32
+    requires_u3_lock : bool
+    opens_attenuation_card : bool
+    spawns_unintroduced_view : bool
+end
+
+func RejectedDrop
+    st : u16
+    tkind : u8
+yields TypedDropResolution
+    ret TypedDropResolution with
+        allowed = false
+        status = st
+        action = DropActionReject()
+        target_kind = tkind
+        target_comp_id = 0u64
+        dest_col = 0
+        dest_row = 0
+        requires_u3_lock = false
+        opens_attenuation_card = false
+        spawns_unintroduced_view = false
+    end
+end
 
 // Accessibility settings (SPEC-UX-INTERACTION-GRAMMAR Section 7).
 struct AccessibilitySettings
@@ -636,8 +713,12 @@ yields RaycastHit
     end
     if vp_w >= 600 then
         var clk_w : f64 = (hud_pill.pill_x - 20).ToF64()
-        if clk_w > 206.0 then
-            clk_w = 206.0
+        var max_clk : f64 = 206.0
+        if vp_w >= 1280 then
+            max_clk = 310.0
+        end
+        if clk_w > max_clk then
+            clk_w = max_clk
         end
         if (clk_w >= 100.0) and RectContains(x = screen_x, y = screen_y, rx = 12.0, ry = 8.0, rw = clk_w, rh = 24.0) then
             ret RaycastHit with
@@ -720,7 +801,386 @@ yields RaycastHit
     ret best
 end
 
+// Hit-tests Layer-2 beside-docked Annotation sheet header buttons (Pin, Share Cap, Close).
+// Strictly enforces vault_locked, InputLockGuard, AttenuationCard modal trap, higher-Z sheet occlusion,
+// and sw >= 200.0 parity with DrawLayer2AnnotationSheet!
+func HitTestAnnotationSheetButton
+    scene : borrow! sg.GalleryScene
+    screen_x : f64
+    screen_y : f64
+yields (u8, u64)
+    if (scene.vault_locked or scene.input_lock_active) or scene.attenuation_card_active then
+        ret (AnnotBtnNone(), 0u64)
+    end
+    if (not hw.IsFiniteF64(v = screen_x)) or (not hw.IsFiniteF64(v = screen_y)) then
+        ret (AnnotBtnNone(), 0u64)
+    end
+    var s : i32 = 7
+    while s >= 0 do
+        if scene.sheet_active[s] == 1u8 then
+            let sx = scene.sheet_x[s].ToF64()
+            let sy = scene.sheet_y[s].ToF64()
+            let sw = scene.sheet_w[s].ToF64()
+            let sh = scene.sheet_h[s].ToF64()
+            if RectContains(x = screen_x, y = screen_y, rx = sx, ry = sy, rw = sw, rh = sh) then
+                if scene.sheet_kind[s] != sg.SheetKindAnnotation() then
+                    ret (AnnotBtnNone(), 0u64)
+                end
+                if sw >= 200.0 then
+                    let sid = scene.sheet_id[s]
+                    // Header micro-buttons: y in [sy + 5 .. sy + 23]
+                    // Close (x): [sx + sw - 26 .. sx + sw - 6]
+                    if RectContains(x = screen_x, y = screen_y, rx = (sx + sw) - 26.0, ry = sy + 5.0, rw = 20.0, rh = 18.0) then
+                        ret (AnnotBtnClose(), sid)
+                    end
+                    // Share Cap: [sx + sw - 96 .. sx + sw - 30]
+                    if RectContains(x = screen_x, y = screen_y, rx = (sx + sw) - 96.0, ry = sy + 5.0, rw = 66.0, rh = 18.0) then
+                        ret (AnnotBtnShareCap(), sid)
+                    end
+                    // Pin: [sx + sw - 134 .. sx + sw - 100]
+                    if RectContains(x = screen_x, y = screen_y, rx = (sx + sw) - 134.0, ry = sy + 5.0, rw = 34.0, rh = 18.0) then
+                        ret (AnnotBtnPin(), sid)
+                    end
+                end
+                ret (AnnotBtnNone(), 0u64)
+            end
+        end
+        s = s - 1
+    end
+    ret (AnnotBtnNone(), 0u64)
+end
+
+// Hit-tests a compartment's bottom sliding Notification Drawer buttons in local (u, v) coordinates
+// using exact surface-derived UV bounds matching DrawCompartmentNotificationDrawer!
+func HitTestNotificationDrawerButton
+    scene : borrow! sg.GalleryScene
+    target_comp_id : u64
+    local_u : f64
+    local_v : f64
+yields u8
+    if (scene.vault_locked or scene.input_lock_active) or scene.attenuation_card_active then
+        ret NotifBtnNone()
+    end
+    if (not hw.IsFiniteF64(v = local_u)) or (not hw.IsFiniteF64(v = local_v)) then
+        ret NotifBtnNone()
+    end
+    let (n_act, _, n_action, _, _) = scene.GetNotificationDrawer(target_comp_id = target_comp_id)
+    if not n_act then
+        ret NotifBtnNone()
+    end
+    let (_, _, _, rspan) = scene.GetCompartmentSlotWithSpan(target_comp_id = target_comp_id)
+    let surf_w = 390.0
+    var surf_h : f64 = 520.0
+    var dh : f64 = 72.0
+    if scene.use_half_row_grid and (rspan == 1) then
+        surf_h = 244.0
+        dh = 58.0
+    end
+    let drawer_left_u = 6.0 / surf_w
+    let drawer_right_u = 384.0 / surf_w
+    let drawer_top_v = ((surf_h - dh) - 4.0) / surf_h
+    let drawer_bot_v = (surf_h - 4.0) / surf_h
+    if ((local_u < drawer_left_u) or (local_u > drawer_right_u)) or ((local_v < drawer_top_v) or (local_v > drawer_bot_v)) then
+        ret NotifBtnNone()
+    end
+    let btn_top_v = (surf_h - 32.0) / surf_h
+    let btn_bot_v = (surf_h - 10.0) / surf_h
+    if (local_v >= btn_top_v) and (local_v <= btn_bot_v) then
+        // Exact rendered integer rects for surf_w=390:
+        //   Dismiss: dis_x = (390*74)/100 = 288, dis_end = (390*96)/100 = 374
+        //   Primary: bx = (390*28)/100 = 109, bx_end = (390*72)/100 = 280
+        let dis_u0 = 288.0 / surf_w
+        let dis_u1 = 374.0 / surf_w
+        if (local_u >= dis_u0) and (local_u <= dis_u1) then
+            ret NotifBtnDismiss()
+        end
+        let pri_u0 = 109.0 / surf_w
+        let pri_u1 = 280.0 / surf_w
+        if (n_action != sg.NotifActionNone()) and ((local_u >= pri_u0) and (local_u <= pri_u1)) then
+            ret NotifBtnPrimaryAction()
+        end
+    end
+    ret NotifBtnBody()
+end
+
+// Dispatches a click on a compartment's Notification Drawer WITHOUT EVER changing focused_comp_id (Invariant U2!).
+func DispatchNotificationDrawerClick
+    scene : borrow! sg.GalleryScene
+    target_comp_id : u64
+    local_u : f64
+    local_v : f64
+yields (u16, u8)
+    if scene.vault_locked then
+        ret (sg.ErrVaultLocked(), NotifBtnNone())
+    end
+    if scene.input_lock_active then
+        ret (sg.ErrInputLocked(), NotifBtnNone())
+    end
+    if scene.attenuation_card_active then
+        ret (sg.ErrPermissionDenied(), NotifBtnNone())
+    end
+    let btn = HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = target_comp_id, local_u = local_u, local_v = local_v)
+    if btn == NotifBtnNone() then
+        ret (sg.ErrNotFound(), NotifBtnNone())
+    end
+    if btn == NotifBtnDismiss() then
+        let st = scene.DismissNotificationDrawer(target_comp_id = target_comp_id)
+        ret (st, NotifBtnDismiss())
+    end
+    ret (sg.UxOk(), btn)
+end
+
+// Raycasts a screen coordinate (px, py) to an unoccupied Gallery grid slot (col, row) on the 5.0 m cylinder.
+// Returns hit = false if vault_locked, input_lock_active, out-of-viewport, or (px, py) hits an existing HUD/sheet/compartment!
+func ScreenPointToEmptySlot
+    scene : borrow! sg.GalleryScene
+    vp_w : i32
+    vp_h : i32
+    px : f64
+    py : f64
+yields EmptySlotHit
+    let miss = EmptySlotHit with hit = false, col = 0, row = 0, max_row_span = 0 end
+    if scene.vault_locked or scene.input_lock_active then
+        ret miss
+    end
+    if ((vp_w <= 0) or (vp_h <= 0)) or ((not hw.IsFiniteF64(v = px)) or (not hw.IsFiniteF64(v = py))) then
+        ret miss
+    end
+    if ((px < 0.0) or (px >= vp_w.ToF64())) or ((py < 0.0) or (py >= vp_h.ToF64())) then
+        ret miss
+    end
+    let existing = HitTestScreen(scene = borrow! scene, screen_x = px, screen_y = py, vp_w = vp_w, vp_h = vp_h)
+    if existing.hit then
+        ret miss
+    end
+
+    let half_w = vp_w.ToF64() * 0.5
+    let half_h = vp_h.ToF64() * 0.5
+    let half_fov = sg.ClampF64(v = scene.camera_fov_deg, lo = sg.MinCameraFovDeg(), hi = sg.MaxCameraFovDeg()) * 0.5
+    let focal = half_w / math.Tan(angle = sg.DegToRad(deg = half_fov))
+    if focal <= 1.0 then
+        ret miss
+    end
+
+    let dx_cam = px - half_w
+    let theta_cam = math.Atan2(y = dx_cam, x = focal)
+    let cos_theta = math.Cos(angle = theta_cam)
+    if cos_theta <= 0.15 then
+        ret miss
+    end
+
+    let rel_yaw_deg = theta_cam * (180.0 / math.Pi())
+    let world_yaw_deg = scene.camera_yaw_deg + rel_yaw_deg
+    let col = ((world_yaw_deg / sg.SlotPitchDeg()) + 0.5).Floor().ToI32()
+
+    let vz = sg.CylinderRadiusMeters() * cos_theta
+    let wy_world = (((half_h - py) / focal) * vz) + scene.camera_y_m
+
+    var row : i32 = 0
+    if scene.use_half_row_grid then
+        let row_f = ((sg.SlotHeightMeters() * 0.5) - wy_world) / sg.HalfRowPitchMeters()
+        row = row_f.Floor().ToI32()
+    else
+        let mid_row = (scene.row_count.ToF64() - 1.0) * 0.5
+        row = ((mid_row - (wy_world / sg.RowSpacingMeters())) + 0.5).Floor().ToI32()
+    end
+
+    if (row < 0) or (row >= scene.row_count) then
+        ret miss
+    end
+
+    let occ1 = sg.FindOverlappingCompartment(
+        active = scene.comp_active,
+        galleries = scene.comp_gallery_id,
+        cols = scene.comp_col,
+        rows = scene.comp_row,
+        spans = scene.comp_row_span,
+        gallery_id = scene.active_gallery_id,
+        col = col,
+        row = row,
+        row_span = 1,
+        ignore_idx_a = -1,
+        ignore_idx_b = -1)
+    if occ1 >= 0 then
+        ret miss
+    end
+
+    var max_sp : i32 = 1
+    if (row + 2) <= scene.row_count then
+        let occ2 = sg.FindOverlappingCompartment(
+            active = scene.comp_active,
+            galleries = scene.comp_gallery_id,
+            cols = scene.comp_col,
+            rows = scene.comp_row,
+            spans = scene.comp_row_span,
+            gallery_id = scene.active_gallery_id,
+            col = col,
+            row = row,
+            row_span = 2,
+            ignore_idx_a = -1,
+            ignore_idx_b = -1)
+        if occ2 < 0 then
+            max_sp = 2
+        end
+    end
+
+    ret EmptySlotHit with hit = true, col = col, row = row, max_row_span = max_sp end
+end
+
+// Semantic typed Drag-and-Drop matrix resolver per SPEC-UX-INITIAL-GALLERY Section 4.2.
+// Strictly enforces VaultLocked, InputLockGuard (U3), mandatory Argon2id unlock for Persona->System,
+// mandatory AttenuationCard for Mesh/CapCard/DocLink->Contacts, and Unintroduced state for unintroduced Persona->EmptySlot!
+func ResolveTypedDrop
+    scene : borrow! sg.GalleryScene
+    drag_tag : u8
+    target_kind : u8
+    target_comp_id : u64
+    dest_col : i32
+    dest_row : i32
+    target_is_introduced : bool
+yields TypedDropResolution
+    if scene.vault_locked then
+        ret RejectedDrop(st = sg.ErrVaultLocked(), tkind = target_kind)
+    end
+    if scene.input_lock_active then
+        ret RejectedDrop(st = sg.ErrInputLocked(), tkind = target_kind)
+    end
+    if scene.attenuation_card_active then
+        ret RejectedDrop(st = sg.ErrPermissionDenied(), tkind = target_kind)
+    end
+
+    if drag_tag == DragTagPersona() then
+        if target_kind == DropTargetSystem() then
+            ret TypedDropResolution with
+                allowed = true, status = sg.UxOk(), action = DropActionUnlockAddPersona(),
+                target_kind = target_kind, target_comp_id = target_comp_id,
+                dest_col = dest_col, dest_row = dest_row,
+                requires_u3_lock = true, opens_attenuation_card = false, spawns_unintroduced_view = false
+            end
+        elsif target_kind == DropTargetContacts() then
+            ret TypedDropResolution with
+                allowed = true, status = sg.UxOk(), action = DropActionIntroduceContact(),
+                target_kind = target_kind, target_comp_id = target_comp_id,
+                dest_col = dest_col, dest_row = dest_row,
+                requires_u3_lock = false, opens_attenuation_card = false, spawns_unintroduced_view = not target_is_introduced
+            end
+        elsif target_kind == DropTargetEmptySlot() then
+            if (dest_row < 0) or (dest_row >= scene.row_count) then
+                ret RejectedDrop(st = sg.ErrInvalidArgument(), tkind = target_kind)
+            end
+            let occ = sg.FindOverlappingCompartment(
+                active = scene.comp_active, galleries = scene.comp_gallery_id,
+                cols = scene.comp_col, rows = scene.comp_row, spans = scene.comp_row_span,
+                gallery_id = scene.active_gallery_id, col = dest_col, row = dest_row, row_span = 1,
+                ignore_idx_a = -1, ignore_idx_b = -1)
+            if occ >= 0 then
+                ret RejectedDrop(st = sg.ErrSlotOverlap(), tkind = target_kind)
+            end
+            ret TypedDropResolution with
+                allowed = true, status = sg.UxOk(), action = DropActionSpawnFilteredContacts(),
+                target_kind = target_kind, target_comp_id = 0u64,
+                dest_col = dest_col, dest_row = dest_row,
+                requires_u3_lock = false, opens_attenuation_card = false, spawns_unintroduced_view = not target_is_introduced
+            end
+        end
+        ret RejectedDrop(st = sg.ErrPermissionDenied(), tkind = target_kind)
+    elsif ((drag_tag == DragTagMesh()) or (drag_tag == DragTagTool())) or ((drag_tag == DragTagDocLink()) or (drag_tag == DragTagDomain())) then
+        if target_kind == DropTargetEmptySlot() then
+            if (dest_row < 0) or (dest_row >= scene.row_count) then
+                ret RejectedDrop(st = sg.ErrInvalidArgument(), tkind = target_kind)
+            end
+            let occ = sg.FindOverlappingCompartment(
+                active = scene.comp_active, galleries = scene.comp_gallery_id,
+                cols = scene.comp_col, rows = scene.comp_row, spans = scene.comp_row_span,
+                gallery_id = scene.active_gallery_id, col = dest_col, row = dest_row, row_span = 1,
+                ignore_idx_a = -1, ignore_idx_b = -1)
+            if occ >= 0 then
+                ret RejectedDrop(st = sg.ErrSlotOverlap(), tkind = target_kind)
+            end
+            ret TypedDropResolution with
+                allowed = true, status = sg.UxOk(), action = DropActionSpawnCompartment(),
+                target_kind = target_kind, target_comp_id = 0u64,
+                dest_col = dest_col, dest_row = dest_row,
+                requires_u3_lock = false, opens_attenuation_card = false, spawns_unintroduced_view = false
+            end
+        elsif (target_kind == DropTargetContacts()) and ((drag_tag == DragTagMesh()) or (drag_tag == DragTagDocLink())) then
+            // Mandatory unspoofable CapabilityAttenuationCard before sending!
+            scene.attenuation_card_active = true
+            scene.revision = scene.revision + 1u64
+            ret TypedDropResolution with
+                allowed = true, status = sg.UxOk(), action = DropActionAttenuationSend(),
+                target_kind = target_kind, target_comp_id = target_comp_id,
+                dest_col = dest_col, dest_row = dest_row,
+                requires_u3_lock = false, opens_attenuation_card = true, spawns_unintroduced_view = false
+            end
+        end
+        ret RejectedDrop(st = sg.ErrPermissionDenied(), tkind = target_kind)
+    elsif drag_tag == DragTagCapCard() then
+        if target_kind == DropTargetContacts() then
+            // Mandatory unspoofable CapabilityAttenuationCard — NEVER send silently!
+            scene.attenuation_card_active = true
+            scene.revision = scene.revision + 1u64
+            ret TypedDropResolution with
+                allowed = true, status = sg.UxOk(), action = DropActionAttenuationSend(),
+                target_kind = target_kind, target_comp_id = target_comp_id,
+                dest_col = dest_col, dest_row = dest_row,
+                requires_u3_lock = false, opens_attenuation_card = true, spawns_unintroduced_view = false
+            end
+        end
+        ret RejectedDrop(st = sg.ErrPermissionDenied(), tkind = target_kind)
+    end
+    ret RejectedDrop(st = sg.ErrInvalidArgument(), tkind = target_kind)
+end
+
+// End-to-end screen-coordinate typed drop resolver: raycasts compartments OR empty Gallery grid slots!
+func ResolveTypedDropAtScreen
+    scene : borrow! sg.GalleryScene
+    drag_tag : u8
+    screen_x : f64
+    screen_y : f64
+    vp_w : i32
+    vp_h : i32
+    target_is_introduced : bool
+yields TypedDropResolution
+    if scene.vault_locked then
+        ret RejectedDrop(st = sg.ErrVaultLocked(), tkind = DropTargetNone())
+    end
+    if scene.input_lock_active then
+        ret RejectedDrop(st = sg.ErrInputLocked(), tkind = DropTargetNone())
+    end
+    let hit = HitTestScreen(scene = borrow! scene, screen_x = screen_x, screen_y = screen_y, vp_w = vp_w, vp_h = vp_h)
+    if hit.hit then
+        if hit.layer == sg.ZLayerGalleryCylinder() then
+            let idx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = hit.target_id)
+            if idx >= 0 then
+                let ak = scene.comp_app_kind[idx]
+                var tk : u8 = DropTargetOtherCompartment()
+                if ak == sg.AppKindSystem() then
+                    tk = DropTargetSystem()
+                elsif (ak == sg.AppKindContactsV2()) or (ak == 6u8) then
+                    tk = DropTargetContacts()
+                end
+                ret ResolveTypedDrop(
+                    scene = borrow! scene, drag_tag = drag_tag, target_kind = tk,
+                    target_comp_id = hit.target_id, dest_col = scene.comp_col[idx], dest_row = scene.comp_row[idx],
+                    target_is_introduced = target_is_introduced)
+            end
+        end
+        ret RejectedDrop(st = sg.ErrPermissionDenied(), tkind = DropTargetNone())
+    end
+
+    let empty = ScreenPointToEmptySlot(scene = borrow! scene, vp_w = vp_w, vp_h = vp_h, px = screen_x, py = screen_y)
+    if not empty.hit then
+        ret RejectedDrop(st = sg.ErrNotFound(), tkind = DropTargetNone())
+    end
+    ret ResolveTypedDrop(
+        scene = borrow! scene, drag_tag = drag_tag, target_kind = DropTargetEmptySlot(),
+        target_comp_id = 0u64, dest_col = empty.col, dest_row = empty.row,
+        target_is_introduced = target_is_introduced)
+end
+
 // Dispatches a pointer click through the trusted InputRouter (respects InputLockGuard & explicit focus).
+// Clicking inside an active per-compartment Notification Drawer handles the drawer WITHOUT stealing focus (U2)!
 func DispatchPointerClick
     scene : borrow! sg.GalleryScene
     screen_x : f64
@@ -736,6 +1196,18 @@ yields (u16, RaycastHit)
         ret (sg.UxOk(), hit)
     end
     if hit.layer == sg.ZLayerGalleryCylinder() then
+        let nbtn = HitTestNotificationDrawerButton(
+            scene = borrow! scene,
+            target_comp_id = hit.target_id,
+            local_u = hit.local_u,
+            local_v = hit.local_v)
+        if nbtn != NotifBtnNone() then
+            if nbtn == NotifBtnDismiss() then
+                let _ = scene.DismissNotificationDrawer(target_comp_id = hit.target_id)
+            end
+            // Invariant U2: Notification Drawer interaction NEVER steals keyboard focus!
+            ret (sg.UxOk(), hit)
+        end
         scene.focused_comp_id = hit.target_id
         scene.revision = scene.revision + 1u64
     elsif hit.hud_control == HudRotateLeft() then

@@ -27,12 +27,33 @@ func SlotWidthMeters yields f64 ret 1.222 end
 func SlotHeightMeters yields f64 ret 1.62 end
 func NominalSurfaceWidthPx yields i32 ret 390 end
 func NominalSurfaceHeightPx yields i32 ret 520 end
+func NominalHalfSurfaceHeightPx yields i32 ret 244 end
+func HalfRowHeightMeters yields f64 ret 0.76 end
+func HalfRowGapMeters yields f64 ret 0.10 end
+func HalfRowPitchMeters yields f64 ret 0.86 end
+func MinRowSpan yields i32 ret 1 end
+func MaxRowSpan yields i32 ret 2 end
+func MinColCoord yields i32 ret -100000 end
+func MaxColCoord yields i32 ret 100000 end
 func DefaultRowCount yields i32 ret 3 end
+
+func IsValidColCoord
+    col : i32
+yields bool
+    ret (col >= MinColCoord()) and (col <= MaxColCoord())
+end
 func MaxRowCount yields i32 ret 4 end
 func RowSpacingMeters yields f64 ret 1.82 end
 func DefaultCameraFovDeg yields f64 ret 48.0 end
 func MinCameraFovDeg yields f64 ret 24.0 end
 func MaxCameraFovDeg yields f64 ret 118.0 end
+
+// Initial Gallery Option C compartment app kinds (SPEC-UX-INITIAL-GALLERY).
+func AppKindSystem yields u8 ret 10u8 end
+func AppKindDirectory yields u8 ret 11u8 end
+func AppKindDocumentation yields u8 ret 12u8 end
+func AppKindContactsV2 yields u8 ret 13u8 end
+func AppKindAnnotation yields u8 ret 14u8 end
 
 // Device profiles.
 func DeviceProfileDesktop yields u8 ret 0u8 end
@@ -52,6 +73,24 @@ func SheetKindCode yields u8 ret 2u8 end
 func SheetKindHistory yields u8 ret 3u8 end
 func SheetKindForkMerge yields u8 ret 4u8 end
 func SheetKindSystemLog yields u8 ret 5u8 end
+func SheetKindAnnotation yields u8 ret 6u8 end
+
+// Per-compartment Notification Drawer severities & primary actions (never steal focus: U2).
+func NotifSeverityInfo yields u8 ret 0u8 end
+func NotifSeverityWarn yields u8 ret 1u8 end
+func NotifSeverityError yields u8 ret 2u8 end
+
+func NotifActionNone yields u8 ret 0u8 end
+func NotifActionOfflinePassphrase yields u8 ret 1u8 end
+func NotifActionRetryUnlock yields u8 ret 2u8 end
+func NotifActionOpenAttenuation yields u8 ret 3u8 end
+
+// Universal private Annotation anchor target kinds (SPEC-UX-INITIAL-GALLERY Section 5).
+func AnchorKindNone yields u8 ret 0u8 end
+func AnchorKindDirectoryItem yields u8 ret 1u8 end
+func AnchorKindDocParagraph yields u8 ret 2u8 end
+func AnchorKindContactRow yields u8 ret 3u8 end
+func AnchorKindMessageRow yields u8 ret 4u8 end
 
 // Sheet docking placements.
 func SheetDockOverParent yields u8 ret 0u8 end
@@ -73,9 +112,10 @@ func ThemeLightAtelier yields u8 ret 0u8 end
 func ThemeDarkDrafting yields u8 ret 1u8 end
 func ThemeHighContrast yields u8 ret 2u8 end
 
-// "HGAL" binary snapshot header magic ("HGAL" LE = 0x4C414748) & version 1.
+// "HGAL" binary snapshot header magic ("HGAL" LE = 0x4C414748) & versions 1..2.
 func HgalMagic yields u32 ret 0x4C41_4748u32 end
 func HgalVersion1 yields u16 ret 1u16 end
+func HgalVersion2 yields u16 ret 2u16 end
 
 // Projected 2D screen quad for a 3D curved cylinder slot.
 struct ProjectedSlot
@@ -94,6 +134,8 @@ has
     slot_arc_rad : f64
     y_center_offset_m : f64
     focal_px : f64
+    row_span : i32
+    half_height_m : f64
 end
 
 // Helper: wrap angle in degrees into [-180.0, 180.0) in O(1), safe on NaN/Infinity!
@@ -151,6 +193,63 @@ yields i32
     ret -1
 end
 
+func SlotsOverlap
+    col_a : i32
+    row_a : i32
+    span_a : i32
+    col_b : i32
+    row_b : i32
+    span_b : i32
+yields bool
+    if col_a != col_b then
+        ret false
+    end
+    if (span_a < 1) or (span_b < 1) then
+        ret false
+    end
+    if (row_a < 0) or (row_b < 0) then
+        ret false
+    end
+    if (row_a > 1024) or (row_b > 1024) then
+        ret false
+    end
+    if (span_a > 16) or (span_b > 16) then
+        ret false
+    end
+    let end_a = row_a + span_a
+    let end_b = row_b + span_b
+    ret (row_a < end_b) and (row_b < end_a)
+end
+
+func FindOverlappingCompartment
+    active : Array[16, u8]
+    galleries : Array[16, u32]
+    cols : Array[16, i32]
+    rows : Array[16, i32]
+    spans : Array[16, i32]
+    gallery_id : u32
+    col : i32
+    row : i32
+    row_span : i32
+    ignore_idx_a : i32
+    ignore_idx_b : i32
+yields i32
+    var i : i32 = 0
+    while i < 16 do
+        if (i != ignore_idx_a) and (i != ignore_idx_b) then
+            if active[i] == 1u8 then
+                if galleries[i] == gallery_id then
+                    if SlotsOverlap(col_a = cols[i], row_a = rows[i], span_a = spans[i], col_b = col, row_b = row, span_b = row_span) then
+                        ret i
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    ret -1
+end
+
 func FindCompartmentAtSlot
     active : Array[16, u8]
     galleries : Array[16, u32]
@@ -163,12 +262,54 @@ func FindCompartmentAtSlot
 yields i32
     var i : i32 = 0
     while i < 16 do
-        if ((i != ignore_idx) and (active[i] == 1u8)) and ((galleries[i] == gallery_id) and ((cols[i] == col) and (rows[i] == row))) then
-            ret i
+        if i != ignore_idx then
+            if active[i] == 1u8 then
+                if galleries[i] == gallery_id then
+                    if (cols[i] == col) and (rows[i] == row) then
+                        ret i
+                    end
+                end
+            end
         end
         i = i + 1
     end
     ret -1
+end
+
+func FindNotifSlot
+    n_active : Array[4, u8]
+    n_comp_id : Array[4, u64]
+    target_comp_id : u64
+yields i32
+    var i : i32 = 0
+    while i < 4 do
+        if n_active[i] == 1u8 then
+            if n_comp_id[i] == target_comp_id then
+                ret i
+            end
+        end
+        i = i + 1
+    end
+    ret -1
+end
+
+// Computes exact vertical world center (m) and half-height (m) for a half-row band slot (row_span in 1..2).
+// Guarantee: top(col, 0, 1) == top(col, 0, 2) == +0.81 m, bottom(col, 1, 1) == bottom(col, 0, 2) == -0.81 m.
+func ComputeHalfRowBandY
+    row : i32
+    row_span : i32
+yields (f64, f64)
+    var span : i32 = row_span
+    if span < 1 then
+        span = 1
+    elsif span > 2 then
+        span = 2
+    end
+    let slot_h = (HalfRowHeightMeters() * span.ToF64()) + (HalfRowGapMeters() * (span - 1).ToF64())
+    let half_h = slot_h * 0.5
+    let y_top = (SlotHeightMeters() * 0.5) - (row.ToF64() * HalfRowPitchMeters())
+    let y_center = y_top - half_h
+    ret (y_center, half_h)
 end
 
 func IsPersonaVisibleInTable
@@ -219,10 +360,13 @@ yields math.Vec3
     ret math.Vec3 with x = wx, y = wy, z = wz end
 end
 
-// Projects a single compartment slot on the curved 5.0 m cylinder into 2D screen coordinates.
-func ProjectCylinderSlot
+// Projects a single compartment slot on the curved 5.0 m cylinder into 2D screen coordinates,
+// supporting both legacy 1-row slots and SPEC-UX-INITIAL-GALLERY variable row_span (1..2) half-row bands.
+func ProjectCylinderSlotWithSpan
     col : i32
     row : i32
+    row_span : i32
+    use_half_row_grid : bool
     row_count : i32
     camera_yaw_deg : f64
     camera_y_m : f64
@@ -234,12 +378,24 @@ func ProjectCylinderSlot
     slot_index : i32
     comp_id : u64
 yields ProjectedSlot
+    var eff_span : i32 = row_span
+    if eff_span < 1 then
+        eff_span = 1
+    elsif eff_span > 2 then
+        eff_span = 2
+    end
+    var default_hh : f64 = SlotHeightMeters() * 0.5
+    if use_half_row_grid and (eff_span == 1) then
+        default_hh = HalfRowHeightMeters() * 0.5
+    end
+
     if (vp_w <= 0) or (vp_h <= 0) then
         ret ProjectedSlot with
             visible = false, slot_index = slot_index, comp_id = comp_id,
             screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
             curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0,
-            rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
+            rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0,
+            row_span = eff_span, half_height_m = default_hh
         end
     end
 
@@ -251,7 +407,8 @@ yields ProjectedSlot
             screen_x = 16, screen_y = 24,
             screen_w = pw, screen_h = ph,
             curvature = 0.0, depth_m = 1.0, rel_yaw_deg = 0.0,
-            rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
+            rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0,
+            row_span = eff_span, half_height_m = default_hh
         end
     end
 
@@ -263,7 +420,8 @@ yields ProjectedSlot
             visible = false, slot_index = slot_index, comp_id = comp_id,
             screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
             curvature = 0.0, depth_m = 999.0, rel_yaw_deg = rel_yaw,
-            rel_yaw_rad = DegToRad(deg = rel_yaw), slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
+            rel_yaw_rad = DegToRad(deg = rel_yaw), slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0,
+            row_span = eff_span, half_height_m = default_hh
         end
     end
 
@@ -276,32 +434,48 @@ yields ProjectedSlot
             visible = false, slot_index = slot_index, comp_id = comp_id,
             screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
             curvature = 0.0, depth_m = 999.0, rel_yaw_deg = rel_yaw,
-            rel_yaw_rad = rel_rad, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
+            rel_yaw_rad = rel_rad, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0,
+            row_span = eff_span, half_height_m = default_hh
         end
     end
-
-    let mid_row = (row_count.ToF64() - 1.0) * 0.5
-    let wy = ((mid_row - row.ToF64()) * RowSpacingMeters()) - camera_y_m
 
     let half_w = vp_w.ToF64() * 0.5
     let half_h = vp_h.ToF64() * 0.5
     let focal = half_w / math.Tan(angle = DegToRad(deg = half_fov))
-
     let cx = half_w + ((vx / vz) * focal)
-    let cy = half_h - ((wy / vz) * focal)
     let proj_w = (SlotWidthMeters() / vz) * focal
-    // Strictly preserve 3:4 portrait aspect ratio (390:520 = 0.75) on screen.
-    let proj_h = proj_w * (4.0 / 3.0)
 
-    let sx = (cx - (proj_w * 0.5)).Floor().ToI32()
-    let sy = (cy - (proj_h * 0.5)).Floor().ToI32()
+    var wy : f64 = 0.0
+    var hh_m : f64 = SlotHeightMeters() * 0.5
+    var sx : i32 = (cx - (proj_w * 0.5)).Floor().ToI32()
+    var sy : i32 = 0
     var sw : i32 = proj_w.Floor().ToI32()
-    var sh : i32 = proj_h.Floor().ToI32()
+    var sh : i32 = 0
+
+    if use_half_row_grid then
+        let (yc_world, band_hh) = ComputeHalfRowBandY(row = row, row_span = eff_span)
+        wy = yc_world - camera_y_m
+        hh_m = band_hh
+        let y_top_px = half_h - (((wy + hh_m) / vz) * focal)
+        let y_bot_px = half_h - (((wy - hh_m) / vz) * focal)
+        sy = y_top_px.Floor().ToI32()
+        sh = (y_bot_px - y_top_px).Floor().ToI32()
+    else
+        let mid_row = (row_count.ToF64() - 1.0) * 0.5
+        wy = ((mid_row - row.ToF64()) * RowSpacingMeters()) - camera_y_m
+        hh_m = SlotHeightMeters() * 0.5
+        let cy = half_h - ((wy / vz) * focal)
+        // Strictly preserve 3:4 portrait aspect ratio (390:520 = 0.75) on screen.
+        let proj_h = proj_w * (4.0 / 3.0)
+        sy = (cy - (proj_h * 0.5)).Floor().ToI32()
+        sh = proj_h.Floor().ToI32()
+    end
+
     if sw < 24 then
         sw = 24
     end
-    if sh < 32 then
-        sh = 32
+    if sh < 24 then
+        sh = 24
     end
 
     // Subtle concave cylindrical curve amplitude (bounded within H3DC [-0.35, 0.35]).
@@ -322,7 +496,41 @@ yields ProjectedSlot
         slot_arc_rad = DegToRad(deg = SlotArcDeg())
         y_center_offset_m = wy
         focal_px = focal
+        row_span = eff_span
+        half_height_m = hh_m
     end
+end
+
+// Backward-compatible projection wrapper (legacy full-height 1-row slots).
+func ProjectCylinderSlot
+    col : i32
+    row : i32
+    row_count : i32
+    camera_yaw_deg : f64
+    camera_y_m : f64
+    camera_fov_deg : f64
+    device_profile : u8
+    phone_overview : bool
+    vp_w : i32
+    vp_h : i32
+    slot_index : i32
+    comp_id : u64
+yields ProjectedSlot
+    ret ProjectCylinderSlotWithSpan(
+        col = col,
+        row = row,
+        row_span = 1,
+        use_half_row_grid = false,
+        row_count = row_count,
+        camera_yaw_deg = camera_yaw_deg,
+        camera_y_m = camera_y_m,
+        camera_fov_deg = camera_fov_deg,
+        device_profile = device_profile,
+        phone_overview = phone_overview,
+        vp_w = vp_w,
+        vp_h = vp_h,
+        slot_index = slot_index,
+        comp_id = comp_id)
 end
 
 // Complete persistent 3D Atelier Gallery scene graph.
@@ -331,6 +539,7 @@ has
     active_gallery_id : u32
     gallery_count : u32
     row_count : i32
+    use_half_row_grid : bool
     camera_yaw_deg : f64
     camera_y_m : f64
     camera_fov_deg : f64
@@ -346,7 +555,7 @@ has
     input_lock_active : bool
     revision : u64
 
-    // Active drag-and-drop preview with single-neighbor displacement and exact snap-back.
+    // Active drag-and-drop preview with up to 2 displaced neighbors (for row_span 2 over 2x row_span 1) and exact snap-back.
     drag_active : bool
     drag_comp_idx : i32
     drag_orig_col : i32
@@ -356,6 +565,9 @@ has
     drag_displaced_idx : i32
     drag_displaced_orig_col : i32
     drag_displaced_orig_row : i32
+    drag_displaced2_idx : i32
+    drag_displaced2_orig_col : i32
+    drag_displaced2_orig_row : i32
 
     // Sparse RememberedSlot compartment table (16 slots).
     comp_active : Array[16, u8]
@@ -365,6 +577,7 @@ has
     comp_app_kind : Array[16, u8]
     comp_col : Array[16, i32]
     comp_row : Array[16, i32]
+    comp_row_span : Array[16, i32]
     comp_attention : Array[16, u8]
     comp_transit : Array[16, u8]
     comp_title_hash : Array[16, u64]
@@ -386,6 +599,22 @@ has
     sheet_w : Array[8, i32]
     sheet_h : Array[8, i32]
     next_sheet_id : u64
+
+    // Active Layer-2 beside-docked Annotation sheet metadata (private-by-default; never bumps Layer 1!).
+    annot_sheet_id : u64
+    annot_anchor_kind : u8
+    annot_anchor_id : u64
+    annot_owning_persona : u32
+    annot_is_private : bool
+    annot_pinned : bool
+
+    // Per-compartment non-focus-stealing Notification Drawers (4 simultaneous drawers, U2!).
+    notif_active : Array[4, u8]
+    notif_comp_id : Array[4, u64]
+    notif_severity : Array[4, u8]
+    notif_action_kind : Array[4, u8]
+    notif_code : Array[4, u16]
+    notif_target_id : Array[4, u64]
 
     func CompartmentCount yields i32
         var n : i32 = 0
@@ -433,6 +662,53 @@ has
         ret (true, comp_col[idx], comp_row[idx])
     end
 
+    func GetCompartmentSlotWithSpan
+        target_comp_id : u64
+    yields (bool, i32, i32, i32)
+        let idx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)
+        if idx < 0 then
+            ret (false, 0, 0, 0)
+        end
+        ret (true, comp_col[idx], comp_row[idx], comp_row_span[idx])
+    end
+
+    func HasAnyPairwiseOverlap
+        gallery_id : u32
+    yields bool
+        var i : i32 = 0
+        while i < 16 do
+            if comp_active[i] == 1u8 then
+                if comp_gallery_id[i] == gallery_id then
+                    var j : i32 = i + 1
+                    while j < 16 do
+                        if comp_active[j] == 1u8 then
+                            if comp_gallery_id[j] == gallery_id then
+                                if SlotsOverlap(
+                                    col_a = comp_col[i], row_a = comp_row[i], span_a = comp_row_span[i],
+                                    col_b = comp_col[j], row_b = comp_row[j], span_b = comp_row_span[j]) then
+                                    ret true
+                                end
+                            end
+                        end
+                        j = j + 1
+                    end
+                end
+            end
+            i = i + 1
+        end
+        ret false
+    end
+
+    func GetNotificationDrawer
+        target_comp_id : u64
+    yields (bool, u8, u8, u16, u64)
+        let nidx = FindNotifSlot(n_active = notif_active, n_comp_id = notif_comp_id, target_comp_id = target_comp_id)
+        if nidx < 0 then
+            ret (false, NotifSeverityInfo(), NotifActionNone(), 0u16, 0u64)
+        end
+        ret (true, notif_severity[nidx], notif_action_kind[nidx], notif_code[nidx], notif_target_id[nidx])
+    end
+
     func ProjectSlot
         slot_index : i32
         vp_w : i32
@@ -443,7 +719,8 @@ has
                 visible = false, slot_index = slot_index, comp_id = 0u64,
                 screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
                 curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0,
-                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
+                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0,
+                row_span = 1, half_height_m = SlotHeightMeters() * 0.5
             end
         end
         if (comp_active[slot_index] == 0u8) or (comp_gallery_id[slot_index] != active_gallery_id) then
@@ -451,7 +728,8 @@ has
                 visible = false, slot_index = slot_index, comp_id = 0u64,
                 screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
                 curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0,
-                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
+                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0,
+                row_span = 1, half_height_m = SlotHeightMeters() * 0.5
             end
         end
         let pid = comp_persona_id[slot_index]
@@ -460,12 +738,15 @@ has
                 visible = false, slot_index = slot_index, comp_id = comp_id[slot_index],
                 screen_x = 0, screen_y = 0, screen_w = 0, screen_h = 0,
                 curvature = 0.0, depth_m = 999.0, rel_yaw_deg = 180.0,
-                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0
+                rel_yaw_rad = 0.0, slot_arc_rad = 0.0, y_center_offset_m = 0.0, focal_px = 0.0,
+                row_span = comp_row_span[slot_index], half_height_m = SlotHeightMeters() * 0.5
             end
         end
-        ret ProjectCylinderSlot(
+        ret ProjectCylinderSlotWithSpan(
             col = comp_col[slot_index],
             row = comp_row[slot_index],
+            row_span = comp_row_span[slot_index],
+            use_half_row_grid = use_half_row_grid,
             row_count = row_count,
             camera_yaw_deg = camera_yaw_deg,
             camera_y_m = camera_y_m,
@@ -478,32 +759,57 @@ has
             comp_id = comp_id[slot_index])
     end
 
-    // Places a compartment at an explicit sparse RememberedSlot (rejects overlapping slot!).
-    mut func PlaceCompartment
+    // Switches scene into 4-row half-row band mode (row_span 1 = half-height, row_span 2 = full-height).
+    mut func EnableHalfRowGrid yields None
+        use_half_row_grid = true
+        row_count = MaxRowCount()
+        revision = revision + 1u64
+        ret
+    end
+
+    // Places a compartment at an explicit sparse RememberedSlot with variable row_span (1..2).
+    // Fail-closed: rejects invalid row_span, row + row_span > row_count, duplicate comp_id, or any overlapping slot!
+    mut func PlaceCompartmentWithSpan
         new_comp_id : u64
         gallery_id : u32
         persona_id_val : u32
         app_kind : u8
         col : i32
         row : i32
+        row_span : i32
         title_hash : u64
     yields u16
-        if (new_comp_id == 0u64) or ((row < 0) or (row >= row_count)) then
+        if new_comp_id == 0u64 then
+            ret ErrInvalidArgument()
+        end
+        if not IsValidColCoord(col = col) then
+            ret ErrInvalidArgument()
+        end
+        if (row_span < MinRowSpan()) or (row_span > MaxRowSpan()) then
+            ret ErrInvalidArgument()
+        end
+        if (row < 0) or (row >= row_count) then
+            ret ErrInvalidArgument()
+        end
+        if (row + row_span) > row_count then
             ret ErrInvalidArgument()
         end
         let dup = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = new_comp_id)
         if dup >= 0 then
             ret ErrSlotOverlap()
         end
-        let occ = FindCompartmentAtSlot(
+        let occ = FindOverlappingCompartment(
             active = comp_active,
             galleries = comp_gallery_id,
             cols = comp_col,
             rows = comp_row,
+            spans = comp_row_span,
             gallery_id = gallery_id,
             col = col,
             row = row,
-            ignore_idx = -1)
+            row_span = row_span,
+            ignore_idx_a = -1,
+            ignore_idx_b = -1)
         if occ >= 0 then
             ret ErrSlotOverlap()
         end
@@ -519,6 +825,72 @@ has
                 comp_app_kind[idx] = app_kind
                 comp_col[idx] = col
                 comp_row[idx] = row
+                comp_row_span[idx] = row_span
+                comp_attention[idx] = AttentionNone()
+                comp_transit[idx] = TransitLocal()
+                comp_title_hash[idx] = title_hash
+                if active_phone_comp_id == 0u64 then
+                    active_phone_comp_id = new_comp_id
+                end
+                revision = revision + 1u64
+                ret UxOk()
+            end
+            i = i + 1
+        end
+        ret ErrTableFull()
+    end
+
+    // Backward-compatible placement wrapper defaulting row_span = 1.
+    mut func PlaceCompartment
+        new_comp_id : u64
+        gallery_id : u32
+        persona_id_val : u32
+        app_kind : u8
+        col : i32
+        row : i32
+        title_hash : u64
+    yields u16
+        if new_comp_id == 0u64 then
+            ret ErrInvalidArgument()
+        end
+        if not IsValidColCoord(col = col) then
+            ret ErrInvalidArgument()
+        end
+        if (row < 0) or (row >= row_count) then
+            ret ErrInvalidArgument()
+        end
+        let dup = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = new_comp_id)
+        if dup >= 0 then
+            ret ErrSlotOverlap()
+        end
+        let occ = FindOverlappingCompartment(
+            active = comp_active,
+            galleries = comp_gallery_id,
+            cols = comp_col,
+            rows = comp_row,
+            spans = comp_row_span,
+            gallery_id = gallery_id,
+            col = col,
+            row = row,
+            row_span = 1,
+            ignore_idx_a = -1,
+            ignore_idx_b = -1)
+        if occ >= 0 then
+            ret ErrSlotOverlap()
+        end
+
+        var i : i32 = 0
+        while i < 16 do
+            if comp_active[i] == 0u8 then
+                let idx = i
+                comp_active[idx] = 1u8
+                comp_id[idx] = new_comp_id
+                comp_gallery_id[idx] = gallery_id
+                comp_persona_id[idx] = persona_id_val
+                comp_app_kind[idx] = app_kind
+                comp_col[idx] = col
+                comp_row[idx] = row
+                comp_row_span[idx] = 1
                 comp_attention[idx] = AttentionNone()
                 comp_transit[idx] = TransitLocal()
                 comp_title_hash[idx] = title_hash
@@ -603,12 +975,29 @@ has
                         if pidx >= 0 then
                             if comp_persona_id[pidx] == pid then
                                 let sidx = s
+                                if sheet_id[sidx] == annot_sheet_id then
+                                    annot_sheet_id = 0u64
+                                end
                                 sheet_active[sidx] = 0u8
                             end
                         end
                     end
                 end
                 s = s + 1
+            end
+            var n : i32 = 0
+            while n < 4 do
+                if notif_active[n] == 1u8 then
+                    let n_cid = notif_comp_id[n]
+                    let n_pidx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = n_cid)
+                    if n_pidx >= 0 then
+                        if comp_persona_id[n_pidx] == pid then
+                            let nidx = n
+                            notif_active[nidx] = 0u8
+                        end
+                    end
+                end
+                n = n + 1
             end
         end
 
@@ -656,11 +1045,17 @@ has
         end
         let c = comp_col[idx]
         let r = comp_row[idx]
+        let sp = comp_row_span[idx]
         let g = comp_gallery_id[idx]
         active_gallery_id = g
         camera_yaw_deg = WrapDeg180(deg = c.ToF64() * SlotPitchDeg())
-        let mid_row = (row_count.ToF64() - 1.0) * 0.5
-        camera_y_m = (mid_row - r.ToF64()) * RowSpacingMeters()
+        if use_half_row_grid then
+            let (yc_world, _) = ComputeHalfRowBandY(row = r, row_span = sp)
+            camera_y_m = yc_world
+        else
+            let mid_row = (row_count.ToF64() - 1.0) * 0.5
+            camera_y_m = (mid_row - r.ToF64()) * RowSpacingMeters()
+        end
         active_phone_comp_id = target_comp_id
         revision = revision + 1u64
         ret UxOk()
@@ -736,6 +1131,12 @@ has
         if vault_locked then
             ret ErrVaultLocked()
         end
+        if input_lock_active or drag_active then
+            ret ErrInputLocked()
+        end
+        if attenuation_card_active then
+            ret ErrPermissionDenied()
+        end
         let idx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)
         if idx < 0 then
             ret ErrNotFound()
@@ -751,14 +1152,17 @@ has
         drag_displaced_idx = -1
         drag_displaced_orig_col = 0
         drag_displaced_orig_row = 0
+        drag_displaced2_idx = -1
+        drag_displaced2_orig_col = 0
+        drag_displaced2_orig_row = 0
         input_lock_active = true
         revision = revision + 1u64
         ret UxOk()
     end
 
-    // Previews dragging to (dest_col, dest_row).
-    // If occupied, displaces the neighbor by +1 column (free slot); if destination later moves away
-    // so it no longer impinges on that neighbor's original slot, the neighbor snaps back EXACTLY!
+    // Previews dragging to (dest_col, dest_row) with variable row_span (1..2) pairwise non-overlap.
+    // Atomic: if displacing impinged neighbors fails (ErrSlotOverlap), restores the exact prior valid
+    // preview state so zero overlap holds unconditionally!
     mut func PreviewDrag
         dest_col : i32
         dest_row : i32
@@ -766,68 +1170,208 @@ has
         if not drag_active then
             ret ErrInvalidArgument()
         end
+        if not IsValidColCoord(col = dest_col) then
+            ret ErrInvalidArgument()
+        end
+        let d_idx = drag_comp_idx
+        if (d_idx < 0) or (d_idx >= 16) then
+            ret ErrInvalidArgument()
+        end
+        let drag_span = comp_row_span[d_idx]
         if (dest_row < 0) or (dest_row >= row_count) then
             ret ErrInvalidArgument()
         end
+        if (dest_row + drag_span) > row_count then
+            ret ErrInvalidArgument()
+        end
 
-        let d_idx = drag_comp_idx
         let g = comp_gallery_id[d_idx]
 
-        // 1. Always restore any previously displaced neighbor first so exact snap-back holds when we move away!
-        let prev_disp = drag_displaced_idx
-        if prev_disp >= 0 then
-            let orig_c = drag_displaced_orig_col
-            let orig_r = drag_displaced_orig_row
-            comp_col[prev_disp] = orig_c
-            comp_row[prev_disp] = orig_r
+        // 0. Snapshot prior valid preview state for atomic rollback on ErrSlotOverlap!
+        let prev_d_col = comp_col[d_idx]
+        let prev_d_row = comp_row[d_idx]
+        let prev_disp1 = drag_displaced_idx
+        let prev_disp1_orig_c = drag_displaced_orig_col
+        let prev_disp1_orig_r = drag_displaced_orig_row
+        var prev_disp1_cur_c : i32 = 0
+        var prev_disp1_cur_r : i32 = 0
+        if prev_disp1 >= 0 then
+            prev_disp1_cur_c = comp_col[prev_disp1]
+            prev_disp1_cur_r = comp_row[prev_disp1]
+        end
+        let prev_disp2 = drag_displaced2_idx
+        let prev_disp2_orig_c = drag_displaced2_orig_col
+        let prev_disp2_orig_r = drag_displaced2_orig_row
+        var prev_disp2_cur_c : i32 = 0
+        var prev_disp2_cur_r : i32 = 0
+        if prev_disp2 >= 0 then
+            prev_disp2_cur_c = comp_col[prev_disp2]
+            prev_disp2_cur_r = comp_row[prev_disp2]
+        end
+
+        // 1. Restore any previously displaced neighbors first so exact snap-back holds when we move away!
+        if prev_disp2 >= 0 then
+            comp_col[prev_disp2] = prev_disp2_orig_c
+            comp_row[prev_disp2] = prev_disp2_orig_r
+            drag_displaced2_idx = -1
+        end
+        if prev_disp1 >= 0 then
+            comp_col[prev_disp1] = prev_disp1_orig_c
+            comp_row[prev_disp1] = prev_disp1_orig_r
             drag_displaced_idx = -1
         end
 
-        // 2. Check whether (dest_col, dest_row) impinges on another compartment.
-        let occ = FindCompartmentAtSlot(
+        // 2. Check whether (dest_col, dest_row, drag_span) impinges on 1 or 2 compartments.
+        let occ1 = FindOverlappingCompartment(
             active = comp_active,
             galleries = comp_gallery_id,
             cols = comp_col,
             rows = comp_row,
+            spans = comp_row_span,
             gallery_id = g,
             col = dest_col,
             row = dest_row,
-            ignore_idx = d_idx)
+            row_span = drag_span,
+            ignore_idx_a = d_idx,
+            ignore_idx_b = -1)
 
-        if occ >= 0 then
-            // Find nearest free shift (+1, -1, +2, -2) to displace neighbor cleanly without clumping.
-            let occ_c = comp_col[occ]
-            let occ_r = comp_row[occ]
+        if occ1 >= 0 then
+            let occ2 = FindOverlappingCompartment(
+                active = comp_active,
+                galleries = comp_gallery_id,
+                cols = comp_col,
+                rows = comp_row,
+                spans = comp_row_span,
+                gallery_id = g,
+                col = dest_col,
+                row = dest_row,
+                row_span = drag_span,
+                ignore_idx_a = d_idx,
+                ignore_idx_b = occ1)
+
+            // Displace first overlapping neighbor (occ1) to nearest free column (+1, -1, +2, -2, +3, -3, +4, -4).
+            let occ1_c = comp_col[occ1]
+            let occ1_r = comp_row[occ1]
+            let occ1_sp = comp_row_span[occ1]
             var shift : i32 = 1
-            var placed_disp : bool = false
-            while (shift <= 4) and (not placed_disp) do
-                let cand_r = occ_c + shift
-                let hit_r = FindCompartmentAtSlot(
-                    active = comp_active, galleries = comp_gallery_id, cols = comp_col, rows = comp_row,
-                    gallery_id = g, col = cand_r, row = occ_r, ignore_idx = d_idx)
-                if hit_r < 0 then
-                    drag_displaced_idx = occ
-                    drag_displaced_orig_col = occ_c
-                    drag_displaced_orig_row = occ_r
-                    comp_col[occ] = cand_r
-                    placed_disp = true
-                else
-                    let cand_l = occ_c - shift
-                    let hit_l = FindCompartmentAtSlot(
-                        active = comp_active, galleries = comp_gallery_id, cols = comp_col, rows = comp_row,
-                        gallery_id = g, col = cand_l, row = occ_r, ignore_idx = d_idx)
-                    if hit_l < 0 then
-                        drag_displaced_idx = occ
-                        drag_displaced_orig_col = occ_c
-                        drag_displaced_orig_row = occ_r
-                        comp_col[occ] = cand_l
-                        placed_disp = true
+            var placed1 : bool = false
+            while (shift <= 4) and (not placed1) do
+                let cand_r = occ1_c + shift
+                if IsValidColCoord(col = cand_r) then
+                    let hit_r = FindOverlappingCompartment(
+                        active = comp_active, galleries = comp_gallery_id, cols = comp_col, rows = comp_row, spans = comp_row_span,
+                        gallery_id = g, col = cand_r, row = occ1_r, row_span = occ1_sp, ignore_idx_a = d_idx, ignore_idx_b = occ1)
+                    if (hit_r < 0) and (not SlotsOverlap(col_a = cand_r, row_a = occ1_r, span_a = occ1_sp, col_b = dest_col, row_b = dest_row, span_b = drag_span)) then
+                        drag_displaced_idx = occ1
+                        drag_displaced_orig_col = occ1_c
+                        drag_displaced_orig_row = occ1_r
+                        comp_col[occ1] = cand_r
+                        placed1 = true
+                    end
+                end
+                if not placed1 then
+                    let cand_l = occ1_c - shift
+                    if IsValidColCoord(col = cand_l) then
+                        let hit_l = FindOverlappingCompartment(
+                            active = comp_active, galleries = comp_gallery_id, cols = comp_col, rows = comp_row, spans = comp_row_span,
+                            gallery_id = g, col = cand_l, row = occ1_r, row_span = occ1_sp, ignore_idx_a = d_idx, ignore_idx_b = occ1)
+                        if (hit_l < 0) and (not SlotsOverlap(col_a = cand_l, row_a = occ1_r, span_a = occ1_sp, col_b = dest_col, row_b = dest_row, span_b = drag_span)) then
+                            drag_displaced_idx = occ1
+                            drag_displaced_orig_col = occ1_c
+                            drag_displaced_orig_row = occ1_r
+                            comp_col[occ1] = cand_l
+                            placed1 = true
+                        end
                     end
                 end
                 shift = shift + 1
             end
-            if not placed_disp then
+            if not placed1 then
+                // Atomic rollback to prior valid preview state!
+                if prev_disp1 >= 0 then
+                    comp_col[prev_disp1] = prev_disp1_cur_c
+                    comp_row[prev_disp1] = prev_disp1_cur_r
+                    drag_displaced_idx = prev_disp1
+                    drag_displaced_orig_col = prev_disp1_orig_c
+                    drag_displaced_orig_row = prev_disp1_orig_r
+                end
+                if prev_disp2 >= 0 then
+                    comp_col[prev_disp2] = prev_disp2_cur_c
+                    comp_row[prev_disp2] = prev_disp2_cur_r
+                    drag_displaced2_idx = prev_disp2
+                    drag_displaced2_orig_col = prev_disp2_orig_c
+                    drag_displaced2_orig_row = prev_disp2_orig_r
+                end
+                comp_col[d_idx] = prev_d_col
+                comp_row[d_idx] = prev_d_row
+                drag_preview_col = prev_d_col
+                drag_preview_row = prev_d_row
                 ret ErrSlotOverlap()
+            end
+
+            // If a second stacked half-height neighbor (occ2) also overlapped, displace it cleanly as well!
+            if occ2 >= 0 then
+                let occ2_c = comp_col[occ2]
+                let occ2_r = comp_row[occ2]
+                let occ2_sp = comp_row_span[occ2]
+                var shift2 : i32 = 1
+                var placed2 : bool = false
+                while (shift2 <= 4) and (not placed2) do
+                    let cand_r2 = occ2_c + shift2
+                    if IsValidColCoord(col = cand_r2) then
+                        let hit_r2 = FindOverlappingCompartment(
+                            active = comp_active, galleries = comp_gallery_id, cols = comp_col, rows = comp_row, spans = comp_row_span,
+                            gallery_id = g, col = cand_r2, row = occ2_r, row_span = occ2_sp, ignore_idx_a = d_idx, ignore_idx_b = occ2)
+                        if (hit_r2 < 0) and (not SlotsOverlap(col_a = cand_r2, row_a = occ2_r, span_a = occ2_sp, col_b = dest_col, row_b = dest_row, span_b = drag_span)) then
+                            drag_displaced2_idx = occ2
+                            drag_displaced2_orig_col = occ2_c
+                            drag_displaced2_orig_row = occ2_r
+                            comp_col[occ2] = cand_r2
+                            placed2 = true
+                        end
+                    end
+                    if not placed2 then
+                        let cand_l2 = occ2_c - shift2
+                        if IsValidColCoord(col = cand_l2) then
+                            let hit_l2 = FindOverlappingCompartment(
+                                active = comp_active, galleries = comp_gallery_id, cols = comp_col, rows = comp_row, spans = comp_row_span,
+                                gallery_id = g, col = cand_l2, row = occ2_r, row_span = occ2_sp, ignore_idx_a = d_idx, ignore_idx_b = occ2)
+                            if (hit_l2 < 0) and (not SlotsOverlap(col_a = cand_l2, row_a = occ2_r, span_a = occ2_sp, col_b = dest_col, row_b = dest_row, span_b = drag_span)) then
+                                drag_displaced2_idx = occ2
+                                drag_displaced2_orig_col = occ2_c
+                                drag_displaced2_orig_row = occ2_r
+                                comp_col[occ2] = cand_l2
+                                placed2 = true
+                            end
+                        end
+                    end
+                    shift2 = shift2 + 1
+                end
+                if not placed2 then
+                    // Roll back occ1 AND atomically restore prior valid preview state!
+                    comp_col[occ1] = occ1_c
+                    comp_row[occ1] = occ1_r
+                    drag_displaced_idx = -1
+                    if prev_disp1 >= 0 then
+                        comp_col[prev_disp1] = prev_disp1_cur_c
+                        comp_row[prev_disp1] = prev_disp1_cur_r
+                        drag_displaced_idx = prev_disp1
+                        drag_displaced_orig_col = prev_disp1_orig_c
+                        drag_displaced_orig_row = prev_disp1_orig_r
+                    end
+                    if prev_disp2 >= 0 then
+                        comp_col[prev_disp2] = prev_disp2_cur_c
+                        comp_row[prev_disp2] = prev_disp2_cur_r
+                        drag_displaced2_idx = prev_disp2
+                        drag_displaced2_orig_col = prev_disp2_orig_c
+                        drag_displaced2_orig_row = prev_disp2_orig_r
+                    end
+                    comp_col[d_idx] = prev_d_col
+                    comp_row[d_idx] = prev_d_row
+                    drag_preview_col = prev_d_col
+                    drag_preview_row = prev_d_row
+                    ret ErrSlotOverlap()
+                end
             end
         end
 
@@ -847,12 +1391,13 @@ has
         drag_active = false
         drag_comp_idx = -1
         drag_displaced_idx = -1
+        drag_displaced2_idx = -1
         input_lock_active = false
         revision = revision + 1u64
         ret UxOk()
     end
 
-    // Cancels active drag (Esc): restores BOTH the dragged compartment and any displaced neighbor exactly!
+    // Cancels active drag (Esc): restores the dragged compartment AND all displaced neighbors exactly!
     mut func CancelDrag yields u16
         if not drag_active then
             ret UxOk()
@@ -864,6 +1409,13 @@ has
             comp_col[d_idx] = oc
             comp_row[d_idx] = orow
         end
+        let prev_disp2 = drag_displaced2_idx
+        if prev_disp2 >= 0 then
+            let dc2 = drag_displaced2_orig_col
+            let dr2 = drag_displaced2_orig_row
+            comp_col[prev_disp2] = dc2
+            comp_row[prev_disp2] = dr2
+        end
         let prev_disp = drag_displaced_idx
         if prev_disp >= 0 then
             let dc = drag_displaced_orig_col
@@ -874,7 +1426,243 @@ has
         drag_active = false
         drag_comp_idx = -1
         drag_displaced_idx = -1
+        drag_displaced2_idx = -1
         input_lock_active = false
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Opens a non-focus-stealing per-compartment Notification Drawer (Invariant U2: NEVER changes focused_comp_id!).
+    mut func OpenNotificationDrawer
+        target_comp_id : u64
+        severity : u8
+        action_kind : u8
+        code : u16
+        target_id : u64
+    yields u16
+        if vault_locked then
+            ret ErrVaultLocked()
+        end
+        if input_lock_active then
+            ret ErrInputLocked()
+        end
+        if (severity > NotifSeverityError()) or (action_kind > NotifActionOpenAttenuation()) then
+            ret ErrInvalidArgument()
+        end
+        let cidx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)
+        if cidx < 0 then
+            ret ErrNotFound()
+        end
+        let existing = FindNotifSlot(n_active = notif_active, n_comp_id = notif_comp_id, target_comp_id = target_comp_id)
+        if existing >= 0 then
+            notif_severity[existing] = severity
+            notif_action_kind[existing] = action_kind
+            notif_code[existing] = code
+            notif_target_id[existing] = target_id
+            revision = revision + 1u64
+            ret UxOk()
+        end
+        var i : i32 = 0
+        while i < 4 do
+            if notif_active[i] == 0u8 then
+                let idx = i
+                notif_active[idx] = 1u8
+                notif_comp_id[idx] = target_comp_id
+                notif_severity[idx] = severity
+                notif_action_kind[idx] = action_kind
+                notif_code[idx] = code
+                notif_target_id[idx] = target_id
+                revision = revision + 1u64
+                ret UxOk()
+            end
+            i = i + 1
+        end
+        ret ErrTableFull()
+    end
+
+    // Dismisses a compartment's Notification Drawer WITHOUT changing focused_comp_id (Invariant U2!).
+    mut func DismissNotificationDrawer
+        target_comp_id : u64
+    yields u16
+        if vault_locked then
+            ret ErrVaultLocked()
+        end
+        if input_lock_active then
+            ret ErrInputLocked()
+        end
+        let existing = FindNotifSlot(n_active = notif_active, n_comp_id = notif_comp_id, target_comp_id = target_comp_id)
+        if existing < 0 then
+            ret ErrNotFound()
+        end
+        notif_active[existing] = 0u8
+        notif_comp_id[existing] = 0u64
+        notif_action_kind[existing] = NotifActionNone()
+        notif_code[existing] = 0u16
+        notif_target_id[existing] = 0u64
+        revision = revision + 1u64
+        ret UxOk()
+    end
+
+    // Opens a Layer-2 beside-docked private-by-default Annotation sheet anchored to a Directory/Doc/Contact/Message item.
+    // STRICTLY occludes neighbors on Layer 2 without ever shifting or mutating any Layer-1 compartment slot (U1)!
+    mut func OpenAnnotationSheet
+        parent_comp_id : u64
+        anchor_kind : u8
+        anchor_id : u64
+        owning_persona : u32
+        dock : u8
+        x : i32
+        y : i32
+        w : i32
+        h : i32
+    yields (u16, u64)
+        if vault_locked then
+            ret (ErrVaultLocked(), 0u64)
+        end
+        if input_lock_active or drag_active then
+            ret (ErrInputLocked(), 0u64)
+        end
+        if attenuation_card_active then
+            ret (ErrPermissionDenied(), 0u64)
+        end
+        if ((owning_persona == 0u32) or (anchor_kind == AnchorKindNone())) or ((anchor_kind > AnchorKindMessageRow()) or ((w <= 0) or (h <= 0))) then
+            ret (ErrInvalidArgument(), 0u64)
+        end
+        let pidx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = parent_comp_id)
+        if pidx < 0 then
+            ret (ErrNotFound(), 0u64)
+        end
+        // Close any previous transient Annotation sheet so only one active Layer-2 Annotation sheet is docked.
+        var k : i32 = 0
+        while k < 8 do
+            if sheet_active[k] == 1u8 then
+                if sheet_kind[k] == SheetKindAnnotation() then
+                    let kidx = k
+                    sheet_active[kidx] = 0u8
+                end
+            end
+            k = k + 1
+        end
+        var i : i32 = 0
+        while i < 8 do
+            if sheet_active[i] == 0u8 then
+                let idx = i
+                let sid = next_sheet_id
+                next_sheet_id = next_sheet_id + 1u64
+                sheet_active[idx] = 1u8
+                sheet_id[idx] = sid
+                sheet_parent_comp_id[idx] = parent_comp_id
+                sheet_kind[idx] = SheetKindAnnotation()
+                sheet_dock[idx] = dock
+                sheet_x[idx] = x
+                sheet_y[idx] = y
+                sheet_w[idx] = w
+                sheet_h[idx] = h
+                annot_sheet_id = sid
+                annot_anchor_kind = anchor_kind
+                annot_anchor_id = anchor_id
+                annot_owning_persona = owning_persona
+                annot_is_private = true
+                annot_pinned = false
+                revision = revision + 1u64
+                ret (UxOk(), sid)
+            end
+            i = i + 1
+        end
+        ret (ErrTableFull(), 0u64)
+    end
+
+    // Promotes the active Layer-2 Annotation sheet into a permanent Layer-1 Gallery compartment without overlap!
+    mut func PinAnnotationSheetToSlot
+        new_comp_id : u64
+        dest_col : i32
+        dest_row : i32
+        dest_row_span : i32
+    yields u16
+        if vault_locked then
+            ret ErrVaultLocked()
+        end
+        if input_lock_active or drag_active then
+            ret ErrInputLocked()
+        end
+        if attenuation_card_active then
+            ret ErrPermissionDenied()
+        end
+        if annot_sheet_id == 0u64 then
+            ret ErrNotFound()
+        end
+        if new_comp_id == 0u64 then
+            ret ErrInvalidArgument()
+        end
+        if not IsValidColCoord(col = dest_col) then
+            ret ErrInvalidArgument()
+        end
+        if (dest_row_span < MinRowSpan()) or (dest_row_span > MaxRowSpan()) then
+            ret ErrInvalidArgument()
+        end
+        if (dest_row < 0) or (dest_row >= row_count) then
+            ret ErrInvalidArgument()
+        end
+        if (dest_row + dest_row_span) > row_count then
+            ret ErrInvalidArgument()
+        end
+        let dup = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = new_comp_id)
+        if dup >= 0 then
+            ret ErrSlotOverlap()
+        end
+        let occ = FindOverlappingCompartment(
+            active = comp_active,
+            galleries = comp_gallery_id,
+            cols = comp_col,
+            rows = comp_row,
+            spans = comp_row_span,
+            gallery_id = active_gallery_id,
+            col = dest_col,
+            row = dest_row,
+            row_span = dest_row_span,
+            ignore_idx_a = -1,
+            ignore_idx_b = -1)
+        if occ >= 0 then
+            ret ErrSlotOverlap()
+        end
+
+        var placed : bool = false
+        var i : i32 = 0
+        while (i < 16) and (not placed) do
+            if comp_active[i] == 0u8 then
+                let idx = i
+                comp_active[idx] = 1u8
+                comp_id[idx] = new_comp_id
+                comp_gallery_id[idx] = active_gallery_id
+                comp_persona_id[idx] = annot_owning_persona
+                comp_app_kind[idx] = AppKindAnnotation()
+                comp_col[idx] = dest_col
+                comp_row[idx] = dest_row
+                comp_row_span[idx] = dest_row_span
+                comp_attention[idx] = AttentionNone()
+                comp_transit[idx] = TransitLocal()
+                comp_title_hash[idx] = annot_anchor_id
+                placed = true
+            end
+            i = i + 1
+        end
+        if not placed then
+            ret ErrTableFull()
+        end
+
+        let target_sid = annot_sheet_id
+        var s : i32 = 0
+        while s < 8 do
+            if sheet_active[s] == 1u8 then
+                if sheet_id[s] == target_sid then
+                    let sidx = s
+                    sheet_active[sidx] = 0u8
+                end
+            end
+            s = s + 1
+        end
+        annot_sheet_id = 0u64
+        annot_pinned = true
         revision = revision + 1u64
         ret UxOk()
     end
@@ -924,11 +1712,16 @@ has
     yields u16
         var i : i32 = 0
         while i < 8 do
-            if (sheet_active[i] == 1u8) and (sheet_id[i] == target_sheet_id) then
-                let idx = i
-                sheet_active[idx] = 0u8
-                revision = revision + 1u64
-                ret UxOk()
+            if sheet_active[i] == 1u8 then
+                if sheet_id[i] == target_sheet_id then
+                    let idx = i
+                    sheet_active[idx] = 0u8
+                    if target_sheet_id == annot_sheet_id then
+                        annot_sheet_id = 0u64
+                    end
+                    revision = revision + 1u64
+                    ret UxOk()
+                end
             end
             i = i + 1
         end
@@ -942,6 +1735,7 @@ has
             sheet_active[idx] = 0u8
             i = i + 1
         end
+        annot_sheet_id = 0u64
         revision = revision + 1u64
         ret
     end
@@ -951,7 +1745,7 @@ has
     yields None
         vault_locked = locked
         if locked then
-            // If locking mid-drag, restore BOTH dragged compartment and displaced neighbor to original slots!
+            // If locking mid-drag, restore the dragged compartment AND all displaced neighbors to original slots!
             if drag_active then
                 let d_idx = drag_comp_idx
                 let oc = drag_orig_col
@@ -959,6 +1753,13 @@ has
                 if d_idx >= 0 then
                     comp_col[d_idx] = oc
                     comp_row[d_idx] = orow
+                end
+                let prev_disp2 = drag_displaced2_idx
+                if prev_disp2 >= 0 then
+                    let dc2 = drag_displaced2_orig_col
+                    let dr2 = drag_displaced2_orig_row
+                    comp_col[prev_disp2] = dc2
+                    comp_row[prev_disp2] = dr2
                 end
                 let prev_disp = drag_displaced_idx
                 if prev_disp >= 0 then
@@ -974,48 +1775,40 @@ has
             drag_active = false
             drag_comp_idx = -1
             drag_displaced_idx = -1
+            drag_displaced2_idx = -1
             input_lock_active = false
+            annot_sheet_id = 0u64
             var i : i32 = 0
             while i < 8 do
                 let idx = i
                 sheet_active[idx] = 0u8
                 i = i + 1
             end
+            var n : i32 = 0
+            while n < 4 do
+                let nidx = n
+                notif_active[nidx] = 0u8
+                n = n + 1
+            end
         end
         revision = revision + 1u64
         ret
     end
 
-    // Encodes canonical "HGAL" v1 binary snapshot directly into UxDmaBuf.
-    // Layout:
-    //   Header (48 bytes):
-    //     [0..4]   magic "HGAL" (0x4C414748)
-    //     [4..6]   version = 1 (u16)
-    //     [6]      device_profile (u8)
-    //     [7]      theme_kind (u8)
-    //     [8..12]  active_gallery_id (u32)
-    //     [12..16] gallery_count (u32)
-    //     [16..20] row_count (i32)
-    //     [20..24] camera_yaw_deg (f32)
-    //     [24..28] camera_y_m (f32)
-    //     [28..32] camera_fov_deg (f32)
-    //     [32..40] focused_comp_id (u64)
-    //     [40..44] comp_count (u32)
-    //     [44..48] persona_count (u32)
-    //   Compartment records (36 bytes each):
-    //     comp_id(8), gallery_id(4), persona_id(4), col(4), row(4),
-    //     app_kind(1), attention(1), transit(1), pad(1), title_hash(8)
-    //   Persona filter records (8 bytes each):
-    //     persona_id(4), visible(1), muted(1), pad(2)
+    // Encodes canonical "HGAL" binary snapshot (v1 for legacy scenes, v2 with row_span in byte [27] for half-row grid) directly into UxDmaBuf.
     func EncodeHgalSnapshot
         buf : hw.UxDmaBuf
         offset : u32
     yields (u16, u32)
         var c_count : u32 = 0u32
+        var has_span2 : bool = false
         var i : i32 = 0
         while i < 16 do
             if comp_active[i] == 1u8 then
                 c_count = c_count + 1u32
+                if comp_row_span[i] > 1 then
+                    has_span2 = true
+                end
             end
             i = i + 1
         end
@@ -1033,8 +1826,13 @@ has
             ret (ErrInvalidArgument(), 0u32)
         end
 
+        var ver : u16 = HgalVersion1()
+        if use_half_row_grid or has_span2 then
+            ver = HgalVersion2()
+        end
+
         let s0 = buf.StoreU32(offset = offset + 0u32, value = HgalMagic())
-        let s1 = buf.StoreU16Le(offset = offset + 4u32, value = HgalVersion1())
+        let s1 = buf.StoreU16Le(offset = offset + 4u32, value = ver)
         let s2 = buf.StoreU8(offset = offset + 6u32, value = device_profile)
         let s3 = buf.StoreU8(offset = offset + 7u32, value = theme_kind)
         let s4 = buf.StoreU32(offset = offset + 8u32, value = active_gallery_id)
@@ -1056,6 +1854,10 @@ has
         while i < 16 do
             if comp_active[i] == 1u8 then
                 let idx = i
+                var span_byte : u8 = 0u8
+                if ver == HgalVersion2() then
+                    span_byte = comp_row_span[idx].ToU8()
+                end
                 let w0 = buf.StoreU64(offset = cursor + 0u32, value = comp_id[idx])
                 let w1 = buf.StoreU32(offset = cursor + 8u32, value = comp_gallery_id[idx])
                 let w2 = buf.StoreU32(offset = cursor + 12u32, value = comp_persona_id[idx])
@@ -1064,7 +1866,7 @@ has
                 let w5 = buf.StoreU8(offset = cursor + 24u32, value = comp_app_kind[idx])
                 let w6 = buf.StoreU8(offset = cursor + 25u32, value = comp_attention[idx])
                 let w7 = buf.StoreU8(offset = cursor + 26u32, value = comp_transit[idx])
-                let w8 = buf.StoreU8(offset = cursor + 27u32, value = 0u8)
+                let w8 = buf.StoreU8(offset = cursor + 27u32, value = span_byte)
                 let w9 = buf.StoreU64(offset = cursor + 28u32, value = comp_title_hash[idx])
                 if ((((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7))) + (w8 + w9)) != 0u64 then
                     ret (ErrInvalidArgument(), 0u32)
@@ -1099,6 +1901,7 @@ func NewGalleryScene yields mut GalleryScene
         active_gallery_id = 0u32
         gallery_count = 3u32
         row_count = DefaultRowCount()
+        use_half_row_grid = false
         camera_yaw_deg = 0.0
         camera_y_m = 0.0
         camera_fov_deg = DefaultCameraFovDeg()
@@ -1122,6 +1925,9 @@ func NewGalleryScene yields mut GalleryScene
         drag_displaced_idx = -1
         drag_displaced_orig_col = 0
         drag_displaced_orig_row = 0
+        drag_displaced2_idx = -1
+        drag_displaced2_orig_col = 0
+        drag_displaced2_orig_row = 0
         comp_active = [0u8; 16]
         comp_id = [0u64; 16]
         comp_gallery_id = [0u32; 16]
@@ -1129,6 +1935,7 @@ func NewGalleryScene yields mut GalleryScene
         comp_app_kind = [0u8; 16]
         comp_col = [0; 16]
         comp_row = [0; 16]
+        comp_row_span = [1; 16]
         comp_attention = [0u8; 16]
         comp_transit = [0u8; 16]
         comp_title_hash = [0u64; 16]
@@ -1146,11 +1953,79 @@ func NewGalleryScene yields mut GalleryScene
         sheet_w = [0; 8]
         sheet_h = [0; 8]
         next_sheet_id = 1u64
+        annot_sheet_id = 0u64
+        annot_anchor_kind = AnchorKindNone()
+        annot_anchor_id = 0u64
+        annot_owning_persona = 0u32
+        annot_is_private = true
+        annot_pinned = false
+        notif_active = [0u8; 4]
+        notif_comp_id = [0u64; 4]
+        notif_severity = [0u8; 4]
+        notif_action_kind = [0u8; 4]
+        notif_code = [0u16; 4]
+        notif_target_id = [0u64; 4]
     end
 end
 
-// Decodes and strictly validates an "HGAL" v1 binary snapshot from UxDmaBuf.
-// Rejects bad magic, unsupported version, non-finite camera floats, truncated payloads, or overlapping slots.
+func NewAtelierGalleryScene yields mut GalleryScene
+    var sc = NewGalleryScene()
+    sc.EnableHalfRowGrid()
+    ret sc
+end
+
+// Seeds the canonical 4-compartment Option C Initial Gallery (SPEC-UX-INITIAL-GALLERY Section 3):
+//   System (-1, 0, 1), Directory (-1, 1, 1), Documentation (0, 0, 2) [focused], Contacts (+1, 0, 2).
+func SeedInitialAtelierGallery
+    scene : borrow! GalleryScene
+    gallery_id : u32
+    owner_persona_id : u32
+yields u16
+    if (owner_persona_id == 0u32) or (gallery_id >= scene.gallery_count) then
+        ret ErrInvalidArgument()
+    end
+    scene.EnableHalfRowGrid()
+    scene.active_gallery_id = gallery_id
+    scene.camera_yaw_deg = 0.0
+    scene.camera_y_m = 0.0
+    scene.camera_fov_deg = DefaultCameraFovDeg()
+
+    let s1 = scene.PlaceCompartmentWithSpan(
+        new_comp_id = 1u64, gallery_id = gallery_id, persona_id_val = owner_persona_id,
+        app_kind = AppKindSystem(), col = -1, row = 0, row_span = 1, title_hash = 0x5359_5354u64)
+    if s1 != UxOk() then
+        ret s1
+    end
+    let s2 = scene.PlaceCompartmentWithSpan(
+        new_comp_id = 2u64, gallery_id = gallery_id, persona_id_val = owner_persona_id,
+        app_kind = AppKindDirectory(), col = -1, row = 1, row_span = 1, title_hash = 0x4449_5245u64)
+    if s2 != UxOk() then
+        ret s2
+    end
+    let s3 = scene.PlaceCompartmentWithSpan(
+        new_comp_id = 3u64, gallery_id = gallery_id, persona_id_val = owner_persona_id,
+        app_kind = AppKindDocumentation(), col = 0, row = 0, row_span = 2, title_hash = 0x444F_4353u64)
+    if s3 != UxOk() then
+        ret s3
+    end
+    let s4 = scene.PlaceCompartmentWithSpan(
+        new_comp_id = 4u64, gallery_id = gallery_id, persona_id_val = owner_persona_id,
+        app_kind = AppKindContactsV2(), col = 1, row = 0, row_span = 2, title_hash = 0x434F_4E54u64)
+    if s4 != UxOk() then
+        ret s4
+    end
+
+    if scene.HasAnyPairwiseOverlap(gallery_id = gallery_id) then
+        ret ErrSlotOverlap()
+    end
+    scene.focused_comp_id = 3u64
+    scene.revision = scene.revision + 1u64
+    ret UxOk()
+end
+
+// Decodes and strictly validates an "HGAL" v1 or v2 binary snapshot from UxDmaBuf.
+// v1 decodes cleanly in legacy mode (row_span = 1); v2 restores variable row_span (1..2) & half-row grid mode!
+// Rejects bad magic, unsupported version, invalid row_span, non-finite floats, truncated payloads, or overlapping slots.
 func DecodeHgalSnapshot
     buf : hw.UxDmaBuf
     offset : u32
@@ -1175,7 +2050,8 @@ yields (u16, mut GalleryScene)
     let c_count = buf.LoadU32(offset = offset + 40u32)
     let p_count = buf.LoadU32(offset = offset + 44u32)
 
-    if ((magic != HgalMagic()) or (ver != HgalVersion1())) or ((prof > DeviceProfilePhone()) or (theme > ThemeHighContrast())) then
+    let ver_ok = (ver == HgalVersion1()) or (ver == HgalVersion2())
+    if ((magic != HgalMagic()) or (not ver_ok)) or ((prof > DeviceProfilePhone()) or (theme > ThemeHighContrast())) then
         ret (ErrInvalidArgument(), empty_scene)
     end
     if ((g_count == 0u32) or (active_g >= g_count)) or ((rows < 1) or (rows > MaxRowCount())) then
@@ -1197,6 +2073,7 @@ yields (u16, mut GalleryScene)
     scene.active_gallery_id = active_g
     scene.gallery_count = g_count
     scene.row_count = rows
+    scene.use_half_row_grid = (ver == HgalVersion2())
     scene.device_profile = prof
     scene.theme_kind = theme
     scene.camera_yaw_deg = WrapDeg180(deg = hw.F32BitsToF64(bits = yaw_bits))
@@ -1216,19 +2093,29 @@ yields (u16, mut GalleryScene)
         let ak = buf.LoadU8(offset = cursor + 24u32)
         let att = buf.LoadU8(offset = cursor + 25u32)
         let tr = buf.LoadU8(offset = cursor + 26u32)
+        let span_raw = buf.LoadU8(offset = cursor + 27u32)
         let th = buf.LoadU64(offset = cursor + 28u32)
 
-        if ((cg >= g_count) or (att > AttentionActionRequired())) or (tr > TransitMigrating()) then
+        if ((cg >= g_count) or (att > AttentionActionRequired())) or ((tr > TransitMigrating()) or (not IsValidColCoord(col = col))) then
             ret (ErrInvalidArgument(), empty_scene)
         end
 
-        let st = scene.PlaceCompartment(
+        var rspan : i32 = 1
+        if ver == HgalVersion2() then
+            rspan = span_raw.ToI32()
+            if (rspan < MinRowSpan()) or (rspan > MaxRowSpan()) then
+                ret (ErrInvalidArgument(), empty_scene)
+            end
+        end
+
+        let st = scene.PlaceCompartmentWithSpan(
             new_comp_id = cid,
             gallery_id = cg,
             persona_id_val = cp,
             app_kind = ak,
             col = col,
             row = row,
+            row_span = rspan,
             title_hash = th)
         if st != UxOk() then
             ret (st, empty_scene)

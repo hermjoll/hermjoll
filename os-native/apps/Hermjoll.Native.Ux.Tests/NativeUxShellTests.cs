@@ -927,4 +927,629 @@ public sealed class NativeUxShellTests
 
         Assert.True(distinctR.Count >= 24, $"Expected smooth bilinear anti-aliased glyph pixels (>= 24 distinct R values), got {distinctR.Count}.");
     }
+
+    private static byte[] BuildTestHsdfAtlas(bool monospace)
+    {
+        const uint magic = 0x4644_5348u; // "HSDF"
+        const ushort tileSize = 32;
+        const ushort upem = 1000;
+        const ushort glyphCount = 96;
+        const uint metricsOff = 32u;
+        const uint tilesOff = 32u + (glyphCount * 16u);
+        const uint totalBytes = tilesOff + (glyphCount * tileSize * tileSize);
+
+        var data = new byte[totalBytes];
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0, 4), magic);
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(4, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(6, 2), tileSize);
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(8, 2), upem);
+        BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(10, 2), 1069);
+        BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(12, 2), -293);
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(14, 2), glyphCount);
+        BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(16, 4), 6.0f);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(20, 4), metricsOff);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(24, 4), tilesOff);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(28, 4), totalBytes);
+
+        for (var slot = 0; slot < glyphCount; slot++)
+        {
+            var cp = slot < 95 ? 32 + slot : 0x2022;
+            short adv = monospace
+                ? (short)600
+                : cp switch
+                {
+                    'i' or 'l' or '!' or '.' => (short)258,
+                    'm' => (short)880,
+                    'W' => (short)942,
+                    ' ' => (short)260,
+                    _ => (short)560,
+                };
+
+            var mOff = (int)(metricsOff + ((uint)slot * 16u));
+            if (cp == ' ')
+            {
+                BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(mOff + 0, 2), adv);
+                BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(mOff + 12, 4), 0xFFFF_FFFFu);
+                continue;
+            }
+
+            BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(mOff + 0, 2), adv);
+            BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(mOff + 2, 2), -80);
+            BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(mOff + 4, 2), 820);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(mOff + 6, 2), 960);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(mOff + 8, 2), 960);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(mOff + 10, 2), 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(mOff + 12, 4), (uint)slot);
+
+            var tOff = (int)(tilesOff + ((uint)slot * tileSize * tileSize));
+            for (var ty = 0; ty < tileSize; ty++)
+            {
+                var dy = (ty + 0.5) - 16.0;
+                for (var tx = 0; tx < tileSize; tx++)
+                {
+                    var dx = (tx + 0.5) - 16.0;
+                    var signedTexels = 9.5 - Math.Sqrt((dx * dx) + (dy * dy));
+                    var norm = Math.Clamp(0.5 + (signedTexels / 6.0), 0.0, 1.0);
+                    data[tOff + (ty * tileSize) + tx] = (byte)Math.Clamp((int)Math.Round(norm * 255.0), 0, 255);
+                }
+            }
+        }
+
+        return data;
+    }
+
+    [Fact]
+    public void InitialAtelierGallery_RowSpanGeometry_DragMultiDisplacementSnapBack_And_HgalV2RoundTrip_On_8x8_Chip()
+    {
+        const string driver = """
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+
+            func RunRowSpanSuite
+                hgal_cap : u64
+                hgal_id : u32
+                hgal_gen : u32
+            yields u64
+                let hgal_buf = hw.MakeUxDmaBuf(
+                    cap_handle = hgal_cap, buffer_id = hgal_id, generation = hgal_gen,
+                    byte_length = 4096u32, permissions = 24u16, owner_actor_id = 0u32)
+
+                // 1. SeedInitialAtelierGallery: exact 4 compartments (-1,0,1), (-1,1,1), (0,0,2) focused, (+1,0,2)
+                var scene = sg.NewAtelierGalleryScene()
+                let seed_st = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                let (f1, c1, r1, sp1) = scene.GetCompartmentSlotWithSpan(target_comp_id = 1u64)
+                let (f2, c2, r2, sp2) = scene.GetCompartmentSlotWithSpan(target_comp_id = 2u64)
+                let (f3, c3, r3, sp3) = scene.GetCompartmentSlotWithSpan(target_comp_id = 3u64)
+                let (f4, c4, r4, sp4) = scene.GetCompartmentSlotWithSpan(target_comp_id = 4u64)
+                let ok_seed = (((((seed_st == sg.UxOk()) and (scene.CompartmentCount() == 4)) and (scene.focused_comp_id == 3u64)) and (not scene.HasAnyPairwiseOverlap(gallery_id = 0u32))) and (((((f1 and (c1 == -1)) and ((r1 == 0) and (sp1 == 1))) and ((f2 and (c2 == -1)) and ((r2 == 1) and (sp2 == 1)))) and (((f3 and (c3 == 0)) and ((r3 == 0) and (sp3 == 2))) and ((f4 and (c4 == 1)) and ((r4 == 0) and (sp4 == 2)))))))
+
+                // 2. Exact half-height vs full-height vertical alignment on 1920x1080 & 1280x720!
+                //    Compare at same column (col=0) via ProjectCylinderSlotWithSpan so perspective depth matches identically!
+                let p_top = sg.ProjectCylinderSlotWithSpan(col = 0, row = 0, row_span = 1, use_half_row_grid = true, row_count = 4, camera_yaw_deg = 0.0, camera_y_m = 0.0, camera_fov_deg = 48.0, device_profile = 0u8, phone_overview = false, vp_w = 1920, vp_h = 1080, slot_index = 0, comp_id = 1u64)
+                let p_bot = sg.ProjectCylinderSlotWithSpan(col = 0, row = 1, row_span = 1, use_half_row_grid = true, row_count = 4, camera_yaw_deg = 0.0, camera_y_m = 0.0, camera_fov_deg = 48.0, device_profile = 0u8, phone_overview = false, vp_w = 1920, vp_h = 1080, slot_index = 1, comp_id = 2u64)
+                let p_full = sg.ProjectCylinderSlotWithSpan(col = 0, row = 0, row_span = 2, use_half_row_grid = true, row_count = 4, camera_yaw_deg = 0.0, camera_y_m = 0.0, camera_fov_deg = 48.0, device_profile = 0u8, phone_overview = false, vp_w = 1920, vp_h = 1080, slot_index = 2, comp_id = 3u64)
+                let top_bot_y = p_top.screen_y + p_top.screen_h
+                let bot_bot_y = p_bot.screen_y + p_bot.screen_h
+                let full_bot_y = p_full.screen_y + p_full.screen_h
+                let bot_diff = bot_bot_y - full_bot_y
+                let ok_align = (((p_top.visible and p_bot.visible) and p_full.visible) and ((p_top.screen_y == p_full.screen_y) and ((bot_diff >= -1) and (bot_diff <= 1)))) and ((top_bot_y < p_bot.screen_y) and ((p_bot.screen_y - top_bot_y) >= 8))
+
+                // 3. Fail-closed invalid row_span & overlap rejection!
+                let bad_sp0 = scene.PlaceCompartmentWithSpan(new_comp_id = 50u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 10u8, col = 2, row = 0, row_span = 0, title_hash = 1u64)
+                let bad_sp3 = scene.PlaceCompartmentWithSpan(new_comp_id = 51u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 10u8, col = 2, row = 0, row_span = 3, title_hash = 1u64)
+                let bad_oob = scene.PlaceCompartmentWithSpan(new_comp_id = 52u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 10u8, col = 2, row = 3, row_span = 2, title_hash = 1u64)
+                let bad_ov1 = scene.PlaceCompartmentWithSpan(new_comp_id = 53u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 10u8, col = 0, row = 1, row_span = 1, title_hash = 1u64)
+                let bad_ov2 = scene.PlaceCompartmentWithSpan(new_comp_id = 54u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 10u8, col = -1, row = 0, row_span = 2, title_hash = 1u64)
+                let ok_neg_place = (((bad_sp0 == sg.ErrInvalidArgument()) and (bad_sp3 == sg.ErrInvalidArgument())) and (bad_oob == sg.ErrInvalidArgument())) and ((bad_ov1 == sg.ErrSlotOverlap()) and (bad_ov2 == sg.ErrSlotOverlap()))
+
+                // 4. Dragging row_span=2 Documentation (0,0,2) onto (-1,0) displaces BOTH System (-1,0,1) AND Directory (-1,1,1)
+                //    with zero pairwise overlap, then snaps BOTH back EXACTLY when preview moves away!
+                let bd1 = scene.BeginDrag(target_comp_id = 3u64)
+                let pv_on_stack = scene.PreviewDrag(dest_col = -1, dest_row = 0)
+                let (_, c1_disp, r1_disp, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 1u64)
+                let (_, c2_disp, r2_disp, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 2u64)
+                let no_ov_mid = not scene.HasAnyPairwiseOverlap(gallery_id = 0u32)
+                let both_moved = (c1_disp != -1) and (c2_disp != -1)
+                // Move preview off to empty slot (-2, 0): BOTH System & Directory MUST snap back to (-1,0) & (-1,1)!
+                let pv_away = scene.PreviewDrag(dest_col = -2, dest_row = 0)
+                let (_, c1_snap, r1_snap, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 1u64)
+                let (_, c2_snap, r2_snap, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 2u64)
+                let cd1 = scene.CancelDrag()
+                let (_, c3_rest, r3_rest, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 3u64)
+                let ok_drag_2on1 = (((((bd1 == sg.UxOk()) and (pv_on_stack == sg.UxOk())) and (no_ov_mid and both_moved)) and ((pv_away == sg.UxOk()) and (((c1_snap == -1) and (r1_snap == 0)) and ((c2_snap == -1) and (r2_snap == 1))))) and (((cd1 == sg.UxOk()) and ((c3_rest == 0) and (r3_rest == 0))) and (not scene.HasAnyPairwiseOverlap(gallery_id = 0u32))))
+
+                // 5. Dragging row_span=1 System (-1,0,1) onto row_span=2 Documentation (0,0,2) displaces Documentation cleanly and snaps back!
+                let bd2 = scene.BeginDrag(target_comp_id = 1u64)
+                let pv_1on2 = scene.PreviewDrag(dest_col = 0, dest_row = 0)
+                let (_, c3_disp, _, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 3u64)
+                let no_ov_1on2 = not scene.HasAnyPairwiseOverlap(gallery_id = 0u32)
+                let pv_off2 = scene.PreviewDrag(dest_col = -2, dest_row = 0)
+                let (_, c3_snap2, r3_snap2, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 3u64)
+                let cd2 = scene.CancelDrag()
+                let ok_drag_1on2 = ((((bd2 == sg.UxOk()) and (pv_1on2 == sg.UxOk())) and ((c3_disp != 0) and no_ov_1on2)) and (((pv_off2 == sg.UxOk()) and ((c3_snap2 == 0) and (r3_snap2 == 0))) and (cd2 == sg.UxOk())))
+
+                // 6. HGAL v2 round-trip preserves exact row_spans (1,1,2,2) + use_half_row_grid,
+                //    AND v1 legacy decode defaults row_span=1, AND corrupt v2 row_span=0 fails closed!
+                let (enc_st, enc_len) = scene.EncodeHgalSnapshot(buf = hgal_buf, offset = 0u32)
+                let (dec_st, rest) = sg.DecodeHgalSnapshot(buf = hgal_buf, offset = 0u32, byte_len = enc_len)
+                let (_, _, _, rsp1) = rest.GetCompartmentSlotWithSpan(target_comp_id = 1u64)
+                let (_, _, _, rsp2) = rest.GetCompartmentSlotWithSpan(target_comp_id = 2u64)
+                let (_, _, _, rsp3) = rest.GetCompartmentSlotWithSpan(target_comp_id = 3u64)
+                let (_, _, _, rsp4) = rest.GetCompartmentSlotWithSpan(target_comp_id = 4u64)
+
+                // Corrupt first compartment's row_span byte (48 + 27 = 75) to 0u8 in v2 -> MUST fail closed!
+                var bad_span_st : u16 = sg.UxOk()
+                if (dec_st == sg.UxOk()) and (rest.CompartmentCount() == 4) then
+                    let c_err = hgal_buf.StoreU8(offset = 75u32, value = 0u8)
+                    if c_err == 0u64 then
+                        let (bs, _) = sg.DecodeHgalSnapshot(buf = hgal_buf, offset = 0u32, byte_len = enc_len)
+                        bad_span_st = bs
+                    end
+                end
+
+                // Legacy HGAL v1 snapshot round-trip at offset 1024 -> decodes cleanly with use_half_row_grid=false, row_span=1!
+                var leg = sg.NewGalleryScene()
+                let _ = leg.PlaceCompartment(new_comp_id = 77u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 5u8, col = 0, row = 1, title_hash = 7u64)
+                let (l_enc, l_len) = leg.EncodeHgalSnapshot(buf = hgal_buf, offset = 1024u32)
+                let (l_dec, l_rest) = sg.DecodeHgalSnapshot(buf = hgal_buf, offset = 1024u32, byte_len = l_len)
+                let (_, _, _, l_sp) = l_rest.GetCompartmentSlotWithSpan(target_comp_id = 77u64)
+                let ok_hgal = (((((enc_st == sg.UxOk()) and (dec_st == sg.UxOk())) and (rest.use_half_row_grid and (((rsp1 == 1) and (rsp2 == 1)) and ((rsp3 == 2) and (rsp4 == 2))))) and (bad_span_st == sg.ErrInvalidArgument())) and (((l_enc == sg.UxOk()) and (l_dec == sg.UxOk())) and ((not l_rest.use_half_row_grid) and (l_sp == 1))))
+
+                var mask : u64 = 0u64
+                if ok_seed then mask = mask + 1u64 end
+                if ok_align then mask = mask + 2u64 end
+                if ok_neg_place then mask = mask + 4u64 end
+                if ok_drag_2on1 then mask = mask + 8u64 end
+                if ok_drag_1on2 then mask = mask + 16u64 end
+                if ok_hgal then mask = mask + 32u64 end
+                ret mask
+            end
+
+            func Main yields u64
+                ret 0u64
+            end
+            """;
+
+        var linked = NativeUxShellCatalog.CompileAndLinkWithUxShell(
+            driver,
+            driverNamespace: "ux_rowspan_test",
+            extraRootTemplates: ["Main", "RunRowSpanSuite"]);
+        var container = linked.Container!;
+
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 20_000_000, enableSpilling: false);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        Assert.True(bus.Buffers.TryAllocate(0, 4096, CapPermissions.Read | CapPermissions.Write, 65536, out var hgalCap, out _));
+
+        var tplIdx = FindTemplate(container, "RunRowSpanSuite");
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBufferCapability(0, hgalCap.BufferId, hgalCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(hgalCap.BufferId),
+            tile0.AllocateImmU32Node(hgalCap.Generation),
+        ]);
+        tile0.LoadTemplateWithRoots(tplIdx, [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+
+        var res = sim.RunParallel(maxSteps: 20_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"RowSpan suite did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.True(val.Kind == SimValueKind.U64, $"Expected U64, got {val}");
+        Assert.Equal(63UL, val.AsU64());
+    }
+
+    [Fact]
+    public void TypedDragDropMatrix_EmptySlotRaycast_Layer2AnnotationSheet_And_NotificationDrawerU2_On_8x8_Chip()
+    {
+        const string driver = """
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+
+            func Main yields u64
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+
+                // 1. Typed DnD matrix (SPEC-UX-INITIAL-GALLERY Section 4.2):
+                //    Persona -> System (Argon2id U3 lock), Persona -> Contacts (Intro),
+                //    Persona -> Empty Slot (Unintroduced vs Introduced), Mesh/Tool/DocLink -> Empty Slot,
+                //    CapCard -> Contacts (mandatory AttenuationCard!), CapCard -> Empty Slot rejected!
+                let d_sys = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagPersona(), target_kind = ir.DropTargetSystem(), target_comp_id = 1u64, dest_col = -1, dest_row = 0, target_is_introduced = false)
+                let d_cnt = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagPersona(), target_kind = ir.DropTargetContacts(), target_comp_id = 4u64, dest_col = 1, dest_row = 0, target_is_introduced = false)
+                let d_emp_un = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagPersona(), target_kind = ir.DropTargetEmptySlot(), target_comp_id = 0u64, dest_col = 2, dest_row = 0, target_is_introduced = false)
+                let d_emp_in = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagPersona(), target_kind = ir.DropTargetEmptySlot(), target_comp_id = 0u64, dest_col = 2, dest_row = 0, target_is_introduced = true)
+                let d_mesh = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagMesh(), target_kind = ir.DropTargetEmptySlot(), target_comp_id = 0u64, dest_col = -2, dest_row = 0, target_is_introduced = false)
+                let d_tool = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagTool(), target_kind = ir.DropTargetEmptySlot(), target_comp_id = 0u64, dest_col = -2, dest_row = 1, target_is_introduced = false)
+                let d_link = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagDocLink(), target_kind = ir.DropTargetEmptySlot(), target_comp_id = 0u64, dest_col = 2, dest_row = 1, target_is_introduced = false)
+                let d_bad = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagCapCard(), target_kind = ir.DropTargetEmptySlot(), target_comp_id = 0u64, dest_col = 2, dest_row = 0, target_is_introduced = false)
+                let d_cap = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagCapCard(), target_kind = ir.DropTargetContacts(), target_comp_id = 4u64, dest_col = 1, dest_row = 0, target_is_introduced = true)
+                let att_was_opened = scene.attenuation_card_active
+                scene.attenuation_card_active = false
+
+                let ok_matrix = ((((((d_sys.allowed and (d_sys.action == ir.DropActionUnlockAddPersona())) and d_sys.requires_u3_lock) and ((d_cnt.allowed and (d_cnt.action == ir.DropActionIntroduceContact())) and ((d_emp_un.allowed and (d_emp_un.action == ir.DropActionSpawnFilteredContacts())) and d_emp_un.spawns_unintroduced_view))) and (((d_emp_in.allowed and (not d_emp_in.spawns_unintroduced_view)) and ((d_mesh.action == ir.DropActionSpawnCompartment()) and (d_tool.action == ir.DropActionSpawnCompartment()))) and ((d_link.action == ir.DropActionSpawnCompartment()) and ((not d_bad.allowed) and (d_bad.status == sg.ErrPermissionDenied()))))) and (((d_cap.allowed and (d_cap.action == ir.DropActionAttenuationSend())) and d_cap.opens_attenuation_card) and att_was_opened)))
+
+                // 2. Negative controls: VaultLocked and InputLockGuard MUST reject ALL drops & empty-slot raycasts!
+                scene.input_lock_active = true
+                let d_inplock = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagPersona(), target_kind = ir.DropTargetSystem(), target_comp_id = 1u64, dest_col = -1, dest_row = 0, target_is_introduced = false)
+                let e_inplock = ir.ScreenPointToEmptySlot(scene = borrow! scene, vp_w = 1920, vp_h = 1080, px = 1750.0, py = 540.0)
+                scene.input_lock_active = false
+                scene.SetVaultLocked(locked = true)
+                let d_vlock = ir.ResolveTypedDrop(scene = borrow! scene, drag_tag = ir.DragTagMesh(), target_kind = ir.DropTargetEmptySlot(), target_comp_id = 0u64, dest_col = 2, dest_row = 0, target_is_introduced = false)
+                let e_vlock = ir.ScreenPointToEmptySlot(scene = borrow! scene, vp_w = 1920, vp_h = 1080, px = 1750.0, py = 540.0)
+                scene.SetVaultLocked(locked = false)
+                let ok_neg_dnd = (((not d_inplock.allowed) and (d_inplock.status == sg.ErrInputLocked())) and (not e_inplock.hit)) and (((not d_vlock.allowed) and (d_vlock.status == sg.ErrVaultLocked())) and (not e_vlock.hit))
+
+                // 3. Empty Gallery grid slot raycast: occupied center returns hit=false; zoomed-out empty col +2 resolves!
+                let e_occ = ir.ScreenPointToEmptySlot(scene = borrow! scene, vp_w = 1920, vp_h = 1080, px = 960.0, py = 540.0)
+                scene.camera_fov_deg = 82.0
+                let e_free = ir.ScreenPointToEmptySlot(scene = borrow! scene, vp_w = 1920, vp_h = 1080, px = 1740.0, py = 460.0)
+                let d_screen_emp = ir.ResolveTypedDropAtScreen(scene = borrow! scene, drag_tag = ir.DragTagPersona(), screen_x = 1740.0, screen_y = 460.0, vp_w = 1920, vp_h = 1080, target_is_introduced = false)
+                scene.camera_fov_deg = sg.DefaultCameraFovDeg()
+                let ok_empty_ray = (((not e_occ.hit) and e_free.hit) and ((e_free.col >= 2) and (e_free.max_row_span == 2))) and ((d_screen_emp.allowed and (d_screen_emp.action == ir.DropActionSpawnFilteredContacts())) and d_screen_emp.spawns_unintroduced_view)
+
+                // 4. Layer-2 Annotation sheet: opens beside Documentation WITHOUT moving Contacts (+1,0,2),
+                //    header buttons hit-test accurately, and PinAnnotationSheetToSlot promotes cleanly without overlap!
+                let (ao_st, ao_sid) = scene.OpenAnnotationSheet(
+                    parent_comp_id = 3u64, anchor_kind = sg.AnchorKindDocParagraph(), anchor_id = 2u64,
+                    owning_persona = 1u32, dock = sg.SheetDockBesideRight(), x = 1140, y = 200, w = 320, h = 260)
+                let (_, c4_after_annot, r4_after_annot, sp4_after_annot) = scene.GetCompartmentSlotWithSpan(target_comp_id = 4u64)
+                let (b_pin, sid_pin) = ir.HitTestAnnotationSheetButton(scene = borrow! scene, screen_x = 1340.0, screen_y = 212.0)
+                let (b_sc, _) = ir.HitTestAnnotationSheetButton(scene = borrow! scene, screen_x = 1400.0, screen_y = 212.0)
+                let (b_cl, _) = ir.HitTestAnnotationSheetButton(scene = borrow! scene, screen_x = 1444.0, screen_y = 212.0)
+                let pin_ov = scene.PinAnnotationSheetToSlot(new_comp_id = 5u64, dest_col = 1, dest_row = 0, dest_row_span = 1)
+                let pin_ok = scene.PinAnnotationSheetToSlot(new_comp_id = 5u64, dest_col = 2, dest_row = 0, dest_row_span = 1)
+                let (f5, c5, r5, sp5) = scene.GetCompartmentSlotWithSpan(target_comp_id = 5u64)
+                let ok_annot = (((((ao_st == sg.UxOk()) and (ao_sid > 0u64)) and ((c4_after_annot == 1) and ((r4_after_annot == 0) and (sp4_after_annot == 2)))) and (((b_pin == ir.AnnotBtnPin()) and (sid_pin == ao_sid)) and ((b_sc == ir.AnnotBtnShareCap()) and (b_cl == ir.AnnotBtnClose())))) and ((((pin_ov == sg.ErrSlotOverlap()) and (pin_ok == sg.UxOk())) and ((f5 and (c5 == 2)) and ((r5 == 0) and (sp5 == 1)))) and ((scene.annot_pinned and (scene.ActiveSheetCount() == 0)) and (not scene.HasAnyPairwiseOverlap(gallery_id = 0u32)))))
+
+                // 5. Per-compartment Notification Drawer (U2): opening, clicking Offline Passphrase, AND clicking Dismiss
+                //    on Contacts (id=4) MUST NEVER steal keyboard focus from Documentation (id=3)!
+                scene.focused_comp_id = 3u64
+                let n_open = scene.OpenNotificationDrawer(
+                    target_comp_id = 4u64, severity = sg.NotifSeverityWarn(),
+                    action_kind = sg.NotifActionOfflinePassphrase(), code = 0x8410u16, target_id = 99u64)
+                let foc_after_open = scene.focused_comp_id
+                let (p_st, p_btn) = ir.DispatchNotificationDrawerClick(scene = borrow! scene, target_comp_id = 4u64, local_u = 0.50, local_v = 0.94)
+                let foc_after_prim = scene.focused_comp_id
+                // Also test clicking Dismiss via full DispatchPointerClick on Contacts' projected screen rect!
+                let p4 = scene.ProjectSlot(slot_index = 3, vp_w = 1920, vp_h = 1080)
+                let dis_x = p4.screen_x.ToF64() + (p4.screen_w.ToF64() * 0.85)
+                let dis_y = p4.screen_y.ToF64() + (p4.screen_h.ToF64() * 0.95)
+                let (clk_st, _) = ir.DispatchPointerClick(scene = borrow! scene, screen_x = dis_x, screen_y = dis_y, vp_w = 1920, vp_h = 1080)
+                let (n_still, _, _, _, _) = scene.GetNotificationDrawer(target_comp_id = 4u64)
+                let foc_after_dismiss = scene.focused_comp_id
+                let ok_notif = (((((n_open == sg.UxOk()) and (foc_after_open == 3u64)) and ((p_st == sg.UxOk()) and (p_btn == ir.NotifBtnPrimaryAction()))) and (foc_after_prim == 3u64)) and (((clk_st == sg.UxOk()) and (not n_still)) and (foc_after_dismiss == 3u64)))
+
+                var mask : u64 = 0u64
+                if ok_matrix then mask = mask + 1u64 end
+                if ok_neg_dnd then mask = mask + 2u64 end
+                if ok_empty_ray then mask = mask + 4u64 end
+                if ok_annot then mask = mask + 8u64 end
+                if ok_notif then mask = mask + 16u64 end
+                ret mask
+            end
+            """;
+
+        var val = RunPureUxDriverOnChip(driver);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(31UL, val.AsU64());
+    }
+
+    [Fact]
+    public void OptionCAtelierDensity_RowSpan1And2_AnnotationSheet_NotificationDrawer_Render_1920x1080_And_1280x720_On_8x8_Chip()
+    {
+        var sansAtlas = BuildTestHsdfAtlas(monospace: false);
+        var monoAtlas = BuildTestHsdfAtlas(monospace: true);
+
+        const string driver = """
+            import std/math as math
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/hvgf_typography as typo
+            import ux/h3dc_compositor as comp
+
+            func RenderAtelierPreview
+                display_cap : u64
+                clock_cap : u64
+                atlas_cap : u64
+                atlas_id : u32
+                atlas_gen : u32
+                atlas_len : u32
+                cmd_cap : u64
+                cmd_id : u32
+                cmd_gen : u32
+                fb_cap : u64
+                fb_id : u32
+                fb_gen : u32
+                fb_bytes : u32
+                vp_w : i32
+                vp_h : i32
+            yields u64
+                let abuf = hw.MakeUxDmaBuf(
+                    cap_handle = atlas_cap, buffer_id = atlas_id, generation = atlas_gen,
+                    byte_length = atlas_len, permissions = 24u16, owner_actor_id = 0u32)
+                let cmd_buf = hw.MakeUxDmaBuf(
+                    cap_handle = cmd_cap, buffer_id = cmd_id, generation = cmd_gen,
+                    byte_length = 524288u32, permissions = 24u16, owner_actor_id = 0u32)
+                let fb_buf = hw.MakeUxDmaBuf(
+                    cap_handle = fb_cap, buffer_id = fb_id, generation = fb_gen,
+                    byte_length = fb_bytes, permissions = 24u16, owner_actor_id = 0u32)
+
+                let stride = 99872u32
+                let sans = typo.ParseHsdfAtlas(buf = abuf, base_off = 0u32, byte_len = stride)
+                let mono = typo.ParseHsdfAtlas(buf = abuf, base_off = stride, byte_len = stride)
+                if (not sans.valid) or (not mono.valid) then
+                    ret 0u64
+                end
+
+                let (_, live_jd, _) = hw.ClockReadJulianNow(clock_cap = clock_cap)
+                var scene = sg.NewAtelierGalleryScene()
+                let s_st = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                if s_st != sg.UxOk() then
+                    ret 0u64
+                end
+
+                // Open a non-focus-stealing Notification Drawer on Contacts (id=4)
+                let _ = scene.OpenNotificationDrawer(
+                    target_comp_id = 4u64, severity = sg.NotifSeverityWarn(),
+                    action_kind = sg.NotifActionOfflinePassphrase(), code = 0x8410u16, target_id = 42u64)
+
+                // Open a beside-docked Layer-2 Annotation · Private sheet anchored to Documentation paragraph 2!
+                let sheet_x = (vp_w * 64) / 100
+                let sheet_y = (vp_h * 20) / 100
+                let (_, _) = scene.OpenAnnotationSheet(
+                    parent_comp_id = 3u64, anchor_kind = sg.AnchorKindDocParagraph(), anchor_id = 2u64,
+                    owning_persona = 1u32, dock = sg.SheetDockBesideRight(),
+                    x = sheet_x, y = sheet_y, w = 316, h = 210)
+
+                let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
+                let ui = comp.DefaultShellUiRenderState()
+
+                let fr = comp.ComposeAndPresentFrameWithAtlas(
+                    display_cap = display_cap,
+                    scene = scene,
+                    a11y = a11y,
+                    jd = live_jd,
+                    ui = ui,
+                    ram_buf = cmd_buf,
+                    has_ram_buf = false,
+                    cmd_buf = cmd_buf,
+                    fb_buf = fb_buf,
+                    font_buf = abuf,
+                    font = typo.EmptyFontView(),
+                    use_hvgf_font = false,
+                    atlas_buf = abuf,
+                    sans_atlas = sans,
+                    mono_atlas = mono,
+                    vp_w = vp_w,
+                    vp_h = vp_h)
+
+                if (not fr.ok) or ((fr.compartment_cards != 4u32) or (fr.glyph_commands < 200u32)) then
+                    ret 0u64
+                end
+                ret fr.commands_executed
+            end
+
+            func Main yields u64
+                ret 0u64
+            end
+            """;
+
+        var linked = NativeUxShellCatalog.CompileAndLinkWithUxShell(
+            driver,
+            driverNamespace: "ux_atelier_render",
+            extraRootTemplates: ["Main", "RenderAtelierPreview"]);
+        var container = linked.Container!;
+        var tplIdx = FindTemplate(container, "RenderAtelierPreview");
+
+        void RunViewportCheck(int vpW, int vpH)
+        {
+            var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 60_000_000, enableSpilling: false);
+            var sim = new ChipSimulator(container, cfg);
+            sim.ClockActor.SetUtcSource(static () => JulianDate.FromDateTimeOffset(new DateTimeOffset(2026, 12, 19, 17, 58, 0, TimeSpan.Zero)));
+            var bus = new PeripheralBus(sim, enableReplayRecording: false);
+            var display = new DisplayEdgeActor(
+                bus.Directory.AllocatePeripheralActorId(),
+                bus.Buffers,
+                sim.ClockActor,
+                features: DisplayFeatures.CommandList | DisplayFeatures.DirtyRect | DisplayFeatures.Mailbox | DisplayFeatures.DynamicResize | DisplayFeatures.HotplugConnector);
+            var dispDesc = bus.AttachPeripheral(display);
+            _ = bus.Send(bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, dispDesc.DeviceId);
+            Assert.True(display.SetDynamicViewportSize((uint)vpW, (uint)vpH));
+
+            var atlasStride = (uint)sansAtlas.Length;
+            var atlasTotal = atlasStride * 2u;
+            var fbSize = (ulong)display.ActiveMode.StrideBytes * display.ActiveMode.Height;
+            Assert.True(bus.Buffers.TryAllocate(0, atlasTotal, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var atlasCap, out _));
+            Assert.True(bus.Buffers.TryAllocate(0, 524288, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var cmdCap, out _));
+            Assert.True(bus.Buffers.TryAllocate(0, fbSize, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var fbCap, out _));
+            Assert.True(bus.Buffers.TryWriteComputeBytes(atlasCap, 0, sansAtlas, out _));
+            Assert.True(bus.Buffers.TryWriteComputeBytes(atlasCap, (int)atlasStride, monoAtlas, out _));
+
+            var tile0 = sim.GetTile(0);
+            var args = PackTuple(tile0, [
+                sim.CreateBootCapability(0, display.ActorId, CapPermissions.All),
+                sim.CreateBootCapability(0, sim.ClockActor.ActorId, CapPermissions.All),
+                sim.CreateBufferCapability(0, atlasCap.BufferId, atlasCap.Generation, CapPermissions.Read | CapPermissions.Write),
+                tile0.AllocateImmU32Node(atlasCap.BufferId),
+                tile0.AllocateImmU32Node(atlasCap.Generation),
+                tile0.AllocateImmU32Node((uint)atlasCap.ByteLength),
+                sim.CreateBufferCapability(0, cmdCap.BufferId, cmdCap.Generation, CapPermissions.Read | CapPermissions.Write),
+                tile0.AllocateImmU32Node(cmdCap.BufferId),
+                tile0.AllocateImmU32Node(cmdCap.Generation),
+                sim.CreateBufferCapability(0, fbCap.BufferId, fbCap.Generation, CapPermissions.Read | CapPermissions.Write),
+                tile0.AllocateImmU32Node(fbCap.BufferId),
+                tile0.AllocateImmU32Node(fbCap.Generation),
+                tile0.AllocateImmU32Node((uint)fbCap.ByteLength),
+                tile0.AllocateImmU32Node((uint)vpW),
+                tile0.AllocateImmU32Node((uint)vpH),
+            ]);
+            tile0.LoadTemplateWithRoots(tplIdx, [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+
+            var res = sim.RunParallel(maxSteps: 60_000_000, epochBatchSize: 128);
+            Assert.True(res.ReachedNormalForm, $"Atelier render {vpW}x{vpH} did not reach normal form (interactions={res.TotalInteractions}).");
+            var val = sim.ReadRootValue(0);
+            Assert.Equal(SimValueKind.U64, val.Kind);
+            Assert.True(val.AsU64() > 200UL, $"Atelier render {vpW}x{vpH} failed inside native Verdandi (cmds={val.AsU64()}).");
+
+            display.CopyFrontBufferSnapshot(out _, out var pixels);
+            var distinctR = new HashSet<byte>();
+            var amberPixels = 0;
+            for (var i = 0; i < pixels.Length; i += 4)
+            {
+                var r = pixels[i];
+                var g = pixels[i + 1];
+                var b = pixels[i + 2];
+                distinctR.Add(r);
+                // Warm terracotta-amber (#B87333 -> R=184, G=115, B=51) from DrawAnnotationGlyph / Annotation sheet / Offline Passphrase button
+                if (Math.Abs(r - 184) <= 10 && Math.Abs(g - 115) <= 10 && Math.Abs(b - 51) <= 10)
+                {
+                    amberPixels++;
+                }
+            }
+
+            Assert.True(distinctR.Count >= 24, $"Expected smooth bilinear anti-aliased glyph pixels (>= 24 distinct R) at {vpW}x{vpH}, got {distinctR.Count}.");
+            Assert.True(amberPixels >= 100, $"Expected non-zero terracotta-amber annotation/drawer pixels (>= 100) at {vpW}x{vpH}, got {amberPixels}.");
+        }
+
+        RunViewportCheck(1280, 720);
+        RunViewportCheck(1920, 1080);
+    }
+
+    [Fact]
+    public void R8_09_Pass1AuditRegressions_AtomicPreviewRollback_ColBounds_U3Guards_SheetOcclusion_And_ViewportBounds_On_8x8_Chip()
+    {
+        const string driver = """
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+
+            func Main yields u64
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+
+                // 1. Out-of-bounds col guard ([-100_000, 100_000]) prevents i32 checked overflow in Place & PreviewDrag!
+                let bad_col_hi = scene.PlaceCompartmentWithSpan(new_comp_id = 80u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 10u8, col = 100001, row = 0, row_span = 1, title_hash = 1u64)
+                let bad_col_lo = scene.PlaceCompartment(new_comp_id = 81u64, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 10u8, col = -100001, row = 0, title_hash = 2u64)
+                let ok_col_guard = (bad_col_hi == sg.ErrInvalidArgument()) and (bad_col_lo == sg.ErrInvalidArgument())
+
+                // 2. Atomic PreviewDrag rollback when hitting a fully crowded 9-column wall (cols 2..10 full-height):
+                //    comp at col=6 has zero free shifts within +/-4 -> PreviewDrag(6, 0) MUST fail with ErrSlotOverlap
+                //    AND atomically preserve the prior valid preview state with zero pairwise overlap (immediately, after Commit, and after Cancel)!
+                var col_w : i32 = 2
+                var cid_w : u64 = 100u64
+                while col_w <= 10 do
+                    let _ = scene.PlaceCompartmentWithSpan(new_comp_id = cid_w, gallery_id = 0u32, persona_id_val = 1u32, app_kind = 12u8, col = col_w, row = 0, row_span = 2, title_hash = cid_w)
+                    col_w = col_w + 1
+                    cid_w = cid_w + 1u64
+                end
+
+                let bd1 = scene.BeginDrag(target_comp_id = 3u64)
+                // Out-of-bounds dest_col during PreviewDrag rejected cleanly
+                let bad_pv_col = scene.PreviewDrag(dest_col = 100001, dest_row = 0)
+                // First valid preview onto (-1, 0): displaces both System (1) and Directory (2) cleanly
+                let pv_ok = scene.PreviewDrag(dest_col = -1, dest_row = 0)
+                let (_, c1_before, r1_before, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 1u64)
+                let (_, c2_before, r2_before, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 2u64)
+                let (_, c3_before, r3_before, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 3u64)
+                // Second preview hits crowded col=6 -> MUST return ErrSlotOverlap & roll back atomically!
+                let pv_fail = scene.PreviewDrag(dest_col = 6, dest_row = 0)
+                let no_ov_after_fail = not scene.HasAnyPairwiseOverlap(gallery_id = 0u32)
+                let (_, c1_after, r1_after, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 1u64)
+                let (_, c2_after, r2_after, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 2u64)
+                let (_, c3_after, r3_after, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 3u64)
+                // CancelDrag MUST still restore ALL compartments back to exact pre-drag slots with zero overlap!
+                let cd1 = scene.CancelDrag()
+                let no_ov_after_cancel = not scene.HasAnyPairwiseOverlap(gallery_id = 0u32)
+                let (_, c3_orig, _, _) = scene.GetCompartmentSlotWithSpan(target_comp_id = 3u64)
+                // Repeat and verify CommitDrag after a rejected PreviewDrag also has zero overlap!
+                let _ = scene.BeginDrag(target_comp_id = 3u64)
+                let _ = scene.PreviewDrag(dest_col = -1, dest_row = 0)
+                let pv_fail2 = scene.PreviewDrag(dest_col = 6, dest_row = 0)
+                let cm1 = scene.CommitDrag()
+                let no_ov_after_commit = not scene.HasAnyPairwiseOverlap(gallery_id = 0u32)
+                let ok_atomic_drag = ((((((bd1 == sg.UxOk()) and (bad_pv_col == sg.ErrInvalidArgument())) and (pv_ok == sg.UxOk())) and ((pv_fail == sg.ErrSlotOverlap()) and no_ov_after_fail)) and (((c1_after == c1_before) and (r1_after == r1_before)) and (((c2_after == c2_before) and (r2_after == r2_before)) and ((c3_after == c3_before) and (r3_after == r3_before))))) and ((((cd1 == sg.UxOk()) and no_ov_after_cancel) and (c3_orig == 0)) and (((pv_fail2 == sg.ErrSlotOverlap()) and (cm1 == sg.UxOk())) and no_ov_after_commit)))
+
+                // 3. U3 guards: input_lock_active, drag_active, attenuation_card_active, and vault_locked MUST block mutations & hits!
+                var sc2 = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! sc2, gallery_id = 0u32, owner_persona_id = 1u32)
+                let _ = sc2.OpenNotificationDrawer(target_comp_id = 4u64, severity = sg.NotifSeverityWarn(), action_kind = sg.NotifActionRetryUnlock(), code = 1u16, target_id = 1u64)
+                let (_, _) = sc2.OpenAnnotationSheet(parent_comp_id = 3u64, anchor_kind = sg.AnchorKindDocParagraph(), anchor_id = 1u64, owning_persona = 1u32, dock = sg.SheetDockBesideRight(), x = 800, y = 160, w = 280, h = 200)
+
+                // (a) input_lock_active
+                sc2.input_lock_active = true
+                let il_bd = sc2.BeginDrag(target_comp_id = 3u64)
+                let (il_oa, _) = sc2.OpenAnnotationSheet(parent_comp_id = 3u64, anchor_kind = sg.AnchorKindDocParagraph(), anchor_id = 2u64, owning_persona = 1u32, dock = sg.SheetDockBesideRight(), x = 800, y = 160, w = 280, h = 200)
+                let il_pin = sc2.PinAnnotationSheetToSlot(new_comp_id = 20u64, dest_col = 2, dest_row = 0, dest_row_span = 1)
+                let il_on = sc2.OpenNotificationDrawer(target_comp_id = 1u64, severity = sg.NotifSeverityInfo(), action_kind = sg.NotifActionNone(), code = 2u16, target_id = 0u64)
+                let il_dn = sc2.DismissNotificationDrawer(target_comp_id = 4u64)
+                let (il_dc, _) = ir.DispatchNotificationDrawerClick(scene = borrow! sc2, target_comp_id = 4u64, local_u = 0.50, local_v = 0.95)
+                sc2.input_lock_active = false
+                let ok_il = ((((il_bd == sg.ErrInputLocked()) and (il_oa == sg.ErrInputLocked())) and (il_pin == sg.ErrInputLocked())) and ((il_on == sg.ErrInputLocked()) and ((il_dn == sg.ErrInputLocked()) and (il_dc == sg.ErrInputLocked()))))
+
+                // (b) attenuation_card_active modal trap
+                sc2.attenuation_card_active = true
+                let ac_bd = sc2.BeginDrag(target_comp_id = 3u64)
+                let (ac_oa, _) = sc2.OpenAnnotationSheet(parent_comp_id = 3u64, anchor_kind = sg.AnchorKindDocParagraph(), anchor_id = 2u64, owning_persona = 1u32, dock = sg.SheetDockBesideRight(), x = 800, y = 160, w = 280, h = 200)
+                let ac_pin = sc2.PinAnnotationSheetToSlot(new_comp_id = 20u64, dest_col = 2, dest_row = 0, dest_row_span = 1)
+                let ac_hb = ir.HitTestNotificationDrawerButton(scene = borrow! sc2, target_comp_id = 4u64, local_u = 0.50, local_v = 0.95)
+                let (ac_dc, _) = ir.DispatchNotificationDrawerClick(scene = borrow! sc2, target_comp_id = 4u64, local_u = 0.50, local_v = 0.95)
+                sc2.attenuation_card_active = false
+                let ok_ac = ((((ac_bd == sg.ErrPermissionDenied()) and (ac_oa == sg.ErrPermissionDenied())) and (ac_pin == sg.ErrPermissionDenied())) and ((ac_hb == ir.NotifBtnNone()) and (ac_dc == sg.ErrPermissionDenied())))
+
+                // (c) drag_active (second BeginDrag, OpenAnnotationSheet, PinAnnotationSheetToSlot)
+                let _ = sc2.BeginDrag(target_comp_id = 3u64)
+                let dr_bd = sc2.BeginDrag(target_comp_id = 4u64)
+                let (dr_oa, _) = sc2.OpenAnnotationSheet(parent_comp_id = 3u64, anchor_kind = sg.AnchorKindDocParagraph(), anchor_id = 2u64, owning_persona = 1u32, dock = sg.SheetDockBesideRight(), x = 800, y = 160, w = 280, h = 200)
+                let dr_pin = sc2.PinAnnotationSheetToSlot(new_comp_id = 20u64, dest_col = 2, dest_row = 0, dest_row_span = 1)
+                let _ = sc2.CancelDrag()
+                let ok_dr = ((dr_bd == sg.ErrInputLocked()) and (dr_oa == sg.ErrInputLocked())) and (dr_pin == sg.ErrInputLocked())
+
+                // (d) vault_locked blocks DismissNotificationDrawer as well as Open/Pin/BeginDrag/Dispatch
+                sc2.SetVaultLocked(locked = true)
+                let vl_dn = sc2.DismissNotificationDrawer(target_comp_id = 4u64)
+                let vl_on = sc2.OpenNotificationDrawer(target_comp_id = 4u64, severity = sg.NotifSeverityWarn(), action_kind = sg.NotifActionNone(), code = 1u16, target_id = 0u64)
+                let (vl_dc, _) = ir.DispatchNotificationDrawerClick(scene = borrow! sc2, target_comp_id = 4u64, local_u = 0.50, local_v = 0.95)
+                sc2.SetVaultLocked(locked = false)
+                let ok_vl = ((vl_dn == sg.ErrVaultLocked()) and (vl_on == sg.ErrVaultLocked())) and (vl_dc == sg.ErrVaultLocked())
+
+                // 4. Higher-Z sheet occlusion & narrow sw < 200 parity in HitTestAnnotationSheetButton,
+                //    plus exact surface-derived UV bounds in HitTestNotificationDrawerButton!
+                let (_, annot_sid) = sc2.OpenAnnotationSheet(parent_comp_id = 3u64, anchor_kind = sg.AnchorKindDocParagraph(), anchor_id = 3u64, owning_persona = 1u32, dock = sg.SheetDockBesideRight(), x = 800, y = 160, w = 280, h = 200)
+                let (pin_vis, sid_vis) = ir.HitTestAnnotationSheetButton(scene = borrow! sc2, screen_x = 960.0, screen_y = 172.0)
+                // Open higher-Z Log sheet directly overlapping the Annotation sheet's Pin button -> MUST occlude it!
+                let (_, log_sid) = sc2.OpenCompanionSheet(parent_comp_id = 3u64, kind = sg.SheetKindLog(), dock = sg.SheetDockOverParent(), x = 790, y = 150, w = 320, h = 220)
+                let (pin_occ, _) = ir.HitTestAnnotationSheetButton(scene = borrow! sc2, screen_x = 960.0, screen_y = 172.0)
+                let _ = sc2.CloseCompanionSheet(target_sheet_id = log_sid)
+                // Narrow Annotation sheet (sw = 160 < 200) renders no buttons -> HitTestAnnotationSheetButton returns AnnotBtnNone!
+                let (_, _) = sc2.OpenAnnotationSheet(parent_comp_id = 3u64, anchor_kind = sg.AnchorKindDocParagraph(), anchor_id = 4u64, owning_persona = 1u32, dock = sg.SheetDockBesideRight(), x = 800, y = 160, w = 160, h = 200)
+                let (pin_narrow, _) = ir.HitTestAnnotationSheetButton(scene = borrow! sc2, screen_x = 944.0, screen_y = 172.0)
+
+                // Exact UV bounds on half-height (244 px) drawer: margin u = 0.01 (< 6/390) -> NotifBtnNone; button center (0.50, 0.91) -> NotifBtnPrimaryAction!
+                let _ = sc2.OpenNotificationDrawer(target_comp_id = 1u64, severity = sg.NotifSeverityWarn(), action_kind = sg.NotifActionOpenAttenuation(), code = 5u16, target_id = 9u64)
+                let nb_margin = ir.HitTestNotificationDrawerButton(scene = borrow! sc2, target_comp_id = 1u64, local_u = 0.01, local_v = 0.91)
+                let nb_pri = ir.HitTestNotificationDrawerButton(scene = borrow! sc2, target_comp_id = 1u64, local_u = 0.50, local_v = 0.91)
+                let nb_dis = ir.HitTestNotificationDrawerButton(scene = borrow! sc2, target_comp_id = 1u64, local_u = 0.85, local_v = 0.91)
+                let ok_parity = ((((pin_vis == ir.AnnotBtnPin()) and (sid_vis == annot_sid)) and ((pin_occ == ir.AnnotBtnNone()) and (pin_narrow == ir.AnnotBtnNone()))) and (((nb_margin == ir.NotifBtnNone()) and (nb_pri == ir.NotifBtnPrimaryAction())) and (nb_dis == ir.NotifBtnDismiss())))
+
+                // 5. ScreenPointToEmptySlot viewport bounds: negative, >= vp_w/vp_h, and huge 1e20 MUST return hit = false!
+                let oob_neg = ir.ScreenPointToEmptySlot(scene = borrow! sc2, vp_w = 1920, vp_h = 1080, px = -1.0, py = 540.0)
+                let oob_w = ir.ScreenPointToEmptySlot(scene = borrow! sc2, vp_w = 1920, vp_h = 1080, px = 1920.0, py = 540.0)
+                let oob_h = ir.ScreenPointToEmptySlot(scene = borrow! sc2, vp_w = 1920, vp_h = 1080, px = 960.0, py = 1080.0)
+                let oob_huge = ir.ScreenPointToEmptySlot(scene = borrow! sc2, vp_w = 1920, vp_h = 1080, px = 1.0e20, py = 540.0)
+                let ok_vp = (((not oob_neg.hit) and (not oob_w.hit)) and ((not oob_h.hit) and (not oob_huge.hit)))
+
+                var mask : u64 = 0u64
+                if ok_col_guard then mask = mask + 1u64 end
+                if ok_atomic_drag then mask = mask + 2u64 end
+                if ok_il and ok_ac then mask = mask + 4u64 end
+                if ok_dr and ok_vl then mask = mask + 8u64 end
+                if ok_parity then mask = mask + 16u64 end
+                if ok_vp then mask = mask + 32u64 end
+                ret mask
+            end
+            """;
+
+        var val = RunPureUxDriverOnChip(driver);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(63UL, val.AsU64());
+    }
 }

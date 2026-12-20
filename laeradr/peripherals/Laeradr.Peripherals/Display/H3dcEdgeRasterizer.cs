@@ -186,8 +186,9 @@ public sealed class H3dcCommandBufferBuilder
         float relYawRad,
         float slotArcRad,
         float yCenterOffsetMeters,
-        float focalPx) =>
-        AddRawCommand(H3dcEdgeOpcode.EndCurvedSurface, 0, vpWidth, vpHeight, flags, 0, shadowRgba, relYawRad, slotArcRad, yCenterOffsetMeters, focalPx);
+        float focalPx,
+        int halfHeightMm = 0) =>
+        AddRawCommand(H3dcEdgeOpcode.EndCurvedSurface, 0, vpWidth, vpHeight, flags, halfHeightMm, shadowRgba, relYawRad, slotArcRad, yCenterOffsetMeters, focalPx);
 
     public byte[] Build()
     {
@@ -610,6 +611,9 @@ public static class H3dcEdgeRasterizer
 
                         if (arg0 > 0 && arg1 > 0 && f1 > 0.005f && f3 > 10f)
                         {
+                            var slotHalfHeightMeters = arg3 > 0
+                                ? Math.Clamp(arg3 * 0.001f, 0.05f, 4.0f)
+                                : SlotHalfHeightMeters;
                             ApplyRoundedCornerAlphaMask(surfSpan, surfW, surfH, surfStride, surfCornerRadius);
                             ProjectCurvedSurfaceToFramebuffer(
                                 targetFramebuffer,
@@ -629,7 +633,8 @@ public static class H3dcEdgeRasterizer
                                 f0,
                                 f1,
                                 f2,
-                                f3);
+                                f3,
+                                slotHalfHeightMeters);
                         }
                     }
 
@@ -1140,7 +1145,8 @@ public static class H3dcEdgeRasterizer
         float relYawRad,
         float slotArcRad,
         float yCenterOffsetMeters,
-        float focalPx)
+        float focalPx,
+        float slotHalfHeightMeters)
     {
         if (clipX0 >= clipX1 || clipY0 >= clipY1)
         {
@@ -1195,8 +1201,8 @@ public static class H3dcEdgeRasterizer
 
                     var wz = CylinderRadiusMeters * cosTheta;
                     var invWzFocal = focalPx / wz;
-                    var yTop = halfVpH - ((yCenterOffsetMeters + SlotHalfHeightMeters) * invWzFocal);
-                    var yBot = halfVpH - ((yCenterOffsetMeters - SlotHalfHeightMeters) * invWzFocal);
+                    var yTop = halfVpH - ((yCenterOffsetMeters + slotHalfHeightMeters) * invWzFocal);
+                    var yBot = halfVpH - ((yCenterOffsetMeters - slotHalfHeightMeters) * invWzFocal);
                     var colH = yBot - yTop;
                     if (colH <= 1f)
                     {
@@ -1268,8 +1274,8 @@ public static class H3dcEdgeRasterizer
 
             var wz = CylinderRadiusMeters * cosTheta;
             var invWzFocal = focalPx / wz;
-            var yTop = halfVpH - ((yCenterOffsetMeters + SlotHalfHeightMeters) * invWzFocal);
-            var yBot = halfVpH - ((yCenterOffsetMeters - SlotHalfHeightMeters) * invWzFocal);
+            var yTop = halfVpH - ((yCenterOffsetMeters + slotHalfHeightMeters) * invWzFocal);
+            var yBot = halfVpH - ((yCenterOffsetMeters - slotHalfHeightMeters) * invWzFocal);
             var colH = yBot - yTop;
             if (colH <= 0.5f)
             {
