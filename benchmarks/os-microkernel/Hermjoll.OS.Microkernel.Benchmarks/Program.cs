@@ -270,10 +270,16 @@ internal static class Program
     }
 
     /// <summary>
-    /// 4. Multi-priority RealtimeUi/Interactive/Background O(1) epoch scheduling + credit-gated LogStream delivery.
+    /// 4. Multi-priority RealtimeUi/Interactive/Background O(1) multi-quantum epoch scheduling
+    ///    (3 quanta per compartment across 2 epochs) + credit-gated LogStream delivery.
+    ///    Sized at 128 -> 1024 compartments so both 1x and 8x stay within the same 512 KiB L2
+    ///    cache tier on CI runners while executing 6x more scheduled steps (49,152 -> 393,216).
     /// </summary>
     private sealed class SchedulerDispatchBenchmark : IScalingBenchmark
     {
+        private const int EpochsPerRun = 2;
+        private const ulong StepsPerCompartmentPerEpoch = 192; // 3 x DispatchQuantum(64): exercises rotation + completion
+
         private sealed record BenchState(
             CompartmentManager Manager,
             Compartment[] Compartments,
@@ -282,7 +288,7 @@ internal static class Program
 
         public ScalingBenchmarkSpec Spec { get; } = new(
             Name: "os-microkernel-scheduler-dispatch",
-            BaseSize: 256,
+            BaseSize: 128,
             WarmupIterations: 4,
             MeasuredIterations: 9);
 
@@ -342,19 +348,25 @@ internal static class Program
         public long Run(int size, object? state)
         {
             var s = (BenchState)state!;
-            s.LogStream.GrantCredits(s.SubscriptionId, (uint)size);
+            s.LogStream.GrantCredits(s.SubscriptionId, (uint)(size * EpochsPerRun));
 
-            for (var i = 0; i < size; i++)
+            ulong totalSteps = 0;
+            for (var epoch = 0; epoch < EpochsPerRun; epoch++)
             {
-                var c = s.Compartments[i];
-                c.Budget.EpochStepsRemaining = 128;
-                c.SyntheticPendingSteps = 32;
-                s.Manager.Scheduler.EnqueueReady(c);
-                s.LogStream.Append((ulong)i, LogSeverity.Info, (ushort)(i & 7), "tick");
+                for (var i = 0; i < size; i++)
+                {
+                    var c = s.Compartments[i];
+                    c.Budget.EpochStepsRemaining = 1024;
+                    c.SyntheticPendingSteps = StepsPerCompartmentPerEpoch;
+                    s.Manager.Scheduler.EnqueueReady(c);
+                    s.LogStream.Append((ulong)((epoch * size) + i), LogSeverity.Info, (ushort)(i & 7), "tick");
+                }
+
+                var summary = s.Manager.RunSchedulingEpoch();
+                totalSteps += summary.TotalStepsExecuted;
             }
 
-            var summary = s.Manager.RunSchedulingEpoch();
-            return (long)(summary.TotalStepsExecuted + s.LogStream.TotalDeliveredCount);
+            return (long)(totalSteps + s.LogStream.TotalDeliveredCount);
         }
     }
 }
