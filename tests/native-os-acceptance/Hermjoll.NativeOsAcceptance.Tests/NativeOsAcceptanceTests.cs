@@ -25,6 +25,7 @@ namespace Hermjoll.NativeOsAcceptance.Tests;
 /// Every test boots the REAL PQ-signed <c>"HNBI"</c> v1 native Verdandi OS image on
 /// <c>8x8</c> BSP <see cref="NativeMachineHost"/> with zero mocks and zero C# OS logic!
 /// </summary>
+[Collection("NativeLoopbackUdp")]
 public sealed class NativeOsAcceptanceTests
 {
     private const int TrigNicBeacon = 1;
@@ -37,7 +38,7 @@ public sealed class NativeOsAcceptanceTests
     private static readonly Lazy<BuiltNativeBootImage> CachedBootImage = new(() =>
         NativeOsBootImageBuilder.BuildSignedImage(signingKey: null, bootRollbackEpoch: 1));
 
-    private static BuiltNativeBootImage SharedImage => CachedBootImage.Value;
+    internal static BuiltNativeBootImage SharedImage => CachedBootImage.Value;
 
     private static readonly DateTimeOffset FixedUtcTimestamp = new(2026, 12, 12, 20, 30, 0, TimeSpan.Zero);
 

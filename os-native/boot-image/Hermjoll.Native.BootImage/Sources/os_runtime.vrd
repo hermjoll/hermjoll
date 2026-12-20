@@ -524,6 +524,9 @@ yields u64
         i = i + 1
     end
     w = w.BitOr(other = ram.StoreU32(offset = b + 8u32, value = sc))
+    var att_u32 : u32 = 0u32
+    if scene.attenuation_card_active then att_u32 = 1u32 end
+    w = w.BitOr(other = ram.StoreU32(offset = b + 12u32, value = att_u32))
     // Persist Layer-2 Annotation metadata & per-compartment Notification Drawers inside 21568..21695 (wiped on Lock!).
     let ext : u32 = 21568u32
     w = w.BitOr(other = ram.StoreU32(offset = ext + 0u32, value = scene.annot_anchor_kind.ToU32()))
@@ -555,9 +558,11 @@ yields None
     scene.vault_locked = lk
     if lk then
         scene.semantic_overlay_active = false
+        scene.attenuation_card_active = false
         ret
     end
     scene.semantic_overlay_active = ram.LoadU32(offset = b + 0u32) != 0u32
+    scene.attenuation_card_active = ram.LoadU32(offset = b + 12u32) != 0u32
     let ext : u32 = 21568u32
     let sc = ram.LoadU32(offset = b + 8u32)
     var i : u32 = 0u32
@@ -577,7 +582,7 @@ yields None
                 anchor_id = aid,
                 owning_persona = aown,
                 dock = sg.SheetDockBesideRight(),
-                x = sx, y = sy, w = 310, h = 196)
+                x = sx, y = sy, w = 320, h = 206)
         elsif kind == sg.SheetKindSystemLog() then
             let (_, _) = scene.OpenCompanionSheet(
                 parent_comp_id = pid,
@@ -2617,12 +2622,167 @@ yields u64
     ret out_w
 end
 
+// Finds an established PQ-FLIP peer matching `hw_addr`, or -1 if none.
+func FindEstablishedPeerByHw
+    pt : borrow! frouter.FlipPeerTable
+    hw_addr : u64
+yields i32
+    if (hw_addr == 0u64) or (hw_addr == 0xFFFF_FFFF_FFFF_FFFFu64) then
+        ret -1
+    end
+    var i : i32 = 0
+    while i < 4 do
+        if pt.occupied[i] == 1u8 then
+            if pt.states[i] == frouter.StateEstablished() then
+                if pt.hw_addrs[i] == hw_addr then
+                    ret i
+                end
+            end
+        end
+        i = i + 1
+    end
+    ret -1
+end
+
+// Returns true if `target_pid` is already cached in RamRemoteRosterOff (up to 4 slots).
+func HasRemoteRosterNodeId
+    ram : uxhw.UxDmaBuf
+    target_pid : hjob.Hash256
+yields bool
+    let rcnt = ram.LoadU32(offset = 380u32)
+    var rk : u32 = 0u32
+    while (rk < rcnt) and (rk < 4u32) do
+        let roff = RamRemoteRosterOff() + (rk * RosterStride())
+        if ram.LoadU32(offset = roff) != 0u32 then
+            let rpid = hjob.MakeHash256(
+                w0 = ram.LoadU64(offset = roff + 40u32),
+                w1 = ram.LoadU64(offset = roff + 48u32),
+                w2 = ram.LoadU64(offset = roff + 56u32),
+                w3 = ram.LoadU64(offset = roff + 64u32))
+            if rpid.Equals(other = target_pid) then
+                ret true
+            end
+        end
+        rk = rk + 1u32
+    end
+    ret false
+end
+
+// Unicasts the active unlocked Persona's signed public "HPA1" manifest (244B, zero secrets) to an established PQ-FLIP peer!
+func SendActivePersonaAnnounceTo
+    nic_cap : u64
+    ram : uxhw.UxDmaBuf
+    dst_hw : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+yields u32
+    if ((dst_hw == 0u64) or (dst_hw == 0xFFFF_FFFF_FFFF_FFFFu64)) or (net_tx_len < 244u32) then
+        ret 0u32
+    end
+    let act_slot = ram.LoadU32(offset = 356u32)
+    if act_slot >= 8u32 then
+        ret 0u32
+    end
+    let eoff = RamLocalRosterOff() + (act_slot * RosterStride())
+    if ram.LoadU32(offset = eoff) == 0u32 then
+        ret 0u32
+    end
+    let pet_len = ram.LoadU32(offset = eoff + 8u32)
+    let dom_len = ram.LoadU32(offset = eoff + 12u32)
+    let accent = ram.LoadU32(offset = eoff + 16u32)
+    let blob_len = ram.LoadU32(offset = eoff + 20u32)
+    var wt : u64 = 0u64
+    wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 0u32, value = Hpa1Magic()))
+    wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 4u32, value = pet_len))
+    wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 8u32, value = dom_len))
+    wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 12u32, value = blob_len))
+    var q : u32 = 0u32
+    while q < 16u32 do
+        let v = ram.LoadU64(offset = (eoff + 104u32) + (q * 8u32))
+        if ForceU64x4(a = v, b = 0u64, c = 0u64, d = 0u64) then
+            wt = wt.BitOr(other = net_tx_io.StoreU64(offset = 16u32 + (q * 8u32), value = v))
+        end
+        q = q + 1u32
+    end
+    var sq : u32 = 0u32
+    while sq < 8u32 do
+        let v = ram.LoadU64(offset = (eoff + 256u32) + (sq * 8u32))
+        if ForceU64x4(a = v, b = 0u64, c = 0u64, d = 0u64) then
+            wt = wt.BitOr(other = net_tx_io.StoreU64(offset = 144u32 + (sq * 8u32), value = v))
+        end
+        sq = sq + 1u32
+    end
+    var dq : u32 = 0u32
+    while dq < 4u32 do
+        let v = ram.LoadU64(offset = (eoff + 72u32) + (dq * 8u32))
+        if ForceU64x4(a = v, b = 0u64, c = 0u64, d = 0u64) then
+            wt = wt.BitOr(other = net_tx_io.StoreU64(offset = 208u32 + (dq * 8u32), value = v))
+        end
+        dq = dq + 1u32
+    end
+    wt = wt.BitOr(other = net_tx_io.StoreU32(offset = 240u32, value = accent))
+    if wt != 0u64 then
+        ret 1u32
+    end
+    let (tx_st, _) = bhw.NicTransmitBuffer(
+        nic_cap = nic_cap,
+        buf_id = net_tx_id,
+        buf_gen = net_tx_gen,
+        buf_len = net_tx_len,
+        dst_addr = dst_hw,
+        protocol_tag = fcodec.NicProtoLinkDiscovery(),
+        payload_offset = 0u16,
+        payload_length = 244u16,
+        flags = 0u16)
+    ret tx_st
+end
+
+// Unicasts a 48B zero-length "HPQ1" manifest refresh request to an established PQ-FLIP peer (UDP loss recovery).
+func SendEstablishedPeerManifestQuery
+    nic_cap : u64
+    dst_hw : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    tick_seq : u32
+yields u32
+    if ((dst_hw == 0u64) or (dst_hw == 0xFFFF_FFFF_FFFF_FFFFu64)) or (net_tx_len < 48u32) then
+        ret 0u32
+    end
+    var w : u64 = ZeroIoBufQwords(buf = borrow! net_tx_io, offset = 0u32, qword_count = 6u32)
+    if w != 0u64 then
+        ret 1u32
+    end
+    w = w.BitOr(other = net_tx_io.StoreU32(offset = 0u32, value = Hpq1Magic()))
+    w = w.BitOr(other = net_tx_io.StoreU32(offset = 4u32, value = 0u32))
+    w = w.BitOr(other = net_tx_io.StoreU64(offset = 40u32, value = tick_seq.ToU64()))
+    if w != 0u64 then
+        ret 1u32
+    end
+    let (tx_st, _) = bhw.NicTransmitBuffer(
+        nic_cap = nic_cap,
+        buf_id = net_tx_id,
+        buf_gen = net_tx_gen,
+        buf_len = net_tx_len,
+        dst_addr = dst_hw,
+        protocol_tag = fcodec.NicProtoLinkDiscovery(),
+        payload_offset = 0u16,
+        payload_length = 48u16,
+        flags = 0u16)
+    ret tx_st
+end
+
 // Verifies an incoming signed "HPA1" remote Persona announcement (SHA-256(pub) + Ed25519Verify over full 180B HPM1 manifest!),
-// gates strictly on locked state + active search query (>= 2 chars) + filter match, deduplicates against local roster,
-// and inserts into RamRemoteRosterOff (up to 4 hits).
+// gates strictly on EITHER (a) locked state + active Flow B search query (>= 2 chars) + filter match, OR
+// (b) unlocked state + cryptographically bound established PQ-FLIP peer (derived_pid == pt.node_id && src_hw == pt.hw_addr),
+// deduplicates against local roster, and inserts into RamRemoteRosterOff (up to 4 hits).
 func HandleIncomingPersonaAnnounce
     crypto_cap : u64
     ram : uxhw.UxDmaBuf
+    pt : borrow! frouter.FlipPeerTable
     src_hw : u64
     net_rx_io : borrow! io.BufferCap
     pay_off : u32
@@ -2631,11 +2791,18 @@ func HandleIncomingPersonaAnnounce
 yields u64
     let is_locked = ram.LoadU32(offset = 8u32) != 0u32
     let slen = ram.LoadU32(offset = 384u32)
-    if (not is_locked) or ((slen < 2u32) or (slen > 32u32)) then
-        ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
-    end
     if (src_hw == 0u64) or (src_hw == 0xFFFF_FFFF_FFFF_FFFFu64) then
         ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+    end
+    if is_locked then
+        if (slen < 2u32) or (slen > 32u32) then
+            ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+        end
+    else
+        // Unlocked fail-closed DoS pre-check: reject unsolicited HPA1 from any non-established sender!
+        if FindEstablishedPeerByHw(pt = borrow! pt, hw_addr = src_hw) < 0 then
+            ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+        end
     end
     let pet_len = net_rx_io.LoadU32(offset = pay_off + 4u32)
     let dom_len = net_rx_io.LoadU32(offset = pay_off + 8u32)
@@ -2736,7 +2903,23 @@ yields u64
         ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
     end
 
-    // 3. Stage candidate into scratch slot ram[14592..14912] and verify it matches active search query!
+    // Unlocked strict cryptographic binding: derived_pid MUST match an established PQ-FLIP peer at src_hw!
+    if not is_locked then
+        let auth_pidx = pt.FindPeerByNodeId(node_id = derived_pid)
+        var peer_bound : bool = false
+        if (auth_pidx >= 0) and (auth_pidx < 4) then
+            if pt.states[auth_pidx] == frouter.StateEstablished() then
+                if pt.hw_addrs[auth_pidx] == src_hw then
+                    peer_bound = true
+                end
+            end
+        end
+        if not peer_bound then
+            ret ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32)
+        end
+    end
+
+    // 3. Stage candidate into scratch slot ram[14592..14912] and verify Flow B search query when locked!
     let cand_off : u32 = 14592u32
     var wcand : u64 = ram.FillZero(offset = cand_off, length = RosterStride())
     if wcand != 0u64 then
@@ -2780,9 +2963,11 @@ yields u64
     if wcand != 0u64 then
         ret wcand.BitOr(other = ram.FillZero(offset = cand_off, length = RosterStride()))
     end
-    if not comp.MatchRosterEntryFilter(ram = ram, entry_off = cand_off, needle_off = RamSearchInputOff(), needle_len = slen) then
-        let zc = ram.FillZero(offset = cand_off, length = RosterStride())
-        ret zc.BitOr(other = ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32))
+    if is_locked then
+        if not comp.MatchRosterEntryFilter(ram = ram, entry_off = cand_off, needle_off = RamSearchInputOff(), needle_len = slen) then
+            let zc = ram.FillZero(offset = cand_off, length = RosterStride())
+            ret zc.BitOr(other = ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32))
+        end
     end
 
     // 4. Deduplicate against LOCAL enrolled Personas by persona_id!
@@ -3072,21 +3257,34 @@ yields u64
             let m0 = net_rx_io.LoadU32(offset = pay_off)
             if (m0 == Hpq1Magic()) and (plen >= 48u16) then
                 handled_mesh_login = true
-                rx_w = rx_w.BitOr(other = HandleIncomingPersonaQuery(
-                    nic_cap = nic_cap,
-                    ram = ram,
-                    src_hw = src_hw,
-                    net_rx_io = borrow! net_rx_io,
-                    pay_off = pay_off,
-                    net_tx_io = borrow! net_tx_io,
-                    net_tx_id = net_tx_id,
-                    net_tx_gen = net_tx_gen,
-                    net_tx_len = net_tx_len))
+                let pq_len = net_rx_io.LoadU32(offset = pay_off + 4u32)
+                if pq_len == 0u32 then
+                    if not is_locked then
+                        if FindEstablishedPeerByHw(pt = borrow! pt, hw_addr = src_hw) >= 0 then
+                            let pa_st = SendActivePersonaAnnounceTo(
+                                nic_cap = nic_cap, ram = ram, dst_hw = src_hw,
+                                net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                            rx_w = rx_w.BitOr(other = pa_st.ToU64())
+                        end
+                    end
+                else
+                    rx_w = rx_w.BitOr(other = HandleIncomingPersonaQuery(
+                        nic_cap = nic_cap,
+                        ram = ram,
+                        src_hw = src_hw,
+                        net_rx_io = borrow! net_rx_io,
+                        pay_off = pay_off,
+                        net_tx_io = borrow! net_tx_io,
+                        net_tx_id = net_tx_id,
+                        net_tx_gen = net_tx_gen,
+                        net_tx_len = net_tx_len))
+                end
             elsif (m0 == Hpa1Magic()) and (plen >= 244u16) then
                 handled_mesh_login = true
                 rx_w = rx_w.BitOr(other = HandleIncomingPersonaAnnounce(
                     crypto_cap = crypto_cap,
                     ram = ram,
+                    pt = borrow! pt,
                     src_hw = src_hw,
                     net_rx_io = borrow! net_rx_io,
                     pay_off = pay_off,
@@ -3328,6 +3526,13 @@ yields u64
                                                                                         payload_length = wl.ToU16(),
                                                                                         flags = 0u16)
                                                                                     rx_w = rx_w.BitOr(other = tx_st.ToU64())
+                                                                                    // Strict SWI barrier on tx_st BEFORE reusing net_tx_io to send Responder's signed HPA1!
+                                                                                    if tx_st == 0u32 then
+                                                                                        let ann_st = SendActivePersonaAnnounceTo(
+                                                                                            nic_cap = nic_cap, ram = ram, dst_hw = src_hw,
+                                                                                            net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                                                                                        rx_w = rx_w.BitOr(other = ann_st.ToU64())
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -3423,6 +3628,12 @@ yields u64
                                                                 tx_key = key_ir,
                                                                 rx_key = key_ri)
                                                             rx_w = rx_w.BitOr(other = c_st.ToU64())
+                                                            if c_st == 0u16 then
+                                                                let ann_st = SendActivePersonaAnnounceTo(
+                                                                    nic_cap = nic_cap, ram = ram, dst_hw = src_hw,
+                                                                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                                                                rx_w = rx_w.BitOr(other = ann_st.ToU64())
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -4746,6 +4957,7 @@ yields u64
         wipe_w = wipe_w.BitOr(other = lk_st.ToU64())
         wipe_w = wipe_w.BitOr(other = ZeroizeAllPassphraseBuffers(ram = ram, dma_ux = dma_ux))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamActiveEd25519Off(), length = 64u32))
+        wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamTransientUxOff(), length = 64u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamHgalOff(), length = 2048u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamFlipPeersOff(), length = 1280u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = 136u32, length = 72u32))
@@ -6959,6 +7171,27 @@ yields u64
                         net_tx_len = net_tx_len,
                         hw_addr = nic_hw_addr)
                     tick_w = tick_w.BitOr(other = ab_st.ToU64())
+                elsif (b_ticks % 4u32) == 2u32 then
+                    // UDP loss/reorder recovery: request signed HPA1 from any established PQ-FLIP peer missing from RamRemoteRosterOff!
+                    let pt_m = LoadFlipTableFromRam(ram = ram)
+                    var pi_m : i32 = 0
+                    while pi_m < 4 do
+                        if pt_m.occupied[pi_m] == 1u8 then
+                            if pt_m.states[pi_m] == frouter.StateEstablished() then
+                                let p_nid = hjob.MakeHash256(
+                                    w0 = pt_m.node_w0[pi_m], w1 = pt_m.node_w1[pi_m],
+                                    w2 = pt_m.node_w2[pi_m], w3 = pt_m.node_w3[pi_m])
+                                if not HasRemoteRosterNodeId(ram = ram, target_pid = p_nid) then
+                                    let q_st = SendEstablishedPeerManifestQuery(
+                                        nic_cap = nic_cap, dst_hw = pt_m.hw_addrs[pi_m],
+                                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                                        tick_seq = tick_seq)
+                                    tick_w = tick_w.BitOr(other = q_st.ToU64())
+                                end
+                            end
+                        end
+                        if ForceU64(v = tick_w) then pi_m = pi_m + 1 else pi_m = pi_m + 1 end
+                    end
                 end
                 tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamUnlockedBeaconTicksOff(), value = b_ticks.AddWrap(other = 1u32)))
             end

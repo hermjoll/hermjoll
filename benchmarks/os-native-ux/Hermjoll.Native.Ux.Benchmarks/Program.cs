@@ -21,6 +21,7 @@ internal static class Program
             new NativeUxSceneInputBspScalingBenchmark(),
             new NativeUxHvgfH3dcPresentScalingBenchmark(),
             new NativeUxMiniCompilerScalingBenchmark(),
+            new NativeUxAtelierQueryAnnotScalingBenchmark(),
         ];
 
         var results = ScalingBenchmarkRunner.RunAll(benchmarks);
@@ -501,6 +502,234 @@ internal static class Program
             if (val.Kind != SimValueKind.U64 || val.AsU64() != (ulong)size)
             {
                 throw new InvalidOperationException($"os-native-ux-mini-compiler mismatch: expected {size}, got {val}.");
+            }
+
+            return (long)val.AsU64() + (long)res.TotalInteractions;
+        }
+    }
+
+    /// <summary>
+    /// 4. <c>os-native-ux-atelier-query-annot</c>:
+    /// Scales the native Option C Initial Gallery &amp; Universal Annotations hot paths
+    /// (<c>SeedInitialAtelierGallery</c> + <c>row_span: 1..2</c> projection + <c>BuildDirectoryViewRows</c>
+    /// + <c>BuildContactsViewRows</c> + <c>BuildVisibleMessagesView</c> + <c>CountAnnotationsForAnchor</c>
+    /// across all 4 anchor classes + canonical <c>"HANT"</c> v1 serialize/deserialize round-trip)
+    /// directly on <c>8x8</c> BSP <see cref="ChipSimulator"/>!
+    /// </summary>
+    private sealed class NativeUxAtelierQueryAnnotScalingBenchmark : IScalingBenchmark
+    {
+        private sealed record AtelierBenchState(
+            ChipSimulator Sim,
+            PeripheralBus Bus,
+            BufferCap RamBuf,
+            BufferCap HantBuf,
+            uint TemplateIdx);
+
+        private static readonly Lazy<LaeradrContainer> CompiledContainer = new(() =>
+        {
+            const string driver = """
+                import ux/hw_bridge as hw
+                import ux/scene_graph as sg
+                import ux/input_router as ir
+                import apps/system_directory as sysdir
+                import apps/docs_contacts_annotations as dca
+
+                func SeedAnnot
+                    ram : hw.UxDmaBuf
+                    slot_idx : u32
+                    akind : u8
+                    aid : u64
+                yields u64
+                    let aoff = ir.RamAnnotStoreOff() + (slot_idx * ir.AnnotStride())
+                    var w : u64 = ram.StoreU8(offset = aoff + 0u32, value = 1u8)
+                    w = w.BitOr(other = ram.StoreU8(offset = aoff + 1u32, value = 0u8))
+                    w = w.BitOr(other = ram.StoreU8(offset = aoff + 2u32, value = akind))
+                    w = w.BitOr(other = ram.StoreU8(offset = aoff + 3u32, value = 0u8))
+                    w = w.BitOr(other = ram.StoreU32(offset = aoff + 4u32, value = 8u32))
+                    w = w.BitOr(other = ram.StoreU64(offset = aoff + 8u32, value = aid))
+                    w = w.BitOr(other = ram.StoreU32(offset = aoff + 16u32, value = 4u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = aoff + 20u32, value = 0x65746F4Eu32))
+                    w = w.BitOr(other = ram.StoreU64(offset = aoff + 32u32, value = 0x3165746F4E766950u64))
+                    ret w
+                end
+
+                func BenchAtelierQueryAnnot
+                    ram_cap : u64
+                    ram_id : u32
+                    ram_gen : u32
+                    hant_cap : u64
+                    hant_id : u32
+                    hant_gen : u32
+                    rounds : i32
+                yields u64
+                    let ram = hw.MakeUxDmaBuf(
+                        cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen,
+                        byte_length = 40960u32, permissions = 24u16, owner_actor_id = 0u32)
+                    let hant_buf = hw.MakeUxDmaBuf(
+                        cap_handle = hant_cap, buffer_id = hant_id, generation = hant_gen,
+                        byte_length = 4096u32, permissions = 24u16, owner_actor_id = 0u32)
+
+                    var init_sc = sg.NewAtelierGalleryScene()
+                    let init_s = sg.SeedInitialAtelierGallery(scene = borrow! init_sc, gallery_id = 0u32, owner_persona_id = 1u32)
+                    if init_s != sg.UxOk() then
+                        ret 0u64
+                    end
+
+                    // Seed 2 local personas into RamLocalRosterOff (10240) with strict SWI causal barrier after FillZero!
+                    let z_ros = ram.FillZero(offset = 10240u32, length = 640u32)
+                    if z_ros != 0u64 then
+                        ret 1001u64
+                    end
+                    var ws : u64 = ram.StoreU32(offset = 10240u32 + 0u32, value = 1u32)
+                    ws = ws.BitOr(other = ram.StoreU32(offset = 10240u32 + 8u32, value = 6u32))
+                    ws = ws.BitOr(other = ram.StoreU32(offset = 10240u32 + 12u32, value = 15u32))
+                    ws = ws.BitOr(other = ram.StoreU64(offset = 10240u32 + 136u32, value = 0x00006E6F64726F47u64))
+                    ws = ws.BitOr(other = ram.StoreU64(offset = 10240u32 + 168u32, value = 0x702E6E6F64726F67u64))
+                    ws = ws.BitOr(other = ram.StoreU64(offset = 10240u32 + 176u32, value = 0x006C616E6F737265u64))
+                    ws = ws.BitOr(other = ram.StoreU32(offset = 10560u32 + 0u32, value = 1u32))
+                    ws = ws.BitOr(other = ram.StoreU32(offset = 10560u32 + 8u32, value = 8u32))
+                    ws = ws.BitOr(other = ram.StoreU32(offset = 10560u32 + 12u32, value = 17u32))
+                    ws = ws.BitOr(other = ram.StoreU64(offset = 10560u32 + 136u32, value = 0x6863726165736552u64))
+                    ws = ws.BitOr(other = ram.StoreU64(offset = 10560u32 + 168u32, value = 0x6863726165736572u64))
+                    ws = ws.BitOr(other = ram.StoreU64(offset = 10560u32 + 176u32, value = 0x6E6F737265702E68u64))
+                    ws = ws.BitOr(other = ram.StoreU8(offset = 10560u32 + 184u32, value = 97u8))
+                    if ws != 0u64 then
+                        ret 1002u64
+                    end
+
+                    let wi = sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! init_sc, active_slot = 0u32, nic_hw_addr = 0x0248_4A00_0000_0001u64)
+                    if wi != 0u64 then
+                        ret 1003u64
+                    end
+
+                    // Seed 4 private annotations (one per target class: Directory, Documentation, Contact, Message)
+                    var wa : u64 = SeedAnnot(ram = ram, slot_idx = 0u32, akind = ir.AnnotKindDirDomain(), aid = 200u64)
+                    wa = wa.BitOr(other = SeedAnnot(ram = ram, slot_idx = 1u32, akind = ir.AnnotKindDocPara(), aid = 0u64))
+                    wa = wa.BitOr(other = SeedAnnot(ram = ram, slot_idx = 2u32, akind = ir.AnnotKindContact(), aid = 1u64))
+                    wa = wa.BitOr(other = SeedAnnot(ram = ram, slot_idx = 3u32, akind = ir.AnnotKindMessage(), aid = 1u64))
+                    wa = wa.BitOr(other = hant_buf.FillZero(offset = 0u32, length = 4096u32))
+                    if wa != 0u64 then
+                        ret 1004u64
+                    end
+
+                    var ok_count : u64 = 0u64
+                    var i : i32 = 0
+                    while i < rounds do
+                        var sc = sg.NewAtelierGalleryScene()
+                        let _ = sc.SetPersonaFilter(pid = 1u32, visible = true, audio_muted = false)
+                        let st = sg.SeedInitialAtelierGallery(scene = borrow! sc, gallery_id = 0u32, owner_persona_id = 1u32)
+                        let p0 = sc.ProjectSlot(slot_index = 0, vp_w = 1920, vp_h = 1080)
+                        let p1 = sc.ProjectSlot(slot_index = 1, vp_w = 1920, vp_h = 1080)
+                        let p2 = sc.ProjectSlot(slot_index = 2, vp_w = 1920, vp_h = 1080)
+                        let p3 = sc.ProjectSlot(slot_index = 3, vp_w = 1920, vp_h = 1080)
+
+                        let d_pers = ir.BuildDirectoryViewRows(
+                            ram = ram, tab = ir.DirTabPersonas(), scope = ir.DirScopeAll(),
+                            sort_col = 0u32, sort_desc = false, search_off = ir.RamDirSearchOff(), search_len = 0u32)
+                        let d_doms = ir.BuildDirectoryViewRows(
+                            ram = ram, tab = ir.DirTabDomains(), scope = ir.DirScopeAll(),
+                            sort_col = 0u32, sort_desc = false, search_off = ir.RamDirSearchOff(), search_len = 0u32)
+
+                        let vis = ir.ActiveVisiblePersonaMask(ram = ram)
+                        let cview = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis, filter_contact_id = 0u32)
+                        let mview = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cview.visible_contact_mask, vis_persona_mask = vis)
+
+                        let a0 = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindDirDomain(), anchor_id = 200u64)
+                        let a1 = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 0u64)
+                        let a2 = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindContact(), anchor_id = 1u64)
+                        let a3 = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindMessage(), anchor_id = 1u64)
+
+                        let (ser_w, pt_len) = dca.SerializePersonaHantPlaintext(
+                            ram = ram, owner_slot = 0u32, dst_buf = hant_buf, dst_off = 0u32, max_len = 3900u32)
+                        let layout_ok = ((st == sg.UxOk()) and (p0.visible and p1.visible)) and (p2.visible and p3.visible)
+                        let query_ok = ((d_pers.count == 2u32) and (d_doms.count >= 3u32)) and ((cview.count == 3u32) and (mview.count == 4u32))
+                        let a_sum = (a0 + a1) + (a2 + a3)
+
+                        // Strict SWI causal barrier forcing ALL read-only RAM queries & serialization to settle
+                        // BEFORE DeserializePersonaHantPlaintext executes its owner_slot FillZero + hydration!
+                        var des_w : u64 = 1u64
+                        if (((ser_w == 0u64) and (pt_len >= 16u32)) and query_ok) and (a_sum == 4u32) then
+                            des_w = dca.DeserializePersonaHantPlaintext(
+                                ram = ram, owner_slot = 0u32, src_buf = hant_buf, src_off = 0u32, pt_len = pt_len)
+                        end
+
+                        if layout_ok and (des_w == 0u64) then
+                            ok_count = ok_count + 1u64
+                        end
+
+                        // Strict per-iteration SWI causal barrier so Tile 0 executes linearly with zero graph duplication!
+                        if ok_count == 0u64 then
+                            i = i + 1
+                        else
+                            i = i + 1
+                        end
+                    end
+                    ret ok_count
+                end
+
+                func Main yields u64
+                    ret 0u64
+                end
+                """;
+            var linked = NativeAppsCatalog.CompileAndLinkWithApps(
+                driver,
+                driverNamespace: "atelier_query_annot_bench",
+                extraRootTemplates: ["Main", "BenchAtelierQueryAnnot"]);
+            return linked.Container!;
+        });
+
+        public ScalingBenchmarkSpec Spec { get; } = new(
+            Name: "os-native-ux-atelier-query-annot",
+            BaseSize: 2,
+            WarmupIterations: 4,
+            MeasuredIterations: 9);
+
+        public object Prepare(int size)
+        {
+            var container = CompiledContainer.Value;
+            var tplIdx = FindTemplate(container, "BenchAtelierQueryAnnot");
+            var cfg = SimulatorConfig.FromProfile(
+                ChipProfileKind.DesktopNative,
+                maxSteps: 50_000_000,
+                enableSpilling: false,
+                validateContainer: false);
+            var sim = new ChipSimulator(container, cfg);
+            var bus = new PeripheralBus(sim, enableReplayRecording: false);
+            if (!bus.Buffers.TryAllocate(0, 40960, CapPermissions.Read | CapPermissions.Write, 128 * 1024, out var ramCap, out _)
+                || !bus.Buffers.TryAllocate(0, 4096, CapPermissions.Read | CapPermissions.Write, 128 * 1024, out var hantCap, out _))
+            {
+                throw new InvalidOperationException("Failed to allocate DMA buffers for Atelier query/annotations benchmark.");
+            }
+
+            return new AtelierBenchState(sim, bus, ramCap, hantCap, tplIdx);
+        }
+
+        public long Run(int size, object? state)
+        {
+            var s = (AtelierBenchState)state!;
+            var tile0 = s.Sim.GetTile(0);
+            tile0.ResetTileGraph();
+            var args = PackTuple(tile0, [
+                s.Sim.CreateBufferCapability(0, s.RamBuf.BufferId, s.RamBuf.Generation, CapPermissions.Read | CapPermissions.Write),
+                tile0.AllocateImmU32Node(s.RamBuf.BufferId),
+                tile0.AllocateImmU32Node(s.RamBuf.Generation),
+                s.Sim.CreateBufferCapability(0, s.HantBuf.BufferId, s.HantBuf.Generation, CapPermissions.Read | CapPermissions.Write),
+                tile0.AllocateImmU32Node(s.HantBuf.BufferId),
+                tile0.AllocateImmU32Node(s.HantBuf.Generation),
+                tile0.AllocateImmU32Node((uint)size),
+            ]);
+            tile0.LoadTemplateWithRoots(s.TemplateIdx, [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+
+            var res = s.Sim.RunParallel(maxSteps: 50_000_000, epochBatchSize: 256);
+            if (!res.ReachedNormalForm)
+            {
+                throw new InvalidOperationException("os-native-ux-atelier-query-annot did not reach normal form.");
+            }
+
+            var val = s.Sim.ReadRootValue(0);
+            if (val.Kind != SimValueKind.U64 || val.AsU64() != (ulong)size)
+            {
+                throw new InvalidOperationException($"os-native-ux-atelier-query-annot mismatch: expected {size}, got {val}.");
             }
 
             return (long)val.AsU64() + (long)res.TotalInteractions;

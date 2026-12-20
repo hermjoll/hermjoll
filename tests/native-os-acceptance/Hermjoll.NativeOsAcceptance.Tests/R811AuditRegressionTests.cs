@@ -19,9 +19,6 @@ public sealed class R811AuditRegressionTests
 {
     private const int TrigProvisionOfflineIntroHash = 7;
 
-    private static readonly Lazy<BuiltNativeBootImage> CachedBootImage = new(() =>
-        NativeOsBootImageBuilder.BuildSignedImage(signingKey: null, bootRollbackEpoch: 1));
-
     private static readonly DateTimeOffset FixedUtcTimestamp = new(2026, 12, 12, 20, 30, 0, TimeSpan.Zero);
 
     private static Func<JulianDate> FixedClockSource => static () => JulianDate.FromDateTimeOffset(FixedUtcTimestamp);
@@ -136,7 +133,7 @@ public sealed class R811AuditRegressionTests
         const string frankPass = "FrankAudit!11";
         var diskPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r811-audit-{Guid.NewGuid():N}.hdsk");
 
-        var image = CachedBootImage.Value;
+        var image = NativeOsAcceptanceTests.SharedImage;
         var sysRect = ProjectOptionCSlot(-1, 0, 1, vpW, vpH);
         var dirRect = ProjectOptionCSlot(-1, 1, 1, vpW, vpH);
         var docRect = ProjectOptionCSlot(0, 0, 2, vpW, vpH);

@@ -961,6 +961,39 @@ end
 // Sub-DAG 2: Contacts Table, Threaded Messages, Introductions & AttenuationCard
 // ============================================================================
 
+// Finds a contact slot (0..11) owned by `owner_slot` matching BOTH petname AND domain (case-insensitive), or 0xFFFF_FFFF.
+// Prevents Zooko petname collisions where a remote mesh Persona shares a common petname (e.g., "Bob")
+// at a different domain (e.g., "bob.personal" vs seeded "atelier.studio") from bypassing the Introduction Protocol!
+func FindContactSlotByNameAndDomain
+    ram : hw.UxDmaBuf
+    owner_slot : u32
+    name_off : u32
+    name_len : u32
+    dom_off : u32
+    dom_len : u32
+yields u32
+    if ram.byte_length < 40960u32 then
+        ret 0xFFFF_FFFFu32
+    end
+    var i : u32 = 0u32
+    while i < ir.MaxContacts() do
+        let coff = ir.RamContactsTableOff() + (i * ir.ContactStride())
+        if ram.LoadU32(offset = coff + 0u32) != 0u32 then
+            if ram.LoadU32(offset = coff + 8u32) == owner_slot then
+                let plen = ram.LoadU32(offset = coff + 24u32)
+                if DcaStringsEqIgnoreCase(ram = ram, a_off = coff + 32u32, a_len = plen, b_off = name_off, b_len = name_len) then
+                    let dlen = ram.LoadU32(offset = coff + 28u32)
+                    if DcaStringsEqIgnoreCase(ram = ram, a_off = coff + 56u32, a_len = dlen, b_off = dom_off, b_len = dom_len) then
+                        ret i
+                    end
+                end
+            end
+        end
+        i = i + 1u32
+    end
+    ret 0xFFFF_FFFFu32
+end
+
 // Finds a contact slot (0..11) owned by `owner_slot` matching `name_off[0..name_len]` (case-insensitive), or 0xFFFF_FFFF.
 func FindContactSlotByName
     ram : hw.UxDmaBuf
@@ -1053,8 +1086,13 @@ yields (bool, u32)
     end
     var plen : u32 = ram.LoadU32(offset = roff + 8u32)
     if plen > 24u32 then plen = 24u32 end
+    var dlen : u32 = ram.LoadU32(offset = roff + 12u32)
+    if dlen > 24u32 then dlen = 24u32 end
     let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
-    let cslot = FindContactSlotByName(ram = ram, owner_slot = owner_slot, name_off = roff + 136u32, name_len = plen)
+    let cslot = FindContactSlotByNameAndDomain(
+        ram = ram, owner_slot = owner_slot,
+        name_off = roff + 136u32, name_len = plen,
+        dom_off = roff + 168u32, dom_len = dlen)
     if cslot < ir.MaxContacts() then
         let cid = ram.LoadU32(offset = (ir.RamContactsTableOff() + (cslot * ir.ContactStride())) + 4u32)
         ret (true, cid)
@@ -1304,8 +1342,11 @@ yields u64
     if dlen > 24u32 then dlen = 24u32 end
     let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
 
-    // 1. Already a contact?
-    let existing = FindContactSlotByName(ram = ram, owner_slot = owner_slot, name_off = roff + 136u32, name_len = plen)
+    // 1. Already a contact? (Match BOTH petname and domain to prevent Zooko petname spoofing!)
+    let existing = FindContactSlotByNameAndDomain(
+        ram = ram, owner_slot = owner_slot,
+        name_off = roff + 136u32, name_len = plen,
+        dom_off = roff + 168u32, dom_len = dlen)
     if existing < ir.MaxContacts() then
         let cid = ram.LoadU32(offset = (ir.RamContactsTableOff() + (existing * ir.ContactStride())) + 4u32)
         var w : u64 = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = cid)
