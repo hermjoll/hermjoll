@@ -14,9 +14,9 @@ Current wave: Wave 32 Ready — `R8-08` Sealed (`Done`), `R8-09` Ready (Initial 
 
 ## Status
 
-### Wave 32 Ready — `R8-08` Sealed (`Done`, `46/50` Milestones Done; `R8-09` Ready)
+### Wave 32 Ready — `R8-08` Sealed (`Done`, `46/51` Milestones Done; `R8-09` Ready)
 
-- **Sealed (`R8-08`):** Authored and accepted `SPEC-UX-INITIAL-GALLERY` (`docs/Specs/UX/initial-gallery-compartments.md`), archived Option C High-Density Drafting Atelier mockup (`docs/Specs/UX/assets/initial-gallery-option-c-mockup.jpg`), synchronized `docs/Specs/UX/` cross-links, and decomposed implementation into `R8-09`–`R8-12`: 4-compartment default Gallery (`System` top-left half-height, `Directory` bottom-left half-height with 4 tabs `Personas | Domains | Meshes | Tools`, `Documentation` center full-height with left-gutter paragraph annotations & `TransientOverlayCap` Guided Tour, `Contacts` right full-height with searchable `#tags`, threaded message tree, multi-Persona composer, and `Offline Passphrase` / `Unintroduced` fallbacks), plus universal private-by-default beside-docked `Annotations`.
+- **Sealed (`R8-08`):** Authored and accepted `SPEC-UX-INITIAL-GALLERY` (`docs/Specs/UX/initial-gallery-compartments.md`), archived Option C High-Density Drafting Atelier mockup (`docs/Specs/UX/assets/initial-gallery-option-c-mockup.jpg`), synchronized `docs/Specs/UX/` cross-links, and decomposed Initial Gallery implementation into `R8-09`–`R8-12` plus WAN NAT Traversal & Headless Relay (`R8-13`) in the Ring `R8` backlog.
 - **Ready Next (`R8-09`):** Native `row_span: 1..2` 3-column Gallery grid, High-Density Drafting Atelier typography scale, Layer-2 beside-docked `Annotation` sheet, Notification Drawer, and typed drag-and-drop router (`os-native/ux-shell/`).
 
 ## Rings
@@ -87,6 +87,7 @@ Current wave: Wave 32 Ready — `R8-08` Sealed (`Done`), `R8-09` Ready (Initial 
 | 29 | R8-10 | Implement native half-height System (Personas/Network/Machine + drag-to-unlock) and 4-tab Directory (Personas/Domains/Meshes/Tools + create/spawn) compartments | L | yes | R8-09 | `os-native/apps/`, `os-native/ux-shell/`, `os-native/boot-image/` |
 | 30 | R8-11 | Implement native full-height Documentation (Hypertext Mesh + Guided Tour), Contacts (tags, message tree, multi-Persona compose, Offline Passphrase & Unintroduced), and persistent private Annotations | L | yes | R8-10 | `os-native/apps/`, `os-native/ux-shell/`, `os-native/boot-image/` |
 | 31 | R8-12 | Verify Initial Gallery compartments, multi-instance intro/offline-passphrase, persistent annotations, zero-C#-OS-logic Gate 1, 1x->8x scaling, and fresh boot image | M | no | R8-11 | `tests/native-os-acceptance/`, `benchmarks/os-native-ux/` |
+| 32 | R8-13 | Implement WAN NAT traversal (--relay, EndpointObserve, UDP hole-punching, zero-trust encrypted RelayForward) and minimal headless FLIP relay/seed server | L | yes | R8-12 | `laeradr/peripherals/Laeradr.Peripherals/Nic/`, `os/desktop/Hermjoll.NativeDesktop/`, `os/relay/`, `os-native/network/`, `os-native/boot-image/`, `tests/native-os-acceptance/` |
 
 ## Module sub-DAGs
 
@@ -256,6 +257,9 @@ Current wave: Wave 32 Ready — `R8-08` Sealed (`Done`), `R8-09` Ready (Initial 
 | R8-11 | native-private-annotations | Implement orthogonally persisted per-Persona private Annotations store (Directory/paragraph/message targets, empty/populated indicators, beside-docked Pin/Share Cap sheet, zero cross-Persona leak) | native-contacts-and-intros | `os-native/apps/`, `os-native/ux-shell/`, `os-native/boot-image/` |
 | R8-12 | initial-gallery-acceptance | Verify 4-compartment initial Gallery, drag-to-unlock, Directory create/spawn, Documentation tabs/tour, Contacts intro/Offline Passphrase/Unintroduced, and persistent private Annotations on-chip | none | `tests/native-os-acceptance/` |
 | R8-12 | initial-gallery-scaling-gate | Verify zero-C#-OS-logic Gate 1, full-solution Release tests, 1x->8x scaling benchmarks (<= 9.0x), and fresh local hermjoll-os.hnbi build | initial-gallery-acceptance | `tests/native-os-acceptance/`, `benchmarks/os-native-ux/` |
+| R8-13 | udp-relay-underlay | Add --relay <host:port> option, NAT keepalives, reflexive endpoint framing, and relay/hole-punch underlay support in UdpEncapBackend and NativeDesktop | none | `laeradr/peripherals/Laeradr.Peripherals/Nic/`, `os/desktop/Hermjoll.NativeDesktop/` |
+| R8-13 | headless-relay-and-router | Build minimal zero-trust headless FLIP UDP relay/seed server (rate limits, hop_limit, EndpointObserve/PunchCoordinate/RelayForward) and wire native Verdandi WAN NAT traversal | udp-relay-underlay | `os/relay/`, `os-native/network/`, `os-native/boot-image/` |
+| R8-13 | wan-nat-acceptance-gate | Verify simulated dual-NAT UDP hole punching, symmetric-CGNAT encrypted relay fallback, hop_limit/tamper negative controls, Gate 1 boundary, and 1x->8x scaling | headless-relay-and-router | `tests/native-os-acceptance/` |
 
 ## Completion log
 
