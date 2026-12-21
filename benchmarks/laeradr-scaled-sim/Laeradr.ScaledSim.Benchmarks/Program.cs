@@ -276,9 +276,12 @@ internal static class Program
             public void Dispose() => Disk.Dispose();
         }
 
+        // Sized at 192 -> 1536 blocks (1.64 MiB -> 12.66 MiB disk + DMA reply footprint) so both
+        // 1x and 8x reside strictly inside L3 cache across 512 KiB-1.25 MiB L2 / 16-32 MiB L3 CPUs
+        // without straddling the L3 -> DRAM cliff (previously 512 -> 4096 hit 33.3 MiB at 8x).
         public ScalingBenchmarkSpec Spec { get; } = new(
             Name: "laeradr-scaled-disk-dma",
-            BaseSize: 512,
+            BaseSize: 192,
             WarmupIterations: 6,
             MeasuredIterations: 11);
 
