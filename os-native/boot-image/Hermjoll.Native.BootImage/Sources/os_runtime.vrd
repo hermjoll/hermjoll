@@ -3703,6 +3703,7 @@ yields u64
                                                     let wz_open = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 8u32)
                                                     rx_w = rx_w.BitOr(other = wz_open)
                                                     let cm_st = pt.CommitReplayWindow(peer_idx = pidx, packet_seq = hdr.packet_seq)
+                                                    var pt_read_done : u64 = cm_st.ToU64()
                                                     if cm_st == 0u16 then
                                                         sess_ok = true
                                                         if rx_path_kind == 1u32 then
@@ -3711,17 +3712,80 @@ yields u64
                                                             pt.direct_reachable[pidx] = 0u8
                                                         end
                                                         let inner_type = net_crypto_io.LoadU32(offset = pt_out_off).BitAnd(other = 0xFFFFu32).ToU16()
+                                                        pt_read_done = pt_read_done.BitOr(other = inner_type.ToU64())
                                                         if inner_type == fcodec.InnerActorSend() then
                                                             if hdr.payload_len >= 48u16 then
                                                                 let (ast, amsg) = fcodec.DecodeActorSendPlaintextFromBuffer(
                                                                     buf = borrow! net_crypto_io,
                                                                     offset = pt_out_off)
+                                                                pt_read_done = pt_read_done.BitOr(other = ast.ToU64()).BitOr(other = amsg.body_word0)
                                                                 if (ast == 0u16) and (hdr.payload_len.ToU32() >= (40u32 + amsg.body_len)) then
                                                                     let (dst, deliv, _) = pt.RecordCausalActorSend(peer_idx = pidx, causal_seq = amsg.causal_seq)
                                                                     if (dst == 0u16) and (deliv > 0u32) then
                                                                         let cur_m = ram.LoadU32(offset = 144u32)
                                                                         rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 144u32, value = cur_m + deliv))
                                                                         rx_w = rx_w.BitOr(other = ram.StoreU64(offset = 152u32, value = amsg.body_word0))
+                                                                        // R8-15: Ingest rich-body Contacts message ("HMSG") strictly from an authenticated
+                                                                        // RamRemoteRosterOff peer matching an introduced Contact, validating exact framing
+                                                                        // and printable-ASCII + '\n' bytes ONLY (zero wire sender spoofing / zero intro bypass)!
+                                                                        if (amsg.reply_token == 0x484D_5347_0000_0001u64) and (amsg.body_len >= 16u32) then
+                                                                            if ram.LoadU32(offset = 8u32) == 0u32 then
+                                                                                let hmsg_magic = net_crypto_io.LoadU32(offset = pt_out_off + 48u32)
+                                                                                pt_read_done = pt_read_done.BitOr(other = hmsg_magic.ToU64())
+                                                                                if hmsg_magic == 0x4753_4D48u32 then
+                                                                                    let meta = net_crypto_io.LoadU32(offset = pt_out_off + 52u32)
+                                                                                    let rx_blen = meta.BitAnd(other = 0xFFu32)
+                                                                                    let rx_slen = meta.Shr(bits = 8u32).BitAnd(other = 0xFFu32)
+                                                                                    let rx_hhmm = meta.Shr(bits = 16u32).BitAnd(other = 0xFFFFu32)
+                                                                                    pt_read_done = pt_read_done.BitOr(other = meta.ToU64())
+                                                                                    let exact_body_fit = amsg.body_len == ((16u32 + rx_blen) + rx_slen)
+                                                                                    let exact_hdr_fit = hdr.payload_len.ToU32() == (40u32 + amsg.body_len)
+                                                                                    let lens_valid = ((rx_blen >= 1u32) and (rx_blen <= ir.MaxMessageBodyBytes())) and (rx_slen <= 20u32)
+                                                                                    if (lens_valid and exact_body_fit) and exact_hdr_fit then
+                                                                                        let auth_ridx = FindRemoteRosterByPeerNodeId(ram = ram, pt = borrow! pt, peer_idx = pidx)
+                                                                                        pt_read_done = pt_read_done.BitOr(other = auth_ridx.ToU64())
+                                                                                        if auth_ridx < 4u32 then
+                                                                                            var body_valid : bool = true
+                                                                                            var chk_acc : u64 = 0u64
+                                                                                            var vi : u32 = 0u32
+                                                                                            while vi < rx_blen do
+                                                                                                let vb = net_crypto_io.LoadU8(offset = (pt_out_off + 56u32) + vi)
+                                                                                                chk_acc = chk_acc.BitOr(other = vb.ToU64())
+                                                                                                let ok_ch = ((vb >= 32u8) and (vb <= 126u8)) or (vb == 10u8)
+                                                                                                if not ok_ch then
+                                                                                                    body_valid = false
+                                                                                                end
+                                                                                                vi = vi + 1u32
+                                                                                            end
+                                                                                            pt_read_done = pt_read_done.BitOr(other = chk_acc)
+                                                                                            if ForceU64(v = chk_acc) and body_valid then
+                                                                                                let sc_body : u32 = 39424u32
+                                                                                                var w_cp : u64 = 0u64
+                                                                                                var bi : u32 = 0u32
+                                                                                                while bi < rx_blen do
+                                                                                                    let b = net_crypto_io.LoadU8(offset = (pt_out_off + 56u32) + bi)
+                                                                                                    if ForceU8(b = b) then
+                                                                                                        w_cp = w_cp.BitOr(other = ram.StoreU8(offset = sc_body + bi, value = b))
+                                                                                                    end
+                                                                                                    if w_cp == 0u64 then bi = bi + 1u32 else bi = bi + 1u32 end
+                                                                                                end
+                                                                                                rx_w = rx_w.BitOr(other = w_cp)
+                                                                                                if ForceU64(v = w_cp) then
+                                                                                                    let rx_owner = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+                                                                                                    let (w_ins, _) = dca.AppendIncomingFlipMessage(
+                                                                                                        ram = ram, owner_slot = rx_owner, roster_idx = auth_ridx,
+                                                                                                        hhmm = rx_hhmm, body_src_off = sc_body, body_len = rx_blen)
+                                                                                                    rx_w = rx_w.BitOr(other = w_ins)
+                                                                                                    if ForceU64(v = w_ins) then
+                                                                                                        rx_w = rx_w.BitOr(other = ram.FillZero(offset = sc_body, length = 320u32))
+                                                                                                    end
+                                                                                                end
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -3730,10 +3794,12 @@ yields u64
                                                                 let (pst, blk) = fcodec.DecodeBlockTransferFromBuffer(
                                                                     buf = borrow! net_crypto_io,
                                                                     offset = pt_out_off)
+                                                                pt_read_done = pt_read_done.BitOr(other = pst.ToU64()).BitOr(other = blk.total_bytes.ToU64())
                                                                 if (pst == 0u16) and ((blk.total_bytes >= 32u32) and (blk.total_bytes <= 512u32)) then
                                                                     if hdr.payload_len.ToU32() >= (56u32 + blk.total_bytes) then
                                                                         let hjob_off = pt_out_off + 56u32
                                                                         let (hjst, hjob_hdr) = hjob.DecodeHjobHeaderFromBuffer(buf = borrow! net_crypto_io, offset = hjob_off)
+                                                                        pt_read_done = pt_read_done.BitOr(other = hjst.ToU64()).BitOr(other = hjob_hdr.payload_len.ToU64())
                                                                         if hjst == 0u16 then
                                                                             let expected_hjob_len = (32u32 + hjob_hdr.payload_len) + (hjob_hdr.child_count * 32u32)
                                                                             if (hjob_hdr.kind == blk.object_kind) and (blk.total_bytes == expected_hjob_len) then
@@ -3747,6 +3813,7 @@ yields u64
                                                                                     end
                                                                                     hi = hi + 1u32
                                                                                 end
+                                                                                pt_read_done = pt_read_done.BitOr(other = wh)
                                                                                 if wh == 0u64 then
                                                                                     let (d_st, _) = idhw.CryptoSha256Dma(
                                                                                         crypto_cap = crypto_cap,
@@ -3754,11 +3821,13 @@ yields u64
                                                                                         in_offset = hash_in_off,
                                                                                         in_length = 16u32 + blk.total_bytes,
                                                                                         out_offset = 5120u32)
+                                                                                    pt_read_done = pt_read_done.BitOr(other = d_st.ToU64())
                                                                                     if d_st == 0u32 then
                                                                                         let dig_ok = hjob.VerifyHjobDigestInBuffer(
                                                                                             digest_buf = borrow! net_crypto_io,
                                                                                             digest_offset = 5120u32,
                                                                                             expected_hash = blk.content_hash)
+                                                                                        pt_read_done = pt_read_done.BitOr(other = dig_ok.ToU64())
                                                                                         if dig_ok == 0u16 then
                                                                                             let cur_b = ram.LoadU32(offset = 148u32)
                                                                                             rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 148u32, value = cur_b + 1u32))
@@ -3780,6 +3849,7 @@ yields u64
                                                             if plen_u32 >= 56u32 then
                                                                 let max_env_opaque = plen_u32 - 56u32
                                                                 let (est, env) = fcodec.DecodeRelayEnvelopeFromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off)
+                                                                pt_read_done = pt_read_done.BitOr(other = est.ToU64()).BitOr(other = env.nonce_or_lease)
                                                                 if est == 0u16 then
                                                                     if max_env_opaque >= env.opaque_len then
                                                                         let rec_st = pt.RecordEndpointObserve(ipv4 = env.candidate_ipv4, port = env.candidate_port)
@@ -3796,6 +3866,7 @@ yields u64
                                                             if plen_u32 >= 56u32 then
                                                                 let max_env_opaque = plen_u32 - 56u32
                                                                 let (hst2, env) = fcodec.DecodeRelayEnvelopeFromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off)
+                                                                pt_read_done = pt_read_done.BitOr(other = hst2.ToU64()).BitOr(other = env.nonce_or_lease)
                                                                 if hst2 == 0u16 then
                                                                     if (max_env_opaque >= env.opaque_len) and (env.nonce_or_lease != 0u64) then
                                                                         rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 36u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 36u32).AddWrap(other = 1u32)))
@@ -3811,6 +3882,7 @@ yields u64
                                                             if plen_u32 >= 56u32 then
                                                                 let max_env_opaque = plen_u32 - 56u32
                                                                 let (rst, env) = fcodec.DecodeRelayEnvelopeFromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off)
+                                                                pt_read_done = pt_read_done.BitOr(other = rst.ToU64()).BitOr(other = env.nonce_or_lease)
                                                                 if rst == fcodec.ErrCodecHopLimitZero() then
                                                                     rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 28u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 28u32).AddWrap(other = 1u32)))
                                                                     rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 280u32, value = ram.LoadU32(offset = 280u32) + 1u32))
@@ -3827,6 +3899,13 @@ yields u64
                                                                 end
                                                             end
                                                         end
+                                                    end
+                                                    // Strictly ordered SWI barrier: zeroize decrypted plaintext scratch net_crypto_io[pt_out_off..]
+                                                    // (>= hdr.payload_len and >= 384 B) after ingesting OR rejecting!
+                                                    if ForceU64(v = rx_w.BitOr(other = pt_read_done)) then
+                                                        var zq_pt : u32 = (hdr.payload_len.ToU32() + 7u32) / 8u32
+                                                        if zq_pt < 48u32 then zq_pt = 48u32 end
+                                                        rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_out_off, qword_count = zq_pt))
                                                     end
                                                 else
                                                     rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 8u32))
@@ -3856,6 +3935,43 @@ yields u64
         end
     end
     ret rx_w
+end
+
+// Resolves an established PQ-FLIP peer index (`0..3`) to its Ed25519-verified RamRemoteRosterOff slot (`0..3`)
+// by cryptographic `node_id == persona_id` binding. Fails closed (returns 0xFFFF_FFFF) if unverified or not established.
+func FindRemoteRosterByPeerNodeId
+    ram : uxhw.UxDmaBuf
+    pt : borrow! frouter.FlipPeerTable
+    peer_idx : i32
+yields u32
+    if (peer_idx < 0) or (peer_idx >= 4) then
+        ret 0xFFFF_FFFFu32
+    end
+    if (pt.occupied[peer_idx] != 1u8) or (pt.states[peer_idx] != frouter.StateEstablished()) then
+        ret 0xFFFF_FFFFu32
+    end
+    let p_nid = hjob.MakeHash256(
+        w0 = pt.node_w0[peer_idx], w1 = pt.node_w1[peer_idx],
+        w2 = pt.node_w2[peer_idx], w3 = pt.node_w3[peer_idx])
+    if p_nid.IsZero() then
+        ret 0xFFFF_FFFFu32
+    end
+    var rk : u32 = 0u32
+    while rk < 4u32 do
+        let roff = RamRemoteRosterOff() + (rk * RosterStride())
+        if ram.LoadU32(offset = roff) != 0u32 then
+            let rpid = hjob.MakeHash256(
+                w0 = ram.LoadU64(offset = roff + 40u32),
+                w1 = ram.LoadU64(offset = roff + 48u32),
+                w2 = ram.LoadU64(offset = roff + 56u32),
+                w3 = ram.LoadU64(offset = roff + 64u32))
+            if rpid.Equals(other = p_nid) then
+                ret rk
+            end
+        end
+        rk = rk + 1u32
+    end
+    ret 0xFFFF_FFFFu32
 end
 
 func FindFirstEstablishedPeer
@@ -3961,6 +4077,156 @@ yields u64
                 net_crypto_id = net_crypto_id,
                 pt_offset_in_crypto = pt_off)
             w = w.BitOr(other = tx_st.ToU64())
+        end
+    end
+    let sv_w = SaveFlipTableToRam(ram = ram, pt = pt)
+    ret w.BitOr(other = sv_w)
+end
+
+// R8-15: Transmits a full-body Contacts message (up to 255 B + sender petname) STRICTLY to the recipient Contact's
+// bound, verified remote peer (`peer_roster_idx < 4` -> verified `RamRemoteRosterOff` matching Contact name/domain ->
+// established `FlipPeerTable` `pidx`). Never leaks messages intended for unconnected local contacts to unrelated peers,
+// and wipes ALL plaintext scratch buffers in `net_crypto_io` under an explicit SWI barrier after transmit!
+func HandleFlipSendContactsMsg
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    msg_id : u32
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    var pt = LoadFlipTableFromRam(ram = ram)
+    var w : u64 = 0u64
+
+    // 1. Locate message slot matching msg_id
+    var mslot : u32 = 0xFFFF_FFFFu32
+    var mi : u32 = 0u32
+    while (mi < ir.MaxMessages()) and (mslot >= ir.MaxMessages()) do
+        let moff = ir.RamMessagesOff() + (mi * ir.MessageStride())
+        if ram.LoadU32(offset = moff + 0u32) != 0u32 then
+            if ram.LoadU32(offset = moff + 4u32) == msg_id then
+                mslot = mi
+            end
+        end
+        mi = mi + 1u32
+    end
+    if mslot >= ir.MaxMessages() then
+        ret 0u64
+    end
+
+    // 2. Resolve recipient Contact -> peer_roster_idx -> verified RamRemoteRosterOff -> exact StateEstablished pidx!
+    let moff = ir.RamMessagesOff() + (mslot * ir.MessageStride())
+    let target_cid = ram.LoadU32(offset = moff + 12u32)
+    let cslot = dca.FindContactSlotById(ram = ram, contact_id = target_cid)
+    if cslot >= ir.MaxContacts() then
+        ret 0u64
+    end
+    let coff = ir.RamContactsTableOff() + (cslot * ir.ContactStride())
+    let peer_roster_idx = ram.LoadU32(offset = coff + 12u32)
+    if peer_roster_idx >= 4u32 then
+        ret 0u64
+    end
+    let roff = RamRemoteRosterOff() + (peer_roster_idx * RosterStride())
+    if ram.LoadU32(offset = roff) == 0u32 then
+        ret 0u64
+    end
+    // Cross-verify Contact (petname, domain) matches the verified remote roster slot so stale/seeded indices NEVER leak!
+    let c_plen = ram.LoadU32(offset = coff + 24u32)
+    let c_dlen = ram.LoadU32(offset = coff + 28u32)
+    var r_plen : u32 = ram.LoadU32(offset = roff + 8u32)
+    if r_plen > 24u32 then r_plen = 24u32 end
+    var r_dlen : u32 = ram.LoadU32(offset = roff + 12u32)
+    if r_dlen > 24u32 then r_dlen = 24u32 end
+    let name_ok = (c_plen == r_plen) and (ir.IrCompareDmaStringsIgnoreCase(ram = ram, a_off = coff + 32u32, a_len = c_plen, b_off = roff + 136u32, b_len = r_plen) == 0)
+    let dom_ok = (c_dlen == r_dlen) and (ir.IrCompareDmaStringsIgnoreCase(ram = ram, a_off = coff + 56u32, a_len = c_dlen, b_off = roff + 168u32, b_len = r_dlen) == 0)
+    if (not name_ok) or (not dom_ok) then
+        ret 0u64
+    end
+    let target_pid = hjob.MakeHash256(
+        w0 = ram.LoadU64(offset = roff + 40u32),
+        w1 = ram.LoadU64(offset = roff + 48u32),
+        w2 = ram.LoadU64(offset = roff + 56u32),
+        w3 = ram.LoadU64(offset = roff + 64u32))
+    if target_pid.IsZero() then
+        ret 0u64
+    end
+    let pidx = pt.FindPeerByNodeId(node_id = target_pid)
+    if (pidx < 0) or (pidx >= 4) then
+        ret 0u64
+    end
+    if (pt.occupied[pidx] != 1u8) or (pt.states[pidx] != frouter.StateEstablished()) then
+        ret 0u64
+    end
+
+    // 3. Encode & encrypt strictly for resolved `pidx`, then zeroize BOTH net_crypto_io plaintext staging regions!
+    let hhmm = ram.LoadU32(offset = moff + 32u32) % 1440u32
+    let (full_off, raw_blen) = ir.GetMessageBodySlice(ram = ram, mslot = mslot)
+    var blen : u32 = raw_blen
+    if blen > ir.MaxMessageBodyBytes() then blen = ir.MaxMessageBodyBytes() end
+    var slen : u32 = ram.LoadU32(offset = moff + 136u32)
+    if slen > 20u32 then slen = 20u32 end
+
+    let next_c = pt.tx_causal_seqs[pidx] + 1u64
+    let amsg = fcodec.ActorSendFrame with
+        dst_flip_addr = 100u64
+        src_flip_addr = 1u64
+        causal_seq = next_c
+        reply_token = 0x484D_5347_0000_0001u64
+        body_len = (16u32 + blen) + slen
+        body_word0 = msg_id.ToU64()
+    end
+    let pt_off : u32 = 4096u32
+    let pt_len = fcodec.EncodeActorSendPlaintextToBuffer(
+        buf = borrow! net_crypto_io,
+        offset = pt_off,
+        msg = amsg)
+    if pt_len > 0u32 then
+        let meta = blen.BitOr(other = slen.Shl(bits = 8u32)).BitOr(other = hhmm.Shl(bits = 16u32))
+        var wp : u64 = net_crypto_io.StoreU32(offset = pt_off + 48u32, value = 0x4753_4D48u32)
+        wp = wp.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 52u32, value = meta))
+        var bi : u32 = 0u32
+        while bi < blen do
+            let b = ram.LoadU8(offset = full_off + bi)
+            if ForceU8(b = b) then
+                wp = wp.BitOr(other = net_crypto_io.StoreU8(offset = (pt_off + 56u32) + bi, value = b))
+            end
+            if wp == 0u64 then bi = bi + 1u32 else bi = bi + 1u32 end
+        end
+        var si : u32 = 0u32
+        while si < slen do
+            let sb = ram.LoadU8(offset = (moff + 140u32) + si)
+            if ForceU8(b = sb) then
+                wp = wp.BitOr(other = net_crypto_io.StoreU8(offset = ((pt_off + 56u32) + blen) + si, value = sb))
+            end
+            if wp == 0u64 then si = si + 1u32 else si = si + 1u32 end
+        end
+        w = w.BitOr(other = wp)
+        if ForceU64(v = wp) then
+            let tx_st = EncryptAndSendFlipSessionPacket(
+                nic_cap = nic_cap,
+                crypto_cap = crypto_cap,
+                ram = ram,
+                pt = borrow! pt,
+                peer_idx = pidx,
+                pt_len = pt_len,
+                allocate_causal = true,
+                net_tx_io = borrow! net_tx_io,
+                net_tx_id = net_tx_id,
+                net_tx_gen = net_tx_gen,
+                net_tx_len = net_tx_len,
+                net_crypto_io = borrow! net_crypto_io,
+                net_crypto_id = net_crypto_id,
+                pt_offset_in_crypto = pt_off)
+            w = w.BitOr(other = tx_st.ToU64())
+            // Explicit SWI barrier: zeroize ALL plaintext scratch in net_crypto_io[4096..4480] and [0..480] (covering 84..84+384)!
+            if ForceU64(v = w.BitOr(other = tx_st.ToU64())) then
+                w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 48u32))
+                w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 60u32))
+            end
         end
     end
     let sv_w = SaveFlipTableToRam(ram = ram, pt = pt)
@@ -6773,6 +7039,13 @@ yields u64
         tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 16u32, value = ul_promos))
         tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 20u32, value = ul_relayed))
         tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 24u32, value = ul_direct))
+        // R8-15: Advance Contacts slide-up compose modal animation step (1 -> 2 -> 3 settled) across ticks!
+        if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32 then
+            let cur_slide = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 4u32)
+            if cur_slide < 3u32 then
+                tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = cur_slide + 1u32))
+            end
+        end
     end
 
     // Read live ClockEdgeActor UTC JulianDate ONCE so Contacts messages & HUD share exact synchronized UTC time!
@@ -6857,6 +7130,7 @@ yields u64
                 elsif k_res.action == ir.KeyActionCancelEsc() then
                     tick_w = tick_w.BitOr(other = sysdir.CancelSystemUnlockPrompt(ram = ram))
                     tick_w = tick_w.BitOr(other = dca.CancelOfflinePassphrasePrompt(ram = ram))
+                    tick_w = tick_w.BitOr(other = dca.CloseContactsComposeModal(ram = ram))
                     tick_w = tick_w.BitOr(other = ram.FillZero(offset = ir.RamDragStateOff(), length = 64u32))
                     tick_w = tick_w.BitOr(other = ram.FillZero(offset = ir.RamDirFormNameOff(), length = 64u32))
                     tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 20u32, value = 0u32))
@@ -7050,6 +7324,17 @@ yields u64
                                             let cidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = hit.target_id)
                                             if cidx >= 0 then
                                                 let ak = scene.comp_app_kind[cidx]
+                                                let cm_open = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32
+                                                let cm_slide = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 4u32)
+                                                let cm_tgt = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 16u32).ToU64()
+                                                let clicked_is_modal_tgt = cm_open and ((ak == sg.AppKindContactsV2()) and ((cm_tgt == 0u64) or (hit.target_id == cm_tgt)))
+                                                var cm_pre_w : u64 = 0u64
+                                                if cm_open and (not clicked_is_modal_tgt) then
+                                                    // Clicking/focusing ANY other compartment unconditionally closes & wipes the open compose modal!
+                                                    cm_pre_w = dca.CloseContactsComposeModal(ram = ram)
+                                                    tick_w = tick_w.BitOr(other = cm_pre_w)
+                                                end
+                                                if ForceU64(v = cm_pre_w) then
                                                 if ak == sg.AppKindSystem() then
                                                     let s_chr = ir.HitTestCompartmentChrome(local_u = hit.local_u, local_v = hit.local_v, surf_h = 244.0, show_notes_pill = false)
                                                     if s_chr == ir.ChromeLog() then
@@ -7181,14 +7466,29 @@ yields u64
                                                     end
                                                 elsif ak == sg.AppKindContactsV2() then
                                                     let cnt_chr = ir.HitTestCompartmentChrome(local_u = hit.local_u, local_v = hit.local_v, surf_h = 520.0, show_notes_pill = true)
-                                                    if cnt_chr == ir.ChromeNotes() then
-                                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindNotes(), dock = sg.SheetDockBesideRight(), x = 420, y = 96, w = 340, h = 420)
-                                                    elsif cnt_chr == ir.ChromeLog() then
-                                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindLog(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
-                                                    elsif cnt_chr == ir.ChromeCode() then
-                                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindCode(), dock = sg.SheetDockOverParent(), x = 340, y = 90, w = 480, h = 440)
-                                                    elsif cnt_chr == ir.ChromeHist() then
-                                                        let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindHistory(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                                                    if cnt_chr != ir.ChromeNone() then
+                                                        if clicked_is_modal_tgt and (cm_slide < 3u32) then
+                                                            // Invariant U3: block Contacts chrome pills while slide-up compose modal is mid-slide!
+                                                            let prev_rej = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 8u32)
+                                                            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 8u32, value = prev_rej + 1u32))
+                                                        else
+                                                            var cm_chr_w : u64 = 0u64
+                                                            if clicked_is_modal_tgt then
+                                                                cm_chr_w = dca.CloseContactsComposeModal(ram = ram)
+                                                                tick_w = tick_w.BitOr(other = cm_chr_w)
+                                                            end
+                                                            if ForceU64(v = cm_chr_w) then
+                                                                if cnt_chr == ir.ChromeNotes() then
+                                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindNotes(), dock = sg.SheetDockBesideRight(), x = 420, y = 96, w = 340, h = 420)
+                                                                elsif cnt_chr == ir.ChromeLog() then
+                                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindLog(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                                                                elsif cnt_chr == ir.ChromeCode() then
+                                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindCode(), dock = sg.SheetDockOverParent(), x = 340, y = 90, w = 480, h = 440)
+                                                                elsif cnt_chr == ir.ChromeHist() then
+                                                                    let (_, _) = scene.OpenCompanionSheet(parent_comp_id = hit.target_id, kind = sg.SheetKindHistory(), dock = sg.SheetDockOverParent(), x = 360, y = 110, w = 420, h = 380)
+                                                                end
+                                                            end
+                                                        end
                                                     else
                                                         let cnt_w = dca.HandleContactsClick(
                                                             ram = ram, scene = borrow! scene, comp_id = hit.target_id,
@@ -7213,6 +7513,7 @@ yields u64
                                                             tick_w = tick_w.BitOr(other = TriggerLiveCodeCompile(ram = ram, lbc_buf = lbc_buf))
                                                         end
                                                     end
+                                                end
                                                 end
                                             end
                                         end
@@ -7486,9 +7787,9 @@ yields u64
                 if ForceU64(v = clr_m) then
                     let pt_now = LoadFlipTableFromRam(ram = ram)
                     if FindFirstEstablishedPeer(pt = pt_now) >= 0 then
-                        let s_w = HandleFlipSendActorMsg(
+                        let s_w = HandleFlipSendContactsMsg(
                             nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
-                            u64_arg = pending_msg.ToU64(),
+                            msg_id = pending_msg,
                             net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
                             net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id)
                         tick_w = tick_w.BitOr(other = s_w)

@@ -978,13 +978,17 @@ yields (u64, u8)
             if next_vis then next_u32 = 1u32 end
             let _ = scene.SetPersonaFilter(pid = slot + 1u32, visible = next_vis, audio_muted = not next_vis)
             var wt : u64 = ram.StoreU32(offset = f_off, value = next_u32)
-            // When hiding a Persona ([OFF]), close any open Layer-2 Annotation sheet owned by that Persona!
+            // When hiding a Persona ([OFF]), close any open Layer-2 Annotation sheet owned by that Persona
+            // AND close & wipe any open Contacts slide-up compose modal so zero stale/redirected drafts survive!
             if not next_vis then
                 let cur_asid = scene.annot_sheet_id
                 let cur_aown = scene.annot_owning_persona
                 if (cur_asid != 0u64) and (cur_aown == (slot + 1u32)) then
                     let _ = scene.CloseCompanionSheet(target_sheet_id = cur_asid)
                     wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamAnnotUiOff() + 20u32, value = 0u32))
+                end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32 then
+                    wt = wt.BitOr(other = dca.CloseContactsComposeModal(ram = ram))
                 end
             end
             if SdForceU64(v = wt) then

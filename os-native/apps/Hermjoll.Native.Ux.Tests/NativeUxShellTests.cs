@@ -2109,8 +2109,9 @@ public sealed class NativeUxShellTests
                 // Cycle From: Gordon -> Work (x=50, y=490)
                 if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 50.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 845u32) != 0u64 then ret 324u64 end
                 if ram.LoadU32(offset = ir.RamContactsUiOff() + 24u32) != 1u32 then ret 325u64 end
-                // Focus compose & type "Ping" + click [Send]
+                // Focus compose -> settle slide-up modal (U3) -> type "Pi" + click [Send]
                 if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 200.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 845u32) != 0u64 then ret 326u64 end
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 326u64 end
                 if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 80u32, hhmm = 845u32) != 0u64 then ret 327u64 end
                 if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 105u32, hhmm = 845u32) != 0u64 then ret 328u64 end
                 if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 350.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 845u32) != 0u64 then ret 329u64 end
@@ -3125,5 +3126,510 @@ public sealed class NativeUxShellTests
         var val = sim.ReadRootValue(0);
         Assert.Equal(SimValueKind.U64, val.Kind);
         Assert.Equal(8140UL, val.AsU64());
+    }
+
+    [Fact]
+    public void R8_15_InlineMessageViewer_MultiOpen_DerivedSubjects_SlideUpModalCompose_U3_And_H3dcPixels_On_8x8_Chip()
+    {
+        const string TestSource = """
+            import std/math as math
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/hvgf_typography as typo
+            import ux/h3dc_compositor as comp
+            import apps/docs_contacts_annotations as dca
+            import apps/system_directory as sysdir
+
+            func SeedPersona
+                ram : hw.UxDmaBuf
+                slot : u32
+                name_w0 : u64
+                name_len : u32
+                dom_w0 : u64
+                dom_w1 : u64
+                dom_len : u32
+            yields u64
+                let off = comp.CompRamLocalRosterOff() + (slot * comp.CompRosterStride())
+                var w : u64 = ram.StoreU32(offset = off + 0u32, value = 1u32)
+                w = w.BitOr(other = ram.StoreU32(offset = off + 8u32, value = name_len))
+                w = w.BitOr(other = ram.StoreU32(offset = off + 12u32, value = dom_len))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 136u32, value = name_w0))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 168u32, value = dom_w0))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 176u32, value = dom_w1))
+                ret w
+            end
+
+            func HashFbRegion
+                fb : hw.UxDmaBuf
+                stride_px : u32
+                x0 : u32
+                y0 : u32
+                rw : u32
+                rh : u32
+            yields u64
+                var h : u64 = 14695981039346656037u64
+                var dy : u32 = 0u32
+                while dy < rh do
+                    let row_off = ((y0 + dy) * stride_px) * 4u32
+                    var dx : u32 = 0u32
+                    while dx < rw do
+                        let px = fb.LoadU32(offset = row_off + ((x0 + dx) * 4u32)).ToU64()
+                        h = h.BitXor(other = px).MulWrap(other = 1099511628211u64)
+                        dx = dx + 4u32
+                    end
+                    dy = dy + 4u32
+                end
+                ret h
+            end
+
+            func TypeRepeatedChar
+                ram : hw.UxDmaBuf
+                scene : borrow! sg.GalleryScene
+                ch : u32
+                count : u32
+            yields u64
+                var w : u64 = 0u64
+                var i : u32 = 0u32
+                while i < count do
+                    w = w.BitOr(other = dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = ch, hhmm = 700u32))
+                    if w == 0u64 then i = i + 1u32 else i = i + 1u32 end
+                end
+                ret w
+            end
+
+            func CheckZeroRange
+                ram : hw.UxDmaBuf
+                off : u32
+                len : u32
+            yields bool
+                var i : u32 = 0u32
+                while i < len do
+                    if ram.LoadU8(offset = off + i) != 0u8 then
+                        ret false
+                    end
+                    i = i + 1u32
+                end
+                ret true
+            end
+
+            func RunTest
+                display_cap : u64
+                ram_cap : u64
+                ram_id : u32
+                ram_gen : u32
+                cmd_cap : u64
+                cmd_id : u32
+                cmd_gen : u32
+                fb_cap : u64
+                fb_id : u32
+                fb_gen : u32
+                fb_bytes : u32
+                hant_cap : u64
+                hant_id : u32
+                hant_gen : u32
+            yields u64
+                let ram = hw.MakeUxDmaBuf(
+                    cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen,
+                    byte_length = 65536u32, permissions = 24u16, owner_actor_id = 0u32)
+                let cmd_buf = hw.MakeUxDmaBuf(
+                    cap_handle = cmd_cap, buffer_id = cmd_id, generation = cmd_gen,
+                    byte_length = 262144u32, permissions = 24u16, owner_actor_id = 0u32)
+                let fb_buf = hw.MakeUxDmaBuf(
+                    cap_handle = fb_cap, buffer_id = fb_id, generation = fb_gen,
+                    byte_length = fb_bytes, permissions = 24u16, owner_actor_id = 0u32)
+                let hant_buf = hw.MakeUxDmaBuf(
+                    cap_handle = hant_cap, buffer_id = hant_id, generation = hant_gen,
+                    byte_length = 4096u32, permissions = 24u16, owner_actor_id = 0u32)
+                if ram.FillZero(offset = 0u32, length = 40960u32) != 0u64 then ret 100u64 end
+                if hant_buf.FillZero(offset = 0u32, length = 4096u32) != 0u64 then ret 100u64 end
+
+                // Seed 2 local personas: Gordon (0, active) & Work (1, unlocked for From: switching inside modal!)
+                var w : u64 = ram.StoreU32(offset = 352u32, value = 2u32)
+                w = w.BitOr(other = ram.StoreU32(offset = 356u32, value = 0u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 0u32, name_w0 = 0x00006E6F64726F47u64, name_len = 6u32, dom_w0 = 0x702E6E6F64726F67u64, dom_w1 = 0x006C616E6F737265u64, dom_len = 15u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 1u32, name_w0 = 0x000000006B726F57u64, name_len = 4u32, dom_w0 = 0x726F632E6B726F77u64, dom_w1 = 0x0000000000000070u64, dom_len = 9u32))
+                if w != 0u64 then ret 101u64 end
+
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                if sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! scene, active_slot = 0u32, nic_hw_addr = 0x0248_4A00_0000_0015u64) != 0u64 then ret 102u64 end
+
+                // 1. Seeded state: 4 multi-sentence bodies (91, 108, 117, 123 B) with distinct auto-derived subjects!
+                //    m0 starts EXPANDED (collapsed=0, h=46), m1/m2/m3 start COLLAPSED (collapsed=1, h=25), count == 4!
+                let (_, b0_len) = ir.GetMessageBodySlice(ram = ram, mslot = 0u32)
+                let (_, b1_len) = ir.GetMessageBodySlice(ram = ram, mslot = 1u32)
+                let (_, b2_len) = ir.GetMessageBodySlice(ram = ram, mslot = 2u32)
+                let (_, b3_len) = ir.GetMessageBodySlice(ram = ram, mslot = 3u32)
+                if ((b0_len != 91u32) or (b1_len != 108u32)) or ((b2_len != 117u32) or (b3_len != 123u32)) then ret 103u64 end
+                let s0_len = ram.LoadU32(offset = (ir.RamMessagesOff() + (0u32 * ir.MessageStride())) + 36u32)
+                let s1_len = ram.LoadU32(offset = (ir.RamMessagesOff() + (1u32 * ir.MessageStride())) + 36u32)
+                let s2_len = ram.LoadU32(offset = (ir.RamMessagesOff() + (2u32 * ir.MessageStride())) + 36u32)
+                let s3_len = ram.LoadU32(offset = (ir.RamMessagesOff() + (3u32 * ir.MessageStride())) + 36u32)
+                if ((s0_len != 23u32) or (s1_len != 25u32)) or ((s2_len != 24u32) or (s3_len != 22u32)) then ret 104u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (0u32 * ir.MessageStride())) + 20u32) != 0u32 then ret 105u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (1u32 * ir.MessageStride())) + 20u32) != 1u32 then ret 106u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (2u32 * ir.MessageStride())) + 20u32) != 1u32 then ret 107u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (3u32 * ir.MessageStride())) + 20u32) != 1u32 then ret 108u64 end
+
+                if ir.ComputeMessageRowHeight(ram = ram, mslot = 0u32, is_child = false) != 46 then ret 109u64 end
+                if ir.ComputeMessageRowHeight(ram = ram, mslot = 1u32, is_child = true) != 25 then ret 110u64 end
+                if ir.ComputeMessageRowHeight(ram = ram, mslot = 2u32, is_child = false) != 25 then ret 111u64 end
+                let vis0 = ir.ActiveVisiblePersonaMask(ram = ram)
+                let cv0 = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                let mv0 = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv0.checked_visible_contact_mask, vis_persona_mask = vis0)
+                if mv0.count != 4u32 then ret 112u64 end
+
+                // 2. Derived subject edge cases: short (<=28 B verbatim), single unbroken >28 B word (hard-cut + "..."), empty (0 B)
+                let scratch : u32 = 39936u32
+                if ram.StoreU64(offset = scratch, value = 0x206F6C6C6548u64) != 0u64 then ret 113u64 end
+                let (c_short, d_short) = ir.ComputeDerivedSubjectLen(ram = ram, body_off = scratch, body_len = 5u32)
+                if (c_short != 5u32) or d_short then ret 114u64 end
+                var wi : u32 = 0u32
+                while wi < 36u32 do
+                    if ram.StoreU8(offset = scratch + wi, value = 65u8) != 0u64 then ret 115u64 end
+                    wi = wi + 1u32
+                end
+                let (c_long, d_long) = ir.ComputeDerivedSubjectLen(ram = ram, body_off = scratch, body_len = 36u32)
+                if (c_long != 25u32) or (not d_long) then ret 116u64 end
+                let (c_empty, d_empty) = ir.ComputeDerivedSubjectLen(ram = ram, body_off = scratch, body_len = 0u32)
+                if (c_empty != 0u32) or d_empty then ret 117u64 end
+                if ram.FillZero(offset = scratch, length = 64u32) != 0u64 then ret 118u64 end
+
+                // Render Frame 1: initial (m0 expanded, m1/m2/m3 collapsed)
+                let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
+                let jd = math.JulianDateFromGregorianUtc(year = 2026i64, month = 12, day = 21, hour = 19, minute = 0, second = 0, nanosecond = 0i64)
+                let ui = comp.DefaultShellUiRenderState()
+                let empty_font = typo.EmptyFontView()
+                let fr1 = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if (not fr1.ok) or (fr1.commands_emitted == 0u32) then ret 119u64 end
+                let h_init = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 150u32, rw = 230u32, rh = 200u32)
+                if h_init == 14695981039346656037u64 then ret 119u64 end
+
+                // 3. Simultaneous multi-open: click child m1 chevron (29.5, 294.0) -> m0 & m1 BOTH expanded!
+                //    Then click Bob m2 chevron at dynamic shifted Y (20.0, 353.0) -> m0, m1, m2 ALL 3 expanded simultaneously!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 29.5 / 390.0, local_v = 294.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 120u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (1u32 * ir.MessageStride())) + 20u32) != 0u32 then ret 121u64 end
+                if ir.ComputeMessageRowHeight(ram = ram, mslot = 1u32, is_child = true) != 57 then ret 122u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 20.0 / 390.0, local_v = 353.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 123u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (2u32 * ir.MessageStride())) + 20u32) != 0u32 then ret 124u64 end
+                if ir.ComputeMessageRowHeight(ram = ram, mslot = 2u32, is_child = false) != 57 then ret 125u64 end
+
+                // Render Frame 2: m0 + m1 + m2 ALL expanded simultaneously -> distinct framebuffer hash!
+                let fr2 = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr2.ok then ret 126u64 end
+                let h_multi3 = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 150u32, rw = 230u32, rh = 200u32)
+                if h_multi3 == h_init then ret 127u64 end
+
+                // Dynamic hit-test parity below expanded m0 (46) + m1 (57): m2 Note glyph at (354.0, 353.0) opens anchor_id == 3!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 354.0 / 390.0, local_v = 353.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 128u64 end
+                if (scene.annot_sheet_id == 0u64) or (scene.annot_anchor_id != 3u64) then ret 129u64 end
+                scene.CloseAllTransientSheets()
+
+                // Also expand m3 at dynamic shifted Y (240+46+57+57 = 400 -> click 20.0, 410.0) -> ALL 4 expanded simultaneously!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 20.0 / 390.0, local_v = 410.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 130u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (3u32 * ir.MessageStride())) + 20u32) != 0u32 then ret 131u64 end
+
+                // Bottom clip check when offline_prompt_active == 1 (tree_bottom == 364): m2 (343+57=400 > 364) MUST NOT hit!
+                let (h_clip, _) = ir.HitTestContactsSurfaceV2(
+                    ram = ram, local_u = 20.0 / 390.0, local_v = 353.0 / 520.0,
+                    search_len = 0u32, visible_contacts = 3u32, mview = mv0,
+                    offline_prompt_active = 1u32, tag_edit_active = false,
+                    is_unintroduced_view = false, has_mutual_option = false,
+                    compose_modal_open = 0u32, compose_modal_slide_step = 0u32)
+                if h_clip != ir.CntHitNone() then ret 132u64 end
+
+                // 4. Root collapse (m0) hides child m1 while preserving m2/m3 expanded & m1's remembered open state!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 20.0 / 390.0, local_v = 250.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 133u64 end
+                let mv_col = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv0.checked_visible_contact_mask, vis_persona_mask = vis0)
+                if mv_col.count != 3u32 then ret 134u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (1u32 * ir.MessageStride())) + 20u32) != 0u32 then ret 135u64 end
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (2u32 * ir.MessageStride())) + 20u32) != 0u32 then ret 136u64 end
+                // Re-expand m0 -> m1 returns ALREADY expanded!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 20.0 / 390.0, local_v = 250.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 137u64 end
+                let mv_re = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv0.checked_visible_contact_mask, vis_persona_mask = vis0)
+                if (mv_re.count != 4u32) or (ram.LoadU32(offset = (ir.RamMessagesOff() + (1u32 * ir.MessageStride())) + 20u32) != 0u32) then ret 138u64 end
+
+                // 5. Slide-up modal compose overlay + U3 mid-slide lock + zero bleed-through + 255 B cap + wipe!
+                // Unlock slot 1 (Work) so modal [From:] cycling works cleanly too
+                if ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = 3u32) != 0u64 then ret 139u64 end
+                if ram.StoreU32(offset = ir.RamSysUiOff() + 8u32, value = 2u32) != 0u64 then ret 139u64 end
+
+                // Click resting compose input (200, 490) -> opens at slide_step == 1 (mid-slide U3 lock!)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 200.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 140u64 end
+                if (ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 1u32) or (ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 4u32) != 1u32) then ret 141u64 end
+
+                // Render mid-slide step 1 frame
+                let fr_s1 = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_s1.ok then ret 142u64 end
+                let h_s1 = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 100u32, rw = 230u32, rh = 250u32)
+                if h_s1 == 14695981039346656037u64 then ret 142u64 end
+
+                // U3 mid-slide rejections (step 1): Cancel, Send, From:, AND Alice checkbox ALL rejected!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 278.0 / 390.0, local_v = 488.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 143u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 350.0 / 390.0, local_v = 488.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 144u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 308.0 / 390.0, local_v = 257.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 145u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 21.0 / 390.0, local_v = 101.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 146u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 8u32) != 4u32 then ret 147u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 1u32 then ret 148u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 24u32) != 0u32 then ret 149u64 end
+                if ram.LoadU32(offset = ir.RamContactsTableOff() + ir.ContactCheckedOff()) != 1u32 then ret 150u64 end
+
+                // Defect 1 U3 negative controls (mid-slide step 1): printable typing, Backspace, and Enter MUST all be rejected
+                // (incrementing U3 rejection counter, leaving draft len == 0, slide_step == 1, and sending 0 messages),
+                // while Esc mid-slide STILL cleanly closes the modal!
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 65u32, hhmm = 700u32) != 0u64 then ret 201u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = ir.KeyBackspace(), codepoint = 0u32, hhmm = 700u32) != 0u64 then ret 202u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = ir.KeyEnter(), codepoint = 0u32, hhmm = 700u32) != 0u64 then ret 203u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 8u32) != 7u32 then ret 204u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 4u32) != 1u32 then ret 205u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 0u32 then ret 206u64 end
+                if not CheckZeroRange(ram = ram, off = ir.RamContactsComposeModalOff(), len = 256u32) then ret 207u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = ir.KeyEscape(), codepoint = 0u32, hhmm = 700u32) != 0u64 then ret 208u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32 then ret 209u64 end
+                // Re-open at step 1 to continue step 2 -> 3 checks
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 200.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 210u64 end
+
+                // Advance to step 2 -> distinct frame & U3 STILL blocks both pointer AND keyboard!
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 2u32) != 0u64 then ret 151u64 end
+                let fr_s2 = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_s2.ok then ret 152u64 end
+                let h_s2 = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 100u32, rw = 230u32, rh = 250u32)
+                if h_s2 == h_s1 then ret 153u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 278.0 / 390.0, local_v = 488.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 154u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 66u32, hhmm = 700u32) != 0u64 then ret 211u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 8u32) != 9u32 then ret 155u64 end
+                if (ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 4u32) != 2u32) or (ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 0u32) then ret 212u64 end
+
+                // Settle to step 3 -> distinct frame & modal actions active!
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 156u64 end
+                let fr_s3 = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_s3.ok then ret 157u64 end
+                let h_s3 = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 100u32, rw = 230u32, rh = 250u32)
+                if (h_s3 == h_s2) or (h_s3 == h_s1) then ret 158u64 end
+
+                // Zero bleed-through over hidden message rows behind settled modal: clicking (150, 353) keeps selected_msg_id unchanged!
+                let prev_sel = ram.LoadU32(offset = ir.RamContactsUiOff() + 4u32)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 150.0 / 390.0, local_v = 353.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 159u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 4u32) != prev_sel then ret 160u64 end
+
+                // Cycle [From:] pill inside settled modal (0 -> 1 -> 0)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 308.0 / 390.0, local_v = 257.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 161u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 24u32) != 1u32 then ret 162u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 308.0 / 390.0, local_v = 257.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 163u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 24u32) != 0u32 then ret 164u64 end
+
+                // Type >255 chars -> verify hard cap at 255 B + Backspace -> 254 -> send long 140-char message!
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 88u32, count = 260u32) != 0u64 then ret 165u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 255u32 then ret 166u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = ir.KeyBackspace(), codepoint = 0u32, hhmm = 700u32) != 0u64 then ret 167u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 254u32 then ret 168u64 end
+
+                // Click [Cancel] -> closes modal & wipes ALL 256 B of RamContactsComposeModalOff + 96 B of RamContactsComposeOff!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 278.0 / 390.0, local_v = 488.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 169u64 end
+                if (ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32) or (ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 0u32) then ret 170u64 end
+                if (not CheckZeroRange(ram = ram, off = ir.RamContactsComposeModalOff(), len = 256u32)) or (not CheckZeroRange(ram = ram, off = ir.RamContactsComposeOff(), len = 96u32)) then ret 171u64 end
+
+                // Re-open -> settle -> type draft -> click scrim over Alice checkbox (21, 101) -> wipes draft, closes, Alice STILL checked!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 200.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 172u64 end
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 172u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 89u32, count = 10u32) != 0u64 then ret 173u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 21.0 / 390.0, local_v = 101.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 174u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32 then ret 175u64 end
+                if not CheckZeroRange(ram = ram, off = ir.RamContactsComposeModalOff(), len = 256u32) then ret 176u64 end
+                if ram.LoadU32(offset = ir.RamContactsTableOff() + ir.ContactCheckedOff()) != 1u32 then ret 177u64 end
+
+                // Re-open -> settle -> type draft -> press Esc -> closes & wipes!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 200.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 178u64 end
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 178u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 90u32, count = 8u32) != 0u64 then ret 179u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = ir.KeyEscape(), codepoint = 0u32, hhmm = 700u32) != 0u64 then ret 180u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32 then ret 181u64 end
+                if not CheckZeroRange(ram = ram, off = ir.RamContactsComposeModalOff(), len = 256u32) then ret 182u64 end
+
+                // Re-open -> settle -> type a real 110-char multi-word message -> click [Send] -> verify full body, derived subject, zeroized draft, HANT round-trip!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 200.0 / 390.0, local_v = 490.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 183u64 end
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 183u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 65u32, count = 6u32) != 0u64 then ret 184u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 32u32, count = 1u32) != 0u64 then ret 184u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 66u32, count = 6u32) != 0u64 then ret 184u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 32u32, count = 1u32) != 0u64 then ret 184u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 67u32, count = 96u32) != 0u64 then ret 184u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 110u32 then ret 185u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 350.0 / 390.0, local_v = 488.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 700u32) != 0u64 then ret 186u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32 then ret 187u64 end
+                if not CheckZeroRange(ram = ram, off = ir.RamContactsComposeModalOff(), len = 256u32) then ret 188u64 end
+                let (_, b4_len) = ir.GetMessageBodySlice(ram = ram, mslot = 4u32)
+                let s4_len = ram.LoadU32(offset = (ir.RamMessagesOff() + (4u32 * ir.MessageStride())) + 36u32)
+                if (b4_len != 110u32) or (s4_len != 16u32) then ret 189u64 end // "AAAAAA BBBBBB..." = 13 + 3 = 16!
+                if ram.LoadU32(offset = (ir.RamMessagesOff() + (4u32 * ir.MessageStride())) + 20u32) != 1u32 then ret 190u64 end
+
+                // 6. HANT serialize + deserialize preserves 110-byte full body & re-derives exact 16-byte subject!
+                let (ser_w, pt_len) = dca.SerializePersonaHantPlaintext(ram = ram, owner_slot = 0u32, dst_buf = hant_buf, dst_off = 0u32, max_len = 3900u32)
+                if (ser_w != 0u64) or (pt_len < 64u32) then ret 191u64 end
+                if dca.DeserializePersonaHantPlaintext(ram = ram, owner_slot = 0u32, src_buf = hant_buf, src_off = 0u32, pt_len = pt_len) != 0u64 then ret 192u64 end
+                let (_, b4_after) = ir.GetMessageBodySlice(ram = ram, mslot = 4u32)
+                let s4_after = ram.LoadU32(offset = (ir.RamMessagesOff() + (4u32 * ir.MessageStride())) + 36u32)
+                if (b4_after != 110u32) or (s4_after != 16u32) then ret 193u64 end
+
+                // 6b. Defect 2 regression: OpenOfflinePassphrasePrompt with compose modal open sets ContactsFocusOfflinePass cleanly (no DMA focus race!)
+                if dca.OpenContactsComposeModal(ram = ram, comp_id = 4u64) != 0u64 then ret 220u64 end
+                if dca.OpenOfflinePassphrasePrompt(ram = ram, scene = borrow! scene, prompt_mode = 1u32, target_comp_id = 4u64, preserve_focus = false) != 0u64 then ret 221u64 end
+                if ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32 then ret 222u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 20u32) != ir.ContactsFocusOfflinePass() then ret 223u64 end
+                if dca.CancelOfflinePassphrasePrompt(ram = ram) != 0u64 then ret 224u64 end
+
+                // 6c. Defect 4a regression: Modal opened on comp_id=5 does NOT render on comp_id=4 (nor leak draft into comp_id=4 resting bar!),
+                //     and opening modal on comp_id=6 wipes comp_id=5's draft cleanly!
+                let fr_base4 = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_base4.ok then ret 225u64 end
+                let h_base4 = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 100u32, rw = 230u32, rh = 250u32)
+                if h_base4 == 14695981039346656037u64 then ret 225u64 end // SWI barrier: settle h_base4 before fr_other5 overwrites fb_buf!
+                if dca.OpenContactsComposeModal(ram = ram, comp_id = 5u64) != 0u64 then ret 226u64 end
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 227u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 81u32, count = 12u32) != 0u64 then ret 228u64 end
+                let fr_other5 = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_other5.ok then ret 229u64 end
+                let h_other5 = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 100u32, rw = 230u32, rh = 250u32)
+                if h_other5 != h_base4 then ret 230u64 end
+                // Opening on comp_id=6 wipes comp_id=5's draft cleanly!
+                if dca.OpenContactsComposeModal(ram = ram, comp_id = 6u64) != 0u64 then ret 231u64 end
+                if (ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 16u32) != 6u32) or (ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 0u32) then ret 232u64 end
+                if not CheckZeroRange(ram = ram, off = ir.RamContactsComposeModalOff(), len = 256u32) then ret 233u64 end
+                if dca.CloseContactsComposeModal(ram = ram) != 0u64 then ret 234u64 end
+
+                // 6d. Defect 4b regression: Hidden [OFF] Persona contact is NEVER leaked in modal `To:` label!
+                let (w_p1c, cid_p1) = dca.AddContactToTable(
+                    ram = ram, owner_slot = 1u32,
+                    name_off = comp.CompRamLocalRosterOff() + (1u32 * comp.CompRosterStride()) + 136u32, name_len = 4u32,
+                    dom_off = comp.CompRamLocalRosterOff() + (1u32 * comp.CompRosterStride()) + 168u32, dom_len = 9u32,
+                    peer_roster_idx = 0xFFFF_FFFFu32, intro_flags = 1u32, vouch_cid = 0u32)
+                if (w_p1c != 0u64) or (cid_p1 == 0u32) then ret 235u64 end
+                // Hide Persona 1 ([OFF]) while sel_cid == cid_p1 -> open modal on comp_id=4 -> To: MUST match fallback Alice (cid=1), NOT hidden Work!
+                if ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + 4u32, value = 0u32) != 0u64 then ret 236u64 end
+                if dca.OpenContactsComposeModal(ram = ram, comp_id = 4u64) != 0u64 then ret 237u64 end
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 238u64 end
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = cid_p1) != 0u64 then ret 239u64 end
+                let fr_hid_to = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_hid_to.ok then ret 240u64 end
+                let h_hid_to = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 150u32, rw = 230u32, rh = 180u32)
+                if h_hid_to == 14695981039346656037u64 then ret 240u64 end // SWI barrier: settle h_hid_to before fr_vis_to overwrites fb_buf!
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = 1u32) != 0u64 then ret 241u64 end
+                let fr_vis_to = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_vis_to.ok then ret 242u64 end
+                let h_vis_to = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 150u32, rw = 230u32, rh = 180u32)
+                if h_hid_to != h_vis_to then ret 243u64 end
+                // Positive falsifiability control: selecting visible Bob (cid=2) changes the To: label pixels!
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = 2u32) != 0u64 then ret 243u64 end
+                let fr_bob_to = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_bob_to.ok then ret 243u64 end
+                let h_bob_to = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 150u32, rw = 230u32, rh = 180u32)
+                if h_bob_to == h_hid_to then ret 243u64 end
+                if dca.CloseContactsComposeModal(ram = ram) != 0u64 then ret 244u64 end
+
+                // 6e. Defect 4c regression: Toggling Persona 1 [OFF] via SysHitPersonaToggle closes & zeroizes open compose modal!
+                if ram.StoreU32(offset = (ir.RamSysUiOff() + 128u32) + 4u32, value = 1u32) != 0u64 then ret 245u64 end
+                if dca.OpenContactsComposeModal(ram = ram, comp_id = 4u64) != 0u64 then ret 246u64 end
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 247u64 end
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 24u32, value = 1u32) != 0u64 then ret 248u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 84u32, count = 9u32) != 0u64 then ret 249u64 end
+                let (wt_off, _) = sysdir.HandleSystemSurfaceClick(ram = ram, scene = borrow! scene, local_u = 295.0 / 390.0, local_v = 110.0 / 244.0)
+                if wt_off != 0u64 then ret 250u64 end
+                if (ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32) or (ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 0u32) then ret 251u64 end
+                if not CheckZeroRange(ram = ram, off = ir.RamContactsComposeModalOff(), len = 256u32) then ret 252u64 end
+
+                // 6f. Defect 4d regression: Partial-locking a DIFFERENT Persona (slot 1 while compose_from_slot == 0)
+                //     unconditionally closes & zeroizes the compose modal so draft cannot silently redirect!
+                if ram.StoreU32(offset = ir.RamContactsUiOff() + 24u32, value = 0u32) != 0u64 then ret 253u64 end
+                if dca.OpenContactsComposeModal(ram = ram, comp_id = 4u64) != 0u64 then ret 254u64 end
+                if ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 3u32) != 0u64 then ret 255u64 end
+                if TypeRepeatedChar(ram = ram, scene = borrow! scene, ch = 80u32, count = 7u32) != 0u64 then ret 256u64 end
+                if dca.PurgePersonaDocsContactsAnnot(ram = ram, scene = borrow! scene, locked_slot = 1u32) != 0u64 then ret 257u64 end
+                if (ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32) != 0u32) or (ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32) != 0u32) then ret 258u64 end
+                if not CheckZeroRange(ram = ram, off = ir.RamContactsComposeModalOff(), len = 256u32) then ret 259u64 end
+
+                // 7. PurgePersonaDocsContactsAnnot wipes ALL RamMessageBodiesOff slots for locked_slot 0!
+                if dca.PurgePersonaDocsContactsAnnot(ram = ram, scene = borrow! scene, locked_slot = 0u32) != 0u64 then ret 194u64 end
+                if not CheckZeroRange(ram = ram, off = ir.RamMessageBodiesOff(), len = 5u32 * ir.MessageBodyStride()) then ret 195u64 end
+
+                ret 8150u64
+            end
+
+            func Main yields i32 ret 0 end
+            """;
+
+        var linked = NativeAppsCatalog.CompileAndLinkWithApps(TestSource, "ux_r8_15_msgviewer_test", extraRootTemplates: ["Main", "RunTest"]);
+        var container = linked.Container!;
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 90_000_000, enableSpilling: true);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        var display = new DisplayEdgeActor(
+            bus.Directory.AllocatePeripheralActorId(),
+            bus.Buffers,
+            sim.ClockActor,
+            features: DisplayFeatures.CommandList | DisplayFeatures.DirtyRect | DisplayFeatures.Mailbox | DisplayFeatures.DynamicResize | DisplayFeatures.HotplugConnector);
+        var dispDesc = bus.AttachPeripheral(display);
+        _ = bus.Send(bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, dispDesc.DeviceId);
+        display.SetDynamicViewportSize(640, 360);
+
+        var fbSize = (ulong)display.ActiveMode.StrideBytes * display.ActiveMode.Height;
+        Assert.True(bus.Buffers.TryAllocate(0, 65536, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var ramCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 262144, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var cmdCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, fbSize, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var fbCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 4096, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var hantCap, out _));
+
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBootCapability(0, display.ActorId, CapPermissions.All),
+            sim.CreateBufferCapability(0, ramCap.BufferId, ramCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(ramCap.BufferId),
+            tile0.AllocateImmU32Node(ramCap.Generation),
+            sim.CreateBufferCapability(0, cmdCap.BufferId, cmdCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(cmdCap.BufferId),
+            tile0.AllocateImmU32Node(cmdCap.Generation),
+            sim.CreateBufferCapability(0, fbCap.BufferId, fbCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(fbCap.BufferId),
+            tile0.AllocateImmU32Node(fbCap.Generation),
+            tile0.AllocateImmU32Node((uint)fbCap.ByteLength),
+            sim.CreateBufferCapability(0, hantCap.BufferId, hantCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(hantCap.BufferId),
+            tile0.AllocateImmU32Node(hantCap.Generation),
+        ]);
+        tile0.LoadTemplateWithRoots(FindTemplate(container, "RunTest"), [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+        var res = sim.RunParallel(maxSteps: 90_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"R8-15 inline message viewer unit/render test did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(8150UL, val.AsU64());
     }
 }

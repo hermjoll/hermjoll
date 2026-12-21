@@ -1348,6 +1348,13 @@ func RamContactsTableOff yields u32 ret 25344u32 end
 func RamMessagesOff yields u32 ret 27648u32 end
 func RamAnnotUiOff yields u32 ret 30208u32 end
 func RamAnnotStoreOff yields u32 ret 30464u32 end
+// R8-15 Disjoint Message Body Store (34560..38655 = 16 * 256B) & Slide-Up Compose Modal (38656..38975)
+// Strictly inside 16384..40959 so atomically wiped on Cold Boot & Vault Lock!
+func RamMessageBodiesOff yields u32 ret 34560u32 end
+func MessageBodyStride yields u32 ret 256u32 end
+func MaxMessageBodyBytes yields u32 ret 255u32 end
+func RamContactsComposeModalOff yields u32 ret 38656u32 end
+func RamContactsComposeUiOff yields u32 ret 38912u32 end
 func RamAtelierWipeLen yields u32 ret 24576u32 end
 
 func DirEntryStride yields u32 ret 128u32 end
@@ -2578,6 +2585,13 @@ func CntHitUnintroMutual yields u8 ret 24u8 end
 func CntHitUnintroOffline yields u8 ret 25u8 end
 func CntHitHeaderCheckbox yields u8 ret 26u8 end
 func CntHitContactCheckbox yields u8 ret 27u8 end
+func CntHitModalLocked yields u8 ret 28u8 end
+func CntHitModalScrim yields u8 ret 29u8 end
+func CntHitModalFromPersona yields u8 ret 30u8 end
+func CntHitModalEditor yields u8 ret 31u8 end
+func CntHitModalCancel yields u8 ret 32u8 end
+func CntHitModalSend yields u8 ret 33u8 end
+func CntHitModalBody yields u8 ret 34u8 end
 
 // Tri-state header / per-row checkbox display states (SPEC-UX-INITIAL-GALLERY Section 4.4).
 func CheckboxStateUnchecked yields u8 ret 0u8 end
@@ -3040,6 +3054,463 @@ yields (u8, u32)
     end
 
     // 6. Compact Bottom Compose Bar (y = 476..504): [From: Persona] [Input] [Send]
+    if (py >= 476) and (py <= 504) then
+        if (px >= 12) and (px <= 106) then
+            ret (CntHitFromPersona(), 0u32)
+        elsif (px >= 110) and (px <= 322) then
+            ret (CntHitComposeInput(), 0u32)
+        elsif (px >= 326) and (px <= 378) then
+            ret (CntHitSendBtn(), 0u32)
+        end
+    end
+    ret (CntHitNone(), 0u32)
+end
+
+// ============================================================================
+// R8-15 Message Full-Body Store, Auto-Derived Subjects, Word-Wrap Layout &
+// Slide-Up Modal Compose Overlay Shared Helpers (100% parity: InputRouter & Compositor!)
+// ============================================================================
+
+// Returns (body_offset, body_len) for message slot `mslot` (0..15).
+// Reads full body (0..255 B) from RamMessageBodiesOff; falls back to RamMessagesOff+40 if empty.
+func GetMessageBodySlice
+    ram : hw.UxDmaBuf
+    mslot : u32
+yields (u32, u32)
+    if (ram.byte_length < 40960u32) or (mslot >= MaxMessages()) then
+        ret (0u32, 0u32)
+    end
+    let boff = RamMessageBodiesOff() + (mslot * MessageBodyStride())
+    let flen = ram.LoadU8(offset = boff).ToU32()
+    if flen > 0u32 then
+        ret (boff + 1u32, flen)
+    end
+    let moff = RamMessagesOff() + (mslot * MessageStride())
+    var plen : u32 = ram.LoadU32(offset = moff + 36u32)
+    if plen > 96u32 then plen = 96u32 end
+    ret (moff + 40u32, plen)
+end
+
+// Deterministically derives a clean first-few-words subject prefix length + ellipsis flag
+// from a full message body (NO separate subject input field — SPEC-UX-INITIAL-GALLERY §4.4!).
+//   - Bodies <= 28 chars (no newline): returned verbatim (append_ellipsis = false).
+//   - Longer bodies: breaks on a word boundary up to 3–4 words / <= 26 chars + "..."
+//     (or hard-truncates at 25 chars + "..." if a single unbroken word exceeds 26 chars).
+func ComputeDerivedSubjectLen
+    ram : hw.UxDmaBuf
+    body_off : u32
+    body_len : u32
+yields (u32, bool)
+    if (ram.byte_length < 40960u32) or (body_len == 0u32) then
+        ret (0u32, false)
+    end
+    if body_off >= ram.byte_length then
+        ret (0u32, false)
+    end
+    let max_avail = ram.byte_length - body_off
+    var eff_len : u32 = body_len
+    if eff_len > max_avail then
+        eff_len = max_avail
+    end
+
+    if eff_len <= 28u32 then
+        var k : u32 = 0u32
+        while k < eff_len do
+            let ch = ram.LoadU8(offset = body_off + k)
+            if (ch == 10u8) or (ch == 13u8) then
+                ret (k, true)
+            end
+            k = k + 1u32
+        end
+        ret (eff_len, false)
+    end
+
+    var scan_lim : u32 = 26u32
+    if eff_len < scan_lim then
+        scan_lim = eff_len
+    end
+    var in_word : bool = false
+    var words_done : u32 = 0u32
+    var best_cut : u32 = 0u32
+    var done : bool = false
+    var i : u32 = 0u32
+    while (i < scan_lim) and (not done) do
+        let b = ram.LoadU8(offset = body_off + i)
+        if (b == 10u8) or (b == 13u8) then
+            best_cut = i
+            done = true
+        elsif b == 32u8 then
+            if in_word then
+                in_word = false
+                words_done = words_done + 1u32
+                best_cut = i
+                if words_done >= 4u32 then
+                    done = true
+                elsif (words_done >= 3u32) and (i >= 18u32) then
+                    done = true
+                end
+            end
+        else
+            in_word = true
+        end
+        i = i + 1u32
+    end
+
+    if best_cut >= 4u32 then
+        ret (best_cut, true)
+    end
+    var hard_cut : u32 = 25u32
+    if eff_len < hard_cut then
+        hard_cut = eff_len
+    end
+    ret (hard_cut, true)
+end
+
+// Word-boundary wrapped line stepper over ram[base_off .. base_off + total_len).
+// Returns (line_len, next_pos) with guaranteed strict forward progress whenever start_pos < total_len!
+func NextWrappedLine
+    ram : hw.UxDmaBuf
+    base_off : u32
+    total_len : u32
+    start_pos : u32
+    max_cols : u32
+yields (u32, u32)
+    if (start_pos >= total_len) or (max_cols == 0u32) then
+        ret (0u32, total_len)
+    end
+    if base_off >= ram.byte_length then
+        ret (0u32, total_len)
+    end
+    let avail = ram.byte_length - base_off
+    var eff_total : u32 = total_len
+    if eff_total > avail then
+        eff_total = avail
+    end
+    if start_pos >= eff_total then
+        ret (0u32, total_len)
+    end
+
+    let rem = eff_total - start_pos
+    if rem <= max_cols then
+        var k : u32 = 0u32
+        while k < rem do
+            let ch = ram.LoadU8(offset = (base_off + start_pos) + k)
+            if ch == 10u8 then
+                ret (k, (start_pos + k) + 1u32)
+            end
+            k = k + 1u32
+        end
+        ret (rem, total_len)
+    end
+
+    var last_space : u32 = 0u32
+    var has_space : bool = false
+    var k : u32 = 0u32
+    while k <= max_cols do
+        if (start_pos + k) < eff_total then
+            let ch = ram.LoadU8(offset = (base_off + start_pos) + k)
+            if ch == 10u8 then
+                ret (k, (start_pos + k) + 1u32)
+            elsif ch == 32u8 then
+                last_space = k
+                has_space = true
+            end
+        end
+        k = k + 1u32
+    end
+
+    if has_space and (last_space > 0u32) then
+        ret (last_space, (start_pos + last_space) + 1u32)
+    end
+    ret (max_cols, start_pos + max_cols)
+end
+
+// Counts wrapped display lines (1..max_lines) for a RAM ASCII slice.
+func CountWrappedLines
+    ram : hw.UxDmaBuf
+    base_off : u32
+    total_len : u32
+    max_cols : u32
+    max_lines : u32
+yields u32
+    if (total_len == 0u32) or ((max_cols == 0u32) or (max_lines == 0u32)) then
+        ret 1u32
+    end
+    var pos : u32 = 0u32
+    var lines : u32 = 0u32
+    while (pos < total_len) and (lines < max_lines) do
+        let (_, next_pos) = NextWrappedLine(
+            ram = ram, base_off = base_off, total_len = total_len,
+            start_pos = pos, max_cols = max_cols)
+        lines = lines + 1u32
+        if next_pos <= pos then
+            pos = total_len
+        else
+            pos = next_pos
+        end
+    end
+    if lines == 0u32 then
+        ret 1u32
+    end
+    ret lines
+end
+
+// Shared dynamic pixel row height for Contacts message tree (100% parity: HitTestContactsSurfaceV2 & DrawAppContactsAtelier!).
+//   - Collapsed row: 25 px (compact derived subject + sender + HH:MM + Note + hairline)
+//   - Expanded row:  24 + (wrapped_lines * 11) px (header + calm Atelier inset wrapped body + hairline;
+//                    2-line root m0 = 46 px, 3-line message = 57 px; all 4 seeded messages fit simultaneously!)
+func ComputeMessageRowHeight
+    ram : hw.UxDmaBuf
+    mslot : u32
+    is_child : bool
+yields i32
+    if (ram.byte_length < 40960u32) or (mslot >= MaxMessages()) then
+        ret 25
+    end
+    let moff = RamMessagesOff() + (mslot * MessageStride())
+    if ram.LoadU32(offset = moff + 20u32) != 0u32 then
+        ret 25
+    end
+    let (boff, blen) = GetMessageBodySlice(ram = ram, mslot = mslot)
+    var max_c : u32 = 54u32
+    if is_child then
+        max_c = 51u32
+    end
+    let lines = CountWrappedLines(ram = ram, base_off = boff, total_len = blen, max_cols = max_c, max_lines = 5u32)
+    ret 24 + (lines.ToI32() * 11)
+end
+
+// Shared vertical slide-up top-Y geometry for Contacts modal compose overlay (steps 1 -> 2 -> 3 settled at y=240).
+func ComputeComposeModalTopY
+    slide_step : u32
+yields i32
+    if slide_step <= 1u32 then
+        ret 396
+    elsif slide_step == 2u32 then
+        ret 318
+    end
+    ret 240
+end
+
+// R8-15 Pixel-Exact Dynamic Contacts Hit-Tester (390x520) supporting:
+//   - Slide-up modal compose overlay with U3 mid-slide lock & zero click bleed-through,
+//   - Dynamic-height simultaneously-expanded message rows (root + child ▸/▾ chevrons + clean bottom clipping),
+//   - Exact parity with DrawAppContactsAtelier!
+func HitTestContactsSurfaceV2
+    ram : hw.UxDmaBuf
+    local_u : f64
+    local_v : f64
+    search_len : u32
+    visible_contacts : u32
+    mview : MessagesRowView
+    offline_prompt_active : u32
+    tag_edit_active : bool
+    is_unintroduced_view : bool
+    has_mutual_option : bool
+    compose_modal_open : u32
+    compose_modal_slide_step : u32
+yields (u8, u32)
+    if (not hw.IsFiniteF64(v = local_u)) or (not hw.IsFiniteF64(v = local_v)) then
+        ret (CntHitNone(), 0u32)
+    end
+    if not (((local_u >= 0.0) and (local_u <= 1.0)) and ((local_v >= 0.0) and (local_v <= 1.0))) then
+        ret (CntHitNone(), 0u32)
+    end
+    let px = (local_u * 390.0).Floor().ToI32()
+    let py = (local_v * 520.0).Floor().ToI32()
+
+    // Unintroduced spawned Contacts view (zero messaging allowed until introduced!)
+    if is_unintroduced_view then
+        if offline_prompt_active == 2u32 then
+            if (py >= 214) and (py <= 240) then
+                if (px >= 18) and (px <= 372) then
+                    ret (CntHitOfflineInput(), 0u32)
+                end
+            elsif (py >= 266) and (py <= 294) then
+                if (px >= 18) and (px <= 236) then
+                    ret (CntHitOfflineVerify(), 0u32)
+                elsif (px >= 244) and (px <= 372) then
+                    ret (CntHitOfflineCancel(), 0u32)
+                end
+            end
+            ret (CntHitNone(), 0u32)
+        end
+        if has_mutual_option then
+            if (py >= 140) and (py <= 170) then
+                if (px >= 18) and (px <= 372) then
+                    ret (CntHitUnintroMutual(), 0u32)
+                end
+            end
+            if (py >= 180) and (py <= 210) then
+                if (px >= 18) and (px <= 372) then
+                    ret (CntHitUnintroOffline(), 0u32)
+                end
+            end
+        else
+            if (py >= 140) and (py <= 172) then
+                if (px >= 18) and (px <= 372) then
+                    ret (CntHitUnintroOffline(), 0u32)
+                end
+            end
+        end
+        ret (CntHitNone(), 0u32)
+    end
+
+    // Slide-Up Modal Compose Overlay (captures ALL surface clicks -> ZERO click bleed-through!)
+    if compose_modal_open != 0u32 then
+        if compose_modal_slide_step < 3u32 then
+            // Invariant U3: reject premature pointer clicks while overlay is sliding into place!
+            ret (CntHitModalLocked(), 0u32)
+        end
+        // Settled modal card: x = 12..378, y = 240..506
+        if ((px >= 12) and (px <= 378)) and ((py >= 240) and (py <= 506)) then
+            if ((px >= 250) and (px <= 368)) and ((py >= 246) and (py <= 268)) then
+                ret (CntHitModalFromPersona(), 0u32)
+            elsif ((px >= 20) and (px <= 370)) and ((py >= 282) and (py <= 466)) then
+                ret (CntHitModalEditor(), 0u32)
+            elsif (py >= 474) and (py <= 500) then
+                if (px >= 246) and (px <= 312) then
+                    ret (CntHitModalCancel(), 0u32)
+                elsif (px >= 320) and (px <= 374) then
+                    ret (CntHitModalSend(), 0u32)
+                end
+            end
+            ret (CntHitModalBody(), 0u32)
+        end
+        // Clicking dimmed scrim outside settled card dismisses cleanly without touching rows behind it!
+        ret (CntHitModalScrim(), 0u32)
+    end
+
+    // Inline Offline Introduction Passphrase drawer overlay above bottom compose bar (y in 368..470)
+    if offline_prompt_active == 1u32 then
+        if (py >= 368) and (py <= 470) then
+            if (py >= 408) and (py <= 432) then
+                if (px >= 16) and (px <= 374) then
+                    ret (CntHitOfflineInput(), 0u32)
+                end
+            elsif (py >= 439) and (py <= 463) then
+                if (px >= 16) and (px <= 236) then
+                    ret (CntHitOfflineVerify(), 0u32)
+                elsif (px >= 244) and (px <= 374) then
+                    ret (CntHitOfflineCancel(), 0u32)
+                end
+            end
+            ret (CntHitNone(), 0u32)
+        end
+    end
+
+    // 1. Top Half: Search Bar (x=12..378, y=36..58)
+    if (py >= 36) and (py <= 58) then
+        if (px >= 12) and (px <= 378) then
+            if (search_len > 0u32) and (px >= 356) then
+                ret (CntHitSearchClear(), 0u32)
+            end
+            ret (CntHitSearchInput(), 0u32)
+        end
+        ret (CntHitNone(), 0u32)
+    end
+
+    // 2. Tri-State Select All/None Header Checkbox + Sortable Column Headers (y=62..80)
+    if (py >= 62) and (py <= 80) then
+        if (px >= 12) and (px < 32) then
+            ret (CntHitHeaderCheckbox(), 0u32)
+        elsif (px >= 32) and (px < 112) then
+            ret (CntHitSortCol0(), 0u32)
+        elsif (px >= 112) and (px < 196) then
+            ret (CntHitSortCol1(), 1u32)
+        elsif (px >= 196) and (px < 334) then
+            ret (CntHitSortCol2(), 2u32)
+        elsif (px >= 334) and (px <= 378) then
+            ret (CntHitSortCol3(), 3u32)
+        end
+        ret (CntHitNone(), 0u32)
+    end
+
+    // 3. Inline "+ tag" bar when active (y=204..228)
+    if tag_edit_active then
+        if (py >= 204) and (py <= 228) then
+            if (px >= 286) and (px <= 332) then
+                ret (CntHitTagAddConfirm(), 0u32)
+            elsif (px >= 336) and (px <= 376) then
+                ret (CntHitTagAddCancel(), 0u32)
+            end
+            ret (CntHitNone(), 0u32)
+        end
+    end
+
+    // 4. Visible Contact Rows (up to 4 rows at y = 84 + r * 34, height = 34; max 3 when tag_edit_active)
+    var max_cr : u32 = 4u32
+    if tag_edit_active then
+        max_cr = 3u32
+    end
+    var eff_c : u32 = visible_contacts
+    if eff_c > max_cr then eff_c = max_cr end
+    var r : u32 = 0u32
+    while r < eff_c do
+        let ry = 84 + (r.ToI32() * 34)
+        if (py >= ry) and (py < (ry + 34)) then
+            if (px >= 12) and (px < 32) then
+                ret (CntHitContactCheckbox(), r)
+            elsif (px >= 336) and (px <= 376) then
+                ret (CntHitContactNote(), r)
+            elsif (py <= (ry + 19)) and ((px >= 196) and (px <= 332)) then
+                if (px >= 314) and (px <= 332) then
+                    ret (CntHitContactAddTag(), r)
+                elsif px < 236 then
+                    ret (CntHitContactTag0(), r)
+                elsif px < 276 then
+                    ret (CntHitContactTag1(), r)
+                else
+                    ret (CntHitContactTag2(), r)
+                end
+            elsif (px >= 32) and (px <= 335) then
+                ret (CntHitContactRow(), r)
+            end
+        end
+        r = r + 1u32
+    end
+
+    // 5. Bottom Half: Dynamic-Height Indented Message Tree (simultaneous multi-open + root & child chevrons!)
+    var tree_bottom : i32 = 466
+    if offline_prompt_active == 1u32 then
+        tree_bottom = 364
+    end
+    var cur_y : i32 = 240
+    var clipped : bool = false
+    var m : u32 = 0u32
+    while ((m < mview.count) and (m < 16u32)) and (not clipped) do
+        let mslot = mview.slot_idx[m.ToI32()]
+        let is_ch = mview.is_child[m.ToI32()] != 0u8
+        let row_h = ComputeMessageRowHeight(ram = ram, mslot = mslot, is_child = is_ch)
+        if (cur_y + row_h) <= tree_bottom then
+            if (py >= cur_y) and (py < (cur_y + row_h)) then
+                var chev_x0 : i32 = 12
+                var chev_x1 : i32 = 28
+                if is_ch then
+                    chev_x0 = 22
+                    chev_x1 = 38
+                end
+                let in_hdr = (py < (cur_y + 20)) or (row_h <= 25)
+                if in_hdr then
+                    if (px >= 336) and (px <= 376) then
+                        ret (CntHitMsgNote(), m)
+                    elsif (px >= chev_x0) and (px <= chev_x1) then
+                        ret (CntHitMsgToggle(), m)
+                    elsif (px >= 12) and (px <= 376) then
+                        ret (CntHitMsgRow(), m)
+                    end
+                elsif (px >= 12) and (px <= 376) then
+                    ret (CntHitMsgRow(), m)
+                end
+            end
+            cur_y = cur_y + row_h
+        else
+            clipped = true
+        end
+        m = m + 1u32
+    end
+
+    // 6. Compact Resting Bottom Compose Bar (y = 476..504): [From: Persona] [Write a message...] [Send]
     if (py >= 476) and (py <= 504) then
         if (px >= 12) and (px <= 106) then
             ret (CntHitFromPersona(), 0u32)

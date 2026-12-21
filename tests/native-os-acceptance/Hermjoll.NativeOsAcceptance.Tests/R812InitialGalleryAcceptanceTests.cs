@@ -563,9 +563,11 @@ public sealed class R812InitialGalleryAcceptanceTests
                 ClickAt(host, SurfacePx(contactsRect, 20.0, 254.0, 520.0));
                 Assert.Equal(0u, ReadRamU32(host, RamMessagesOff + 20)); // collapsed == 0
 
-                // Compose & send a live message using From: Gordon
+                // Compose & send a live message using From: Gordon (let slide-up modal settle step 1 -> 2 -> 3 under U3!)
                 Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 24)); // compose_from_slot == 0 (Gordon)
-                InjectClick(host, SurfacePx(contactsRect, 200.0, 490.0, 520.0));
+                ClickAt(host, SurfacePx(contactsRect, 200.0, 490.0, 520.0));
+                Assert.True(host.StepFrameTick() > 0UL);
+                Assert.True(host.StepFrameTick() > 0UL);
                 TypeAscii(host, "Hello from Gordon");
                 InjectClick(host, SurfacePx(contactsRect, 352.0, 490.0, 520.0));
                 Assert.True(host.StepFrameTick() > 0UL);
@@ -616,7 +618,9 @@ public sealed class R812InitialGalleryAcceptanceTests
                 Assert.All(ReadRamSlice(host, RamOfflinePassOff, 64), static b => Assert.Equal(0, b));
 
                 // Now messaging inside the newly introduced filtered Contacts compartment WORKS!
-                InjectClick(host, SurfacePx(unintroRect, 200.0, 490.0, 520.0));
+                ClickAt(host, SurfacePx(unintroRect, 200.0, 490.0, 520.0));
+                Assert.True(host.StepFrameTick() > 0UL);
+                Assert.True(host.StepFrameTick() > 0UL);
                 TypeAscii(host, "Now introduced!");
                 host.InjectKeyEvent(13u, 0u, isPressed: true);
                 InjectClick(host, (vpW - 24, vpH / 2)); // HudRotateRight back to center (yaw = 0 deg)
@@ -930,6 +934,8 @@ public sealed class R812InitialGalleryAcceptanceTests
         Assert.Equal(0u, ReadRamU32(hostA, RamContactsUiOff + 24)); // From: Alice (slot 0)
 
         ClickAt(hostA, SurfacePx(contactsRect, 200.0, 490.0, 520.0));
+        Assert.True(hostA.StepFrameTick() > 0UL);
+        Assert.True(hostA.StepFrameTick() > 0UL);
         TypeAscii(hostA, "Live PQ-FLIP hi Bob!");
         var sendPt = SurfacePx(contactsRect, 352.0, 490.0, 520.0);
         hostA.InjectPointerEvent(NativeMachineHost.EventPointerDown, sendPt.X, sendPt.Y, buttons: 1u);

@@ -3559,6 +3559,79 @@ yields None
     ret
 end
 
+// Draws a crisp geometric Atelier disclosure chevron (▸ collapsed / ▾ expanded) for message tree rows!
+func DrawDisclosureChevron
+    w : borrow! H3dcWriter
+    pal : ThemePalette
+    x : i32
+    y : i32
+    expanded : bool
+yields None
+    if expanded then
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x, a1 = y + 1, a2 = 7, a3 = 2, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 1, a1 = y + 3, a2 = 5, a3 = 2, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 2, a1 = y + 5, a2 = 3, a3 = 1, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 3, a1 = y + 6, a2 = 1, a3 = 1, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        ret
+    end
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x, a1 = y, a2 = 2, a3 = 7, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 2, a1 = y + 1, a2 = 2, a3 = 5, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 4, a1 = y + 2, a2 = 2, a3 = 3, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 6, a1 = y + 3, a2 = 1, a3 = 1, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    ret
+end
+
+// Emits word-wrapped DMA ASCII lines via shared ir.NextWrappedLine, returning (last_x_end, last_line_y).
+func EmitWrappedDmaLines
+    w : borrow! H3dcWriter
+    ram_buf : hw.UxDmaBuf
+    base_off : u32
+    total_len : u32
+    x : i32
+    y : i32
+    line_step : i32
+    max_cols : u32
+    max_lines : u32
+    gw : i32
+    gh : i32
+    step : i32
+    rgba : u32
+yields (i32, i32)
+    if (total_len == 0u32) or ((max_cols == 0u32) or (max_lines == 0u32)) then
+        ret (x, y)
+    end
+    var pos : u32 = 0u32
+    var line : u32 = 0u32
+    var last_x : i32 = x
+    var last_y : i32 = y
+    while (pos < total_len) and (line < max_lines) do
+        let (llen, next_pos) = ir.NextWrappedLine(
+            ram = ram_buf, base_off = base_off, total_len = total_len,
+            start_pos = pos, max_cols = max_cols)
+        let ly = y + (line.ToI32() * line_step)
+        if llen > 0u32 then
+            last_x = EmitDmaAscii(
+                w = borrow! w, src = ram_buf, offset = base_off + pos,
+                len = llen, max_chars = max_cols,
+                x = x, y = ly, gw = gw, gh = gh, step = step, rgba = rgba)
+        else
+            last_x = x
+        end
+        last_y = ly
+        if next_pos <= pos then
+            pos = total_len
+        else
+            pos = next_pos
+        end
+        if w.cmd_count == 0u32 then
+            line = line + 1u32
+        else
+            line = line + 1u32
+        end
+    end
+    ret (last_x, last_y)
+end
+
 // Live Option C Full-Height Contacts Compartment (390x520, 50/50 split, exact parity with ir.HitTestContactsSurface!).
 func DrawAppContactsAtelier
     w : borrow! H3dcWriter
@@ -3566,6 +3639,7 @@ func DrawAppContactsAtelier
     ui : ShellUiRenderState
     ram_buf : hw.UxDmaBuf
     has_ram_buf : bool
+    comp_id : u64
     is_focused : bool
     filter_contact_id : u32
 yields None
@@ -3713,12 +3787,11 @@ yields None
     // 4. 50/50 Split Divider
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 10, a1 = 232, a2 = 370, a3 = 2, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
-    // 5. Bottom Half: Indented Netscape-Style Threaded Message Tree (y = 240 + m * 30, height = 28)
-    var max_mr : u32 = 7u32
-    if off_act == 1u32 then max_mr = 4u32 end
-    var vis_m : u32 = mview.count
-    if vis_m > max_mr then vis_m = max_mr end
-    if vis_m == 0u32 then
+    // 5. Bottom Half: Dynamic-Height Indented Message Tree with shared ▸/▾ disclosure chevrons,
+    //    auto-derived first-few-words subjects, and simultaneous multi-open wrapped inline bodies (R8-15)!
+    var tree_bottom : i32 = 466
+    if off_act == 1u32 then tree_bottom = 364 end
+    if mview.count == 0u32 then
         if (cview.count > 0u32) and (cview.checked_visible_count == 0u32) then
             // "No contacts selected"
             let _ = EmitText3(w = borrow! w, w0 = 0x61746E6F63206F4Eu64, w1 = 0x656C657320737463u64, w2 = 0x0000000064657463u64, x = 18, y = 252, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
@@ -3727,55 +3800,106 @@ yields None
             let _ = EmitText3(w = borrow! w, w0 = 0x6269736976206F4Eu64, w1 = 0x617373656D20656Cu64, w2 = 0x0000000000736567u64, x = 18, y = 252, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
         end
     end
+    var cur_y : i32 = 240
+    var clipped : bool = false
     var m : u32 = 0u32
-    while m < vis_m do
-        let my = 240 + (m.ToI32() * 30)
+    while ((m < mview.count) and (m < 16u32)) and (not clipped) do
         let mslot = mview.slot_idx[m.ToI32()]
         let mid = mview.msg_id[m.ToI32()]
         let is_child = mview.is_child[m.ToI32()] != 0u8
-        let moff = ir.RamMessagesOff() + (mslot * ir.MessageStride())
-        let collapsed = ram_buf.LoadU32(offset = moff + 20u32) != 0u32
-        let dir = ram_buf.LoadU32(offset = moff + 24u32)
-        let hhmm = ram_buf.LoadU32(offset = moff + 32u32)
-        let blen = ram_buf.LoadU32(offset = moff + 36u32)
-        let slen = ram_buf.LoadU32(offset = moff + 136u32)
+        let row_h = ir.ComputeMessageRowHeight(ram = ram_buf, mslot = mslot, is_child = is_child)
+        if (cur_y + row_h) <= tree_bottom then
+            let moff = ir.RamMessagesOff() + (mslot * ir.MessageStride())
+            let collapsed = ram_buf.LoadU32(offset = moff + 20u32) != 0u32
+            let dir = ram_buf.LoadU32(offset = moff + 24u32)
+            let hhmm = ram_buf.LoadU32(offset = moff + 32u32)
+            let sub_len = ram_buf.LoadU32(offset = moff + 36u32)
+            let slen = ram_buf.LoadU32(offset = moff + 136u32)
 
-        if mid == sel_mid then
-            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = my, a2 = 366, a3 = 27, rgba = pal.pill, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-        end
-        if dir == 2u32 then
-            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = my + 3, a2 = 3, a3 = 21, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-        end
+            if mid == sel_mid then
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = cur_y, a2 = 366, a3 = row_h - 1, rgba = pal.pill, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            end
+            if dir == 2u32 then
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = cur_y + 2, a2 = 3, a3 = row_h - 5, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            end
 
-        var text_x : i32 = 28
-        if is_child then
-            // Indented child reply branch lines
-            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 21, a1 = my, a2 = 1, a3 = 14, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 21, a1 = my + 13, a2 = 10, a3 = 1, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-            text_x = 34
+            var text_x : i32 = 28
+            if is_child then
+                // Indented child reply branch lines + child disclosure chevron (▸/▾)
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 18, a1 = cur_y, a2 = 1, a3 = 12, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 18, a1 = cur_y + 11, a2 = 7, a3 = 1, rgba = pal.border, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                DrawDisclosureChevron(w = borrow! w, pal = pal, x = 27, y = cur_y + 6, expanded = not collapsed)
+                text_x = 39
+            else
+                DrawDisclosureChevron(w = borrow! w, pal = pal, x = 16, y = cur_y + 6, expanded = not collapsed)
+            end
+
+            var body_col : u32 = pal.primary_text
+            if dir == 2u32 then body_col = pal.accent end
+
+            if collapsed then
+                var max_sub : u32 = 31u32
+                if is_child then max_sub = 29u32 end
+                let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 40u32, len = sub_len, max_chars = max_sub, x = text_x, y = cur_y + 2, gw = 5, gh = 8, step = 6, rgba = body_col)
+                let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 140u32, len = slen, max_chars = 16u32, x = text_x, y = cur_y + 13, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+
+                // Tabular monospace HH:MM timestamp & right-edge Note marker
+                w.use_mono = true
+                let hh = (hhmm / 60u32) % 24u32
+                let mm = hhmm % 60u32
+                let tx_c = EmitTwoDigitDec(w = borrow! w, val = hh, x = 296, y = cur_y + 7, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                let tx_m = EmitMicro8(w = borrow! w, word = 0x000000000000003Au64, x = tx_c, y = cur_y + 7, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                let _ = EmitTwoDigitDec(w = borrow! w, val = mm, x = tx_m, y = cur_y + 7, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                w.use_mono = false
+
+                let mac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindMessage(), anchor_id = mid.ToU64())
+                DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 354, cy = cur_y + 12, count = mac)
+            else
+                // Expanded header line: derived subject + inline sender attribution + HH:MM + Note
+                var max_sub : u32 = 26u32
+                if is_child then max_sub = 24u32 end
+                let sx_after = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 40u32, len = sub_len, max_chars = max_sub, x = text_x, y = cur_y + 4, gw = 5, gh = 8, step = 6, rgba = body_col)
+                if (slen > 0u32) and ((sx_after + 44) < 292) then
+                    let sx_sep = EmitText1(w = borrow! w, w0 = 0x0000000000202D20u64, x = sx_after, y = cur_y + 4, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                    let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 140u32, len = slen, max_chars = 10u32, x = sx_sep, y = cur_y + 4, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                end
+
+                w.use_mono = true
+                let hh = (hhmm / 60u32) % 24u32
+                let mm = hhmm % 60u32
+                let tx_c = EmitTwoDigitDec(w = borrow! w, val = hh, x = 296, y = cur_y + 5, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                let tx_m = EmitMicro8(w = borrow! w, word = 0x000000000000003Au64, x = tx_c, y = cur_y + 5, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                let _ = EmitTwoDigitDec(w = borrow! w, val = mm, x = tx_m, y = cur_y + 5, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+                w.use_mono = false
+
+                let mac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindMessage(), anchor_id = mid.ToU64())
+                DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 354, cy = cur_y + 10, count = mac)
+
+                // Calm Atelier inset wrapped body block (subtle surface tint + thin left accent bar!)
+                var box_x : i32 = 26
+                var max_c : u32 = 54u32
+                if is_child then
+                    box_x = 38
+                    max_c = 51u32
+                end
+                let box_w = 374 - box_x
+                let box_h = row_h - 21
+                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = box_x, a1 = cur_y + 19, a2 = box_w, a3 = box_h, rgba = pal.code_bg, f0 = 3.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = box_x, a1 = cur_y + 19, a2 = box_w, a3 = box_h, rgba = pal.hairline, f0 = 3.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = box_x, a1 = cur_y + 19, a2 = 2, a3 = box_h, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+                let (full_off, full_len) = ir.GetMessageBodySlice(ram = ram_buf, mslot = mslot)
+                let (_, _) = EmitWrappedDmaLines(
+                    w = borrow! w, ram_buf = ram_buf, base_off = full_off, total_len = full_len,
+                    x = box_x + 7, y = cur_y + 21, line_step = 11, max_cols = max_c, max_lines = 5u32,
+                    gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+            end
+
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = (cur_y + row_h) - 1, a2 = 366, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            cur_y = cur_y + row_h
         else
-            var tri_ch : u8 = 118u8 // 'v' expanded
-            if collapsed then tri_ch = 62u8 end // '>' collapsed
-            EmitMicroChar(w = borrow! w, ch = tri_ch, x = 16, y = my + 8, gw = 5, gh = 8, rgba = pal.accent)
+            clipped = true
         end
-
-        var body_col : u32 = pal.primary_text
-        if dir == 2u32 then body_col = pal.accent end
-        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 40u32, len = blen, max_chars = 32u32, x = text_x, y = my + 3, gw = 5, gh = 9, step = 6, rgba = body_col)
-        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = moff + 140u32, len = slen, max_chars = 16u32, x = text_x, y = my + 15, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-
-        // Tabular monospace HH:MM timestamp
-        w.use_mono = true
-        let hh = (hhmm / 60u32) % 24u32
-        let mm = hhmm % 60u32
-        let tx_c = EmitTwoDigitDec(w = borrow! w, val = hh, x = 296, y = my + 8, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-        let tx_m = EmitMicro8(w = borrow! w, word = 0x000000000000003Au64, x = tx_c, y = my + 8, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-        let _ = EmitTwoDigitDec(w = borrow! w, val = mm, x = tx_m, y = my + 8, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-        w.use_mono = false
-
-        let mac = ir.CountAnnotationsForAnchor(ram = ram_buf, owner_slot_mask = vis_mask, anchor_kind = ir.AnnotKindMessage(), anchor_id = mid.ToU64())
-        DrawAnnotationGlyph(w = borrow! w, pal = pal, cx = 354, cy = my + 13, count = mac)
-        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = my + 28, a2 = 366, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         if w.cmd_count == 0u32 then m = m + 1u32 else m = m + 1u32 end
     end
 
@@ -3809,43 +3933,156 @@ yields None
         let _ = EmitText1(w = borrow! w, w0 = 0x00006C65636E6143u64, x = 244 + ((130 - cw) / 2), y = 446, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
     end
 
-    // Compact Bottom Compose Bar (y=476..504): [From: <Persona>] [Input] [Send]
-    if off_act != 1u32 then
-        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 10, a1 = 468, a2 = 370, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    // 7. Compact Resting Compose Bar (y=476..504) OR Slide-Up Modal Compose Overlay (R8-15)!
+    let modal_open_raw = ram_buf.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32)
+    let modal_slide = ram_buf.LoadU32(offset = ir.RamContactsComposeUiOff() + 4u32)
+    let modal_tgt = ram_buf.LoadU32(offset = ir.RamContactsComposeUiOff() + 16u32).ToU64()
+    let modal_for_this = (modal_open_raw != 0u32) and ((modal_tgt == 0u64) or (modal_tgt == comp_id))
+    let show_modal = modal_for_this
+
+    let cmp_foc = is_focused and (focus_f == ir.ContactsFocusCompose())
+    if not show_modal then
+        // Compact Resting Compose Bar (y=476..504): [From: <Persona>] [Write a message...] [Send]
+        if off_act != 1u32 then
+            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 10, a1 = 468, a2 = 370, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        end
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 476, a2 = 94, a3 = 28, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 476, a2 = 94, a3 = 28, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let fx = EmitText1(w = borrow! w, w0 = 0x0000203A6D6F7246u64, x = 16, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        if from_slot < 8u32 then
+            let feoff = CompRamLocalRosterOff() + (from_slot * CompRosterStride())
+            if ram_buf.LoadU32(offset = feoff) != 0u32 then
+                let fplen = ram_buf.LoadU32(offset = feoff + 8u32)
+                let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = feoff + 136u32, len = fplen, max_chars = 8u32, x = fx, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+            end
+        end
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if cmp_foc then
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.accent, f0 = 4.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+        else
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        end
+        let preview_for_this = (modal_tgt == 0u64) or (modal_tgt == comp_id)
+        if (compose_len > 0u32) and preview_for_this then
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamContactsComposeModalOff(), len = compose_len, max_chars = 28u32, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+        else
+            let _ = EmitText3(w = borrow! w, w0 = 0x2061206574697257u64, w1 = 0x2E6567617373656Du64, w2 = 0x0000000000002E2Eu64, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        end
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 326, a1 = 476, a2 = 52, a3 = 28, rgba = pal.amber_btn, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let sw_t = MeasureText1Px(w = borrow! w, w0 = 0x00000000646E6553u64, gh = 9, step = 7)
+        let _ = EmitText1(w = borrow! w, w0 = 0x00000000646E6553u64, x = 326 + ((52 - sw_t) / 2), y = 485, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+        ret
     end
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 476, a2 = 94, a3 = 28, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 476, a2 = 94, a3 = 28, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let fx = EmitText1(w = borrow! w, w0 = 0x0000203A6D6F7246u64, x = 16, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+
+    // Slide-Up Modal Compose Overlay (scrim + animated elevated card rising 396 -> 318 -> 240..506!)
+    var scrim_rgba : u32 = PackRgba(r = 20u32, g = 18u32, b = 14u32, a = 78u32)
+    if pal.is_high_contrast then
+        scrim_rgba = PackRgba(r = 0u32, g = 0u32, b = 0u32, a = 180u32)
+    end
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 6, a1 = 30, a2 = 378, a3 = 484, rgba = scrim_rgba, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+    let top_y = ir.ComputeComposeModalTopY(slide_step = modal_slide)
+    let card_h = 506 - top_y
+    let settled = modal_slide >= 3u32
+
+    if pal.shadow != 0u32 then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 14, a1 = top_y + 3, a2 = 366, a3 = card_h, rgba = pal.shadow, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    end
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = top_y, a2 = 366, a3 = card_h, rgba = pal.chrome, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = top_y, a2 = 366, a3 = card_h, rgba = pal.accent, f0 = 6.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+
+    // Top Metadata Row: Compose | To: <SelectedVisibleContact> | [From: <Persona>]
+    // Resolve To: strictly via cview (matching SubmitContactsComposeMessage) so hidden [OFF] Persona contacts NEVER leak!
+    let _ = EmitText1(w = borrow! w, w0 = 0x0065736F706D6F43u64, x = 20, y = top_y + 11, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+    let tx_to = EmitText1(w = borrow! w, w0 = 0x00000000203A6F54u64, x = 82, y = top_y + 12, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    var to_slot : u32 = 0xFFFF_FFFFu32
+    var ci_m : u32 = 0u32
+    while (ci_m < cview.count) and (to_slot >= ir.MaxContacts()) do
+        if cview.contact_id[ci_m.ToI32()] == sel_cid then
+            to_slot = cview.slot_idx[ci_m.ToI32()]
+        end
+        ci_m = ci_m + 1u32
+    end
+    if (to_slot >= ir.MaxContacts()) and (cview.count > 0u32) then
+        to_slot = cview.slot_idx[0]
+    end
+    if to_slot < ir.MaxContacts() then
+        let tcoff = ir.RamContactsTableOff() + (to_slot * ir.ContactStride())
+        let tplen = ram_buf.LoadU32(offset = tcoff + 24u32)
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = tcoff + 32u32, len = tplen, max_chars = 14u32, x = tx_to, y = top_y + 12, gw = 5, gh = 8, step = 6, rgba = pal.accent)
+    end
+
+    // Clickable [From: <Persona>] pill (settled y = 246..268, x = 250..368)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 250, a1 = top_y + 6, a2 = 118, a3 = 22, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 250, a1 = top_y + 6, a2 = 118, a3 = 22, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    let mfx = EmitText1(w = borrow! w, w0 = 0x0000203A6D6F7246u64, x = 256, y = top_y + 12, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
     if from_slot < 8u32 then
         let feoff = CompRamLocalRosterOff() + (from_slot * CompRosterStride())
         if ram_buf.LoadU32(offset = feoff) != 0u32 then
             let fplen = ram_buf.LoadU32(offset = feoff + 8u32)
-            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = feoff + 136u32, len = fplen, max_chars = 8u32, x = fx, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = feoff + 136u32, len = fplen, max_chars = 10u32, x = mfx, y = top_y + 12, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+        end
+    end
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 16, a1 = top_y + 34, a2 = 358, a3 = 1, rgba = pal.hairline, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+    // Multi-line wrapped text editor well (settled y = 282..466, up to 8 wrapped lines for 255 B drafts!)
+    let ed_y = top_y + 42
+    let ed_h = 466 - ed_y
+    if ed_h >= 24 then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 20, a1 = ed_y, a2 = 350, a3 = ed_h, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if settled and cmp_foc then
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 20, a1 = ed_y, a2 = 350, a3 = ed_h, rgba = pal.accent, f0 = 4.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+        else
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 20, a1 = ed_y, a2 = 350, a3 = ed_h, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        end
+        var max_ed_lines : u32 = ((ed_h - 12) / 18).ToU32()
+        if max_ed_lines < 1u32 then max_ed_lines = 1u32 end
+        if max_ed_lines > 8u32 then max_ed_lines = 8u32 end
+        var caret_x : i32 = 28
+        var caret_y : i32 = ed_y + 8
+        if compose_len > 0u32 then
+            let (lx, ly) = EmitWrappedDmaLines(
+                w = borrow! w, ram_buf = ram_buf,
+                base_off = ir.RamContactsComposeModalOff(), total_len = compose_len,
+                x = 28, y = ed_y + 8, line_step = 18, max_cols = 52u32, max_lines = max_ed_lines,
+                gw = 5, gh = 9, step = 6, rgba = pal.primary_text)
+            caret_x = lx
+            caret_y = ly
+        else
+            let _ = EmitText3(w = borrow! w, w0 = 0x2061206574697257u64, w1 = 0x2E6567617373656Du64, w2 = 0x0000000000002E2Eu64, x = 28, y = ed_y + 8, gw = 5, gh = 9, step = 6, rgba = pal.secondary_text)
+        end
+        if (settled and cmp_foc) and ((ui.tick_seq % 30u32) < 22u32) then
+            if caret_x < 362 then
+                w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = caret_x + 1, a1 = caret_y - 1, a2 = 2, a3 = 13, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            end
         end
     end
 
-    let cmp_foc = is_focused and (focus_f == ir.ContactsFocusCompose())
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    if cmp_foc then
-        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.accent, f0 = 4.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
-    else
-        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    end
-    var cx_end : i32 = 116
-    if compose_len > 0u32 then
-        cx_end = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamContactsComposeOff(), len = compose_len, max_chars = 28u32, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
-    else
-        let _ = EmitText3(w = borrow! w, w0 = 0x206567617373654Du64, w1 = 0x2E656C6269736976u64, w2 = 0x0000000000002E2Eu64, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    end
-    if cmp_foc and ((ui.tick_seq % 30u32) < 22u32) then
-        if cx_end < 316 then
-            w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = cx_end + 1, a1 = 482, a2 = 2, a3 = 14, rgba = pal.accent, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-        end
-    end
+    // Bottom Modal Action Row (y = 474..500): monospace len/255 | [Cancel] | [Send]
+    w.use_mono = true
+    var cnt_col : u32 = pal.secondary_text
+    if compose_len >= 240u32 then cnt_col = pal.annot_amber end
+    let cx_num = EmitU32Dec(w = borrow! w, val = compose_len, x = 22, y = 483, gw = 5, gh = 8, step = 6, rgba = cnt_col)
+    let _ = EmitText1(w = borrow! w, w0 = 0x000000003535322Fu64, x = cx_num, y = 483, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    w.use_mono = false
 
-    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 326, a1 = 476, a2 = 52, a3 = 28, rgba = pal.amber_btn, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    let sw_t = MeasureText1Px(w = borrow! w, w0 = 0x00000000646E6553u64, gh = 9, step = 7)
-    let _ = EmitText1(w = borrow! w, w0 = 0x00000000646E6553u64, x = 326 + ((52 - sw_t) / 2), y = 485, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+    var cancel_bg : u32 = pal.content_well
+    var send_bg : u32 = pal.amber_btn
+    if not settled then
+        // Visual U3 transition lock cue while overlay slides upward!
+        cancel_bg = pal.pill
+        send_bg = pal.border
+    end
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 246, a1 = 474, a2 = 66, a3 = 26, rgba = cancel_bg, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 246, a1 = 474, a2 = 66, a3 = 26, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+    let m_cw = MeasureText1Px(w = borrow! w, w0 = 0x00006C65636E6143u64, gh = 9, step = 7)
+    let _ = EmitText1(w = borrow! w, w0 = 0x00006C65636E6143u64, x = 246 + ((66 - m_cw) / 2), y = 482, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 320, a1 = 474, a2 = 54, a3 = 26, rgba = send_bg, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    let m_sw = MeasureText1Px(w = borrow! w, w0 = 0x00000000646E6553u64, gh = 9, step = 7)
+    let _ = EmitText1(w = borrow! w, w0 = 0x00000000646E6553u64, x = 320 + ((54 - m_sw) / 2), y = 482, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
     ret
 end
 
@@ -4062,6 +4299,7 @@ func DrawCompartmentSurfaceContentEx
     ram_buf : hw.UxDmaBuf
     has_ram_buf : bool
     slot_idx : i32
+    comp_id : u64
     app_kind : u8
     title_hash : u64
     is_focused : bool
@@ -4137,9 +4375,9 @@ yields None
                 DrawSpawnedUnintroducedContacts(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, meta_off = meta_off, is_focused = is_focused)
             elsif meta_kind == ir.SpawnMetaContactsIntroduced() then
                 let fcid = ram_buf.LoadU32(offset = meta_off + 4u32)
-                DrawAppContactsAtelier(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, has_ram_buf = has_ram_buf, is_focused = is_focused, filter_contact_id = fcid)
+                DrawAppContactsAtelier(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, has_ram_buf = has_ram_buf, comp_id = comp_id, is_focused = is_focused, filter_contact_id = fcid)
             else
-                DrawAppContactsAtelier(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, has_ram_buf = has_ram_buf, is_focused = is_focused, filter_contact_id = 0u32)
+                DrawAppContactsAtelier(w = borrow! w, pal = pal, ui = ui, ram_buf = ram_buf, has_ram_buf = has_ram_buf, comp_id = comp_id, is_focused = is_focused, filter_contact_id = 0u32)
             end
         else
             DrawAppAnnotationPinned(w = borrow! w, pal = pal, ram_buf = ram_buf, has_ram_buf = has_ram_buf, slot_idx = slot_idx, title_hash = title_hash, surf_w = surf_w, surf_h = surf_h)
@@ -4221,6 +4459,7 @@ yields None
         ram_buf = ram_buf,
         has_ram_buf = has_ram_buf,
         slot_idx = -1,
+        comp_id = 0u64,
         app_kind = app_kind,
         title_hash = title_hash,
         is_focused = is_focused,
@@ -5385,6 +5624,7 @@ yields FrameComposeSummary
                             ram_buf = ram_buf,
                             has_ram_buf = has_ram_buf,
                             slot_idx = i,
+                            comp_id = cid,
                             app_kind = app_kind,
                             title_hash = title_hash,
                             is_focused = is_focused,

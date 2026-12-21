@@ -636,7 +636,7 @@ internal static class Program
 
                         // Exercise R8-14 checked-contact bitmask filtering + tri-state toggle + restore.
                         var cb_ok : bool = false
-                        if (cview.count == 3u32) and (cview.checked_visible_count == 3u32) then
+                        if ((cview.count == 3u32) and (cview.checked_visible_count == 3u32)) and (mview.count == 4u32) then
                             let wt1 = dca.ToggleContactChecked(ram = ram, cid = 1u32)
                             if wt1 == 0u64 then
                                 let cv_part = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis, filter_contact_id = 0u32)
@@ -648,7 +648,33 @@ internal static class Program
                                         let cv_all = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis, filter_contact_id = 0u32)
                                         let mv_all = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv_all.checked_visible_contact_mask, vis_persona_mask = vis)
                                         if (cv_all.checked_visible_count == 3u32) and (mv_all.count == 4u32) then
-                                            cb_ok = true
+                                            // Exercise R8-15 derived subject preview + wrapped body layout + simultaneous multi-open toggle
+                                            // with strict SWI causal barriers between each RAM read phase and write phase!
+                                            let (bo0, bl0) = ir.GetMessageBodySlice(ram = ram, mslot = 0u32)
+                                            let (sub_c, sub_dots) = ir.ComputeDerivedSubjectLen(ram = ram, body_off = bo0, body_len = bl0)
+                                            let rh0 = ir.ComputeMessageRowHeight(ram = ram, mslot = 0u32, is_child = false)
+                                            let rh1_c = ir.ComputeMessageRowHeight(ram = ram, mslot = 1u32, is_child = true)
+                                            if ((sub_c > 0u32) and sub_dots) and ((rh0 == 46) and (rh1_c == 25)) then
+                                                let wt_m1 = ram.StoreU32(offset = (ir.RamMessagesOff() + (1u32 * ir.MessageStride())) + 20u32, value = 0u32)
+                                                let wt_m2 = ram.StoreU32(offset = (ir.RamMessagesOff() + (2u32 * ir.MessageStride())) + 20u32, value = 0u32)
+                                                if (wt_m1.BitOr(other = wt_m2)) == 0u64 then
+                                                    let rh1_e = ir.ComputeMessageRowHeight(ram = ram, mslot = 1u32, is_child = true)
+                                                    let rh2_e = ir.ComputeMessageRowHeight(ram = ram, mslot = 2u32, is_child = false)
+                                                    let (hk_n, hi_n) = ir.HitTestContactsSurfaceV2(
+                                                        ram = ram, local_u = 354.0 / 390.0, local_v = 353.0 / 520.0,
+                                                        search_len = 0u32, visible_contacts = cv_all.count, mview = mv_all,
+                                                        offline_prompt_active = 0u32, tag_edit_active = false,
+                                                        is_unintroduced_view = false, has_mutual_option = false,
+                                                        compose_modal_open = 0u32, compose_modal_slide_step = 0u32)
+                                                    if ((rh1_e == 57) and (rh2_e == 57)) and ((hk_n == ir.CntHitMsgNote()) and (hi_n == 2u32)) then
+                                                        let wr_m1 = ram.StoreU32(offset = (ir.RamMessagesOff() + (1u32 * ir.MessageStride())) + 20u32, value = 1u32)
+                                                        let wr_m2 = ram.StoreU32(offset = (ir.RamMessagesOff() + (2u32 * ir.MessageStride())) + 20u32, value = 1u32)
+                                                        if (wr_m1.BitOr(other = wr_m2)) == 0u64 then
+                                                            cb_ok = true
+                                                        end
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -660,18 +686,20 @@ internal static class Program
                         let a2 = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindContact(), anchor_id = 1u64)
                         let a3 = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindMessage(), anchor_id = 1u64)
 
-                        let (ser_w, pt_len) = dca.SerializePersonaHantPlaintext(
-                            ram = ram, owner_slot = 0u32, dst_buf = hant_buf, dst_off = 0u32, max_len = 3900u32)
                         let layout_ok = ((st == sg.UxOk()) and (p0.visible and p1.visible)) and (p2.visible and p3.visible)
                         let query_ok = (((d_pers.count == 2u32) and (d_doms.count >= 3u32)) and ((cview.count == 3u32) and (mview.count == 4u32))) and cb_ok
                         let a_sum = (a0 + a1) + (a2 + a3)
 
-                        // Strict SWI causal barrier forcing ALL read-only RAM queries & serialization to settle
-                        // BEFORE DeserializePersonaHantPlaintext executes its owner_slot FillZero + hydration!
+                        // Strict SWI causal barrier forcing ALL read-only RAM queries & toggle restores to settle
+                        // BEFORE Serialize/DeserializePersonaHantPlaintext execute!
                         var des_w : u64 = 1u64
-                        if (((ser_w == 0u64) and (pt_len >= 16u32)) and query_ok) and (a_sum == 4u32) then
-                            des_w = dca.DeserializePersonaHantPlaintext(
-                                ram = ram, owner_slot = 0u32, src_buf = hant_buf, src_off = 0u32, pt_len = pt_len)
+                        if query_ok and (a_sum == 4u32) then
+                            let (ser_w, pt_len) = dca.SerializePersonaHantPlaintext(
+                                ram = ram, owner_slot = 0u32, dst_buf = hant_buf, dst_off = 0u32, max_len = 3900u32)
+                            if (ser_w == 0u64) and (pt_len >= 16u32) then
+                                des_w = dca.DeserializePersonaHantPlaintext(
+                                    ram = ram, owner_slot = 0u32, src_buf = hant_buf, src_off = 0u32, pt_len = pt_len)
+                            end
                         end
 
                         if layout_ok and (des_w == 0u64) then

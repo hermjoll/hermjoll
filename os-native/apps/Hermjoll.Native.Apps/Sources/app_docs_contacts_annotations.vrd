@@ -119,6 +119,91 @@ yields u64
     ret w
 end
 
+func DcaStoreAscii4
+    ram : hw.UxDmaBuf
+    dst_off : u32
+    w0 : u64
+    w1 : u64
+    w2 : u64
+    w3 : u64
+yields u64
+    var w : u64 = ram.StoreU64(offset = dst_off + 0u32, value = w0)
+    w = w.BitOr(other = ram.StoreU64(offset = dst_off + 8u32, value = w1))
+    w = w.BitOr(other = ram.StoreU64(offset = dst_off + 16u32, value = w2))
+    w = w.BitOr(other = ram.StoreU64(offset = dst_off + 24u32, value = w3))
+    ret w
+end
+
+// Derives a clean first-few-words subject preview (+ "..." when truncated) from ram[src_off..src_off+src_len]
+// into ram[dst_off..] (max 31 bytes) and returns (write_barrier, out_len).
+func DeriveMessageSubjectPreview
+    ram : hw.UxDmaBuf
+    src_off : u32
+    src_len : u32
+    dst_off : u32
+yields (u64, u32)
+    let (copy_len, add_dots) = ir.ComputeDerivedSubjectLen(ram = ram, body_off = src_off, body_len = src_len)
+    var w : u64 = 0u64
+    if copy_len > 0u32 then
+        w = w.BitOr(other = DcaCopyRamBytes(ram = ram, dst_off = dst_off, src_off = src_off, byte_count = copy_len))
+    end
+    var out_len : u32 = copy_len
+    if add_dots then
+        if DcaForceU64(v = w) then
+            w = w.BitOr(other = ram.StoreU8(offset = dst_off + copy_len + 0u32, value = 46u8))
+            w = w.BitOr(other = ram.StoreU8(offset = dst_off + copy_len + 1u32, value = 46u8))
+            w = w.BitOr(other = ram.StoreU8(offset = dst_off + copy_len + 2u32, value = 46u8))
+        end
+        out_len = copy_len + 3u32
+    end
+    ret (w, out_len)
+end
+
+// Unconditionally closes the slide-up modal compose overlay and zeroizes ALL volatile compose draft buffers!
+func CloseContactsComposeModal
+    ram : hw.UxDmaBuf
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    var w : u64 = ram.FillZero(offset = ir.RamContactsComposeModalOff(), length = 256u32)
+    w = w.BitOr(other = ram.FillZero(offset = ir.RamContactsComposeOff(), length = 96u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 28u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 0u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 16u32, value = 0u32))
+    if ram.LoadU32(offset = ir.RamContactsUiOff() + 20u32) == ir.ContactsFocusCompose() then
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusNone()))
+    end
+    ret w
+end
+
+// Opens the slide-up modal compose overlay at slide_step = 1 (mid-slide U3 lock until step 3!).
+// Switching target compartment unconditionally wipes any prior compartment's volatile draft under a SWI barrier.
+func OpenContactsComposeModal
+    ram : hw.UxDmaBuf
+    comp_id : u64
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let prev_tgt = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 16u32)
+    let new_tgt = comp_id.ToU32()
+    var w : u64 = 0u64
+    if (prev_tgt != 0u32) and (prev_tgt != new_tgt) then
+        w = w.BitOr(other = ram.FillZero(offset = ir.RamContactsComposeModalOff(), length = 256u32))
+        w = w.BitOr(other = ram.FillZero(offset = ir.RamContactsComposeOff(), length = 96u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 28u32, value = 0u32))
+    end
+    if DcaForceU32(v = prev_tgt) and DcaForceU64(v = w) then
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 0u32, value = 1u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 4u32, value = 1u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 16u32, value = new_tgt))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusCompose()))
+    end
+    ret w
+end
+
 func DcaStringsEqIgnoreCase
     ram : hw.UxDmaBuf
     a_off : u32
@@ -285,70 +370,115 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = c2 + 144u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = c2 + ir.ContactCheckedOff(), value = 1u32))
 
-    // 4. Seed 4 indented Netscape-style threaded messages (root + reply on Alice, root on Bob, root on Clara)
-    // Msg 0 (id=1, root, Alice): "Welcome to Hermjoll" @ 09:15 (555)
+    // 4. Seed 4 indented Netscape-style threaded messages with realistic multi-sentence full bodies (91..123 B)
+    //    and auto-derived first-few-words subject previews (R8-15: m0 starts expanded [collapsed=0] so full body
+    //    & child m1 are visible immediately; m1, m2, m3 start collapsed [collapsed=1] ready for simultaneous multi-open!).
+    // Msg 0 (id=1, root, Alice, expanded, 91 B -> 2 wrapped lines):
+    //   "Welcome to Hermjoll! Your Atelier gallery is ready, encrypted, and synced with Alice today."
     let m0 = ir.RamMessagesOff() + (0u32 * ir.MessageStride())
+    let b0 = ir.RamMessageBodiesOff() + (0u32 * ir.MessageBodyStride())
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 0u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 4u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 8u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 12u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 16u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 20u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m0 + 20u32, value = 0u32)) // m0 starts EXPANDED
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 24u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 28u32, value = eff_slot))
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 32u32, value = 555u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 36u32, value = 19u32))
-    w = w.BitOr(other = DcaStoreAscii3(ram = ram, dst_off = m0 + 40u32, w0 = 0x20656D6F636C6557u64, w1 = 0x6A6D726548206F74u64, w2 = 0x00000000006C6C6Fu64))
     w = w.BitOr(other = ram.StoreU32(offset = m0 + 136u32, value = 5u32))
     w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = m0 + 140u32, w0 = 0x0000006563696C41u64))
+    var wb0 : u64 = ram.StoreU8(offset = b0, value = 91u8)
+    wb0 = wb0.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b0 + 1u32, w0 = 0x20656D6F636C6557u64, w1 = 0x6A6D726548206F74u64, w2 = 0x756F5920216C6C6Fu64, w3 = 0x65696C6574412072u64))
+    wb0 = wb0.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b0 + 33u32, w0 = 0x72656C6C61672072u64, w1 = 0x6165722073692079u64, w2 = 0x72636E65202C7964u64, w3 = 0x61202C6465747079u64))
+    wb0 = wb0.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b0 + 65u32, w0 = 0x65636E797320646Eu64, w1 = 0x4120687469772064u64, w2 = 0x646F74206563696Cu64, w3 = 0x00000000002E7961u64))
+    w = w.BitOr(other = wb0)
+    if DcaForceU64(v = wb0) then
+        let (ws0, sl0) = DeriveMessageSubjectPreview(ram = ram, src_off = b0 + 1u32, src_len = 91u32, dst_off = m0 + 40u32)
+        w = w.BitOr(other = ws0)
+        w = w.BitOr(other = ram.StoreU32(offset = m0 + 36u32, value = sl0))
+    end
 
-    // Msg 1 (id=2, child of 1, Alice): "Ready to test PQ-FLIP" @ 09:22 (562)
+    // Msg 1 (id=2, child of 1, Alice, collapsed, 108 B -> 3 wrapped lines):
+    //   "Ready to test PQ-FLIP? The post-quantum tunnel negotiated cleanly over loopback UDP with zero replay errors."
     let m1 = ir.RamMessagesOff() + (1u32 * ir.MessageStride())
+    let b1 = ir.RamMessageBodiesOff() + (1u32 * ir.MessageBodyStride())
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 0u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 4u32, value = 2u32))
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 8u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 12u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 16u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 20u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m1 + 20u32, value = 1u32)) // m1 starts COLLAPSED
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 24u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 28u32, value = eff_slot))
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 32u32, value = 562u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 36u32, value = 21u32))
-    w = w.BitOr(other = DcaStoreAscii3(ram = ram, dst_off = m1 + 40u32, w0 = 0x6F74207964616552u64, w1 = 0x5150207473657420u64, w2 = 0x00000050494C462Du64))
     w = w.BitOr(other = ram.StoreU32(offset = m1 + 136u32, value = 6u32))
     w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = m1 + 140u32, w0 = 0x00006E6F64726F47u64))
+    var wb1 : u64 = ram.StoreU8(offset = b1, value = 108u8)
+    wb1 = wb1.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b1 + 1u32, w0 = 0x6F74207964616552u64, w1 = 0x5150207473657420u64, w2 = 0x54203F50494C462Du64, w3 = 0x2D74736F70206568u64))
+    wb1 = wb1.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b1 + 33u32, w0 = 0x206D75746E617571u64, w1 = 0x6E206C656E6E7574u64, w2 = 0x65746169746F6765u64, w3 = 0x6C6E61656C632064u64))
+    wb1 = wb1.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b1 + 65u32, w0 = 0x6C207265766F2079u64, w1 = 0x206B636162706F6Fu64, w2 = 0x6874697720504455u64, w3 = 0x6572206F72657A20u64))
+    wb1 = wb1.BitOr(other = DcaStoreAscii2(ram = ram, dst_off = b1 + 97u32, w0 = 0x7272652079616C70u64, w1 = 0x000000002E73726Fu64))
+    w = w.BitOr(other = wb1)
+    if DcaForceU64(v = wb1) then
+        let (ws1, sl1) = DeriveMessageSubjectPreview(ram = ram, src_off = b1 + 1u32, src_len = 108u32, dst_off = m1 + 40u32)
+        w = w.BitOr(other = ws1)
+        w = w.BitOr(other = ram.StoreU32(offset = m1 + 36u32, value = sl1))
+    end
 
-    // Msg 2 (id=3, root, Bob): "Atelier layout synced" @ 10:04 (604)
+    // Msg 2 (id=3, root, Bob, collapsed, 117 B -> 3 wrapped lines):
+    //   "Atelier layout synced cleanly across all columns. Check the crisp high-density typography and inline message threads."
     let m2 = ir.RamMessagesOff() + (2u32 * ir.MessageStride())
+    let b2 = ir.RamMessageBodiesOff() + (2u32 * ir.MessageBodyStride())
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 0u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 4u32, value = 3u32))
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 8u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 12u32, value = 2u32))
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 16u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 20u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m2 + 20u32, value = 1u32)) // m2 starts COLLAPSED
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 24u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 28u32, value = eff_slot))
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 32u32, value = 604u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 36u32, value = 21u32))
-    w = w.BitOr(other = DcaStoreAscii3(ram = ram, dst_off = m2 + 40u32, w0 = 0x207265696C657441u64, w1 = 0x732074756F79616Cu64, w2 = 0x0000006465636E79u64))
     w = w.BitOr(other = ram.StoreU32(offset = m2 + 136u32, value = 3u32))
     w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = m2 + 140u32, w0 = 0x0000000000626F42u64))
+    var wb2 : u64 = ram.StoreU8(offset = b2, value = 117u8)
+    wb2 = wb2.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b2 + 1u32, w0 = 0x207265696C657441u64, w1 = 0x732074756F79616Cu64, w2 = 0x6C63206465636E79u64, w3 = 0x636120796C6E6165u64))
+    wb2 = wb2.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b2 + 33u32, w0 = 0x6C6C612073736F72u64, w1 = 0x736E6D756C6F6320u64, w2 = 0x206B63656843202Eu64, w3 = 0x7369726320656874u64))
+    wb2 = wb2.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b2 + 65u32, w0 = 0x642D686769682070u64, w1 = 0x7420797469736E65u64, w2 = 0x68706172676F7079u64, w3 = 0x6E6920646E612079u64))
+    wb2 = wb2.BitOr(other = DcaStoreAscii3(ram = ram, dst_off = b2 + 97u32, w0 = 0x73656D20656E696Cu64, w1 = 0x7268742065676173u64, w2 = 0x0000002E73646165u64))
+    w = w.BitOr(other = wb2)
+    if DcaForceU64(v = wb2) then
+        let (ws2, sl2) = DeriveMessageSubjectPreview(ram = ram, src_off = b2 + 1u32, src_len = 117u32, dst_off = m2 + 40u32)
+        w = w.BitOr(other = ws2)
+        w = w.BitOr(other = ram.StoreU32(offset = m2 + 36u32, value = sl2))
+    end
 
-    // Msg 3 (id=4, root, Clara): "Linear types review" @ 11:30 (690)
+    // Msg 3 (id=4, root, Clara, collapsed, 123 B -> 3 wrapped lines):
+    //   "Linear types review complete for Verdandi. Zero aliasing leaks found across the interaction net templates and DMA barriers."
     let m3 = ir.RamMessagesOff() + (3u32 * ir.MessageStride())
+    let b3 = ir.RamMessageBodiesOff() + (3u32 * ir.MessageBodyStride())
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 0u32, value = 1u32))
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 4u32, value = 4u32))
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 8u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 12u32, value = 3u32))
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 16u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 20u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = m3 + 20u32, value = 1u32)) // m3 starts COLLAPSED
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 24u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 28u32, value = eff_slot))
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 32u32, value = 690u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 36u32, value = 19u32))
-    w = w.BitOr(other = DcaStoreAscii3(ram = ram, dst_off = m3 + 40u32, w0 = 0x74207261656E694Cu64, w1 = 0x7665722073657079u64, w2 = 0x0000000000776569u64))
     w = w.BitOr(other = ram.StoreU32(offset = m3 + 136u32, value = 5u32))
     w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = m3 + 140u32, w0 = 0x0000006172616C43u64))
+    var wb3 : u64 = ram.StoreU8(offset = b3, value = 123u8)
+    wb3 = wb3.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b3 + 1u32, w0 = 0x74207261656E694Cu64, w1 = 0x7665722073657079u64, w2 = 0x706D6F6320776569u64, w3 = 0x726F66206574656Cu64))
+    wb3 = wb3.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b3 + 33u32, w0 = 0x646E616472655620u64, w1 = 0x206F72655A202E69u64, w2 = 0x676E697361696C61u64, w3 = 0x6620736B61656C20u64))
+    wb3 = wb3.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b3 + 65u32, w0 = 0x72636120646E756Fu64, w1 = 0x206568742073736Fu64, w2 = 0x7463617265746E69u64, w3 = 0x2074656E206E6F69u64))
+    wb3 = wb3.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b3 + 97u32, w0 = 0x6574616C706D6574u64, w1 = 0x4D4420646E612073u64, w2 = 0x6569727261622041u64, w3 = 0x00000000002E7372u64))
+    w = w.BitOr(other = wb3)
+    if DcaForceU64(v = wb3) then
+        let (ws3, sl3) = DeriveMessageSubjectPreview(ram = ram, src_off = b3 + 1u32, src_len = 123u32, dst_off = m3 + 40u32)
+        w = w.BitOr(other = ws3)
+        w = w.BitOr(other = ram.StoreU32(offset = m3 + 36u32, value = sl3))
+    end
 
     // 5. Initialize Annotation UI indices to 0xFFFF_FFFF (unallocated until text typed!)
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamAnnotUiOff() + 0u32, value = 0xFFFF_FFFFu32))
@@ -403,6 +533,7 @@ yields u64
         if ram.LoadU32(offset = moff + 0u32) != 0u32 then
             if ram.LoadU32(offset = moff + 16u32) == locked_slot then
                 w = w.BitOr(other = ram.FillZero(offset = moff, length = ir.MessageStride()))
+                w = w.BitOr(other = ram.FillZero(offset = ir.RamMessageBodiesOff() + (m * ir.MessageBodyStride()), length = ir.MessageBodyStride()))
             end
         end
         if w == 0u64 then m = m + 1u32 else m = m + 1u32 end
@@ -449,12 +580,15 @@ yields u64
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamAnnotUiOff() + 24u32, value = 0u32))
         w = w.BitOr(other = ram.FillZero(offset = ir.RamAnnotUiOff() + 32u32, length = 40u32))
     end
-    // Wipe in-progress compose draft & reset compose_from_slot if attributed to locked_slot
-    if ram.LoadU32(offset = ir.RamContactsUiOff() + 24u32) == locked_slot then
-        let def_s = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
-        w = w.BitOr(other = ram.FillZero(offset = ir.RamContactsComposeOff(), length = 96u32))
-        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 28u32, value = 0u32))
-        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 24u32, value = def_s))
+    // Unconditionally close & wipe any open slide-up compose modal/draft whenever ANY Persona is partially locked,
+    // preventing silent recipient redirection if the recipient contact's Persona or sender Persona is locked!
+    let w_cm = CloseContactsComposeModal(ram = ram)
+    w = w.BitOr(other = w_cm)
+    if DcaForceU64(v = w_cm) then
+        if ram.LoadU32(offset = ir.RamContactsUiOff() + 24u32) == locked_slot then
+            let def_s = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 24u32, value = def_s))
+        end
     end
     // Wipe inline tag draft & unconditionally cancel/zeroize any volatile Offline Passphrase buffer!
     w = w.BitOr(other = ram.FillZero(offset = ir.RamContactsTagInputOff(), length = 32u32))
@@ -1154,7 +1288,8 @@ yields (u32, u32)
     ret (0u32, 0u32)
 end
 
-// Appends a message to RamMessagesOff (reuses oldest slot if full), returns (write_barrier, new_msg_id).
+// Appends a message to RamMessagesOff + RamMessageBodiesOff (up to 255 B full body + auto-derived subject preview!).
+// Newly appended messages start collapsed (collapsed = 1) with their ▸ chevron ready to expand inline!
 func AppendMessageRecord
     ram : hw.UxDmaBuf
     parent_msg_id : u32
@@ -1188,12 +1323,13 @@ yields (u64, u32)
     if mid == 0u32 then mid = 1u32 end
 
     var eff_blen : u32 = body_len
-    if eff_blen > 96u32 then eff_blen = 96u32 end
+    if eff_blen > ir.MaxMessageBodyBytes() then eff_blen = ir.MaxMessageBodyBytes() end
     var eff_slen : u32 = sender_len
     if eff_slen > 20u32 then eff_slen = 20u32 end
 
     let moff = ir.RamMessagesOff() + (free_m * ir.MessageStride())
-    let zm = ram.FillZero(offset = moff, length = ir.MessageStride())
+    let boff = ir.RamMessageBodiesOff() + (free_m * ir.MessageBodyStride())
+    let zm = ram.FillZero(offset = moff, length = ir.MessageStride()).BitOr(other = ram.FillZero(offset = boff, length = ir.MessageBodyStride()))
     var w : u64 = zm
     if DcaForceU64(v = zm) then
         w = w.BitOr(other = ram.StoreU32(offset = moff + 0u32, value = 1u32))
@@ -1201,13 +1337,19 @@ yields (u64, u32)
         w = w.BitOr(other = ram.StoreU32(offset = moff + 8u32, value = parent_msg_id))
         w = w.BitOr(other = ram.StoreU32(offset = moff + 12u32, value = contact_id))
         w = w.BitOr(other = ram.StoreU32(offset = moff + 16u32, value = owner_slot))
-        w = w.BitOr(other = ram.StoreU32(offset = moff + 20u32, value = 0u32))
+        w = w.BitOr(other = ram.StoreU32(offset = moff + 20u32, value = 1u32)) // Start collapsed (▸) ready to expand inline!
         w = w.BitOr(other = ram.StoreU32(offset = moff + 24u32, value = direction))
         w = w.BitOr(other = ram.StoreU32(offset = moff + 28u32, value = from_slot))
         w = w.BitOr(other = ram.StoreU32(offset = moff + 32u32, value = hhmm % 1440u32))
-        w = w.BitOr(other = ram.StoreU32(offset = moff + 36u32, value = eff_blen))
+        var wb_full : u64 = ram.StoreU8(offset = boff, value = eff_blen.ToU8())
         if (eff_blen > 0u32) and (body_src_off > 0u32) then
-            w = w.BitOr(other = DcaCopyRamBytes(ram = ram, dst_off = moff + 40u32, src_off = body_src_off, byte_count = eff_blen))
+            wb_full = wb_full.BitOr(other = DcaCopyRamBytes(ram = ram, dst_off = boff + 1u32, src_off = body_src_off, byte_count = eff_blen))
+        end
+        w = w.BitOr(other = wb_full)
+        if DcaForceU64(v = wb_full) then
+            let (ws, slen_sub) = DeriveMessageSubjectPreview(ram = ram, src_off = boff + 1u32, src_len = eff_blen, dst_off = moff + 40u32)
+            w = w.BitOr(other = ws)
+            w = w.BitOr(other = ram.StoreU32(offset = moff + 36u32, value = slen_sub))
         end
         w = w.BitOr(other = ram.StoreU32(offset = moff + 136u32, value = eff_slen))
         if (eff_slen > 0u32) and (sender_src_off > 0u32) then
@@ -1218,6 +1360,50 @@ yields (u64, u32)
         w = w.BitOr(other = MarkPersonaHantDirty(ram = ram, owner_slot = owner_slot))
     end
     ret (w, mid)
+end
+
+// Ingests a decrypted, byte-validated incoming PQ-FLIP Contacts message ("HMSG") into RamMessagesOff + RamMessageBodiesOff
+// ONLY if the cryptographically authenticated remote roster entry (`roster_idx`, resolved from `pt.node_id[pidx]`)
+// matches an already-introduced Contact owned by `owner_slot`. NEVER trusts any wire sender string; always displays
+// the local Zooko contact petname!
+func AppendIncomingFlipMessage
+    ram : hw.UxDmaBuf
+    owner_slot : u32
+    roster_idx : u32
+    hhmm : u32
+    body_src_off : u32
+    body_len : u32
+yields (u64, u32)
+    if ((ram.byte_length < 40960u32) or (body_len == 0u32)) or (roster_idx >= 4u32) then
+        ret (0u64, 0u32)
+    end
+    let roff = comp.CompRamRemoteRosterOff() + (roster_idx * comp.CompRosterStride())
+    if ram.LoadU32(offset = roff) == 0u32 then
+        ret (0u64, 0u32)
+    end
+    var r_plen : u32 = ram.LoadU32(offset = roff + 8u32)
+    if r_plen > 24u32 then r_plen = 24u32 end
+    var r_dlen : u32 = ram.LoadU32(offset = roff + 12u32)
+    if r_dlen > 24u32 then r_dlen = 24u32 end
+    if (r_plen == 0u32) or (r_dlen == 0u32) then
+        ret (0u64, 0u32)
+    end
+    let cslot = FindContactSlotByNameAndDomain(
+        ram = ram, owner_slot = owner_slot,
+        name_off = roff + 136u32, name_len = r_plen,
+        dom_off = roff + 168u32, dom_len = r_dlen)
+    if cslot >= ir.MaxContacts() then
+        ret (0u64, 0u32)
+    end
+    let coff = ir.RamContactsTableOff() + (cslot * ir.ContactStride())
+    let cid = ram.LoadU32(offset = coff + 4u32)
+    var local_slen : u32 = ram.LoadU32(offset = coff + 24u32)
+    if local_slen > 20u32 then local_slen = 20u32 end
+    ret AppendMessageRecord(
+        ram = ram, parent_msg_id = 0u32, contact_id = cid,
+        owner_slot = owner_slot, direction = 0u32, from_slot = owner_slot,
+        hhmm = hhmm, body_src_off = body_src_off, body_len = body_len,
+        sender_src_off = coff + 32u32, sender_len = local_slen)
 end
 
 // Inserts a new introduced Contact record into RamContactsTableOff and appends a welcome thread message!
@@ -1455,16 +1641,20 @@ yields u64
             init_err = ir.OfflineErrBurned()
         end
     end
-    var w : u64 = ram.FillZero(offset = ir.RamOfflinePassOff(), length = 64u32)
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 48u32, value = prompt_mode))
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 52u32, value = target_comp_id.ToU32()))
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 72u32, value = 0u32))
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 76u32, value = prev_att))
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 80u32, value = is_burned_u))
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 84u32, value = 0u32))
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 88u32, value = init_err))
-    if not preserve_focus then
-        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusOfflinePass()))
+    var w : u64 = CloseContactsComposeModal(ram = ram)
+    // Strict SWI barrier: ensure CloseContactsComposeModal completes its focus_f clear BEFORE setting Offline Passphrase focus & state!
+    if DcaForceU64(v = w) then
+        w = w.BitOr(other = ram.FillZero(offset = ir.RamOfflinePassOff(), length = 64u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 48u32, value = prompt_mode))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 52u32, value = target_comp_id.ToU32()))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 72u32, value = 0u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 76u32, value = prev_att))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 80u32, value = is_burned_u))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 84u32, value = 0u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 88u32, value = init_err))
+        if not preserve_focus then
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusOfflinePass()))
+        end
     end
     let _ = scene.DismissNotificationDrawer(target_comp_id = target_comp_id)
     ret w
@@ -1733,7 +1923,9 @@ yields u64
     end
 
     // Determine parent thread (reply to selected message if it belongs to target_cid!)
+    // Also remember parent root slot so a collapsed root auto-expands when receiving a new reply!
     var parent_mid : u32 = 0u32
+    var parent_root_slot : u32 = 0xFFFF_FFFFu32
     let sel_mid = ram.LoadU32(offset = ir.RamContactsUiOff() + 4u32)
     if sel_mid != 0u32 then
         var mi : u32 = 0u32
@@ -1745,6 +1937,7 @@ yields u64
                         let pm = ram.LoadU32(offset = moff + 8u32)
                         if pm == 0u32 then
                             parent_mid = sel_mid
+                            parent_root_slot = mi
                         else
                             parent_mid = pm
                         end
@@ -1752,6 +1945,18 @@ yields u64
                 end
             end
             mi = mi + 1u32
+        end
+    end
+    if (parent_mid != 0u32) and (parent_root_slot >= ir.MaxMessages()) then
+        var ri : u32 = 0u32
+        while ri < ir.MaxMessages() do
+            let roff = ir.RamMessagesOff() + (ri * ir.MessageStride())
+            if ram.LoadU32(offset = roff + 0u32) != 0u32 then
+                if ram.LoadU32(offset = roff + 4u32) == parent_mid then
+                    parent_root_slot = ri
+                end
+            end
+            ri = ri + 1u32
         end
     end
 
@@ -1774,15 +1979,23 @@ yields u64
         if slen > 20u32 then slen = 20u32 end
     end
 
+    var draft_src : u32 = ir.RamContactsComposeModalOff()
+    if ram.LoadU8(offset = draft_src) == 0u8 then
+        draft_src = ir.RamContactsComposeOff()
+    end
+
     let (wm, new_mid) = AppendMessageRecord(
         ram = ram, parent_msg_id = parent_mid, contact_id = target_cid,
         owner_slot = from_slot, direction = 1u32, from_slot = from_slot,
-        hhmm = hhmm, body_src_off = ir.RamContactsComposeOff(), body_len = clen,
+        hhmm = hhmm, body_src_off = draft_src, body_len = clen,
         sender_src_off = feoff + 136u32, sender_len = slen)
     var w : u64 = wm
     if DcaForceU64(v = wm) then
-        w = w.BitOr(other = ram.FillZero(offset = ir.RamContactsComposeOff(), length = 96u32))
-        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 28u32, value = 0u32))
+        if parent_root_slot < ir.MaxMessages() then
+            let proff = ir.RamMessagesOff() + (parent_root_slot * ir.MessageStride())
+            w = w.BitOr(other = ram.StoreU32(offset = proff + 20u32, value = 0u32))
+        end
+        w = w.BitOr(other = CloseContactsComposeModal(ram = ram))
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 112u32, value = new_mid))
     end
     ret w
@@ -1951,11 +2164,19 @@ yields u64
     var wc_mask : u64 = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = cview.checked_visible_contact_mask)
     wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = cview.visible_contact_mask))
 
-    let (hit_kind, hit_idx) = ir.HitTestContactsSurface(
-        local_u = local_u, local_v = local_v,
-        search_len = search_len, visible_contacts = cview.count, visible_msgs = mview.count,
+    var modal_open : u32 = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32)
+    let modal_tgt = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 16u32)
+    if (modal_open != 0u32) and ((modal_tgt != 0u32) and (modal_tgt != comp_id.ToU32())) then
+        modal_open = 0u32
+    end
+    let modal_slide = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 4u32)
+
+    let (hit_kind, hit_idx) = ir.HitTestContactsSurfaceV2(
+        ram = ram, local_u = local_u, local_v = local_v,
+        search_len = search_len, visible_contacts = cview.count, mview = mview,
         offline_prompt_active = off_act, tag_edit_active = tag_edit,
-        is_unintroduced_view = is_unintro, has_mutual_option = has_mutual)
+        is_unintroduced_view = is_unintro, has_mutual_option = has_mutual,
+        compose_modal_open = modal_open, compose_modal_slide_step = modal_slide)
 
     // Clicking anywhere away from the Offline Passphrase drawer wipes its volatile buffer cleanly!
     if off_act != 0u32 then
@@ -1966,6 +2187,20 @@ yields u64
     end
 
     if hit_kind == ir.CntHitNone() then
+        ret wc_mask
+    elsif hit_kind == ir.CntHitModalLocked() then
+        // Invariant U3: block ALL premature pointer clicks during slide-up animation & record telemetry!
+        let prev_rej = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 8u32)
+        ret wc_mask.BitOr(other = ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 8u32, value = prev_rej + 1u32))
+    elsif (hit_kind == ir.CntHitModalCancel()) or (hit_kind == ir.CntHitModalScrim()) then
+        ret wc_mask.BitOr(other = CloseContactsComposeModal(ram = ram))
+    elsif hit_kind == ir.CntHitModalFromPersona() then
+        ret wc_mask.BitOr(other = CycleComposeFromPersona(ram = ram))
+    elsif hit_kind == ir.CntHitModalEditor() then
+        ret wc_mask.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusCompose()))
+    elsif hit_kind == ir.CntHitModalSend() then
+        ret wc_mask.BitOr(other = SubmitContactsComposeMessage(ram = ram, filter_contact_id = filter_cid, hhmm = hhmm))
+    elsif hit_kind == ir.CntHitModalBody() then
         ret wc_mask
     elsif hit_kind == ir.CntHitUnintroMutual() then
         if is_unintro and (unintro_roff > 0u32) then
@@ -2120,12 +2355,13 @@ yields u64
         if hit_idx < mview.count then
             let mslot = mview.slot_idx[hit_idx.ToI32()]
             let moff = ir.RamMessagesOff() + (mslot * ir.MessageStride())
-            if ram.LoadU32(offset = moff + 8u32) == 0u32 then
-                let cur_col = ram.LoadU32(offset = moff + 20u32)
-                var next_col : u32 = 1u32
-                if cur_col != 0u32 then next_col = 0u32 end
-                ret wc_mask.BitOr(other = ram.StoreU32(offset = moff + 20u32, value = next_col))
-            end
+            let cur_col = ram.LoadU32(offset = moff + 20u32)
+            var next_col : u32 = 1u32
+            if cur_col != 0u32 then next_col = 0u32 end
+            let owner = ram.LoadU32(offset = moff + 16u32)
+            var wt : u64 = wc_mask.BitOr(other = ram.StoreU32(offset = moff + 20u32, value = next_col))
+            wt = wt.BitOr(other = MarkPersonaHantDirty(ram = ram, owner_slot = owner))
+            ret wt
         end
         ret wc_mask
     elsif hit_kind == ir.CntHitMsgRow() then
@@ -2155,7 +2391,10 @@ yields u64
     elsif hit_kind == ir.CntHitFromPersona() then
         ret wc_mask.BitOr(other = CycleComposeFromPersona(ram = ram))
     elsif hit_kind == ir.CntHitComposeInput() then
-        ret wc_mask.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusCompose()))
+        if off_act != 0u32 then
+            ret wc_mask
+        end
+        ret wc_mask.BitOr(other = OpenContactsComposeModal(ram = ram, comp_id = comp_id))
     elsif hit_kind == ir.CntHitSendBtn() then
         ret wc_mask.BitOr(other = SubmitContactsComposeMessage(ram = ram, filter_contact_id = filter_cid, hhmm = hhmm))
     end
@@ -2278,14 +2517,28 @@ yields u64
         ret 0u64
     elsif focus_f == ir.ContactsFocusCompose() then
         if is_esc then
-            ret ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusNone())
-        elsif is_enter then
+            ret CloseContactsComposeModal(ram = ram)
+        end
+        // Invariant U3: strictly reject Enter, Backspace, and printable typing while slide-up modal is mid-slide (< 3)!
+        let compose_modal_open = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 0u32)
+        let compose_slide_step = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 4u32)
+        if (compose_modal_open != 0u32) and (compose_slide_step < 3u32) then
+            if is_enter or (is_back or ((eff_cp >= 32u32) and (eff_cp <= 126u32))) then
+                let prev_rej = ram.LoadU32(offset = ir.RamContactsComposeUiOff() + 8u32)
+                ret ram.StoreU32(offset = ir.RamContactsComposeUiOff() + 8u32, value = prev_rej + 1u32)
+            end
+            ret 0u64
+        end
+        if is_enter then
             ret SubmitContactsComposeMessage(ram = ram, filter_contact_id = filter_cid, hhmm = hhmm)
         elsif is_back then
             let clen = ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32)
             if clen > 0u32 then
                 let nc = clen - 1u32
-                var wb : u64 = ram.StoreU8(offset = ir.RamContactsComposeOff() + nc, value = 0u8)
+                var wb : u64 = ram.StoreU8(offset = ir.RamContactsComposeModalOff() + nc, value = 0u8)
+                if nc < 96u32 then
+                    wb = wb.BitOr(other = ram.StoreU8(offset = ir.RamContactsComposeOff() + nc, value = 0u8))
+                end
                 wb = wb.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 28u32, value = nc))
                 ret wb
             end
@@ -2293,8 +2546,11 @@ yields u64
         end
         if (eff_cp >= 32u32) and (eff_cp <= 126u32) then
             let clen = ram.LoadU32(offset = ir.RamContactsUiOff() + 28u32)
-            if clen < 95u32 then
-                var wc : u64 = ram.StoreU8(offset = ir.RamContactsComposeOff() + clen, value = eff_cp.ToU8())
+            if clen < ir.MaxMessageBodyBytes() then
+                var wc : u64 = ram.StoreU8(offset = ir.RamContactsComposeModalOff() + clen, value = eff_cp.ToU8())
+                if clen < 95u32 then
+                    wc = wc.BitOr(other = ram.StoreU8(offset = ir.RamContactsComposeOff() + clen, value = eff_cp.ToU8()))
+                end
                 wc = wc.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 28u32, value = clen + 1u32))
                 ret wc
             end
@@ -2540,15 +2796,16 @@ yields (u64, u32)
         if w == 0u64 then ci = ci + 1u32 else ci = ci + 1u32 end
     end
 
-    // Section 3: Messages owned by owner_slot
+    // Section 3: Messages owned by owner_slot (serializes full up-to-255 B body from RamMessageBodiesOff!)
     var msg_cnt : u32 = 0u32
     var mi : u32 = 0u32
     while mi < ir.MaxMessages() do
         let moff = ir.RamMessagesOff() + (mi * ir.MessageStride())
         if ram.LoadU32(offset = moff + 0u32) != 0u32 then
             if ram.LoadU32(offset = moff + 16u32) == owner_slot then
-                var blen : u32 = ram.LoadU32(offset = moff + 36u32)
-                if blen > 96u32 then blen = 96u32 end
+                let (bsrc_off, raw_blen) = ir.GetMessageBodySlice(ram = ram, mslot = mi)
+                var blen : u32 = raw_blen
+                if blen > ir.MaxMessageBodyBytes() then blen = ir.MaxMessageBodyBytes() end
                 var slen : u32 = ram.LoadU32(offset = moff + 136u32)
                 if slen > 20u32 then slen = 20u32 end
                 let rec_len = Align4(v = (24u32 + blen) + slen)
@@ -2565,7 +2822,7 @@ yields (u64, u32)
                     w = w.BitOr(other = dst_buf.StoreU32(offset = base + 16u32, value = ram.LoadU32(offset = moff + 32u32)))
                     w = w.BitOr(other = dst_buf.StoreU32(offset = base + 20u32, value = slen))
                     if blen > 0u32 then
-                        w = w.BitOr(other = DcaCopyAcrossBufs(dst = dst_buf, dst_off = base + 24u32, src = ram, src_off = moff + 40u32, byte_count = blen))
+                        w = w.BitOr(other = DcaCopyAcrossBufs(dst = dst_buf, dst_off = base + 24u32, src = ram, src_off = bsrc_off, byte_count = blen))
                     end
                     if slen > 0u32 then
                         w = w.BitOr(other = DcaCopyAcrossBufs(dst = dst_buf, dst_off = (base + 24u32) + blen, src = ram, src_off = moff + 140u32, byte_count = slen))
@@ -2668,7 +2925,7 @@ yields u64
         let h3 = src_buf.LoadU32(offset = base + 12u32)
         let blen = h3.Shr(bits = 24u32).BitAnd(other = 0xFFu32)
         let slen = src_buf.LoadU32(offset = base + 20u32)
-        if (blen > 96u32) or (slen > 20u32) then ret 11u64 end
+        if (blen > ir.MaxMessageBodyBytes()) or (slen > 20u32) then ret 11u64 end
         let rec_len = Align4(v = (24u32 + blen) + slen)
         if (vpos + rec_len) > pt_len then ret 12u64 end
         vpos = vpos + rec_len
@@ -2703,6 +2960,7 @@ yields u64
         if ram.LoadU32(offset = moff + 0u32) != 0u32 then
             if ram.LoadU32(offset = moff + 16u32) == owner_slot then
                 w = w.BitOr(other = ram.FillZero(offset = moff, length = ir.MessageStride()))
+                w = w.BitOr(other = ram.FillZero(offset = ir.RamMessageBodiesOff() + (mi0 * ir.MessageBodyStride()), length = ir.MessageBodyStride()))
             end
         end
         if w == 0u64 then mi0 = mi0 + 1u32 else mi0 = mi0 + 1u32 end
@@ -2861,6 +3119,7 @@ yields u64
             end
             if dst_m < ir.MaxMessages() then
                 let moff = ir.RamMessagesOff() + (dst_m * ir.MessageStride())
+                let boff = ir.RamMessageBodiesOff() + (dst_m * ir.MessageBodyStride())
                 w = w.BitOr(other = ram.StoreU32(offset = moff + 0u32, value = 1u32))
                 w = w.BitOr(other = ram.StoreU32(offset = moff + 4u32, value = mid))
                 w = w.BitOr(other = ram.StoreU32(offset = moff + 8u32, value = pmid))
@@ -2870,10 +3129,16 @@ yields u64
                 w = w.BitOr(other = ram.StoreU32(offset = moff + 24u32, value = dir_b))
                 w = w.BitOr(other = ram.StoreU32(offset = moff + 28u32, value = frm_b))
                 w = w.BitOr(other = ram.StoreU32(offset = moff + 32u32, value = hhmm))
-                w = w.BitOr(other = ram.StoreU32(offset = moff + 36u32, value = blen))
                 w = w.BitOr(other = ram.StoreU32(offset = moff + 136u32, value = slen))
+                var wbh : u64 = ram.StoreU8(offset = boff, value = blen.ToU8())
                 if blen > 0u32 then
-                    w = w.BitOr(other = DcaCopyAcrossBufs(dst = ram, dst_off = moff + 40u32, src = src_buf, src_off = base + 24u32, byte_count = blen))
+                    wbh = wbh.BitOr(other = DcaCopyAcrossBufs(dst = ram, dst_off = boff + 1u32, src = src_buf, src_off = base + 24u32, byte_count = blen))
+                end
+                w = w.BitOr(other = wbh)
+                if DcaForceU64(v = wbh) then
+                    let (wsub, sub_len) = DeriveMessageSubjectPreview(ram = ram, src_off = boff + 1u32, src_len = blen, dst_off = moff + 40u32)
+                    w = w.BitOr(other = wsub)
+                    w = w.BitOr(other = ram.StoreU32(offset = moff + 36u32, value = sub_len))
                 end
                 if slen > 0u32 then
                     w = w.BitOr(other = DcaCopyAcrossBufs(dst = ram, dst_off = moff + 140u32, src = src_buf, src_off = (base + 24u32) + blen, byte_count = slen))
