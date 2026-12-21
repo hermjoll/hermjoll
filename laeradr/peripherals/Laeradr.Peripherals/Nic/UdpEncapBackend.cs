@@ -1061,8 +1061,8 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
             return;
         }
 
-        Volatile.Write(ref _observedReflexiveEndPoint, report.ObservedEndPoint);
         Interlocked.Increment(ref _endpointObserveResponses);
+        Volatile.Write(ref _observedReflexiveEndPoint, report.ObservedEndPoint);
     }
 
     private void HandlePunchInstruction(byte[] buffer, IPEndPoint remoteEndPoint)
@@ -1203,13 +1203,16 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
 
         _pendingPunches.TryRemove(new KeyValuePair<ulong, PendingPunchState>(probe.SrcHwAddr, pending));
         _pendingLivenessProbes.TryRemove(probe.SrcHwAddr, out _);
-        _peers[probe.SrcHwAddr] = remoteEndPoint;
         _peerLastDirectRxTicks[probe.SrcHwAddr] = nowTicks;
-        _relayedPeers.TryRemove(probe.SrcHwAddr, out _);
         if (!pending.IsRoamChallenge && _promotedPeers.TryAdd(probe.SrcHwAddr, 0))
         {
             Interlocked.Increment(ref _directPromotions);
         }
+
+        // Publish Direct peer route after _directPromotions and _peerLastDirectRxTicks so any observer
+        // seeing GetPeerPathKind(...) == Direct immediately observes DirectPromotions >= 1.
+        _peers[probe.SrcHwAddr] = remoteEndPoint;
+        _relayedPeers.TryRemove(probe.SrcHwAddr, out _);
     }
 
     private void HandleRelayForward(byte[] buffer, IPEndPoint remoteEndPoint)
