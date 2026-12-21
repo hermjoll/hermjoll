@@ -2819,4 +2819,311 @@ public sealed class NativeUxShellTests
         Assert.Equal(SimValueKind.U64, val.Kind);
         Assert.Equal(3004UL, val.AsU64());
     }
+
+    [Fact]
+    public void R8_14_ContactsMultiSelectCheckboxes_TriStateHeader_SearchScoped_HitTestParity_And_H3dcRender_On_8x8_Chip()
+    {
+        const string TestSource = """
+            import std/math as math
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/hvgf_typography as typo
+            import ux/h3dc_compositor as comp
+            import apps/docs_contacts_annotations as dca
+            import apps/system_directory as sysdir
+
+            func SeedPersona
+                ram : hw.UxDmaBuf
+                slot : u32
+                name_w0 : u64
+                name_len : u32
+                dom_w0 : u64
+                dom_w1 : u64
+                dom_len : u32
+            yields u64
+                let off = comp.CompRamLocalRosterOff() + (slot * comp.CompRosterStride())
+                var w : u64 = ram.StoreU32(offset = off + 0u32, value = 1u32)
+                w = w.BitOr(other = ram.StoreU32(offset = off + 8u32, value = name_len))
+                w = w.BitOr(other = ram.StoreU32(offset = off + 12u32, value = dom_len))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 136u32, value = name_w0))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 168u32, value = dom_w0))
+                w = w.BitOr(other = ram.StoreU64(offset = off + 176u32, value = dom_w1))
+                ret w
+            end
+
+            func HashFbRegion
+                fb : hw.UxDmaBuf
+                stride_px : u32
+                x0 : u32
+                y0 : u32
+                rw : u32
+                rh : u32
+            yields u64
+                var h : u64 = 14695981039346656037u64
+                var y : u32 = y0
+                while y < (y0 + rh) do
+                    var x : u32 = x0
+                    while x < (x0 + rw) do
+                        let off = ((y * stride_px) + x) * 4u32
+                        if (off + 4u32) <= fb.byte_length then
+                            let px = fb.LoadU32(offset = off).ToU64()
+                            h = h.BitXor(other = px)
+                            h = h.MulWrap(other = 1099511628211u64)
+                        end
+                        x = x + 4u32
+                    end
+                    y = y + 2u32
+                end
+                ret h
+            end
+
+            func RunTest
+                display_cap : u64
+                ram_cap : u64
+                ram_id : u32
+                ram_gen : u32
+                cmd_cap : u64
+                cmd_id : u32
+                cmd_gen : u32
+                fb_cap : u64
+                fb_id : u32
+                fb_gen : u32
+                fb_bytes : u32
+            yields u64
+                let ram = hw.MakeUxDmaBuf(
+                    cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen,
+                    byte_length = 65536u32, permissions = 24u16, owner_actor_id = 0u32)
+                let cmd_buf = hw.MakeUxDmaBuf(
+                    cap_handle = cmd_cap, buffer_id = cmd_id, generation = cmd_gen,
+                    byte_length = 131072u32, permissions = 24u16, owner_actor_id = 0u32)
+                let fb_buf = hw.MakeUxDmaBuf(
+                    cap_handle = fb_cap, buffer_id = fb_id, generation = fb_gen,
+                    byte_length = fb_bytes, permissions = 24u16, owner_actor_id = 0u32)
+                if ram.FillZero(offset = 0u32, length = 40960u32) != 0u64 then ret 100u64 end
+
+                // Seed 3 local personas: Gordon (0, active), Work (1), Dana (2, atelier.studio Auto-Intro)
+                var w : u64 = ram.StoreU32(offset = 352u32, value = 3u32)
+                w = w.BitOr(other = ram.StoreU32(offset = 356u32, value = 0u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 0u32, name_w0 = 0x00006E6F64726F47u64, name_len = 6u32, dom_w0 = 0x702E6E6F64726F67u64, dom_w1 = 0x006C616E6F737265u64, dom_len = 15u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 1u32, name_w0 = 0x000000006B726F57u64, name_len = 4u32, dom_w0 = 0x726F632E6B726F77u64, dom_w1 = 0x0000000000000070u64, dom_len = 9u32))
+                w = w.BitOr(other = SeedPersona(ram = ram, slot = 2u32, name_w0 = 0x00000000616E6144u64, name_len = 4u32, dom_w0 = 0x2E7265696C657461u64, dom_w1 = 0x00006F6964757473u64, dom_len = 14u32))
+                if w != 0u64 then ret 101u64 end
+
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                if sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! scene, active_slot = 0u32, nic_hw_addr = 0x0248_4A00_0000_0014u64) != 0u64 then ret 102u64 end
+
+                // 1. Fresh unlock: all 3 seeded contacts start checked, header is [x], all 4 messages visible!
+                let vis0 = ir.ActiveVisiblePersonaMask(ram = ram)
+                let cv0 = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                if ((cv0.count != 3u32) or (cv0.checked_visible_count != 3u32)) or (cv0.checked_visible_contact_mask != 14u32) then ret 103u64 end
+                if ir.ContactsHeaderCheckboxState(visible_count = cv0.count, checked_visible_count = cv0.checked_visible_count) != ir.CheckboxStateChecked() then ret 104u64 end
+                let mv0 = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv0.checked_visible_contact_mask, vis_persona_mask = vis0)
+                if mv0.count != 4u32 then ret 105u64 end
+
+                // 2. Pixel-exact hit-test parity & zero boundary overlap across header and contact rows!
+                let (hh0, _) = ir.HitTestContactsSurface(local_u = 12.5 / 390.0, local_v = 71.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (hh1, _) = ir.HitTestContactsSurface(local_u = 31.5 / 390.0, local_v = 71.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (hs0, _) = ir.HitTestContactsSurface(local_u = 32.5 / 390.0, local_v = 71.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (hs0_end, _) = ir.HitTestContactsSurface(local_u = 111.5 / 390.0, local_v = 71.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (hs1, _) = ir.HitTestContactsSurface(local_u = 112.5 / 390.0, local_v = 71.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (hs2, _) = ir.HitTestContactsSurface(local_u = 196.5 / 390.0, local_v = 71.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (hs3, _) = ir.HitTestContactsSurface(local_u = 334.5 / 390.0, local_v = 71.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                if (((hh0 != ir.CntHitHeaderCheckbox()) or (hh1 != ir.CntHitHeaderCheckbox())) or (hs0 != ir.CntHitSortCol0())) or (hs0_end != ir.CntHitSortCol0()) then ret 106u64 end
+                if ((hs1 != ir.CntHitSortCol1()) or (hs2 != ir.CntHitSortCol2())) or (hs3 != ir.CntHitSortCol3()) then ret 107u64 end
+
+                let (rcb, rcb_i) = ir.HitTestContactsSurface(local_u = 21.5 / 390.0, local_v = 101.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (rrow, rrow_i) = ir.HitTestContactsSurface(local_u = 32.5 / 390.0, local_v = 101.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (rtag, _) = ir.HitTestContactsSurface(local_u = 210.5 / 390.0, local_v = 94.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                let (rnote, _) = ir.HitTestContactsSurface(local_u = 354.5 / 390.0, local_v = 101.5 / 520.0, search_len = 0u32, visible_contacts = 3u32, visible_msgs = 4u32, offline_prompt_active = 0u32, tag_edit_active = false, is_unintroduced_view = false, has_mutual_option = false)
+                if ((rcb != ir.CntHitContactCheckbox()) or (rcb_i != 0u32)) or ((rrow != ir.CntHitContactRow()) or (rrow_i != 0u32)) then ret 108u64 end
+                if (rtag != ir.CntHitContactTag0()) or (rnote != ir.CntHitContactNote()) then ret 109u64 end
+
+                // Render Frame 1: ALL CHECKED ([x], 4 messages visible)
+                let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
+                let jd = math.JulianDateFromGregorianUtc(year = 2026i64, month = 12, day = 21, hour = 18, minute = 0, second = 0, nanosecond = 0i64)
+                let ui = comp.DefaultShellUiRenderState()
+                let empty_font = typo.EmptyFontView()
+                let fr_all = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if (not fr_all.ok) or (fr_all.commands_emitted == 0u32) then ret 110u64 end
+                let hash_all = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 40u32, rw = 230u32, rh = 280u32)
+                // Explicit SWI causal barrier so Frame 1 framebuffer hash settles strictly before Frame 2 overwrites fb_buf!
+                if hash_all == 14695981039346656037u64 then ret 110u64 end
+
+                // 3. Select Bob as compose recipient, then toggle Alice's row checkbox -> indeterminate [-],
+                //    Bob remains selected_contact_id, Alice's 2 messages vanish; clicking Alice text selects her WITHOUT re-checking!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 80.0 / 390.0, local_v = 135.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 111u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 0u32) != 2u32 then ret 112u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 21.0 / 390.0, local_v = 101.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 113u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 0u32) != 2u32 then ret 114u64 end // Checkbox click did NOT alter selected_contact_id!
+                let cv1 = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                if ((cv1.count != 3u32) or (cv1.checked_visible_count != 2u32)) or (cv1.checked_visible_contact_mask != 12u32) then ret 115u64 end
+                if ir.ContactsHeaderCheckboxState(visible_count = cv1.count, checked_visible_count = cv1.checked_visible_count) != ir.CheckboxStateIndeterminate() then ret 116u64 end
+                let mv1 = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv1.checked_visible_contact_mask, vis_persona_mask = vis0)
+                if (mv1.count != 2u32) or ((mv1.msg_id[0] != 3u32) or (mv1.msg_id[1] != 4u32)) then ret 117u64 end
+
+                // Click Alice's row text outside checkbox -> selects Alice (cid=1) WITHOUT re-checking her!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 80.0 / 390.0, local_v = 101.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 118u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 0u32) != 1u32 then ret 119u64 end
+                if ram.LoadU32(offset = ir.RamContactsTableOff() + ir.ContactCheckedOff()) != 0u32 then ret 120u64 end
+
+                // Render Frame 2: INDETERMINATE ([-], 2 messages visible)
+                let fr_part = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_part.ok then ret 121u64 end
+                let hash_part = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 40u32, rw = 230u32, rh = 280u32)
+                if hash_part == hash_all then ret 122u64 end
+
+                // 4. Click header checkbox while Indeterminate [-] -> checks ALL visible contacts [x] (4 messages restored!)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 21.0 / 390.0, local_v = 71.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 123u64 end
+                let cv2 = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                if (cv2.checked_visible_count != 3u32) or (cv2.checked_visible_contact_mask != 14u32) then ret 124u64 end
+                let mv2 = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv2.checked_visible_contact_mask, vis_persona_mask = vis0)
+                if mv2.count != 4u32 then ret 125u64 end
+
+                // 5. Click header checkbox while ALL checked [x] -> unchecks ALL visible contacts [ ] (0 messages, "No contacts selected"!)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 21.0 / 390.0, local_v = 71.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 126u64 end
+                let cv3 = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                if (cv3.checked_visible_count != 0u32) or (cv3.checked_visible_contact_mask != 0u32) then ret 127u64 end
+                if ir.ContactsHeaderCheckboxState(visible_count = cv3.count, checked_visible_count = cv3.checked_visible_count) != ir.CheckboxStateUnchecked() then ret 128u64 end
+                let mv3 = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv3.checked_visible_contact_mask, vis_persona_mask = vis0)
+                if mv3.count != 0u32 then ret 129u64 end
+                // Clicking empty message tree row 0 does NOT alter selected_msg_id!
+                let prev_mid = ram.LoadU32(offset = ir.RamContactsUiOff() + 4u32)
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 150.0 / 390.0, local_v = 254.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 130u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 4u32) != prev_mid then ret 131u64 end
+
+                // Render Frame 3: UNCHECKED ([ ], "No contacts selected") -> distinct pixels from both Frame 1 & Frame 2!
+                let fr_none = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_none.ok then ret 132u64 end
+                let hash_none = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 40u32, rw = 230u32, rh = 280u32)
+                if (hash_none == hash_all) or (hash_none == hash_part) then ret 133u64 end
+
+                // 6. Search-scoped Select All/None: filter to "#dsp" (Bob only), click header checkbox -> checks ONLY Bob!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 80.0 / 390.0, local_v = 46.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 134u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 35u32, hhmm = 600u32) != 0u64 then ret 135u64 end // '#'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 100u32, hhmm = 600u32) != 0u64 then ret 136u64 end // 'd'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 115u32, hhmm = 600u32) != 0u64 then ret 137u64 end // 's'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 112u32, hhmm = 600u32) != 0u64 then ret 138u64 end // 'p'
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 21.0 / 390.0, local_v = 71.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 139u64 end
+                // Clear search -> header is Indeterminate [-] (1/3), ONLY Bob checked, ONLY Bob's message visible!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 365.0 / 390.0, local_v = 46.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 140u64 end
+                let cv_sc = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                if ((cv_sc.count != 3u32) or (cv_sc.checked_visible_count != 1u32)) or (cv_sc.checked_visible_contact_mask != 4u32) then ret 141u64 end
+                let mv_sc = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv_sc.checked_visible_contact_mask, vis_persona_mask = vis0)
+                if (mv_sc.count != 1u32) or (mv_sc.msg_id[0] != 3u32) then ret 142u64 end
+
+                // 7. Zero-match search ("zzz") -> header is Unchecked, clicking header is a safe no-op leaving Bob checked!
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 122u32, hhmm = 600u32) != 0u64 then ret 143u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 122u32, hhmm = 600u32) != 0u64 then ret 144u64 end
+                let cv_z = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis0, filter_contact_id = 0u32)
+                if (cv_z.count != 0u32) or (ir.ContactsHeaderCheckboxState(visible_count = cv_z.count, checked_visible_count = cv_z.checked_visible_count) != ir.CheckboxStateUnchecked()) then ret 145u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 21.0 / 390.0, local_v = 71.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 146u64 end
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 365.0 / 390.0, local_v = 46.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 147u64 end
+                if ram.LoadU32(offset = (ir.RamContactsTableOff() + (1u32 * ir.ContactStride())) + ir.ContactCheckedOff()) != 1u32 then ret 148u64 end
+
+                // 8. Pre-filtered single-contact ToggleAll (filter_contact_id = 2) toggles ONLY Bob!
+                if dca.ToggleAllVisibleContactsChecked(ram = ram, vis_mask = vis0, filter_contact_id = 2u32) != 0u64 then ret 149u64 end
+                if ram.LoadU32(offset = (ir.RamContactsTableOff() + (1u32 * ir.ContactStride())) + ir.ContactCheckedOff()) != 0u32 then ret 150u64 end
+                if dca.ToggleAllVisibleContactsChecked(ram = ram, vis_mask = vis0, filter_contact_id = 2u32) != 0u64 then ret 151u64 end
+                if ram.LoadU32(offset = (ir.RamContactsTableOff() + (1u32 * ir.ContactStride())) + ir.ContactCheckedOff()) != 1u32 then ret 152u64 end
+
+                // 9. Newly introduced contact (Dana, Auto-Intro atelier.studio) defaults to checked = 1!
+                //    Also verify Defect 2 regression: under active search "#dsp", adding non-matching Dana
+                //    MUST NOT pollute cached RamContactsUiOff + 120 / + 124 with Dana's bit (cid=4 -> bit 16)!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 80.0 / 390.0, local_v = 46.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 152u64 end
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 35u32, hhmm = 600u32) != 0u64 then ret 152u64 end // '#'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 100u32, hhmm = 600u32) != 0u64 then ret 152u64 end // 'd'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 115u32, hhmm = 600u32) != 0u64 then ret 152u64 end // 's'
+                if dca.HandleContactsKey(ram = ram, scene = borrow! scene, comp_id = 4u64, key_code = 0u16, codepoint = 112u32, hhmm = 600u32) != 0u64 then ret 152u64 end // 'p'
+                if dca.TryIntroduceDirectoryPersona(ram = ram, scene = borrow! scene, target_comp_id = 4u64, item_idx = 2u32, is_remote = false, item_id = 102u64) != 0u64 then ret 153u64 end
+                let dana_slot = dca.FindContactSlotById(ram = ram, contact_id = 4u32)
+                if dana_slot >= ir.MaxContacts() then ret 154u64 end
+                if ram.LoadU32(offset = (ir.RamContactsTableOff() + (dana_slot * ir.ContactStride())) + ir.ContactCheckedOff()) != 1u32 then ret 155u64 end
+                // Cached masks under "#dsp" must contain ONLY Bob (bit 4), NOT Dana (bit 16)!
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 120u32) != 4u32 then ret 162u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 124u32) != 4u32 then ret 163u64 end
+                // Clear search -> cached masks update to include Bob (4) & Dana (16) = 20!
+                if dca.HandleContactsClick(ram = ram, scene = borrow! scene, comp_id = 4u64, local_u = 365.0 / 390.0, local_v = 46.0 / 520.0, vp_w = 1920, vp_h = 1080, hhmm = 600u32) != 0u64 then ret 164u64 end
+                if ram.LoadU32(offset = ir.RamContactsUiOff() + 120u32) != 20u32 then ret 165u64 end
+
+                // 9b. Defect 3 regression: a child reply belonging to unchecked Alice (cid=1) under checked Bob's root (mid=3)
+                //     MUST NOT leak into BuildVisibleMessagesView!
+                let leak_moff = ir.RamMessagesOff() + (10u32 * ir.MessageStride())
+                var w_leak : u64 = ram.StoreU32(offset = leak_moff + 0u32, value = 1u32)
+                w_leak = w_leak.BitOr(other = ram.StoreU32(offset = leak_moff + 4u32, value = 99u32))
+                w_leak = w_leak.BitOr(other = ram.StoreU32(offset = leak_moff + 8u32, value = 3u32))  // parent_msg_id = 3 (Bob's checked root)
+                w_leak = w_leak.BitOr(other = ram.StoreU32(offset = leak_moff + 12u32, value = 1u32)) // contact_id = 1 (Alice, UNCHECKED!)
+                w_leak = w_leak.BitOr(other = ram.StoreU32(offset = leak_moff + 16u32, value = 0u32)) // owner_slot = 0 (visible)
+                if w_leak != 0u64 then ret 166u64 end
+                let mv_leak = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = 4u32, vis_persona_mask = vis0)
+                if (mv_leak.count != 1u32) or (mv_leak.msg_id[0] != 3u32) then ret 167u64 end
+                if ram.FillZero(offset = leak_moff, length = ir.MessageStride()) != 0u64 then ret 168u64 end
+
+                // 10. Per-Persona isolation: add contact owned by slot 1 (Work), purge slot 0 (Gordon) ->
+                //     slot 0 contacts & checked bits strictly wiped; slot 1 contact & checked bit untouched!
+                let (wa_p1, cid_p1) = dca.AddContactToTable(ram = ram, owner_slot = 1u32, name_off = comp.CompRamLocalRosterOff() + 136u32, name_len = 6u32, dom_off = comp.CompRamLocalRosterOff() + 168u32, dom_len = 15u32, peer_roster_idx = 0xFFFF_FFFFu32, intro_flags = 1u32, vouch_cid = 0u32)
+                if (wa_p1 != 0u64) or (cid_p1 == 0u32) then ret 156u64 end
+                let p1_slot = dca.FindContactSlotById(ram = ram, contact_id = cid_p1)
+                if p1_slot >= ir.MaxContacts() then ret 157u64 end
+                if ram.StoreU32(offset = ir.RamSysUiOff() + 4u32, value = 2u32) != 0u64 then ret 158u64 end
+                if dca.PurgePersonaDocsContactsAnnot(ram = ram, scene = borrow! scene, locked_slot = 0u32) != 0u64 then ret 159u64 end
+                if ram.LoadU32(offset = ir.RamContactsTableOff() + ir.ContactCheckedOff()) != 0u32 then ret 160u64 end
+                if ram.LoadU32(offset = (ir.RamContactsTableOff() + (p1_slot * ir.ContactStride())) + ir.ContactCheckedOff()) != 1u32 then ret 161u64 end
+
+                ret 8140u64
+            end
+
+            func Main yields i32 ret 0 end
+            """;
+
+        var linked = NativeAppsCatalog.CompileAndLinkWithApps(TestSource, "ux_r8_14_checkbox_test", extraRootTemplates: ["Main", "RunTest"]);
+        var container = linked.Container!;
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 60_000_000, enableSpilling: true);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        var display = new DisplayEdgeActor(
+            bus.Directory.AllocatePeripheralActorId(),
+            bus.Buffers,
+            sim.ClockActor,
+            features: DisplayFeatures.CommandList | DisplayFeatures.DirtyRect | DisplayFeatures.Mailbox | DisplayFeatures.DynamicResize | DisplayFeatures.HotplugConnector);
+        var dispDesc = bus.AttachPeripheral(display);
+        _ = bus.Send(bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, dispDesc.DeviceId);
+        display.SetDynamicViewportSize(640, 360);
+
+        var fbSize = (ulong)display.ActiveMode.StrideBytes * display.ActiveMode.Height;
+        Assert.True(bus.Buffers.TryAllocate(0, 65536, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var ramCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 131072, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var cmdCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, fbSize, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var fbCap, out _));
+
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBootCapability(0, display.ActorId, CapPermissions.All),
+            sim.CreateBufferCapability(0, ramCap.BufferId, ramCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(ramCap.BufferId),
+            tile0.AllocateImmU32Node(ramCap.Generation),
+            sim.CreateBufferCapability(0, cmdCap.BufferId, cmdCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(cmdCap.BufferId),
+            tile0.AllocateImmU32Node(cmdCap.Generation),
+            sim.CreateBufferCapability(0, fbCap.BufferId, fbCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(fbCap.BufferId),
+            tile0.AllocateImmU32Node(fbCap.Generation),
+            tile0.AllocateImmU32Node((uint)fbCap.ByteLength),
+        ]);
+        tile0.LoadTemplateWithRoots(FindTemplate(container, "RunTest"), [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+        var res = sim.RunParallel(maxSteps: 60_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"R8-14 checkbox unit/render test did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(8140UL, val.AsU64());
+    }
 }

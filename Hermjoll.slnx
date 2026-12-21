@@ -52,6 +52,8 @@
     <Project Path="os/microkernel/Hermjoll.OS.Microkernel.Tests/Hermjoll.OS.Microkernel.Tests.csproj" />
     <Project Path="os/persistence/Hermjoll.OS.Persistence/Hermjoll.OS.Persistence.csproj" />
     <Project Path="os/persistence/Hermjoll.OS.Persistence.Tests/Hermjoll.OS.Persistence.Tests.csproj" />
+    <Project Path="os/relay/Hermjoll.FlipRelay/Hermjoll.FlipRelay.csproj" />
+    <Project Path="os/relay/Hermjoll.FlipRelay.Tests/Hermjoll.FlipRelay.Tests.csproj" />
     <Project Path="os/ux-shell/Hermjoll.OS.UxShell/Hermjoll.OS.UxShell.csproj" />
     <Project Path="os/ux-shell/Hermjoll.OS.UxShell.Tests/Hermjoll.OS.UxShell.Tests.csproj" />
   </Folder>

@@ -987,6 +987,9 @@ yields (u64, u8)
                     wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamAnnotUiOff() + 20u32, value = 0u32))
                 end
             end
+            if SdForceU64(v = wt) then
+                wt = wt.BitOr(other = dca.RefreshContactsFilterMasks(ram = ram, vis_mask = ir.ActiveVisiblePersonaMask(ram = ram), filter_contact_id = 0u32))
+            end
             ret (wt, SysActionNone())
         end
         ret (0u64, SysActionNone())

@@ -1309,4 +1309,247 @@ public sealed class NativeFlipClusterTests
         Assert.Equal((ushort)0x8307, outVal.Right!.Right!.Right!.Right!.Left!.AsU16()); // Identical tx/rx key rejected!
         Assert.Equal((ushort)0x830A, outVal.Right!.Right!.Right!.Right!.Right!.AsU16()); // Bad HolePunch nonce rejected!
     }
+
+    [Fact]
+    public void NativeFlip_R813_EndpointObserve_HopLimitDropCounter_And_DirectPromotionPreservesSessionId()
+    {
+        const string driver = """
+            import std/io as io
+            import persist/hjob_store as hjob
+            import net/flip_codec as codec
+            import net/flip_router as router
+
+            func RunR813NatControls
+                env_buf : mut io.BufferCap
+                op_buf : mut io.BufferCap
+            yields (bool, u64, u64, u64, u32, u16)
+                let tbl = router.NewFlipPeerTable()
+                let nid_a = hjob.MakeHash256(w0 = 0xAA13u64, w1 = 1u64, w2 = 2u64, w3 = 3u64)
+                let nid_b = hjob.MakeHash256(w0 = 0xBB13u64, w1 = 4u64, w2 = 5u64, w3 = 6u64)
+                let (_, pa, _) = tbl.IngestHdp2Beacon(beacon = codec.Hdp2Beacon with node_id = nid_a, boot_count = 1u64, udp_port = 4318u16, capabilities = 3u32, hw_addr = 0xA130u64 end)
+                let (_, pb, _) = tbl.IngestHdp2Beacon(beacon = codec.Hdp2Beacon with node_id = nid_b, boot_count = 1u64, udp_port = 4319u16, capabilities = 3u32, hw_addr = 0xB130u64 end)
+                let k1 = hjob.MakeHash256(w0 = 0x101u64, w1 = 2u64, w2 = 3u64, w3 = 4u64)
+                let k2 = hjob.MakeHash256(w0 = 0x202u64, w1 = 5u64, w2 = 6u64, w3 = 7u64)
+                let _ = tbl.AcceptClientHello(peer_idx = pa, local_session_id = 0x5E55_A001u64, remote_session_id = 0x5E55_A002u64, client_boot_count = 1u64, sig_verified = true, tx_key = k1, rx_key = k2)
+                let _ = tbl.AcceptClientHello(peer_idx = pb, local_session_id = 0x5E55_B001u64, remote_session_id = 0x5E55_B002u64, client_boot_count = 1u64, sig_verified = true, tx_key = k2, rx_key = k1)
+
+                // 1. Round-trip InnerEndpointObserve (0x0003) & RecordEndpointObserve.
+                let eo = codec.RelayEnvelope with
+                    frame_type = codec.InnerEndpointObserve()
+                    target_node_id = nid_a
+                    nonce_or_lease = 0x1313u64
+                    candidate_ipv4 = 0xCB00_712Au32
+                    candidate_port = 51234u16
+                    hop_limit = 1u8
+                    opaque_len = 0u32
+                end
+                let (e_st, e_len) = codec.EncodeRelayEnvelopeToBuffer(buf = borrow! env_buf, offset = 0u32, env = eo, opaque_src_buf = borrow! op_buf, copy_opaque = false)
+                let (d_st, dec_eo) = codec.DecodeRelayEnvelopeFromBuffer(buf = borrow! env_buf, offset = 0u32)
+                let rec_st = tbl.RecordEndpointObserve(ipv4 = dec_eo.candidate_ipv4, port = dec_eo.candidate_port)
+                let rec_bad_port = tbl.RecordEndpointObserve(ipv4 = dec_eo.candidate_ipv4, port = 0u16)
+
+                // 2. Two hop_limit == 0 RelayForwards MUST drop with 0x8305 and increment hop_limit_drops to 2!
+                let zero_fwd = codec.RelayEnvelope with frame_type = codec.InnerRelayForward(), target_node_id = nid_b, nonce_or_lease = 1u64, candidate_ipv4 = 0u32, candidate_port = 0u16, hop_limit = 0u8, opaque_len = 16u32 end
+                let (z1, _, _, _) = tbl.RouteRelayForward(src_peer_idx = pa, env = zero_fwd)
+                let (z2, _, _, _) = tbl.RouteRelayForward(src_peer_idx = pa, env = zero_fwd)
+
+                // 3. BindRelayPath -> InitiateHolePunch -> PromoteDirectPath MUST increment direct_promotions while preserving session_id!
+                let sid_l_before = tbl.local_session_ids[pa]
+                let sid_r_before = tbl.remote_session_ids[pa]
+                let b_st = tbl.BindRelayPath(target_peer_idx = pa, relay_idx = pb)
+                let i_st = tbl.InitiateHolePunch(target_peer_idx = pa, punch_nonce = 0x9988_7766u64)
+                let p_st = tbl.PromoteDirectPath(target_peer_idx = pa, verified_probe_nonce = 0x9988_7766u64)
+                let sid_preserved = (tbl.local_session_ids[pa] == sid_l_before) and (tbl.remote_session_ids[pa] == sid_r_before)
+
+                let _ = env_buf.Release()
+                let _ = op_buf.Release()
+                let ok1 = ((e_st == 0u16) and (d_st == 0u16)) and ((e_len == 56u32) and ((rec_st == 0u16) and (rec_bad_port == 0x8304u16)))
+                let ok2 = ((z1 == 0x8305u16) and (z2 == 0x8305u16)) and (((b_st == 0u16) and (i_st == 0u16)) and ((p_st == 0u16) and sid_preserved))
+                ret (ok1 and ok2, tbl.endpoint_observes, tbl.hop_limit_drops, tbl.direct_promotions, tbl.observed_ipv4, tbl.observed_port)
+            end
+
+            func Main yields u16 ret 0u16 end
+            """;
+
+        var linked = NativeNetworkCatalog.CompileAndLinkWithNetwork(
+            driver,
+            driverNamespace: "flip_r813_test",
+            extraRootTemplates: ["Main", "RunR813NatControls", "BufferCap__Release"]);
+        var container = linked.Container!;
+        var bufCapTag = NativeChipHarness.FindStructTagId(container, "BufferCap__Release");
+        var sim = new ChipSimulator(container, SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 5_000_000, enableSpilling: false));
+        var bus = new PeripheralBus(sim);
+        Assert.True(bus.Buffers.TryAllocate(0, 256, CapPermissions.Read | CapPermissions.Write, 65536, out var envBuf, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 64, CapPermissions.Read | CapPermissions.Write, 65536, out var opBuf, out _));
+
+        var outVal = NativeChipHarness.RunTemplateOnTile0(
+            sim,
+            NativeChipHarness.FindTemplate(container, "RunR813NatControls"),
+            [
+                NativeChipHarness.BuildBufferCapArg(sim, bufCapTag, envBuf),
+                NativeChipHarness.BuildBufferCapArg(sim, bufCapTag, opBuf),
+            ]);
+
+        Assert.True(outVal.Left!.AsBool(), $"R813NatControls outVal={outVal}");
+        Assert.Equal(1UL, outVal.Right!.Left!.AsU64());                                // endpoint_observes == 1
+        Assert.Equal(2UL, outVal.Right!.Right!.Left!.AsU64());                         // hop_limit_drops == 2
+        Assert.Equal(1UL, outVal.Right!.Right!.Right!.Left!.AsU64());                  // direct_promotions == 1
+        Assert.Equal(0xCB00_712Au, outVal.Right!.Right!.Right!.Right!.Left!.AsU32());  // observed_ipv4 == 203.0.113.42
+        Assert.Equal((ushort)51234, outVal.Right!.Right!.Right!.Right!.Right!.AsU16()); // observed_port == 51234
+    }
+
+    [Fact]
+    public void NativeFlip_R813_AuditDefects1And2_UnknownRelayTarget_OobOffset_And_EncodeRelayBounds_NeverTrap()
+    {
+        const string driver = """
+            import std/io as io
+            import persist/hjob_store as hjob
+            import net/flip_codec as codec
+            import net/flip_router as router
+
+            func RunR813AuditDefects1And2
+                env_buf : mut io.BufferCap
+                small_buf : mut io.BufferCap
+                tiny_buf : mut io.BufferCap
+                op_src_buf : mut io.BufferCap
+            yields (bool, u16, u16, u16, u16, u16)
+                let tbl = router.NewFlipPeerTable()
+                let nid_a = hjob.MakeHash256(w0 = 0xAA01u64, w1 = 1u64, w2 = 2u64, w3 = 3u64)
+                let nid_unest = hjob.MakeHash256(w0 = 0xBB02u64, w1 = 4u64, w2 = 5u64, w3 = 6u64)
+                let nid_unknown = hjob.MakeHash256(w0 = 0xDEAD_BEEFu64, w1 = 9u64, w2 = 8u64, w3 = 7u64)
+                let (_, pa, _) = tbl.IngestHdp2Beacon(beacon = codec.Hdp2Beacon with node_id = nid_a, boot_count = 1u64, udp_port = 4318u16, capabilities = 3u32, hw_addr = 0xA001u64 end)
+                let (_, _, _) = tbl.IngestHdp2Beacon(beacon = codec.Hdp2Beacon with node_id = nid_unest, boot_count = 1u64, udp_port = 4319u16, capabilities = 3u32, hw_addr = 0xB002u64 end)
+                let k1 = hjob.MakeHash256(w0 = 0x1111u64, w1 = 2u64, w2 = 3u64, w3 = 4u64)
+                let k2 = hjob.MakeHash256(w0 = 0x2222u64, w1 = 5u64, w2 = 6u64, w3 = 7u64)
+                let _ = tbl.AcceptClientHello(peer_idx = pa, local_session_id = 101u64, remote_session_id = 102u64, client_boot_count = 1u64, sig_verified = true, tx_key = k1, rx_key = k2)
+
+                // Defect 1: RouteRelayForward with unknown target_node_id (dst_idx == -1) MUST return ErrPeerNotFound (0x8308) with ZERO chip trap!
+                let unknown_env = codec.RelayEnvelope with
+                    frame_type = codec.InnerRelayForward()
+                    target_node_id = nid_unknown
+                    nonce_or_lease = 42u64
+                    candidate_ipv4 = 0u32
+                    candidate_port = 0u16
+                    hop_limit = 2u8
+                    opaque_len = 16u32
+                end
+                let (st_unknown_dst, dst_idx_u, nh_u, hw_u) = tbl.RouteRelayForward(src_peer_idx = pa, env = unknown_env)
+
+                // Also verify known-but-unestablished target returns 0x8308 cleanly!
+                let unest_env = codec.RelayEnvelope with
+                    frame_type = codec.InnerRelayForward()
+                    target_node_id = nid_unest
+                    nonce_or_lease = 43u64
+                    candidate_ipv4 = 0u32
+                    candidate_port = 0u16
+                    hop_limit = 2u8
+                    opaque_len = 16u32
+                end
+                let (st_unest_dst, _, _, _) = tbl.RouteRelayForward(src_peer_idx = pa, env = unest_env)
+
+                // Defect 2a: OOB offset passed to decoders MUST NOT trap on USubChecked!
+                let (st_dec_relay_oob, _) = codec.DecodeRelayEnvelopeFromBuffer(buf = borrow! env_buf, offset = 999u32)
+                let (st_dec_actor_oob, _) = codec.DecodeActorSendPlaintextFromBuffer(buf = borrow! env_buf, offset = 999u32)
+                let (st_dec_blk_oob, _) = codec.DecodeBlockTransferFromBuffer(buf = borrow! env_buf, offset = 999u32)
+
+                // Defect 2b: OOB offset / undersized BufferCap on ChaCha seal/assemble/open helpers MUST NOT trap on USubChecked!
+                let hdr_ok = codec.FlipWireHeader with packet_kind = 4u8, flags = 1u16, hop_limit = 4u8, session_id = 101u64, packet_seq = 1u64, payload_len = 16u16, src_hint_lo = 0u32, src_hint_hi = 0u16 end
+                let hdr_big = codec.FlipWireHeader with packet_kind = 4u8, flags = 1u16, hop_limit = 4u8, session_id = 101u64, packet_seq = 1u64, payload_len = 32u16, src_hint_lo = 0u32, src_hint_hi = 0u16 end
+                let (st_seal_oob, _) = codec.BuildChaChaSealInputBuffer(crypto_in_buf = borrow! env_buf, key = k1, hdr = hdr_ok, plaintext_buf = borrow! op_src_buf, pt_offset = 999u32, pt_len = 16u32)
+                let (st_seal_small, _) = codec.BuildChaChaSealInputBuffer(crypto_in_buf = borrow! small_buf, key = k1, hdr = hdr_ok, plaintext_buf = borrow! op_src_buf, pt_offset = 0u32, pt_len = 16u32)
+                let (st_asm_small, _) = codec.AssembleEncryptedFlipPacketToNicBuffer(nic_tx_buf = borrow! tiny_buf, hdr = hdr_big, crypto_out_buf = borrow! env_buf, ct_and_tag_len = 48u32)
+                let (st_open_oob, _, _) = codec.BuildChaChaOpenInputFromNicBuffer(crypto_in_buf = borrow! env_buf, key = k2, nic_rx_buf = borrow! op_src_buf, rx_offset = 999u32)
+                let (st_open_small, _, _) = codec.BuildChaChaOpenInputFromNicBuffer(crypto_in_buf = borrow! small_buf, key = k2, nic_rx_buf = borrow! env_buf, rx_offset = 0u32)
+
+                // Defect 2c: EncodeRelayEnvelopeToBuffer bounds & overflow guards (undersized dst, small avail, OOB offset, opaque_src OOB, u32 overflow)!
+                let valid_env = codec.RelayEnvelope with
+                    frame_type = codec.InnerRelayForward()
+                    target_node_id = nid_a
+                    nonce_or_lease = 77u64
+                    candidate_ipv4 = 0x7F00_0001u32
+                    candidate_port = 4318u16
+                    hop_limit = 1u8
+                    opaque_len = 16u32
+                end
+                let (st_enc_small_dst, len_small_dst) = codec.EncodeRelayEnvelopeToBuffer(buf = borrow! small_buf, offset = 0u32, env = valid_env, opaque_src_buf = borrow! op_src_buf, copy_opaque = true)
+                let (st_enc_small_avail, _) = codec.EncodeRelayEnvelopeToBuffer(buf = borrow! small_buf, offset = 32u32, env = valid_env, opaque_src_buf = borrow! op_src_buf, copy_opaque = false)
+                let (st_enc_oob_off, len_oob_off) = codec.EncodeRelayEnvelopeToBuffer(buf = borrow! env_buf, offset = 999u32, env = valid_env, opaque_src_buf = borrow! op_src_buf, copy_opaque = true)
+                let big_src_env = codec.RelayEnvelope with
+                    frame_type = codec.InnerRelayForward()
+                    target_node_id = nid_a
+                    nonce_or_lease = 78u64
+                    candidate_ipv4 = 0x7F00_0001u32
+                    candidate_port = 4318u16
+                    hop_limit = 1u8
+                    opaque_len = 80u32
+                end
+                let (st_enc_src_oob, _) = codec.EncodeRelayEnvelopeToBuffer(buf = borrow! env_buf, offset = 0u32, env = big_src_env, opaque_src_buf = borrow! op_src_buf, copy_opaque = true)
+                let ovf_env = codec.RelayEnvelope with
+                    frame_type = codec.InnerRelayForward()
+                    target_node_id = nid_a
+                    nonce_or_lease = 79u64
+                    candidate_ipv4 = 0x7F00_0001u32
+                    candidate_port = 4318u16
+                    hop_limit = 1u8
+                    opaque_len = 0xFFFF_FFE0u32
+                end
+                let (st_enc_ovf, _) = codec.EncodeRelayEnvelopeToBuffer(buf = borrow! env_buf, offset = 0u32, env = ovf_env, opaque_src_buf = borrow! op_src_buf, copy_opaque = true)
+
+                let _ = env_buf.Release()
+                let _ = small_buf.Release()
+                let _ = tiny_buf.Release()
+                let _ = op_src_buf.Release()
+
+                let ok_d1 = ((st_unknown_dst == 0x8308u16) and (dst_idx_u == -1)) and (((nh_u == 0u8) and (hw_u == 0u64)) and (st_unest_dst == 0x8308u16))
+                let ok_d2a = ((st_dec_relay_oob == 0x8304u16) and (st_dec_actor_oob == 0x8304u16)) and (st_dec_blk_oob == 0x8304u16)
+                let ok_d2b = ((st_seal_oob == 0x8304u16) and (st_seal_small == 0x8304u16)) and (((st_asm_small == 0x8304u16) and (st_open_oob == 0x8304u16)) and (st_open_small == 0x8304u16))
+                let ok_d2c = (((st_enc_small_dst == 0x8304u16) and (len_small_dst == 0u32)) and (st_enc_small_avail == 0x8304u16)) and (((st_enc_oob_off == 0x8304u16) and (len_oob_off == 0u32)) and ((st_enc_src_oob == 0x8304u16) and (st_enc_ovf == 0x8304u16)))
+                ret (((ok_d1 and ok_d2a) and (ok_d2b and ok_d2c)), st_unknown_dst, st_dec_relay_oob, st_enc_small_dst, st_enc_src_oob, st_enc_ovf)
+            end
+
+            func Main yields u16 ret 0u16 end
+            """;
+
+        var linked = NativeNetworkCatalog.CompileAndLinkWithNetwork(
+            driver,
+            driverNamespace: "flip_r813_audit12",
+            extraRootTemplates: ["Main", "RunR813AuditDefects1And2", "BufferCap__Release"]);
+        var container = linked.Container!;
+        var bufCapTag = NativeChipHarness.FindStructTagId(container, "BufferCap__Release");
+        var sim = new ChipSimulator(container, SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 5_000_000, enableSpilling: false));
+        var bus = new PeripheralBus(sim);
+        Assert.True(bus.Buffers.TryAllocate(0, 256, CapPermissions.Read | CapPermissions.Write, 65536, out var envBuf, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 64, CapPermissions.Read | CapPermissions.Write, 65536, out var smallBuf, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 64, CapPermissions.Read | CapPermissions.Write, 65536, out var tinyBuf, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 64, CapPermissions.Read | CapPermissions.Write, 65536, out var opSrcBuf, out _));
+
+        // Put a valid FlipWireHeader in envBuf[0..32] so BuildChaChaOpenInputFromNicBuffer reaches the small crypto_in_buf check!
+        var validWireHdr = new byte[64];
+        BinaryPrimitives.WriteUInt16LittleEndian(validWireHdr.AsSpan(0, 2), 0x4648); // "HF"
+        validWireHdr[2] = 1; // version
+        validWireHdr[3] = 4; // PktSessionData
+        BinaryPrimitives.WriteUInt16LittleEndian(validWireHdr.AsSpan(4, 2), 1); // FlagEncrypted
+        validWireHdr[6] = 4; // hop_limit
+        BinaryPrimitives.WriteUInt64LittleEndian(validWireHdr.AsSpan(8, 8), 101UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(validWireHdr.AsSpan(16, 8), 1UL);
+        BinaryPrimitives.WriteUInt16LittleEndian(validWireHdr.AsSpan(24, 2), 16); // payload_len = 16
+        Assert.True(bus.Buffers.TryWriteComputeBytes(envBuf, 0, validWireHdr, out _));
+
+        var outVal = NativeChipHarness.RunTemplateOnTile0(
+            sim,
+            NativeChipHarness.FindTemplate(container, "RunR813AuditDefects1And2"),
+            [
+                NativeChipHarness.BuildBufferCapArg(sim, bufCapTag, envBuf),
+                NativeChipHarness.BuildBufferCapArg(sim, bufCapTag, smallBuf),
+                NativeChipHarness.BuildBufferCapArg(sim, bufCapTag, tinyBuf),
+                NativeChipHarness.BuildBufferCapArg(sim, bufCapTag, opSrcBuf),
+            ]);
+
+        Assert.True(outVal.Left!.AsBool(), $"R813AuditDefects1And2 outVal={outVal}");
+        Assert.Equal((ushort)0x8308, outVal.Right!.Left!.AsU16());                                // Unknown RelayForward dst_idx == -1 -> 0x8308 (no trap!)
+        Assert.Equal((ushort)0x8304, outVal.Right!.Right!.Left!.AsU16());                         // DecodeRelayEnvelopeFromBuffer OOB offset -> 0x8304 (no trap!)
+        Assert.Equal((ushort)0x8304, outVal.Right!.Right!.Right!.Left!.AsU16());                  // EncodeRelayEnvelopeToBuffer undersized dst -> 0x8304
+        Assert.Equal((ushort)0x8304, outVal.Right!.Right!.Right!.Right!.Left!.AsU16());           // EncodeRelayEnvelopeToBuffer opaque_src OOB -> 0x8304
+        Assert.Equal((ushort)0x8304, outVal.Right!.Right!.Right!.Right!.Right!.AsU16());          // EncodeRelayEnvelopeToBuffer u32 overflow -> 0x8304
+    }
 }

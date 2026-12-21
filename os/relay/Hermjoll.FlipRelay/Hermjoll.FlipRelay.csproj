@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Hermjoll.FlipRelay</AssemblyName>
+    <RootNamespace>Hermjoll.FlipRelay</RootNamespace>
+    <NoWarn>$(NoWarn);CA1515</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\laeradr\peripherals\Laeradr.Peripherals\Laeradr.Peripherals.csproj" />
+  </ItemGroup>
+</Project>

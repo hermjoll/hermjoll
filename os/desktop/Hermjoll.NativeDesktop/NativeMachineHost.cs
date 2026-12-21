@@ -43,7 +43,8 @@ public sealed record NativeMachineConfig(
     bool EnableReplayRecording = false,
     ReplayLog? ReplayInput = null,
     bool EnableAutoUdpDiscovery = false,
-    IReadOnlyList<string>? BootstrapPeers = null);
+    IReadOnlyList<string>? BootstrapPeers = null,
+    IReadOnlyList<string>? RelayEndPoints = null);
 
 /// <summary>
 /// Pure hardware silicon &amp; edge-tile machine host (ADR-002 Section 3.1/3.2, SPEC-OS-NATIVE-BOOT Section 3.1).
@@ -207,11 +208,15 @@ public sealed class NativeMachineHost : IDisposable
 
             INicLinkBackend nicBackend;
             var effectiveNicHwAddr = Config.NicHwAddr;
+            List<IReadOnlyList<IPEndPoint>>? resolvedRelayGroups = null;
             if (Config.NicBackend is not null)
             {
                 nicBackend = Config.NicBackend;
             }
-            else if (Config.UdpPort > 0 || Config.EnableAutoUdpDiscovery || Config.BootstrapPeers is { Count: > 0 })
+            else if (Config.UdpPort > 0
+                || Config.EnableAutoUdpDiscovery
+                || Config.BootstrapPeers is { Count: > 0 }
+                || Config.RelayEndPoints is { Count: > 0 })
             {
                 List<IReadOnlyList<IPEndPoint>>? resolvedPeerGroups = null;
                 var requiresNonLoopbackOrIpv6 = Config.UdpPort > 0;
@@ -232,7 +237,27 @@ public sealed class NativeMachineHost : IDisposable
                     }
                 }
 
-                _ownedUdpBackend = BindOwnedUdpBackend(Config.UdpPort, requiresNonLoopbackOrIpv6);
+                if (Config.RelayEndPoints is { Count: > 0 })
+                {
+                    resolvedRelayGroups = new List<IReadOnlyList<IPEndPoint>>(Config.RelayEndPoints.Count);
+                    foreach (var rawRelay in Config.RelayEndPoints)
+                    {
+                        var group = NativeDesktopOptions.ResolvePeerEndPoints(rawRelay, preferredFamily: null);
+                        resolvedRelayGroups.Add(group);
+                        foreach (var relayEp in group)
+                        {
+                            if (relayEp.AddressFamily == AddressFamily.InterNetworkV6 || !IsLoopbackAddress(relayEp.Address))
+                            {
+                                requiresNonLoopbackOrIpv6 = true;
+                            }
+                        }
+                    }
+                }
+
+                var preferEphemeralPort = Config.UdpPort == 0 && !Config.EnableAutoUdpDiscovery && Config.RelayEndPoints is { Count: > 0 };
+                _ownedUdpBackend = preferEphemeralPort
+                    ? BindSingleUdpPort(0, requiresNonLoopbackOrIpv6)
+                    : BindOwnedUdpBackend(Config.UdpPort, requiresNonLoopbackOrIpv6);
                 if (Config.EnableAutoUdpDiscovery)
                 {
                     for (var port = DefaultLocalDiscoveryPortStart; port <= DefaultLocalDiscoveryPortEnd; port++)
@@ -294,6 +319,38 @@ public sealed class NativeMachineHost : IDisposable
                 Chip.ClockActor,
                 nicBackend,
                 edgeTileId: 0);
+
+            if (_ownedUdpBackend is not null && resolvedRelayGroups is not null)
+            {
+                foreach (var group in resolvedRelayGroups)
+                {
+                    if (_ownedUdpBackend.IsDualMode)
+                    {
+                        foreach (var relayEp in group)
+                        {
+                            _ownedUdpBackend.AddRelayEndPoint(relayEp);
+                        }
+                    }
+                    else
+                    {
+                        var added = false;
+                        foreach (var relayEp in group)
+                        {
+                            if (relayEp.AddressFamily == _ownedUdpBackend.LocalEndPoint.AddressFamily)
+                            {
+                                _ownedUdpBackend.AddRelayEndPoint(relayEp);
+                                added = true;
+                            }
+                        }
+
+                        if (!added && group.Count > 0)
+                        {
+                            // Fail closed with ArgumentException when a relay only resolves to an incompatible family.
+                            _ownedUdpBackend.AddRelayEndPoint(group[0]);
+                        }
+                    }
+                }
+            }
             var nicDesc = Bus.AttachPeripheral(Nic);
             var nicClaimResp = Bus.Send(Bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, nicDesc.DeviceId);
             if (!nicClaimResp.Succeeded || !CapabilityToken.TryReadFrom(nicClaimResp.PayloadBytes.Span, out _nicCap))
@@ -390,7 +447,9 @@ public sealed class NativeMachineHost : IDisposable
 
     public NicEdgeActor Nic { get; }
 
-    public int BoundUdpPort => _ownedUdpBackend?.LocalEndPoint.Port ?? 0;
+    public UdpEncapBackend? UdpBackend => _ownedUdpBackend ?? Config.NicBackend as UdpEncapBackend;
+
+    public int BoundUdpPort => UdpBackend?.LocalEndPoint.Port ?? 0;
 
     public ulong EffectiveNicHwAddr { get; }
 
@@ -866,16 +925,19 @@ public sealed class NativeMachineHost : IDisposable
     private uint StagePendingNicRxFrames()
     {
         uint staged = 0;
+        var udp = UdpBackend;
         Span<byte> slotHeader = stackalloc byte[16];
         while (staged < MaxNicRxFramesPerTick && _pendingNicRx.TryDequeue(out var frame))
         {
             Interlocked.Decrement(ref _pendingNicRxCount);
             var slotOffset = (int)(staged * NicRxSlotBytes);
             var copyLen = Math.Min(frame.Payload.Length, NicRxSlotBytes - 16);
+            var pathKind = udp is not null ? (ushort)udp.GetPeerPathKind(frame.SrcHwAddr) : (ushort)0;
             slotHeader.Clear();
             BinaryPrimitives.WriteUInt64LittleEndian(slotHeader[0..8], frame.SrcHwAddr);
             BinaryPrimitives.WriteUInt16LittleEndian(slotHeader[8..10], frame.ProtocolTag);
             BinaryPrimitives.WriteUInt16LittleEndian(slotHeader[10..12], (ushort)copyLen);
+            BinaryPrimitives.WriteUInt16LittleEndian(slotHeader[12..14], pathKind);
 
             _ = Bus.Buffers.TryWriteComputeBytes(_netRxCap, slotOffset, slotHeader, out _);
             if (copyLen > 0)
@@ -955,6 +1017,41 @@ public sealed class NativeMachineHost : IDisposable
         BinaryPrimitives.WriteUInt64LittleEndian(desc[136..144], Nic.HwAddr);
         BinaryPrimitives.WriteUInt32LittleEndian(desc[144..148], nicRxCount);
         BinaryPrimitives.WriteUInt32LittleEndian(desc[148..152], (uint)Chip.TileCount);
+
+        if (UdpBackend is { } udp)
+        {
+            var snap = udp.GetUnderlayStatusSnapshot();
+            uint underlayFlags = 0;
+            if (snap.ActiveRelayCount > 0)
+            {
+                underlayFlags |= 1u;
+            }
+
+            if (snap.ObservedReflexiveEndPoint is not null)
+            {
+                underlayFlags |= 2u;
+            }
+
+            if (snap.DirectPromotions > 0)
+            {
+                underlayFlags |= 4u;
+            }
+
+            if (snap.RelayedPeerCount > 0)
+            {
+                underlayFlags |= 8u;
+            }
+
+            var observedIpv4 = UdpRelayProtocol.TryExtractIPv4UInt32(snap.ObservedReflexiveEndPoint);
+            var observedPort = (uint)(snap.ObservedReflexiveEndPoint?.Port ?? 0);
+            var relayCountClamped = (uint)Math.Min(snap.ActiveRelayCount, ushort.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(desc[152..156], underlayFlags);
+            BinaryPrimitives.WriteUInt32LittleEndian(desc[156..160], observedIpv4);
+            BinaryPrimitives.WriteUInt32LittleEndian(desc[160..164], (relayCountClamped << 16) | (observedPort & 0xFFFFu));
+            BinaryPrimitives.WriteUInt32LittleEndian(desc[164..168], (uint)Math.Min(snap.DirectPromotions, uint.MaxValue));
+            BinaryPrimitives.WriteUInt32LittleEndian(desc[168..172], (uint)Math.Min(snap.RelayedFramesSent + snap.RelayedFramesReceived, uint.MaxValue));
+            BinaryPrimitives.WriteUInt32LittleEndian(desc[172..176], (uint)Math.Min(snap.DirectFramesSent + snap.DirectFramesReceived, uint.MaxValue));
+        }
 
         if (!Bus.Buffers.TryWriteComputeBytes(_eventCap, 0, desc, out var err))
         {

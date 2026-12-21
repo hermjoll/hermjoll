@@ -67,7 +67,8 @@ internal sealed partial class MainWindow : Window, IDisposable
                 EnableReplayRecording: !string.IsNullOrWhiteSpace(options.RecordReplayPath),
                 ReplayInput: replayInput,
                 EnableAutoUdpDiscovery: true,
-                BootstrapPeers: options.PeerEndPoints));
+                BootstrapPeers: options.PeerEndPoints,
+                RelayEndPoints: options.RelayEndPoints.Count > 0 ? options.RelayEndPoints : null));
 
             Title = BuildWindowTitle(options.MeshProfile, _machine.BoundUdpPort);
 

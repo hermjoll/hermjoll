@@ -81,7 +81,8 @@ internal static class Program
                 EnableReplayRecording: !string.IsNullOrWhiteSpace(options.RecordReplayPath),
                 ReplayInput: replayInput,
                 EnableAutoUdpDiscovery: false,
-                BootstrapPeers: options.PeerEndPoints.Count > 0 ? options.PeerEndPoints : null));
+                BootstrapPeers: options.PeerEndPoints.Count > 0 ? options.PeerEndPoints : null,
+                RelayEndPoints: options.RelayEndPoints.Count > 0 ? options.RelayEndPoints : null));
 
             var boot = host.BootFromSignedImage(hnbiBytes, trustAnchor);
             if (!boot.Succeeded)

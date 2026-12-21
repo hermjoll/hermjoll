@@ -1353,6 +1353,7 @@ func RamAtelierWipeLen yields u32 ret 24576u32 end
 func DirEntryStride yields u32 ret 128u32 end
 func SpawnMetaStride yields u32 ret 64u32 end
 func ContactStride yields u32 ret 192u32 end
+func ContactCheckedOff yields u32 ret 152u32 end
 func MaxContacts yields u32 ret 12u32 end
 func MessageStride yields u32 ret 160u32 end
 func MaxMessages yields u32 ret 16u32 end
@@ -2575,11 +2576,32 @@ func CntHitOfflineVerify yields u8 ret 22u8 end
 func CntHitOfflineCancel yields u8 ret 23u8 end
 func CntHitUnintroMutual yields u8 ret 24u8 end
 func CntHitUnintroOffline yields u8 ret 25u8 end
+func CntHitHeaderCheckbox yields u8 ret 26u8 end
+func CntHitContactCheckbox yields u8 ret 27u8 end
+
+// Tri-state header / per-row checkbox display states (SPEC-UX-INITIAL-GALLERY Section 4.4).
+func CheckboxStateUnchecked yields u8 ret 0u8 end
+func CheckboxStateIndeterminate yields u8 ret 1u8 end
+func CheckboxStateChecked yields u8 ret 2u8 end
+
+func ContactsHeaderCheckboxState
+    visible_count : u32
+    checked_visible_count : u32
+yields u8
+    if (visible_count == 0u32) or (checked_visible_count == 0u32) then
+        ret CheckboxStateUnchecked()
+    elsif checked_visible_count >= visible_count then
+        ret CheckboxStateChecked()
+    end
+    ret CheckboxStateIndeterminate()
+end
 
 struct ContactsRowView
 has
     count : u32
     visible_contact_mask : u32
+    checked_visible_contact_mask : u32
+    checked_visible_count : u32
     slot_idx : Array[12, u32]
     contact_id : Array[12, u32]
 end
@@ -2678,6 +2700,8 @@ yields ContactsRowView
     var out = mut ContactsRowView with
         count = 0u32
         visible_contact_mask = 0u32
+        checked_visible_contact_mask = 0u32
+        checked_visible_count = 0u32
         slot_idx = [0u32; 12]
         contact_id = [0u32; 12]
     end
@@ -2714,8 +2738,16 @@ yields ContactsRowView
                     out.slot_idx[c] = k
                     out.contact_id[c] = cid
                     out.count = out.count + 1u32
+                    let is_chk = ram.LoadU32(offset = coff + ContactCheckedOff()) != 0u32
+                    if is_chk then
+                        out.checked_visible_count = out.checked_visible_count + 1u32
+                    end
                     if (cid >= 1u32) and (cid <= 31u32) then
-                        out.visible_contact_mask = out.visible_contact_mask.BitOr(other = 1u32.Shl(bits = cid))
+                        let cbit = 1u32.Shl(bits = cid)
+                        out.visible_contact_mask = out.visible_contact_mask.BitOr(other = cbit)
+                        if is_chk then
+                            out.checked_visible_contact_mask = out.checked_visible_contact_mask.BitOr(other = cbit)
+                        end
                     end
                 end
             end
@@ -2805,11 +2837,16 @@ yields MessagesRowView
                             let coff = RamMessagesOff() + (j * MessageStride())
                             if ram.LoadU32(offset = coff + 0u32) != 0u32 then
                                 if ram.LoadU32(offset = coff + 8u32) == root_id then
+                                    let c_cid = ram.LoadU32(offset = coff + 12u32)
                                     let c_owner = ram.LoadU32(offset = coff + 16u32)
                                     var c_ok : bool = false
-                                    if c_owner < 8u32 then
-                                        if vis_persona_mask.BitAnd(other = 1u32.Shl(bits = c_owner)) != 0u32 then
-                                            c_ok = true
+                                    if (c_cid == cid) and ((c_cid >= 1u32) and (c_cid <= 31u32)) then
+                                        if visible_contact_mask.BitAnd(other = 1u32.Shl(bits = c_cid)) != 0u32 then
+                                            if c_owner < 8u32 then
+                                                if vis_persona_mask.BitAnd(other = 1u32.Shl(bits = c_owner)) != 0u32 then
+                                                    c_ok = true
+                                                end
+                                            end
                                         end
                                     end
                                     if c_ok then
@@ -2919,11 +2956,13 @@ yields (u8, u32)
         ret (CntHitNone(), 0u32)
     end
 
-    // 2. Sortable Column Headers (y=62..80)
+    // 2. Tri-State Select All/None Header Checkbox + Sortable Column Headers (y=62..80)
     if (py >= 62) and (py <= 80) then
-        if (px >= 12) and (px < 106) then
+        if (px >= 12) and (px < 32) then
+            ret (CntHitHeaderCheckbox(), 0u32)
+        elsif (px >= 32) and (px < 112) then
             ret (CntHitSortCol0(), 0u32)
-        elsif (px >= 106) and (px < 196) then
+        elsif (px >= 112) and (px < 196) then
             ret (CntHitSortCol1(), 1u32)
         elsif (px >= 196) and (px < 334) then
             ret (CntHitSortCol2(), 2u32)
@@ -2956,7 +2995,9 @@ yields (u8, u32)
     while r < eff_c do
         let ry = 84 + (r.ToI32() * 34)
         if (py >= ry) and (py < (ry + 34)) then
-            if (px >= 336) and (px <= 376) then
+            if (px >= 12) and (px < 32) then
+                ret (CntHitContactCheckbox(), r)
+            elsif (px >= 336) and (px <= 376) then
                 ret (CntHitContactNote(), r)
             elsif (py <= (ry + 19)) and ((px >= 196) and (px <= 332)) then
                 // Tag pills & inline [+] button: Tag0 [196..234], Tag1 [236..274], Tag2 [276..312], [+] [314..332]
@@ -2969,7 +3010,7 @@ yields (u8, u32)
                 else
                     ret (CntHitContactTag2(), r)
                 end
-            elsif (px >= 12) and (px <= 335) then
+            elsif (px >= 32) and (px <= 335) then
                 ret (CntHitContactRow(), r)
             end
         end

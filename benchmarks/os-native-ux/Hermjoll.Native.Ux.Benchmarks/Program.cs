@@ -632,7 +632,28 @@ internal static class Program
 
                         let vis = ir.ActiveVisiblePersonaMask(ram = ram)
                         let cview = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis, filter_contact_id = 0u32)
-                        let mview = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cview.visible_contact_mask, vis_persona_mask = vis)
+                        let mview = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cview.checked_visible_contact_mask, vis_persona_mask = vis)
+
+                        // Exercise R8-14 checked-contact bitmask filtering + tri-state toggle + restore.
+                        var cb_ok : bool = false
+                        if (cview.count == 3u32) and (cview.checked_visible_count == 3u32) then
+                            let wt1 = dca.ToggleContactChecked(ram = ram, cid = 1u32)
+                            if wt1 == 0u64 then
+                                let cv_part = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis, filter_contact_id = 0u32)
+                                let mv_part = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv_part.checked_visible_contact_mask, vis_persona_mask = vis)
+                                let hdr_part = ir.ContactsHeaderCheckboxState(visible_count = cv_part.count, checked_visible_count = cv_part.checked_visible_count)
+                                if ((hdr_part == ir.CheckboxStateIndeterminate()) and (cv_part.checked_visible_count == 2u32)) and (mv_part.count == 2u32) then
+                                    let wt2 = dca.ToggleAllVisibleContactsChecked(ram = ram, vis_mask = vis, filter_contact_id = 0u32)
+                                    if wt2 == 0u64 then
+                                        let cv_all = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis, filter_contact_id = 0u32)
+                                        let mv_all = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cv_all.checked_visible_contact_mask, vis_persona_mask = vis)
+                                        if (cv_all.checked_visible_count == 3u32) and (mv_all.count == 4u32) then
+                                            cb_ok = true
+                                        end
+                                    end
+                                end
+                            end
+                        end
 
                         let a0 = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindDirDomain(), anchor_id = 200u64)
                         let a1 = ir.CountAnnotationsForAnchor(ram = ram, owner_slot_mask = vis, anchor_kind = ir.AnnotKindDocPara(), anchor_id = 0u64)
@@ -642,7 +663,7 @@ internal static class Program
                         let (ser_w, pt_len) = dca.SerializePersonaHantPlaintext(
                             ram = ram, owner_slot = 0u32, dst_buf = hant_buf, dst_off = 0u32, max_len = 3900u32)
                         let layout_ok = ((st == sg.UxOk()) and (p0.visible and p1.visible)) and (p2.visible and p3.visible)
-                        let query_ok = ((d_pers.count == 2u32) and (d_doms.count >= 3u32)) and ((cview.count == 3u32) and (mview.count == 4u32))
+                        let query_ok = (((d_pers.count == 2u32) and (d_doms.count >= 3u32)) and ((cview.count == 3u32) and (mview.count == 4u32))) and cb_ok
                         let a_sum = (a0 + a1) + (a2 + a3)
 
                         // Strict SWI causal barrier forcing ALL read-only RAM queries & serialization to settle

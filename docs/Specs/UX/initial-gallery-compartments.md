@@ -20,7 +20,7 @@ tags:
 
 Related: [[Specs/UX/README|UX Spec Index]] · [[Specs/UX/ux-principles|UX Principles]] · [[Specs/UX/spatial-workspaces|Spatial Workspaces & Gallery]] · [[Specs/UX/interaction-grammar|Interaction Grammar]] · [[Specs/UX/capability-and-identity-ux|Capability & Identity UX]] · [[Specs/UX/rendering-pipeline|Rendering Pipeline & HVGF]] · [[Specs/UX/login-and-lock-screen|Login & Lock Screen]] · [[Specs/HermjollOS/identity|Cryptographic Identity]] · [[Specs/HermjollOS/orthogonal-persistence|Orthogonal Persistence]] · [[plan_dag]]
 
-> **Status: Accepted (`R8-08` — Sealed `Done:`)** — Approved by the human architect on `2026-12-19` (superseding the earlier 6-compartment R7 prototype initial layout). Governs **`R8-09`–`R8-12`** (native Verdandi High-Density Drafting Atelier default Gallery, `row_span: 1..2` grid, `System`, `Directory`, `Documentation`, `Contacts`, and universal private-by-default `Annotations`).
+> **Status: Accepted (`R8-08` — Sealed `Done:`)** — Approved by the human architect on `2026-12-19` (superseding the earlier 6-compartment R7 prototype initial layout). Governs **`R8-09`–`R8-12`, `R8-14`–`R8-15`** (native Verdandi High-Density Drafting Atelier default Gallery, `row_span: 1..2` grid, `System`, `Directory`, `Documentation`, `Contacts`, and universal private-by-default `Annotations`).
 
 ---
 
@@ -126,15 +126,19 @@ A live **Hypertext Mesh** compartment (replacing `Guide`) holding the exclusive 
 
 Clean 50/50 vertical split uniting Zooko-safe `PetnameBook` contact management with Netscape-style threaded messaging:
 
-1. **Top half — Sortable, Searchable Contact Table (`IMetadataQueryView`):**
+1. **Top half — Sortable, Searchable Contact Table (`IMetadataQueryView`) with Multi-Select Filter Checkboxes (`R8-14`):**
    - Live search bar filtering across Petname, Domain, and `#tags` (`Search contacts or #tags...`).
+   - Left-edge **multi-select filter checkbox column**:
+     - **Header-level tri-state checkbox ("Select All / None"):** Renders checked (`[x]`) when all currently visible (search-matching) contacts are selected, indeterminate (`[-]`) when a proper subset is selected, and unchecked (`[ ]`) when zero visible contacts are selected. Clicking it selects **all** currently visible contacts when none or some are checked, and deselects **all** currently visible contacts (allowing zero contacts selected) when all are checked.
+     - **Per-row checkbox:** Each contact row displays a tactile checkbox that toggles that contact's inclusion in the `0..N` filter set. On initial unlock, **all contacts start checked** so messages are immediately visible; newly introduced contacts also default to checked. Clicking the contact row outside its checkbox/tags/`Note` controls selects the active compose recipient independently of checkbox filtering.
    - Sortable metadata columns: **`Contact ▾`**, **`Domain`**, **`Tags`** (user-defined `#tag` pills with inline `+ tag` add/remove affordance), and **`Note`** (`○` / amber `● <count>`).
    - Displays each contact's `EnergyCredit` balance in hover/detail or compact column per `U7`.
-   - Filtering the top list dynamically scopes which contacts are **"currently visible"**.
-2. **Bottom half — Threaded Message Tree & Multi-Persona Composer:**
-   - Displays an indented Netscape-style **message tree** containing all messages to or from the **currently visible set of contacts** (and filtered by active `System -> Personas` visibility toggles).
-   - Each message row shows thread disclosure (`▾`/`▸`), subject/preview, sender/recipient Persona attribution, tabular monospace timestamp (`HH:MM`), and a right-aligned quiet **`Note`** annotation marker (`○` / amber `●`) for private per-message notes.
-   - Compact bottom compose bar: **`From: [Persona ▾]`** (explicitly selecting which active Persona sends the message) + message input + tactile **`Send`** button.
+   - The live message tree filter is the intersection of **currently visible (search + Persona-filter matching) contacts** AND **checked contacts** (0 checked contacts renders an explicit empty-filter state in the message tree).
+2. **Bottom half — Threaded Message Tree, Inline Content Viewer & Slide-Up Modal Composer (`R8-15`):**
+   - Displays an indented Netscape-style **message tree** containing all messages to or from the **currently visible AND checked set of contacts** (and filtered by active `System -> Personas` visibility toggles).
+   - **Unified disclosure chevron (`▸` / `▾`) for content & replies:** Every message row (both root messages and child replies) displays a disclosure chevron, an auto-derived one-line **subject preview** (derived automatically from the first few words of the message body — no separate subject field), sender/recipient Persona attribution, tabular monospace timestamp (`HH:MM`), and a right-aligned quiet **`Note`** annotation marker (`○` / amber `●`) for private per-message notes.
+   - Clicking a message's **`▸`/`▾` chevron** toggles its full **wrapped multi-line message body** inline directly beneath that row (and, on root messages, simultaneously toggles visibility of its indented child replies). **Multiple messages MAY be expanded simultaneously**, each keeping independent open/closed state.
+   - **Compact resting compose bar -> Slide-up modal compose overlay:** At rest, a compact bottom bar displays **`From: [Persona ▾]`** + a single-line compose trigger input + tactile **`Send`** button. Clicking inside the compose input **slides up a larger modal compose overlay** anchored cleanly over the bottom of `Contacts` (displaying `From: [Persona ▾]`, target recipient `To: <Contact>`, a multi-line wrapped text editor supporting full message bodies, and `Send` / `Cancel` (`Esc`) actions, blocking click bleed-through to the tree beneath and honoring `U3` during slide transition). Sending derives the tree subject preview from the first few words, stores the full body, dispatches over PQ-FLIP when connected, and collapses the overlay cleanly.
    - Dropping a Document/Mesh/Capability card onto a contact row highlights the target and opens the **Capability Attenuation Card** before sending.
 3. **Introduction Verification & Non-Focus-Stealing Notification Drawer:**
    - Dropping a `Directory` Persona onto `Contacts` checks: (a) already a contact, (b) shared-Domain `AutoIntroPolicy`, or (c) common mutual contact capable of vouching an introduction (`R4-04` Introduction Protocol).
@@ -164,7 +168,7 @@ Every annotatable entity exposes a consistent, calm, unmistakable annotation aff
 
 ---
 
-## 6. Invariants & Verification Criteria (for `R8-09`–`R8-12`)
+## 6. Invariants & Verification Criteria (for `R8-09`–`R8-12`, `R8-14`–`R8-15`)
 
 1. **Exact 4-compartment initial layout & `row_span: 1..2` non-overlap:** A fresh unlocked Gallery spawns exactly `System (-1,0,1)`, `Directory (-1,1,1)`, `Documentation (0,0,2)` (focused), and `Contacts (+1,0,2)` with pairwise zero overlap (`Area(slot_i ∩ slot_j) == 0`), surviving `"HGAL"` checkpoint & cold-reboot persistence.
 2. **Fail-closed Persona addition (`System -> Personas`):** Dragging a Persona from `Directory` into `System -> Personas` with a wrong passphrase MUST fail without adding the Persona or leaking vault key material, and MUST enforce `U3` busy-disabled input during Argon2id verification.
@@ -173,3 +177,5 @@ Every annotatable entity exposes a consistent, calm, unmistakable annotation aff
    - Dragging an unintroduced Persona onto an empty Gallery slot MUST spawn a pre-filtered `Contacts` compartment in the `Unintroduced` state with message sending disabled until a valid mutual or offline introduction succeeds.
 4. **Annotation privacy & indicator state:** Creating a private annotation on a Directory card, Documentation paragraph, or Contacts message MUST flip that target's indicator from empty (`○`) to populated (amber `●`), persist across cold reboot under the owning Persona's vault, remain invisible when switching to a different Persona, and never bump neighboring compartments when opened on Layer 2.
 5. **High-density typography & scaling gate:** All 4 default compartments render with zero `H3dcWriter.has_error`, zero text clipping at `1920×1080` and `1280×720`, zero C# OS logic in `Hermjoll.NativeDesktop` (Gate 1), and `1x -> 8x` scaling `<= 9.0x`.
+6. **Multi-select contact filtering (`R8-14`):** Contacts start all checked on unlock; toggling individual row checkboxes or the tri-state header Select All/None checkbox dynamically filters the message tree down to `0..N` contacts without altering the active compose recipient or leaking across Personas, and respects active search scoping.
+7. **Unified inline message content viewer & slide-up modal composer (`R8-15`):** Re-using the `▸`/`▾` disclosure chevron MUST expand/collapse each message's wrapped full body inline (with multiple messages open simultaneously and root chevrons governing child replies), subjects MUST be auto-derived from the first few words of the body without a separate subject field, and clicking the compose input MUST slide up a modal multi-line compose overlay that blocks click bleed-through and zeroizes drafts on Lock/Cancel.

@@ -227,9 +227,11 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 24u32, value = eff_slot))   // compose_from_slot
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 40u32, value = 4u32))       // next_contact_id = 4
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 44u32, value = 5u32))       // next_msg_id = 5
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = 14u32))     // checked_visible mask bits 1,2,3
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = 14u32))     // visible mask bits 1,2,3
 
     // 3. Seed 3 Contacts owned by active_slot: Alice (#core #ux), Bob (#dsp), Clara (#verdandi)
+    // All seeded contacts start checked (ContactCheckedOff = 1) per SPEC-UX-INITIAL-GALLERY Section 4.4!
     // Contact 0: Alice (cid=1, alice.personal, 420 uJ, #core, #ux)
     let c0 = ir.RamContactsTableOff() + (0u32 * ir.ContactStride())
     w = w.BitOr(other = ram.StoreU32(offset = c0 + 0u32, value = 1u32))
@@ -247,6 +249,7 @@ yields u64
     w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c0 + 96u32, w0 = 0x0000000065726F63u64))  // "core"
     w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c0 + 112u32, w0 = 0x0000000000007875u64)) // "ux"
     w = w.BitOr(other = ram.StoreU32(offset = c0 + 144u32, value = 1u32))
+    w = w.BitOr(other = ram.StoreU32(offset = c0 + ir.ContactCheckedOff(), value = 1u32))
 
     // Contact 1: Bob (cid=2, atelier.studio, 185 uJ, #dsp)
     let c1 = ir.RamContactsTableOff() + (1u32 * ir.ContactStride())
@@ -263,6 +266,7 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = c1 + 84u32, value = 3u32))
     w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c1 + 96u32, w0 = 0x0000000000707364u64)) // "dsp"
     w = w.BitOr(other = ram.StoreU32(offset = c1 + 144u32, value = 1u32))
+    w = w.BitOr(other = ram.StoreU32(offset = c1 + ir.ContactCheckedOff(), value = 1u32))
 
     // Contact 2: Clara (cid=3, verdandi.dev, 960 uJ, #lang)
     let c2 = ir.RamContactsTableOff() + (2u32 * ir.ContactStride())
@@ -279,6 +283,7 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = c2 + 84u32, value = 4u32))
     w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c2 + 96u32, w0 = 0x00000000676E616Cu64)) // "lang"
     w = w.BitOr(other = ram.StoreU32(offset = c2 + 144u32, value = 1u32))
+    w = w.BitOr(other = ram.StoreU32(offset = c2 + ir.ContactCheckedOff(), value = 1u32))
 
     // 4. Seed 4 indented Netscape-style threaded messages (root + reply on Alice, root on Bob, root on Clara)
     // Msg 0 (id=1, root, Alice): "Welcome to Hermjoll" @ 09:15 (555)
@@ -456,6 +461,12 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 32u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 36u32, value = 0u32))
     w = w.BitOr(other = CancelOfflinePassphrasePrompt(ram = ram))
+    if DcaForceU64(v = w) then
+        let rem_vis = ir.ActiveVisiblePersonaMask(ram = ram)
+        let rem_cv = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = rem_vis, filter_contact_id = 0u32)
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = rem_cv.checked_visible_contact_mask))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = rem_cv.visible_contact_mask))
+    end
     ret w
 end
 
@@ -1266,10 +1277,14 @@ yields (u64, u32)
         end
         w = w.BitOr(other = ram.StoreU32(offset = coff + 144u32, value = intro_flags))
         w = w.BitOr(other = ram.StoreU32(offset = coff + 148u32, value = vouch_cid))
+        w = w.BitOr(other = ram.StoreU32(offset = coff + ir.ContactCheckedOff(), value = 1u32))
         var next_cid : u32 = cid + 1u32
         if next_cid > 31u32 then next_cid = 31u32 end
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 40u32, value = next_cid))
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = cid))
+        if DcaForceU64(v = w) then
+            w = w.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = ir.ActiveVisiblePersonaMask(ram = ram), filter_contact_id = 0u32))
+        end
         w = w.BitOr(other = MarkPersonaHantDirty(ram = ram, owner_slot = owner_slot))
     end
 
@@ -1643,6 +1658,7 @@ yields u64
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 32u32, value = 0u32))
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 36u32, value = 0u32))
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusNone()))
+        w = w.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = ir.ActiveVisiblePersonaMask(ram = ram), filter_contact_id = 0u32))
     end
     ret w
 end
@@ -1679,6 +1695,9 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = coff + 80u32, value = last))
     let owner = ram.LoadU32(offset = coff + 8u32)
     w = w.BitOr(other = MarkPersonaHantDirty(ram = ram, owner_slot = owner))
+    if DcaForceU64(v = w) then
+        w = w.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = ir.ActiveVisiblePersonaMask(ram = ram), filter_contact_id = 0u32))
+    end
     ret w
 end
 
@@ -1769,6 +1788,98 @@ yields u64
     ret w
 end
 
+// Refreshes cached visible & checked_visible contact bitmasks in RamContactsUiOff (+120 / +124).
+func RefreshContactsFilterMasks
+    ram : hw.UxDmaBuf
+    vis_mask : u32
+    filter_contact_id : u32
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let cview = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis_mask, filter_contact_id = filter_contact_id)
+    var w : u64 = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = cview.checked_visible_contact_mask)
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = cview.visible_contact_mask))
+    ret w
+end
+
+// Toggles the multi-select filter checkbox for a specific contact table slot (0..11) without altering selected_contact_id!
+func ToggleContactSlotChecked
+    ram : hw.UxDmaBuf
+    cslot : u32
+yields u64
+    if (ram.byte_length < 40960u32) or (cslot >= ir.MaxContacts()) then
+        ret 0u64
+    end
+    let coff = ir.RamContactsTableOff() + (cslot * ir.ContactStride())
+    if ram.LoadU32(offset = coff + 0u32) == 0u32 then
+        ret 0u64
+    end
+    let cur = ram.LoadU32(offset = coff + ir.ContactCheckedOff())
+    var next_v : u32 = 1u32
+    if cur != 0u32 then
+        next_v = 0u32
+    end
+    ret ram.StoreU32(offset = coff + ir.ContactCheckedOff(), value = next_v)
+end
+
+// Toggles the multi-select filter checkbox for contact_id `cid` (SPEC-UX-INITIAL-GALLERY Section 4.4).
+func ToggleContactChecked
+    ram : hw.UxDmaBuf
+    cid : u32
+yields u64
+    let cslot = FindContactSlotById(ram = ram, contact_id = cid)
+    if cslot >= ir.MaxContacts() then
+        ret 0u64
+    end
+    ret ToggleContactSlotChecked(ram = ram, cslot = cslot)
+end
+
+// Tri-state header Select All / None checkbox toggle (search-scoped & Persona-visibility-scoped!):
+//   - If ALL currently visible contacts are checked -> unchecks ALL currently visible contacts (0 selected!).
+//   - Otherwise (none or partial subset checked)    -> checks ALL currently visible contacts.
+// Leaves hidden (search-excluded or other-Persona) contacts' checked bits strictly undisturbed!
+func ToggleAllVisibleContactsChecked
+    ram : hw.UxDmaBuf
+    vis_mask : u32
+    filter_contact_id : u32
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let cview = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis_mask, filter_contact_id = filter_contact_id)
+    if cview.count == 0u32 then
+        ret 0u64
+    end
+    var target_val : u32 = 1u32
+    if cview.checked_visible_count >= cview.count then
+        target_val = 0u32
+    end
+    var w : u64 = 0u64
+    if DcaForceU32(v = cview.visible_contact_mask) then
+        var i : u32 = 0u32
+        while i < cview.count do
+            let cslot = cview.slot_idx[i.ToI32()]
+            let coff = ir.RamContactsTableOff() + (cslot * ir.ContactStride())
+            w = w.BitOr(other = ram.StoreU32(offset = coff + ir.ContactCheckedOff(), value = target_val))
+            if w == 0u64 then
+                i = i + 1u32
+            else
+                i = i + 1u32
+            end
+        end
+        if DcaForceU64(v = w) then
+            var next_chk_mask : u32 = 0u32
+            if target_val != 0u32 then
+                next_chk_mask = cview.visible_contact_mask
+            end
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = next_chk_mask))
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = cview.visible_contact_mask))
+        end
+    end
+    ret w
+end
+
 // Extracts Contacts compartment view mode: (filter_contact_id, is_unintroduced, unintro_item_idx, unintro_is_remote).
 func GetContactsCompMode
     ram : hw.UxDmaBuf
@@ -1836,8 +1947,9 @@ yields u64
     end
 
     let cview = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = vis_mask, filter_contact_id = filter_cid)
-    let mview = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cview.visible_contact_mask, vis_persona_mask = vis_mask)
-    var wc_mask : u64 = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = cview.visible_contact_mask)
+    let mview = ir.BuildVisibleMessagesView(ram = ram, visible_contact_mask = cview.checked_visible_contact_mask, vis_persona_mask = vis_mask)
+    var wc_mask : u64 = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = cview.checked_visible_contact_mask)
+    wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = cview.visible_contact_mask))
 
     let (hit_kind, hit_idx) = ir.HitTestContactsSurface(
         local_u = local_u, local_v = local_v,
@@ -1857,28 +1969,30 @@ yields u64
         ret wc_mask
     elsif hit_kind == ir.CntHitUnintroMutual() then
         if is_unintro and (unintro_roff > 0u32) then
-            var plen : u32 = ram.LoadU32(offset = unintro_roff + 8u32)
-            if plen > 24u32 then plen = 24u32 end
-            var dlen : u32 = ram.LoadU32(offset = unintro_roff + 12u32)
-            if dlen > 24u32 then dlen = 24u32 end
-            let (pk, vcid) = CheckAutoOrMutualIntroPath(ram = ram, owner_slot = owner_slot, dom_off = unintro_roff + 168u32, dom_len = dlen)
-            if pk != 0u32 then
-                var pidx : u32 = 0xFFFF_FFFFu32
-                if unintro_rem then pidx = unintro_idx end
-                var iflags : u32 = 1u32
-                if pk == 2u32 then iflags = 2u32 end
-                let (wa, new_cid) = AddContactToTable(
-                    ram = ram, owner_slot = owner_slot,
-                    name_off = unintro_roff + 136u32, name_len = plen,
-                    dom_off = unintro_roff + 168u32, dom_len = dlen,
-                    peer_roster_idx = pidx, intro_flags = iflags, vouch_cid = vcid)
-                wc_mask = wc_mask.BitOr(other = wa)
-                if new_cid != 0u32 then
-                    let sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = comp_id)
-                    if (sidx >= 0) and (sidx < 16) then
-                        let sm_off = ir.RamSpawnMetaOff() + (sidx.ToU32() * ir.SpawnMetaStride())
-                        wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = sm_off + 0u32, value = ir.SpawnMetaContactsIntroduced()))
-                        wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = sm_off + 4u32, value = new_cid))
+            if DcaForceU64(v = wc_mask) then
+                var plen : u32 = ram.LoadU32(offset = unintro_roff + 8u32)
+                if plen > 24u32 then plen = 24u32 end
+                var dlen : u32 = ram.LoadU32(offset = unintro_roff + 12u32)
+                if dlen > 24u32 then dlen = 24u32 end
+                let (pk, vcid) = CheckAutoOrMutualIntroPath(ram = ram, owner_slot = owner_slot, dom_off = unintro_roff + 168u32, dom_len = dlen)
+                if pk != 0u32 then
+                    var pidx : u32 = 0xFFFF_FFFFu32
+                    if unintro_rem then pidx = unintro_idx end
+                    var iflags : u32 = 1u32
+                    if pk == 2u32 then iflags = 2u32 end
+                    let (wa, new_cid) = AddContactToTable(
+                        ram = ram, owner_slot = owner_slot,
+                        name_off = unintro_roff + 136u32, name_len = plen,
+                        dom_off = unintro_roff + 168u32, dom_len = dlen,
+                        peer_roster_idx = pidx, intro_flags = iflags, vouch_cid = vcid)
+                    wc_mask = wc_mask.BitOr(other = wa)
+                    if new_cid != 0u32 then
+                        let sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = comp_id)
+                        if (sidx >= 0) and (sidx < 16) then
+                            let sm_off = ir.RamSpawnMetaOff() + (sidx.ToU32() * ir.SpawnMetaStride())
+                            wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = sm_off + 0u32, value = ir.SpawnMetaContactsIntroduced()))
+                            wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = sm_off + 4u32, value = new_cid))
+                        end
                     end
                 end
             end
@@ -1918,7 +2032,28 @@ yields u64
         var wcl : u64 = wc_mask.BitOr(other = ram.FillZero(offset = ir.RamContactsSearchOff(), length = 32u32))
         wcl = wcl.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 16u32, value = 0u32))
         wcl = wcl.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusSearch()))
+        if DcaForceU64(v = wcl) then
+            wcl = wcl.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = vis_mask, filter_contact_id = filter_cid))
+        end
         ret wcl
+    elsif hit_kind == ir.CntHitHeaderCheckbox() then
+        if DcaForceU64(v = wc_mask) then
+            ret wc_mask.BitOr(other = ToggleAllVisibleContactsChecked(ram = ram, vis_mask = vis_mask, filter_contact_id = filter_cid))
+        end
+        ret wc_mask
+    elsif hit_kind == ir.CntHitContactCheckbox() then
+        if hit_idx < cview.count then
+            if DcaForceU64(v = wc_mask) then
+                let cslot = cview.slot_idx[hit_idx.ToI32()]
+                let wt = ToggleContactSlotChecked(ram = ram, cslot = cslot)
+                var wcb : u64 = wc_mask.BitOr(other = wt)
+                if DcaForceU64(v = wt) then
+                    wcb = wcb.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = vis_mask, filter_contact_id = filter_cid))
+                end
+                ret wcb
+            end
+        end
+        ret wc_mask
     elsif (hit_kind >= ir.CntHitSortCol0()) and (hit_kind <= ir.CntHitSortCol3()) then
         let cur_col = ram.LoadU32(offset = ir.RamContactsUiOff() + 8u32)
         let cur_desc = ram.LoadU32(offset = ir.RamContactsUiOff() + 12u32) != 0u32
@@ -1931,7 +2066,10 @@ yields u64
         ws = ws.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 12u32, value = 0u32))
         ret ws
     elsif hit_kind == ir.CntHitTagAddConfirm() then
-        ret wc_mask.BitOr(other = CommitInlineContactTag(ram = ram))
+        if DcaForceU64(v = wc_mask) then
+            ret wc_mask.BitOr(other = CommitInlineContactTag(ram = ram))
+        end
+        ret wc_mask
     elsif hit_kind == ir.CntHitTagAddCancel() then
         var wt : u64 = wc_mask.BitOr(other = ram.FillZero(offset = ir.RamContactsTagInputOff(), length = 32u32))
         wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 32u32, value = 0u32))
@@ -1959,9 +2097,11 @@ yields u64
         ret wc_mask
     elsif (hit_kind >= ir.CntHitContactTag0()) and (hit_kind <= ir.CntHitContactTag2()) then
         if hit_idx < cview.count then
-            let cslot = cview.slot_idx[hit_idx.ToI32()]
-            let tidx = (hit_kind - ir.CntHitContactTag0()).ToU32()
-            ret wc_mask.BitOr(other = RemoveContactTag(ram = ram, cslot = cslot, tag_idx = tidx))
+            if DcaForceU64(v = wc_mask) then
+                let cslot = cview.slot_idx[hit_idx.ToI32()]
+                let tidx = (hit_kind - ir.CntHitContactTag0()).ToU32()
+                ret wc_mask.BitOr(other = RemoveContactTag(ram = ram, cslot = cslot, tag_idx = tidx))
+            end
         end
         ret wc_mask
     elsif hit_kind == ir.CntHitContactNote() then
@@ -2089,6 +2229,9 @@ yields u64
                 let ns = slen - 1u32
                 var wb : u64 = ram.StoreU8(offset = ir.RamContactsSearchOff() + ns, value = 0u8)
                 wb = wb.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 16u32, value = ns))
+                if DcaForceU64(v = wb) then
+                    wb = wb.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = ir.ActiveVisiblePersonaMask(ram = ram), filter_contact_id = filter_cid))
+                end
                 ret wb
             end
             ret 0u64
@@ -2098,6 +2241,9 @@ yields u64
             if slen < 31u32 then
                 var ws : u64 = ram.StoreU8(offset = ir.RamContactsSearchOff() + slen, value = eff_cp.ToU8())
                 ws = ws.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 16u32, value = slen + 1u32))
+                if DcaForceU64(v = ws) then
+                    ws = ws.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = ir.ActiveVisiblePersonaMask(ram = ram), filter_contact_id = filter_cid))
+                end
                 ret ws
             end
         end
@@ -2607,8 +2753,9 @@ yields u64
             if w == 0u64 then a = a + 1u32 else a = a + 1u32 end
         end
 
-        // 2. Hydrate Contacts
+        // 2. Hydrate Contacts (all hydrated contacts default to checked = 1 on unlock!)
         var max_cid : u32 = ram.LoadU32(offset = ir.RamContactsUiOff() + 40u32)
+        var hydrated_mask : u32 = 0u32
         var c : u32 = 0u32
         while c < cnt_cnt do
             let base = src_off + pos
@@ -2652,6 +2799,10 @@ yields u64
                 w = w.BitOr(other = ram.StoreU32(offset = coff + 92u32, value = tl2))
                 w = w.BitOr(other = ram.StoreU32(offset = coff + 144u32, value = iflags))
                 w = w.BitOr(other = ram.StoreU32(offset = coff + 148u32, value = vouch))
+                w = w.BitOr(other = ram.StoreU32(offset = coff + ir.ContactCheckedOff(), value = 1u32))
+                if (cid >= 1u32) and (cid <= 31u32) then
+                    hydrated_mask = hydrated_mask.BitOr(other = 1u32.Shl(bits = cid))
+                end
                 var cur : u32 = base + 28u32
                 if plen > 0u32 then
                     w = w.BitOr(other = DcaCopyAcrossBufs(dst = ram, dst_off = coff + 32u32, src = src_buf, src_off = cur, byte_count = plen))
@@ -2679,6 +2830,9 @@ yields u64
         end
         if max_cid > 31u32 then max_cid = 31u32 end
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 40u32, value = max_cid))
+        if DcaForceU64(v = w) then
+            w = w.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = ir.ActiveVisiblePersonaMask(ram = ram), filter_contact_id = 0u32))
+        end
 
         // 3. Hydrate Messages
         var max_mid : u32 = ram.LoadU32(offset = ir.RamContactsUiOff() + 44u32)

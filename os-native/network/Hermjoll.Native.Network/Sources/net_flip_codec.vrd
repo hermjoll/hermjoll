@@ -89,6 +89,12 @@ func EncodeHdp2BeaconToBuffer
     offset : u32
     beacon : Hdp2Beacon
 yields u32
+    if offset > buf.byte_length then
+        ret 0u32
+    end
+    if (buf.byte_length - offset) < 64u32 then
+        ret 0u32
+    end
     var w : u64 = 0u64
     w = w.BitOr(other = buf.StoreU32(offset = offset, value = 0x3250_4448u32)) // "HDP2"
     let ver_port = 2u32.BitOr(other = beacon.udp_port.ToU32().Shl(bits = 16u32))
@@ -112,6 +118,12 @@ func DecodeHdp2BeaconFromBuffer
     buf : borrow! io.BufferCap
     offset : u32
 yields (u16, Hdp2Beacon)
+    if offset > buf.byte_length then
+        ret (0x8304u16, EmptyHdp2Beacon())
+    end
+    if (buf.byte_length - offset) < 64u32 then
+        ret (0x8304u16, EmptyHdp2Beacon())
+    end
     let magic = buf.LoadU32(offset = offset)
     if magic != 0x3250_4448u32 then
         ret (0x8304u16, EmptyHdp2Beacon())
@@ -187,6 +199,12 @@ yields u16
     if st != 0u16 then
         ret st
     end
+    if offset > buf.byte_length then
+        ret 0x8304u16
+    end
+    if (buf.byte_length - offset) < 32u32 then
+        ret 0x8304u16
+    end
     // Bytes 0..3: magic("HF" = 0x4648) | version(1) | packet_kind
     var w : u64 = 0u64
     let w0 = 0x0001_4648u32.BitOr(other = hdr.packet_kind.ToU32().Shl(bits = 24u32))
@@ -211,6 +229,12 @@ func DecodeFlipHeaderFromBuffer
     buf : borrow! io.BufferCap
     offset : u32
 yields (u16, FlipWireHeader)
+    if offset > buf.byte_length then
+        ret (0x8304u16, EmptyFlipWireHeader())
+    end
+    if (buf.byte_length - offset) < 32u32 then
+        ret (0x8304u16, EmptyFlipWireHeader())
+    end
     let w0 = buf.LoadU32(offset = offset)
     let magic = w0.BitAnd(other = 0xFFFFu32).ToU16()
     let ver = w0.Shr(bits = 16u32).BitAnd(other = 0xFFu32).ToU8()
@@ -335,6 +359,9 @@ end
 func DecodePqHandshakeFromBuffer
     buf : borrow! io.BufferCap
 yields (u16, u8, PqHandshakeFrame)
+    if buf.byte_length < 128u32 then
+        ret (0x8304u16, 0u8, EmptyPqHandshakeFrame())
+    end
     let (hdr_st, hdr) = DecodeFlipHeaderFromBuffer(buf = borrow! buf, offset = 0u32)
     if hdr_st != 0u16 then
         ret (hdr_st, 0u8, EmptyPqHandshakeFrame())
@@ -393,6 +420,16 @@ func EncodeActorSendPlaintextToBuffer
     offset : u32
     msg : ActorSendFrame
 yields u32
+    if offset > buf.byte_length then
+        ret 0u32
+    end
+    let avail = buf.byte_length - offset
+    if avail < 40u32 then
+        ret 0u32
+    end
+    if msg.body_len > (avail - 40u32) then
+        ret 0u32
+    end
     // 8-byte InnerFrameHeader: type=0x0020 (ActorSend) | flags=0 | len=32 + body_len
     let inner_len = 32u32 + msg.body_len
     var w : u64 = 0u64
@@ -415,7 +452,11 @@ func DecodeActorSendPlaintextFromBuffer
     buf : borrow! io.BufferCap
     offset : u32
 yields (u16, ActorSendFrame)
-    if (offset > buf.byte_length) or ((buf.byte_length - offset) < 40u32) then
+    if offset > buf.byte_length then
+        ret (0x8304u16, EmptyActorSendFrame())
+    end
+    let avail = buf.byte_length - offset
+    if avail < 40u32 then
         ret (0x8304u16, EmptyActorSendFrame())
     end
     let tf = buf.LoadU32(offset = offset)
@@ -428,7 +469,10 @@ yields (u16, ActorSendFrame)
         ret (0x830Cu16, EmptyActorSendFrame())
     end
     let inner_len = buf.LoadU32(offset = offset + 4u32)
-    if (inner_len < 32u32) or (inner_len > ((buf.byte_length - offset) - 8u32)) then
+    if inner_len < 32u32 then
+        ret (0x8304u16, EmptyActorSendFrame())
+    end
+    if inner_len > (avail - 8u32) then
         ret (0x8304u16, EmptyActorSendFrame())
     end
     let blen = inner_len - 32u32
@@ -473,9 +517,22 @@ func EncodeBlockTransferToBuffer
     hjob_src_buf : borrow! io.BufferCap
     copy_hjob_bytes : bool
 yields u32
+    if offset > buf.byte_length then
+        ret 0u32
+    end
+    let avail = buf.byte_length - offset
+    if avail < 56u32 then
+        ret 0u32
+    end
     var data_bytes : u32 = 0u32
     if copy_hjob_bytes then
         data_bytes = blk.total_bytes
+        if data_bytes > hjob_src_buf.byte_length then
+            ret 0u32
+        end
+    end
+    if data_bytes > (avail - 56u32) then
+        ret 0u32
     end
     let inner_len = 48u32 + data_bytes
     var w : u64 = 0u64
@@ -503,7 +560,11 @@ func DecodeBlockTransferFromBuffer
     buf : borrow! io.BufferCap
     offset : u32
 yields (u16, BlockTransferFrame)
-    if (offset > buf.byte_length) or ((buf.byte_length - offset) < 56u32) then
+    if offset > buf.byte_length then
+        ret (0x8304u16, EmptyBlockTransferFrame())
+    end
+    let avail = buf.byte_length - offset
+    if avail < 56u32 then
         ret (0x8304u16, EmptyBlockTransferFrame())
     end
     let tf = buf.LoadU32(offset = offset)
@@ -516,7 +577,10 @@ yields (u16, BlockTransferFrame)
         ret (0x830Cu16, EmptyBlockTransferFrame())
     end
     let inner_len = buf.LoadU32(offset = offset + 4u32)
-    if (inner_len < 48u32) or (inner_len > ((buf.byte_length - offset) - 8u32)) then
+    if inner_len < 48u32 then
+        ret (0x8304u16, EmptyBlockTransferFrame())
+    end
+    if inner_len > (avail - 8u32) then
         ret (0x8304u16, EmptyBlockTransferFrame())
     end
     let blk = BlockTransferFrame with
@@ -529,7 +593,7 @@ yields (u16, BlockTransferFrame)
     ret (0u16, blk)
 end
 
-// NAT traversal & encrypted relay envelope codecs: RelayBind (0x0006), RelayForward (0x0005), HolePunchProbe (0x0004).
+// NAT traversal & encrypted relay envelope codecs: EndpointObserve (0x0003), HolePunchProbe (0x0004), RelayForward (0x0005), RelayBind (0x0006).
 struct RelayEnvelope
 has
     frame_type : u16
@@ -560,15 +624,29 @@ func EncodeRelayEnvelopeToBuffer
     opaque_src_buf : borrow! io.BufferCap
     copy_opaque : bool
 yields (u16, u32)
-    if (env.frame_type != 0x0004u16) and ((env.frame_type != 0x0005u16) and (env.frame_type != 0x0006u16)) then
+    if ((env.frame_type != 0x0003u16) and (env.frame_type != 0x0004u16)) and ((env.frame_type != 0x0005u16) and (env.frame_type != 0x0006u16)) then
         ret (0x8304u16, 0u32)
     end
     if (env.frame_type == 0x0005u16) and (env.hop_limit == 0u8) then
         ret (0x8305u16, 0u32)
     end
+    if offset > buf.byte_length then
+        ret (0x8304u16, 0u32)
+    end
+    let avail = buf.byte_length - offset
+    if avail < 56u32 then
+        ret (0x8304u16, 0u32)
+    end
     var copy_len : u32 = 0u32
     if copy_opaque then
         copy_len = env.opaque_len
+        if copy_len > opaque_src_buf.byte_length then
+            ret (0x8304u16, 0u32)
+        end
+    end
+    let max_payload = avail - 56u32
+    if copy_len > max_payload then
+        ret (0x8304u16, 0u32)
     end
     let inner_len = 48u32 + copy_len
     var w : u64 = 0u64
@@ -581,7 +659,7 @@ yields (u16, u32)
     w = w.BitOr(other = buf.StoreU32(offset = offset + 52u32, value = port_hop))
     if copy_opaque then
         var i : u32 = 0u32
-        while i < env.opaque_len do
+        while i < copy_len do
             let b = opaque_src_buf.LoadU8(offset = i)
             w = w.BitOr(other = buf.StoreU8(offset = (offset + 56u32) + i, value = b))
             i = i + 1u32
@@ -597,20 +675,27 @@ func DecodeRelayEnvelopeFromBuffer
     buf : borrow! io.BufferCap
     offset : u32
 yields (u16, RelayEnvelope)
-    if (offset > buf.byte_length) or ((buf.byte_length - offset) < 56u32) then
+    if offset > buf.byte_length then
+        ret (0x8304u16, EmptyRelayEnvelope())
+    end
+    let avail = buf.byte_length - offset
+    if avail < 56u32 then
         ret (0x8304u16, EmptyRelayEnvelope())
     end
     let tf = buf.LoadU32(offset = offset)
     let ftype = tf.BitAnd(other = 0xFFFFu32).ToU16()
     let fflags = tf.Shr(bits = 16u32).ToU16()
-    if (ftype != 0x0004u16) and ((ftype != 0x0005u16) and (ftype != 0x0006u16)) then
+    if ((ftype != 0x0003u16) and (ftype != 0x0004u16)) and ((ftype != 0x0005u16) and (ftype != 0x0006u16)) then
         ret (0x8304u16, EmptyRelayEnvelope())
     end
     if fflags != 0u16 then
         ret (0x830Cu16, EmptyRelayEnvelope())
     end
     let inner_len = buf.LoadU32(offset = offset + 4u32)
-    if (inner_len < 48u32) or (inner_len > ((buf.byte_length - offset) - 8u32)) then
+    if inner_len < 48u32 then
+        ret (0x8304u16, EmptyRelayEnvelope())
+    end
+    if inner_len > (avail - 8u32) then
         ret (0x8304u16, EmptyRelayEnvelope())
     end
     let port_hop = buf.LoadU32(offset = offset + 52u32)
@@ -681,10 +766,16 @@ yields (u16, u32)
     if hdr.payload_len.ToU32() != pt_len then
         ret (0x8304u16, 0u32)
     end
-    if (pt_offset > plaintext_buf.byte_length) or (pt_len > (plaintext_buf.byte_length - pt_offset)) then
+    if pt_offset > plaintext_buf.byte_length then
         ret (0x8304u16, 0u32)
     end
-    if (crypto_in_buf.byte_length < 84u32) or (pt_len > (crypto_in_buf.byte_length - 84u32)) then
+    if pt_len > (plaintext_buf.byte_length - pt_offset) then
+        ret (0x8304u16, 0u32)
+    end
+    if crypto_in_buf.byte_length < 84u32 then
+        ret (0x8304u16, 0u32)
+    end
+    if pt_len > (crypto_in_buf.byte_length - 84u32) then
         ret (0x8304u16, 0u32)
     end
     var w : u64 = hjob.WriteHash256ToBuffer(buf = borrow! crypto_in_buf, offset = 0u32, h = key)
@@ -720,7 +811,13 @@ yields (u16, u32)
     if ct_and_tag_len != (hdr.payload_len.ToU32() + 16u32) then
         ret (0x8304u16, 0u32)
     end
-    if (ct_and_tag_len > crypto_out_buf.byte_length) or ((nic_tx_buf.byte_length < 32u32) or (ct_and_tag_len > (nic_tx_buf.byte_length - 32u32))) then
+    if ct_and_tag_len > crypto_out_buf.byte_length then
+        ret (0x8304u16, 0u32)
+    end
+    if nic_tx_buf.byte_length < 32u32 then
+        ret (0x8304u16, 0u32)
+    end
+    if ct_and_tag_len > (nic_tx_buf.byte_length - 32u32) then
         ret (0x8304u16, 0u32)
     end
     let st = EncodeFlipHeaderToBuffer(buf = borrow! nic_tx_buf, offset = 0u32, hdr = hdr)
@@ -749,7 +846,11 @@ func BuildChaChaOpenInputFromNicBuffer
     nic_rx_buf : borrow! io.BufferCap
     rx_offset : u32
 yields (u16, FlipWireHeader, u32)
-    if (rx_offset > nic_rx_buf.byte_length) or ((nic_rx_buf.byte_length - rx_offset) < 48u32) then
+    if rx_offset > nic_rx_buf.byte_length then
+        ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
+    end
+    let rx_avail = nic_rx_buf.byte_length - rx_offset
+    if rx_avail < 48u32 then
         ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
     end
     let (hdr_st, hdr) = DecodeFlipHeaderFromBuffer(buf = borrow! nic_rx_buf, offset = rx_offset)
@@ -761,10 +862,13 @@ yields (u16, FlipWireHeader, u32)
     end
     let ct_len = hdr.payload_len.ToU32()
     let wire_len = (32u32 + ct_len) + 16u32
-    if wire_len > (nic_rx_buf.byte_length - rx_offset) then
+    if wire_len > rx_avail then
         ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
     end
-    if (crypto_in_buf.byte_length < 52u32) or (wire_len > (crypto_in_buf.byte_length - 52u32)) then
+    if crypto_in_buf.byte_length < 52u32 then
+        ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
+    end
+    if wire_len > (crypto_in_buf.byte_length - 52u32) then
         ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
     end
     var w : u64 = hjob.WriteHash256ToBuffer(buf = borrow! crypto_in_buf, offset = 0u32, h = key)

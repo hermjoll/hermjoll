@@ -16,6 +16,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\os-native\boot-image\Hermjoll.Native.BootImage\Hermjoll.Native.BootImage.csproj" />
     <ProjectReference Include="..\..\..\os\desktop\Hermjoll.NativeDesktop\Hermjoll.NativeDesktop.csproj" />
+    <ProjectReference Include="..\..\..\os\relay\Hermjoll.FlipRelay\Hermjoll.FlipRelay.csproj" />
     <ProjectReference Include="..\..\..\benchmarks\harness\Hermjoll.Benchmarks.Harness\Hermjoll.Benchmarks.Harness.csproj" />
   </ItemGroup>
 </Project>

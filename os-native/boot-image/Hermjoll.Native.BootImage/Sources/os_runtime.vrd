@@ -85,6 +85,7 @@ func RamHgalOff yields u32 ret 1024u32 end             // 2048B HGAL snapshot (a
 func RamLiveCodeSrcOff yields u32 ret 3072u32 end      // 512B Live Verdandi Code source
 func RamFlipPeersOff yields u32 ret 4096u32 end        // 4 peers * 320B = 1280B
 func FlipPeerSlotStride yields u32 ret 320u32 end
+func RamNatTelemetryOff yields u32 ret 5376u32 end     // 64B live WAN/NAT & relay telemetry (wiped on lock!)
 func RamVaultStateOff yields u32 ret 8192u32 end       // 128B VaultGate state
 func RamConfirmPassOff yields u32 ret 9216u32 end      // 256B volatile confirm-passphrase buffer (zeroized everywhere!)
 func RamSearchInputOff yields u32 ret 9472u32 end      // 32B non-secret Flow B search text
@@ -112,6 +113,9 @@ func TrigNetSendActorMsg yields i32 ret 4 end
 func TrigNetPushHjob yields i32 ret 5 end
 func TrigSetLiveCodeSrc yields i32 ret 6 end
 func TrigProvisionOfflineIntroHash yields i32 ret 7 end
+func TrigNetEndpointObserve yields i32 ret 8 end
+func TrigNetHolePunch yields i32 ret 9 end
+func TrigNetRelayForward yields i32 ret 10 end
 
 // Hardware descriptor offsets in event_buf[0..256]
 func DescVpW yields u32 ret 0u32 end
@@ -131,6 +135,12 @@ func DescTickSeq yields u32 ret 132u32 end
 func DescNicHwAddr yields u32 ret 136u32 end
 func DescNicRxCount yields u32 ret 144u32 end
 func DescTileCount yields u32 ret 148u32 end
+func DescNicUnderlayFlags yields u32 ret 152u32 end
+func DescNicReflexiveIpv4 yields u32 ret 156u32 end
+func DescNicReflexivePortRelays yields u32 ret 160u32 end
+func DescNicDirectPromotions yields u32 ret 164u32 end
+func DescNicRelayedFrames yields u32 ret 168u32 end
+func DescNicDirectFrames yields u32 ret 172u32 end
 
 // ============================================================================
 // Interaction-Net Strict Causal Leaf-Forcing & Buffer Zeroization Helpers
@@ -1716,6 +1726,9 @@ yields mut frouter.FlipPeerTable
             pt.replay_w3[idx] = ram.LoadU64(offset = off + 256u32)
             pt.causal_buf_mask[idx] = ram.LoadU64(offset = off + 264u32)
             pt.delivered_msgs[idx] = ram.LoadU64(offset = off + 272u32)
+            pt.direct_reachable[idx] = ram.LoadU32(offset = off + 280u32).ToU8()
+            pt.relay_peer_idx[idx] = ram.LoadI32(offset = off + 284u32)
+            pt.pending_punch_nonce[idx] = ram.LoadU64(offset = off + 288u32)
             cnt = cnt + 1u32
         end
         i = i + 1
@@ -1767,6 +1780,9 @@ yields u64
             w = w.BitOr(other = ram.StoreU64(offset = off + 256u32, value = pt.replay_w3[i]))
             w = w.BitOr(other = ram.StoreU64(offset = off + 264u32, value = pt.causal_buf_mask[i]))
             w = w.BitOr(other = ram.StoreU64(offset = off + 272u32, value = pt.delivered_msgs[i]))
+            w = w.BitOr(other = ram.StoreU32(offset = off + 280u32, value = pt.direct_reachable[i].ToU32()))
+            w = w.BitOr(other = ram.StoreI32(offset = off + 284u32, value = pt.relay_peer_idx[i]))
+            w = w.BitOr(other = ram.StoreU64(offset = off + 288u32, value = pt.pending_punch_nonce[i]))
         else
             w = w.BitOr(other = ram.StoreU32(offset = off + 0u32, value = 0u32))
         end
@@ -3248,6 +3264,7 @@ yields u64
         let src_hw = net_rx_io.LoadU64(offset = slot_off + 0u32)
         let proto = net_rx_io.LoadU32(offset = slot_off + 8u32).BitAnd(other = 0xFFFFu32).ToU16()
         let plen = net_rx_io.LoadU32(offset = slot_off + 8u32).Shr(bits = 16u32).ToU16()
+        let rx_path_kind = net_rx_io.LoadU32(offset = slot_off + 12u32).BitAnd(other = 0xFFFFu32)
         let pay_off = slot_off + 16u32
 
         // Public FLIP Mesh Persona Discovery (HPQ1/HPA1) & Encrypted Vault Fetch (HVF1/HVR1) run even while locked!
@@ -3328,6 +3345,13 @@ yields u64
                             let (ist, pidx, _) = pt.IngestHdp2Beacon(beacon = beacon)
                             if (ist == 0u16) and ((pidx >= 0) and (pidx < 4)) then
                                 let p_state = pt.GetSessionState(peer_idx = pidx)
+                                if (p_state != 2u8) or (src_hw == pt.GetPeerHwAddr(peer_idx = pidx)) then
+                                    if rx_path_kind == 1u32 then
+                                        pt.direct_reachable[pidx] = 1u8
+                                    elsif rx_path_kind == 2u32 then
+                                        pt.direct_reachable[pidx] = 0u8
+                                    end
+                                end
                                 let lower_node = IsNodeIdLess(a = local_node, b = beacon.node_id)
                                 var should_init : bool = false
                                 if p_state == frouter.StateUnauthenticated() then
@@ -3681,6 +3705,11 @@ yields u64
                                                     let cm_st = pt.CommitReplayWindow(peer_idx = pidx, packet_seq = hdr.packet_seq)
                                                     if cm_st == 0u16 then
                                                         sess_ok = true
+                                                        if rx_path_kind == 1u32 then
+                                                            pt.direct_reachable[pidx] = 1u8
+                                                        elsif rx_path_kind == 2u32 then
+                                                            pt.direct_reachable[pidx] = 0u8
+                                                        end
                                                         let inner_type = net_crypto_io.LoadU32(offset = pt_out_off).BitAnd(other = 0xFFFFu32).ToU16()
                                                         if inner_type == fcodec.InnerActorSend() then
                                                             if hdr.payload_len >= 48u16 then
@@ -3746,6 +3775,57 @@ yields u64
                                                                     end
                                                                 end
                                                             end
+                                                        elsif inner_type == fcodec.InnerEndpointObserve() then
+                                                            let plen_u32 = hdr.payload_len.ToU32()
+                                                            if plen_u32 >= 56u32 then
+                                                                let max_env_opaque = plen_u32 - 56u32
+                                                                let (est, env) = fcodec.DecodeRelayEnvelopeFromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off)
+                                                                if est == 0u16 then
+                                                                    if max_env_opaque >= env.opaque_len then
+                                                                        let rec_st = pt.RecordEndpointObserve(ipv4 = env.candidate_ipv4, port = env.candidate_port)
+                                                                        if rec_st == 0u16 then
+                                                                            rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 4u32, value = env.candidate_ipv4))
+                                                                            rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 8u32, value = env.candidate_port.ToU32()))
+                                                                            rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 32u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 32u32).AddWrap(other = 1u32)))
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        elsif inner_type == fcodec.InnerHolePunchProbe() then
+                                                            let plen_u32 = hdr.payload_len.ToU32()
+                                                            if plen_u32 >= 56u32 then
+                                                                let max_env_opaque = plen_u32 - 56u32
+                                                                let (hst2, env) = fcodec.DecodeRelayEnvelopeFromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off)
+                                                                if hst2 == 0u16 then
+                                                                    if (max_env_opaque >= env.opaque_len) and (env.nonce_or_lease != 0u64) then
+                                                                        rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 36u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 36u32).AddWrap(other = 1u32)))
+                                                                        let pr_st = pt.PromoteDirectPath(target_peer_idx = pidx, verified_probe_nonce = env.nonce_or_lease)
+                                                                        if pr_st == 0u16 then
+                                                                            rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 44u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 44u32).AddWrap(other = 1u32)))
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        elsif inner_type == fcodec.InnerRelayForward() then
+                                                            let plen_u32 = hdr.payload_len.ToU32()
+                                                            if plen_u32 >= 56u32 then
+                                                                let max_env_opaque = plen_u32 - 56u32
+                                                                let (rst, env) = fcodec.DecodeRelayEnvelopeFromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off)
+                                                                if rst == fcodec.ErrCodecHopLimitZero() then
+                                                                    rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 28u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 28u32).AddWrap(other = 1u32)))
+                                                                    rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 280u32, value = ram.LoadU32(offset = 280u32) + 1u32))
+                                                                elsif rst == 0u16 then
+                                                                    if max_env_opaque >= env.opaque_len then
+                                                                        let (rt_st, _, _, _) = pt.RouteRelayForward(src_peer_idx = pidx, env = env)
+                                                                        if rt_st == frouter.ErrHopLimitExceeded() then
+                                                                            rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 28u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 28u32).AddWrap(other = 1u32)))
+                                                                            rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 280u32, value = ram.LoadU32(offset = 280u32) + 1u32))
+                                                                        elsif rt_st == 0u16 then
+                                                                            rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 40u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 40u32).AddWrap(other = 1u32)))
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 else
@@ -3760,6 +3840,9 @@ yields u64
                                 rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 280u32, value = ram.LoadU32(offset = 280u32) + 1u32))
                             end
                         end
+                    elsif hst == fcodec.ErrCodecHopLimitZero() then
+                        rx_w = rx_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 28u32, value = ram.LoadU32(offset = RamNatTelemetryOff() + 28u32).AddWrap(other = 1u32)))
+                        rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 280u32, value = ram.LoadU32(offset = 280u32) + 1u32))
                     end
                 end
             end
@@ -3975,6 +4058,151 @@ yields u64
                     end
                 end
             end
+        end
+    end
+    let sv_w = SaveFlipTableToRam(ram = ram, pt = pt)
+    ret w.BitOr(other = sv_w)
+end
+
+// Sends an authenticated InnerEndpointObserve (0x0003) frame over the first established PQ-FLIP session.
+func HandleFlipSendEndpointObserve
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    ipv4_arg : u32
+    port_arg : u16
+    u64_arg : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    var pt = LoadFlipTableFromRam(ram = ram)
+    var w : u64 = 0u64
+    let pidx = FindFirstEstablishedPeer(pt = pt)
+    if pidx >= 0 then
+        let env = fcodec.RelayEnvelope with
+            frame_type = fcodec.InnerEndpointObserve()
+            target_node_id = ReadLocalNodeId(ram = ram)
+            nonce_or_lease = u64_arg
+            candidate_ipv4 = ipv4_arg
+            candidate_port = port_arg
+            hop_limit = 1u8
+            opaque_len = 0u32
+        end
+        let pt_off : u32 = 4096u32
+        let (est, pt_len) = fcodec.EncodeRelayEnvelopeToBuffer(
+            buf = borrow! net_crypto_io,
+            offset = pt_off,
+            env = env,
+            opaque_src_buf = borrow! net_tx_io,
+            copy_opaque = false)
+        if (est == 0u16) and (pt_len > 0u32) then
+            let tx_st = EncryptAndSendFlipSessionPacket(
+                nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                pt = borrow! pt, peer_idx = pidx, pt_len = pt_len, allocate_causal = false,
+                net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+            w = w.BitOr(other = tx_st.ToU64())
+        end
+    end
+    let sv_w = SaveFlipTableToRam(ram = ram, pt = pt)
+    ret w.BitOr(other = sv_w)
+end
+
+// Arms a local HolePunch challenge nonce (mode==0) OR emits an authenticated InnerHolePunchProbe (0x0004) (mode==1).
+func HandleFlipHolePunchTrigger
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    mode : i32
+    u64_arg : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    var pt = LoadFlipTableFromRam(ram = ram)
+    var w : u64 = 0u64
+    let pidx = FindFirstEstablishedPeer(pt = pt)
+    if pidx >= 0 then
+        if mode == 0 then
+            pt.direct_reachable[pidx] = 0u8
+            let i_st = pt.InitiateHolePunch(target_peer_idx = pidx, punch_nonce = u64_arg)
+            w = w.BitOr(other = i_st.ToU64())
+        elsif mode == 1 then
+            let env = fcodec.RelayEnvelope with
+                frame_type = fcodec.InnerHolePunchProbe()
+                target_node_id = ReadLocalNodeId(ram = ram)
+                nonce_or_lease = u64_arg
+                candidate_ipv4 = 0x7F00_0001u32
+                candidate_port = 4318u16
+                hop_limit = 1u8
+                opaque_len = 0u32
+            end
+            let pt_off : u32 = 4096u32
+            let (est, pt_len) = fcodec.EncodeRelayEnvelopeToBuffer(
+                buf = borrow! net_crypto_io,
+                offset = pt_off,
+                env = env,
+                opaque_src_buf = borrow! net_tx_io,
+                copy_opaque = false)
+            if (est == 0u16) and (pt_len > 0u32) then
+                let tx_st = EncryptAndSendFlipSessionPacket(
+                    nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                    pt = borrow! pt, peer_idx = pidx, pt_len = pt_len, allocate_causal = false,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+                w = w.BitOr(other = tx_st.ToU64())
+            end
+        end
+    end
+    let sv_w = SaveFlipTableToRam(ram = ram, pt = pt)
+    ret w.BitOr(other = sv_w)
+end
+
+// Emits an authenticated InnerRelayForward (0x0005) packet with caller-specified hop_limit (supports hop_limit==0 negative control!).
+func HandleFlipSendRelayForward
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    hop_limit : u8
+    u64_arg : u64
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    var pt = LoadFlipTableFromRam(ram = ram)
+    var w : u64 = 0u64
+    let pidx = FindFirstEstablishedPeer(pt = pt)
+    if pidx >= 0 then
+        let pt_off : u32 = 4096u32
+        let opaque_len : u32 = 16u32
+        let inner_len = 48u32 + opaque_len
+        var wf : u64 = 0u64
+        wf = wf.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 0u32, value = fcodec.InnerRelayForward().ToU32()))
+        wf = wf.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 4u32, value = inner_len))
+        wf = wf.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! net_crypto_io, offset = pt_off + 8u32, h = ReadLocalNodeId(ram = ram)))
+        wf = wf.BitOr(other = net_crypto_io.StoreU64(offset = pt_off + 40u32, value = u64_arg))
+        wf = wf.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 48u32, value = 0x7F00_0001u32))
+        let port_hop = 4318u32.BitOr(other = hop_limit.ToU32().Shl(bits = 16u32))
+        wf = wf.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 52u32, value = port_hop))
+        wf = wf.BitOr(other = net_crypto_io.StoreU64(offset = pt_off + 56u32, value = u64_arg))
+        wf = wf.BitOr(other = net_crypto_io.StoreU64(offset = pt_off + 64u32, value = 0x524C_5946_5744_0001u64))
+        if wf == 0u64 then
+            let tx_st = EncryptAndSendFlipSessionPacket(
+                nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                pt = borrow! pt, peer_idx = pidx, pt_len = 8u32 + inner_len, allocate_causal = false,
+                net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+            w = w.BitOr(other = tx_st.ToU64())
         end
     end
     let sv_w = SaveFlipTableToRam(ram = ram, pt = pt)
@@ -4960,6 +5188,7 @@ yields u64
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamTransientUxOff(), length = 64u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamHgalOff(), length = 2048u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamFlipPeersOff(), length = 1280u32))
+        wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamNatTelemetryOff(), length = 64u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = 136u32, length = 72u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = 32u32, length = 32u32))
         wipe_w = wipe_w.BitOr(other = ram.FillZero(offset = RamRemoteRosterOff(), length = 1280u32))
@@ -6520,12 +6749,30 @@ yields u64
         end
     end
 
-    // Refresh live System Network/Machine telemetry (NIC hardware address + monotonic chip ops tick counter) while unlocked!
+    // Refresh live System Network/Machine telemetry (NIC hardware address, WAN/NAT underlay status, & chip ops counter) while unlocked!
     if (not scene.vault_locked) and ((tick_w == 0u64) or (tick_w != 0u64)) then
         let cur_ops = ram.LoadU32(offset = ir.RamSysUiOff() + 48u32)
         tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 48u32, value = cur_ops.AddWrap(other = 1u32)))
         tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 40u32, value = nic_hw_addr.ToU32()))
         tick_w = tick_w.BitOr(other = ram.StoreU32(offset = ir.RamSysUiOff() + 44u32, value = nic_hw_addr.Shr(bits = 32u32).ToU32()))
+        let ul_flags = ev_buf.LoadU32(offset = DescNicUnderlayFlags())
+        let ul_ipv4 = ev_buf.LoadU32(offset = DescNicReflexiveIpv4())
+        let ul_pr = ev_buf.LoadU32(offset = DescNicReflexivePortRelays())
+        let ul_promos = ev_buf.LoadU32(offset = DescNicDirectPromotions())
+        let ul_relayed = ev_buf.LoadU32(offset = DescNicRelayedFrames())
+        let ul_direct = ev_buf.LoadU32(offset = DescNicDirectFrames())
+        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 0u32, value = ul_flags))
+        if ul_ipv4 != 0u32 then
+            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 4u32, value = ul_ipv4))
+        end
+        let ul_port = ul_pr.BitAnd(other = 0xFFFFu32)
+        if ul_port != 0u32 then
+            tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 8u32, value = ul_port))
+        end
+        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 12u32, value = ul_pr.Shr(bits = 16u32)))
+        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 16u32, value = ul_promos))
+        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 20u32, value = ul_relayed))
+        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = RamNatTelemetryOff() + 24u32, value = ul_direct))
     end
 
     // Read live ClockEdgeActor UTC JulianDate ONCE so Contacts messages & HUD share exact synchronized UTC time!
@@ -7127,6 +7374,33 @@ yields u64
                             ram = ram, ev_buf = ev_buf,
                             byte_len = a1.ToU32(), aux_off = a2.ToU32(), u64_arg = u64_arg))
                     end
+                end
+            elsif a0 == TrigNetEndpointObserve() then
+                if not scene.vault_locked then
+                    let eo_w = HandleFlipSendEndpointObserve(
+                        nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                        ipv4_arg = a1.ToU32(), port_arg = a2.ToU16(), u64_arg = u64_arg,
+                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                        net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id)
+                    tick_w = tick_w.BitOr(other = eo_w)
+                end
+            elsif a0 == TrigNetHolePunch() then
+                if not scene.vault_locked then
+                    let hp_w = HandleFlipHolePunchTrigger(
+                        nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                        mode = a1, u64_arg = u64_arg,
+                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                        net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id)
+                    tick_w = tick_w.BitOr(other = hp_w)
+                end
+            elsif a0 == TrigNetRelayForward() then
+                if not scene.vault_locked then
+                    let rf_w = HandleFlipSendRelayForward(
+                        nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                        hop_limit = a1.ToU8(), u64_arg = u64_arg,
+                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                        net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id)
+                    tick_w = tick_w.BitOr(other = rf_w)
                 end
             end
         end

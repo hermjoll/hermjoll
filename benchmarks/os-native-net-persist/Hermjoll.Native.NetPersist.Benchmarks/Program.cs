@@ -1,8 +1,12 @@
+using System.Diagnostics;
+using System.Net;
 using Hermjoll.Benchmarks.Harness;
+using Hermjoll.FlipRelay;
 using Hermjoll.Native.Network;
 using Hermjoll.Native.Persistence;
 using Laeradr.Isa.Model;
 using Laeradr.Peripherals.Bus;
+using Laeradr.Peripherals.Nic;
 using Laeradr.Peripherals.Storage;
 using Laeradr.Simulator;
 using Laeradr.Simulator.Scaled;
@@ -19,6 +23,8 @@ internal static class Program
             new NativeHjobDiskCommitScalingBenchmark(),
             new NativeFlipActorSendBspScalingBenchmark(),
             new NativeCheckpointRecoveryScalingBenchmark(),
+            new NativeFlipWanNatRelayScalingBenchmark(),
+            new HeadlessFlipRelayThroughputScalingBenchmark(),
         ];
 
         var results = ScalingBenchmarkRunner.RunAll(benchmarks);
@@ -695,6 +701,242 @@ internal static class Program
             }
 
             return (long)acc + (long)res.TotalInteractions;
+        }
+    }
+
+    /// <summary>
+    /// Scales native Verdandi <c>EndpointObserve</c>, <c>RelayForward</c> (<c>hop_limit</c> decrement + <c>hop_limit == 0</c> drop),
+    /// and authenticated <c>HolePunchProbe</c> direct-path promotion on <c>8x8</c> BSP <see cref="ChipSimulator"/> from 1x to 8x.
+    /// </summary>
+    private sealed class NativeFlipWanNatRelayScalingBenchmark : IScalingBenchmark
+    {
+        private sealed record NatBenchState(
+            ChipSimulator Sim,
+            uint BufCapTag,
+            uint BenchTplIdx,
+            BufferCap EnvBuf,
+            BufferCap OpaqueBuf);
+
+        private static readonly Lazy<LaeradrContainer> CompiledContainer = new(() =>
+        {
+            const string driver = """
+                import std/io as io
+                import persist/hjob_store as hjob
+                import net/flip_codec as codec
+                import net/flip_router as router
+
+                func BenchWanNatRelay
+                    env_buf : mut io.BufferCap
+                    op_buf : mut io.BufferCap
+                    rounds : i32
+                yields u64
+                    let tbl = router.NewFlipPeerTable()
+                    let nid_a = hjob.MakeHash256(w0 = 0xAA01u64, w1 = 1u64, w2 = 2u64, w3 = 3u64)
+                    let nid_b = hjob.MakeHash256(w0 = 0xBB02u64, w1 = 4u64, w2 = 5u64, w3 = 6u64)
+                    let (_, pa, _) = tbl.IngestHdp2Beacon(beacon = codec.Hdp2Beacon with node_id = nid_a, boot_count = 1u64, udp_port = 4318u16, capabilities = 3u32, hw_addr = 0xA001u64 end)
+                    let (_, pb, _) = tbl.IngestHdp2Beacon(beacon = codec.Hdp2Beacon with node_id = nid_b, boot_count = 1u64, udp_port = 4319u16, capabilities = 3u32, hw_addr = 0xB002u64 end)
+                    let k1 = hjob.MakeHash256(w0 = 11u64, w1 = 22u64, w2 = 33u64, w3 = 44u64)
+                    let k2 = hjob.MakeHash256(w0 = 55u64, w1 = 66u64, w2 = 77u64, w3 = 88u64)
+                    let _ = tbl.AcceptClientHello(peer_idx = pa, local_session_id = 1001u64, remote_session_id = 1002u64, client_boot_count = 1u64, sig_verified = true, tx_key = k1, rx_key = k2)
+                    let _ = tbl.AcceptClientHello(peer_idx = pb, local_session_id = 2001u64, remote_session_id = 2002u64, client_boot_count = 1u64, sig_verified = true, tx_key = k2, rx_key = k1)
+
+                    var acc : u64 = 0u64
+                    var i : i32 = 0
+                    while i < rounds do
+                        let nonce = 0x1000u64.AddWrap(other = i.ToU64())
+                        let eo = codec.RelayEnvelope with
+                            frame_type = codec.InnerEndpointObserve()
+                            target_node_id = nid_a
+                            nonce_or_lease = nonce
+                            candidate_ipv4 = 0xCB00_7101u32
+                            candidate_port = 4318u16
+                            hop_limit = 1u8
+                            opaque_len = 0u32
+                        end
+                        let (e1, _) = codec.EncodeRelayEnvelopeToBuffer(buf = borrow! env_buf, offset = 0u32, env = eo, opaque_src_buf = borrow! op_buf, copy_opaque = false)
+                        let (d1, dec_eo) = codec.DecodeRelayEnvelopeFromBuffer(buf = borrow! env_buf, offset = 0u32)
+                        let r1 = tbl.RecordEndpointObserve(ipv4 = dec_eo.candidate_ipv4, port = dec_eo.candidate_port)
+
+                        let fwd = codec.RelayEnvelope with
+                            frame_type = codec.InnerRelayForward()
+                            target_node_id = nid_b
+                            nonce_or_lease = nonce
+                            candidate_ipv4 = 0u32
+                            candidate_port = 0u16
+                            hop_limit = 1u8
+                            opaque_len = 16u32
+                        end
+                        let (e2, _) = codec.EncodeRelayEnvelopeToBuffer(buf = borrow! env_buf, offset = 0u32, env = fwd, opaque_src_buf = borrow! op_buf, copy_opaque = true)
+                        let (d2, dec_fwd) = codec.DecodeRelayEnvelopeFromBuffer(buf = borrow! env_buf, offset = 0u32)
+                        let (rt_st, _, nh, _) = tbl.RouteRelayForward(src_peer_idx = pa, env = dec_fwd)
+
+                        let zero_fwd = codec.RelayEnvelope with frame_type = codec.InnerRelayForward(), target_node_id = nid_b, nonce_or_lease = nonce, candidate_ipv4 = 0u32, candidate_port = 0u16, hop_limit = 0u8, opaque_len = 16u32 end
+                        let (z_st, _, _, _) = tbl.RouteRelayForward(src_peer_idx = pa, env = zero_fwd)
+
+                        let b_st = tbl.BindRelayPath(target_peer_idx = pa, relay_idx = pb)
+                        let i_st = tbl.InitiateHolePunch(target_peer_idx = pa, punch_nonce = nonce)
+                        let p_st = tbl.PromoteDirectPath(target_peer_idx = pa, verified_probe_nonce = nonce)
+
+                        let ok_a = ((e1 == 0u16) and (d1 == 0u16)) and ((r1 == 0u16) and ((e2 == 0u16) and (d2 == 0u16)))
+                        let ok_b = ((rt_st == 0u16) and (nh == 0u8)) and ((z_st == 0x8305u16) and ((b_st == 0u16) and ((i_st == 0u16) and (p_st == 0u16))))
+                        if not (ok_a and ok_b) then
+                            let _ = env_buf.Release()
+                            let _ = op_buf.Release()
+                            ret 0xFFFF_FFFF_FFFF_FFFFu64
+                        end
+                        acc = acc.AddWrap(other = 1u64)
+                        i = i + 1
+                    end
+                    let _ = env_buf.Release()
+                    let _ = op_buf.Release()
+                    ret acc
+                end
+
+                func Main yields u16 ret 0u16 end
+                """;
+
+            var linked = NativeNetworkCatalog.CompileAndLinkWithNetwork(
+                driver,
+                driverNamespace: "nat_relay_bench",
+                extraRootTemplates: ["Main", "BenchWanNatRelay", "BufferCap__Release"]);
+            return linked.Container!;
+        });
+
+        public ScalingBenchmarkSpec Spec { get; } = new(
+            Name: "os-native-flip-wan-nat-relay",
+            BaseSize: 2,
+            WarmupIterations: 4,
+            MeasuredIterations: 9);
+
+        public object Prepare(int size)
+        {
+            var container = CompiledContainer.Value;
+            var sim = new ChipSimulator(
+                container,
+                SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 10_000_000, enableSpilling: false, validateContainer: false));
+            var bus = new PeripheralBus(sim);
+            if (!bus.Buffers.TryAllocate(0, 256, CapPermissions.Read | CapPermissions.Write, 65536, out var envBuf, out _)
+                || !bus.Buffers.TryAllocate(0, 64, CapPermissions.Read | CapPermissions.Write, 65536, out var opBuf, out _))
+            {
+                throw new InvalidOperationException("Failed to allocate NAT relay benchmark buffers.");
+            }
+
+            return new NatBenchState(
+                sim,
+                FindStructTagId(container, "BufferCap__Release"),
+                FindTemplate(container, "BenchWanNatRelay"),
+                envBuf,
+                opBuf);
+        }
+
+        public long Run(int size, object? state)
+        {
+            var s = (NatBenchState)state!;
+            var tile0 = s.Sim.GetTile(0);
+            tile0.ResetTileGraph();
+            var args = PackTuple(tile0, [
+                BuildBufferCapArg(s.Sim, s.BufCapTag, s.EnvBuf),
+                BuildBufferCapArg(s.Sim, s.BufCapTag, s.OpaqueBuf),
+                tile0.AllocateImmU32Node((uint)size),
+            ]);
+            tile0.LoadTemplateWithRoots(s.BenchTplIdx, [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+
+            var res = s.Sim.RunParallel(maxSteps: 10_000_000, epochBatchSize: 256);
+            if (!res.ReachedNormalForm)
+            {
+                throw new InvalidOperationException("Native WAN NAT relay benchmark did not reach normal form.");
+            }
+
+            var acc = s.Sim.ReadRootValue(0).AsU64();
+            if (acc != (ulong)size)
+            {
+                throw new InvalidOperationException($"Native WAN NAT relay benchmark mismatch: expected {size}, got {acc}.");
+            }
+
+            return (long)acc + (long)res.TotalInteractions;
+        }
+    }
+
+    /// <summary>
+    /// Scales headless zero-trust <see cref="FlipRelayServer"/> routing (<c>EndpointObserve</c>, <c>PunchCoordinate</c>,
+    /// and opaque <c>RelayForward</c> forwarding across <c>size</c> peers &amp; datagrams) from 1x to 8x.
+    /// </summary>
+    private sealed class HeadlessFlipRelayThroughputScalingBenchmark : IScalingBenchmark
+    {
+        private sealed class RelayBenchState : IDisposable
+        {
+            public required FlipRelayServer Server { get; init; }
+            public required IPEndPoint[] PeerEndPoints { get; init; }
+            public required byte[][] ObservePackets { get; init; }
+            public required byte[][] PunchPackets { get; init; }
+            public required byte[][] ForwardPackets { get; init; }
+
+            public void Dispose() => Server.Dispose();
+        }
+
+        public ScalingBenchmarkSpec Spec { get; } = new(
+            Name: "headless-flip-relay-routing",
+            BaseSize: 256,
+            WarmupIterations: 4,
+            MeasuredIterations: 9);
+
+        public object Prepare(int size)
+        {
+            var server = new FlipRelayServer(new FlipRelayOptions
+            {
+                BindAddress = IPAddress.Loopback,
+                ListenUdpPort = 0,
+                HopLimit = 1,
+                MaxPeers = Math.Max(4096, size * 2),
+                MaxPeerKbps = 1_000_000,
+                MetricsEndPoint = null,
+            });
+
+            var eps = new IPEndPoint[size];
+            var observes = new byte[size][];
+            var punches = new byte[size][];
+            var forwards = new byte[size][];
+            var opaque = new byte[256];
+            for (var i = 0; i < size; i++)
+            {
+                var hw = 0x0248_4A00_0010_0000UL + (ulong)(i + 1);
+                var dstHw = 0x0248_4A00_0010_0000UL + (ulong)(((i + 1) % size) + 1);
+                eps[i] = new IPEndPoint(IPAddress.Loopback, 20_000 + (i % 40_000));
+                observes[i] = UdpRelayProtocol.EncodeEndpointObserve(hw, (ulong)(i + 1));
+                punches[i] = UdpRelayProtocol.EncodePunchRequest(hw, dstHw, (ulong)(i + 100));
+                new NicFrameHeader(dstHw, hw, NicProtocolTags.Flip, (ushort)(opaque.Length - NicFrameHeader.ByteSize), NicFrameAttributes.None).WriteTo(opaque);
+                forwards[i] = UdpRelayProtocol.EncodeRelayForward(1, hw, dstHw, opaque);
+            }
+
+            return new RelayBenchState
+            {
+                Server = server,
+                PeerEndPoints = eps,
+                ObservePackets = observes,
+                PunchPackets = punches,
+                ForwardPackets = forwards,
+            };
+        }
+
+        public long Run(int size, object? state)
+        {
+            var s = (RelayBenchState)state!;
+            long emittedBytes = 0;
+            void Sink(byte[] bytes, IPEndPoint _, int __) => emittedBytes += bytes.Length;
+
+            var now = Stopwatch.GetTimestamp();
+            for (var i = 0; i < size; i++)
+            {
+                s.Server.ProcessDatagram(s.ObservePackets[i], s.PeerEndPoints[i], 0, Sink, now);
+            }
+
+            for (var i = 0; i < size; i++)
+            {
+                s.Server.ProcessDatagram(s.PunchPackets[i], s.PeerEndPoints[i], 0, Sink, now);
+                s.Server.ProcessDatagram(s.ForwardPackets[i], s.PeerEndPoints[i], 0, Sink, now);
+            }
+
+            return emittedBytes;
         }
     }
 }

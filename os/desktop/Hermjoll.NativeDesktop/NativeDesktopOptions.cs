@@ -17,6 +17,7 @@ public sealed class NativeDesktopOptions
     public const int PaddedTrustAnchorBytes = 2048;
 
     private readonly List<string> _peerEndPoints = [];
+    private readonly List<string> _relayEndPoints = [];
 
     public string BootImagePath { get; set; } = "hermjoll-os.hnbi";
 
@@ -29,6 +30,8 @@ public sealed class NativeDesktopOptions
     public int UdpPort { get; set; }
 
     public IReadOnlyList<string> PeerEndPoints => _peerEndPoints;
+
+    public IReadOnlyList<string> RelayEndPoints => _relayEndPoints;
 
     public bool Headless { get; set; }
 
@@ -74,6 +77,10 @@ public sealed class NativeDesktopOptions
                 case "--peer" when i + 1 < args.Length:
                     var peerRaw = RequireNonEmpty(args[++i], "--peer");
                     opts.AddPeerEndPoint(peerRaw);
+                    break;
+                case "--relay" when i + 1 < args.Length:
+                    var relayRaw = RequireNonEmpty(args[++i], "--relay");
+                    opts.AddRelayEndPoint(relayRaw);
                     break;
                 case "--headless":
                     opts.Headless = true;
@@ -148,6 +155,16 @@ public sealed class NativeDesktopOptions
     {
         var normalized = ValidatePeerEndPoint(peerEndPoint);
         _peerEndPoints.Add(normalized);
+    }
+
+    public void AddRelayEndPoint(string relayEndPoint)
+    {
+        if (!TryParsePeerEndPoint(relayEndPoint, out _, out _, out _, out var normalized))
+        {
+            throw new ArgumentException($"Invalid --relay endpoint '{relayEndPoint}' (expected <host:port> with port 1..65535).");
+        }
+
+        _relayEndPoints.Add(normalized);
     }
 
     /// <summary>
@@ -382,6 +399,6 @@ public sealed class NativeDesktopOptions
 
     public static string UsageText =>
         "Usage: Hermjoll.NativeDesktop --boot-image <path.hnbi> --trust-anchor <path.trust> " +
-        "[--disk-image <path.hdsk>] [--mesh 4x4|8x8|16x16] [--udp-port <port>] [--peer <host:port>] [--headless] " +
-        "[--headless-ticks <n>] [--record-replay <path>] [--replay <path>]";
+        "[--disk-image <path.hdsk>] [--mesh 4x4|8x8|16x16] [--udp-port <port>] [--peer <host:port>] " +
+        "[--relay <host:port>] [--headless] [--headless-ticks <n>] [--record-replay <path>] [--replay <path>]";
 }

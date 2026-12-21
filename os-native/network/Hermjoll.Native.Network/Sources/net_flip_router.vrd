@@ -80,6 +80,11 @@ has
     replay_rejects : u64
     relayed_packets : u64
     verified_blocks : u64
+    hop_limit_drops : u64
+    endpoint_observes : u64
+    direct_promotions : u64
+    observed_ipv4 : u32
+    observed_port : u16
 
     func PeerCount yields u32
         ret peer_count
@@ -747,8 +752,23 @@ has
         ret 0u16
     end
 
+    // Records an observed reflexive external (IPv4, UDP port) from EndpointObserve / EndpointReport (0x0003).
+    mut func RecordEndpointObserve
+        ipv4 : u32
+        port : u16
+    yields u16
+        if port == 0u16 then
+            ret 0x8304u16
+        end
+        observed_ipv4 = ipv4
+        observed_port = port
+        endpoint_observes = endpoint_observes.AddWrap(other = 1u64)
+        ret 0u16
+    end
+
     // Promotes a relayed peer back to direct path ONLY when Established AND presenting a matching
-    // verified authenticated HolePunchProbe challenge nonce (prevents unauthenticated route hijacking!).
+    // verified authenticated HolePunchProbe challenge nonce (prevents unauthenticated route hijacking!),
+    // strictly preserving local_session_ids and remote_session_ids (zero session reset!).
     mut func PromoteDirectPath
         target_peer_idx : i32
         verified_probe_nonce : u64
@@ -768,12 +788,13 @@ has
         pending_punch_nonce[target_peer_idx] = 0u64
         direct_reachable[target_peer_idx] = 1u8
         relay_peer_idx[target_peer_idx] = -1
+        direct_promotions = direct_promotions.AddWrap(other = 1u64)
         ret 0u16
     end
 
     // Zero-trust Relay forwarding decision: validates RelayForward frame_type (0x0005), non-empty opaque_len,
     // Established source & destination, non-self-loop routing (dst != src), decrements hop_limit
-    // (dropping hop_limit == 0 fail-closed!), and resolves destination peer's HW address!
+    // (dropping hop_limit == 0 fail-closed and incrementing hop_limit_drops!), and resolves destination peer's HW address!
     mut func RouteRelayForward
         src_peer_idx : i32
         env : codec.RelayEnvelope
@@ -788,10 +809,14 @@ has
             ret (0x8304u16, -1, 0u8, 0u64)
         end
         if env.hop_limit == 0u8 then
+            hop_limit_drops = hop_limit_drops.AddWrap(other = 1u64)
             ret (0x8305u16, -1, 0u8, 0u64)
         end
         let dst_idx = self.FindPeerByNodeId(node_id = env.target_node_id)
-        if (dst_idx < 0) or (states[dst_idx] != 2u8) then
+        if (dst_idx < 0) or (dst_idx >= 16) then
+            ret (0x8308u16, -1, 0u8, 0u64)
+        end
+        if (occupied[dst_idx] == 0u8) or (states[dst_idx] != 2u8) then
             ret (0x8308u16, -1, 0u8, 0u64)
         end
         if dst_idx == src_peer_idx then
@@ -843,6 +868,11 @@ func NewFlipPeerTable yields mut FlipPeerTable
         replay_rejects = 0u64
         relayed_packets = 0u64
         verified_blocks = 0u64
+        hop_limit_drops = 0u64
+        endpoint_observes = 0u64
+        direct_promotions = 0u64
+        observed_ipv4 = 0u32
+        observed_port = 0u16
     end
 end
 

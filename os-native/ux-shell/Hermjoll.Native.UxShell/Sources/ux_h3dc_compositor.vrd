@@ -3529,6 +3529,36 @@ yields None
     ret
 end
 
+// Draws a crisp 12x12 Atelier tri-state checkbox (SPEC-UX-INITIAL-GALLERY Section 4.4):
+//   0 (Unchecked)     -> bright ivory well + stone border ([ ])
+//   1 (Indeterminate) -> accent fill + centered horizontal dash ([-])
+//   2 (Checked)       -> accent fill + crisp diagonal checkmark ([x])
+func DrawTriStateCheckbox
+    w : borrow! H3dcWriter
+    pal : ThemePalette
+    x : i32
+    y : i32
+    state : u8
+yields None
+    if state == ir.CheckboxStateUnchecked() then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = 12, a3 = 12, rgba = pal.content_well, f0 = 2.5, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = 12, a3 = 12, rgba = pal.border, f0 = 2.5, f1 = 1.2, f2 = 0.0, f3 = 0.0)
+        ret
+    end
+    w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = 12, a3 = 12, rgba = pal.accent, f0 = 2.5, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    if state == ir.CheckboxStateIndeterminate() then
+        w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 3, a1 = y + 5, a2 = 6, a3 = 2, rgba = pal.btn_text, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        ret
+    end
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 2, a1 = y + 6, a2 = 2, a3 = 2, rgba = pal.btn_text, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 3, a1 = y + 7, a2 = 2, a3 = 2, rgba = pal.btn_text, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 4, a1 = y + 8, a2 = 2, a3 = 2, rgba = pal.btn_text, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 5, a1 = y + 7, a2 = 2, a3 = 2, rgba = pal.btn_text, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 6, a1 = y + 5, a2 = 2, a3 = 3, rgba = pal.btn_text, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = x + 8, a1 = y + 3, a2 = 2, a3 = 3, rgba = pal.btn_text, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    ret
+end
+
 // Live Option C Full-Height Contacts Compartment (390x520, 50/50 split, exact parity with ir.HitTestContactsSurface!).
 func DrawAppContactsAtelier
     w : borrow! H3dcWriter
@@ -3570,7 +3600,7 @@ yields None
     let off_act = ram_buf.LoadU32(offset = ir.RamContactsUiOff() + 48u32)
 
     let cview = ir.BuildContactsViewRows(ram = ram_buf, vis_persona_mask = vis_mask, filter_contact_id = filter_contact_id)
-    let mview = ir.BuildVisibleMessagesView(ram = ram_buf, visible_contact_mask = cview.visible_contact_mask, vis_persona_mask = vis_mask)
+    let mview = ir.BuildVisibleMessagesView(ram = ram_buf, visible_contact_mask = cview.checked_visible_contact_mask, vis_persona_mask = vis_mask)
 
     // 1. Top Half: Live Search Bar (x=12..378, y=36..58)
     let search_foc = is_focused and (focus_f == ir.ContactsFocusSearch())
@@ -3593,10 +3623,12 @@ yields None
         end
     end
 
-    // 2. Sortable Column Headers (y=62..80)
+    // 2. Tri-State Select All/None Header Checkbox + Sortable Column Headers (y=62..80)
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = 62, a2 = 366, a3 = 18, rgba = pal.code_bg, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-    let h0 = EmitText1(w = borrow! w, w0 = 0x00746361746E6F43u64, x = 16, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-    let h1 = EmitText1(w = borrow! w, w0 = 0x00006E69616D6F44u64, x = 108, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    let hdr_cb_state = ir.ContactsHeaderCheckboxState(visible_count = cview.count, checked_visible_count = cview.checked_visible_count)
+    DrawTriStateCheckbox(w = borrow! w, pal = pal, x = 15, y = 65, state = hdr_cb_state)
+    let h0 = EmitText1(w = borrow! w, w0 = 0x00746361746E6F43u64, x = 34, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+    let h1 = EmitText1(w = borrow! w, w0 = 0x00006E69616D6F44u64, x = 114, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
     let h2 = EmitText1(w = borrow! w, w0 = 0x0000000073676154u64, x = 198, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
     let h3 = EmitText1(w = borrow! w, w0 = 0x0000000065746F4Eu64, x = 338, y = 66, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
     EmitSortArrow(w = borrow! w, pal = pal, end_x = h0, y = 66, is_active = sort_col == 0u32, sort_desc = sort_desc)
@@ -3627,9 +3659,14 @@ yields None
         if cid == sel_cid then
             w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = 12, a1 = ry, a2 = 366, a3 = 33, rgba = pal.pill, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         end
-        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = coff + 32u32, len = plen, max_chars = 12u32, x = 16, y = ry + 4, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-        let _ = EmitSignedEnergyCredit(w = borrow! w, balance_uj = bal, x = 16, y = ry + 19, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
-        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = coff + 56u32, len = dlen, max_chars = 14u32, x = 108, y = ry + 7, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        var row_cb_state : u8 = ir.CheckboxStateUnchecked()
+        if ram_buf.LoadU32(offset = coff + ir.ContactCheckedOff()) != 0u32 then
+            row_cb_state = ir.CheckboxStateChecked()
+        end
+        DrawTriStateCheckbox(w = borrow! w, pal = pal, x = 15, y = ry + 11, state = row_cb_state)
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = coff + 32u32, len = plen, max_chars = 10u32, x = 34, y = ry + 4, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        let _ = EmitSignedEnergyCredit(w = borrow! w, balance_uj = bal, x = 34, y = ry + 19, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = coff + 56u32, len = dlen, max_chars = 14u32, x = 114, y = ry + 7, gw = 4, gh = 8, step = 5, rgba = pal.secondary_text)
 
         // Tag pills (Tag0: 196..234, Tag1: 236..274, Tag2: 276..312) + inline [+] (314..332)
         var ti : u32 = 0u32
@@ -3682,7 +3719,13 @@ yields None
     var vis_m : u32 = mview.count
     if vis_m > max_mr then vis_m = max_mr end
     if vis_m == 0u32 then
-        let _ = EmitText3(w = borrow! w, w0 = 0x6269736976206F4Eu64, w1 = 0x617373656D20656Cu64, w2 = 0x0000000000736567u64, x = 18, y = 252, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        if (cview.count > 0u32) and (cview.checked_visible_count == 0u32) then
+            // "No contacts selected"
+            let _ = EmitText3(w = borrow! w, w0 = 0x61746E6F63206F4Eu64, w1 = 0x656C657320737463u64, w2 = 0x0000000064657463u64, x = 18, y = 252, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        else
+            // "No visible messages"
+            let _ = EmitText3(w = borrow! w, w0 = 0x6269736976206F4Eu64, w1 = 0x617373656D20656Cu64, w2 = 0x0000000000736567u64, x = 18, y = 252, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        end
     end
     var m : u32 = 0u32
     while m < vis_m do
