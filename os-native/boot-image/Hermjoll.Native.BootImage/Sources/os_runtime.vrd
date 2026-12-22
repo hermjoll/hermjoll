@@ -2398,15 +2398,16 @@ yields u32
         in_length = seal_in_len,
         out_offset = out_off,
         out_capacity = ct_and_tag_len)
-    // Strictly ordered SWI barrier on seal_st BEFORE wiping session key + nonce from net_crypto_io[0..64]!
+    // Strictly ordered SWI barrier on seal_st BEFORE wiping session key, nonce, AAD & plaintext from net_crypto_io[0..84+pt_len]!
+    let z_seal_q = ((84u32 + pt_len) + 7u32) / 8u32
     if seal_st != 0u32 then
-        let wz_err = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 8u32)
+        let wz_err = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = z_seal_q)
         if wz_err == 0u64 then
             ret seal_st
         end
         ret seal_st
     end
-    let wz_ok = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 8u32)
+    let wz_ok = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = z_seal_q)
     if wz_ok != 0u64 then
         ret 1u32
     end
@@ -3783,7 +3784,7 @@ yields u64
                                                                                             end
                                                                                             pt_read_done = pt_read_done.BitOr(other = chk_acc)
                                                                                             if ForceU64(v = chk_acc) and body_valid then
-                                                                                                let sc_body : u32 = 39424u32
+                                                                                                let sc_body : u32 = 40128u32
                                                                                                 var w_cp : u64 = 0u64
                                                                                                 var bi : u32 = 0u32
                                                                                                 while bi < rx_blen do
@@ -3923,6 +3924,22 @@ yields u64
                                                                                         rx_w = rx_w.BitOr(other = ram.StoreU32(offset = inv_base + 56u32, value = res_code))
                                                                                     end
                                                                                 end
+                                                                            end
+                                                                        elsif (amsg.reply_token == 0x4849_4D51_0000_0001u64) or ((amsg.reply_token == 0x4849_4D52_0000_0001u64) or ((amsg.reply_token == 0x4849_5251_0000_0001u64) or ((amsg.reply_token == 0x4849_5648_0000_0001u64) or ((amsg.reply_token == 0x4849_4143_0000_0001u64) or (amsg.reply_token == 0x4849_4443_0000_0001u64))))) then
+                                                                            // R8-17: Encrypted PQ-FLIP 3-Party Mutual-Persona Introduction Protocol ("HIMQ"/"HIMR"/"HIRQ"/"HIVH"/"HIAC"/"HIDC")!
+                                                                            if ram.LoadU32(offset = 8u32) == 0u32 then
+                                                                                let mi_w = HandleFlipMutualIntroRx(
+                                                                                    crypto_cap = crypto_cap,
+                                                                                    ram = ram,
+                                                                                    pt = borrow! pt,
+                                                                                    pidx = pidx,
+                                                                                    amsg = amsg,
+                                                                                    payload_len = hdr.payload_len.ToU32(),
+                                                                                    net_crypto_io = borrow! net_crypto_io,
+                                                                                    net_crypto_id = net_crypto_id,
+                                                                                    pt_out_off = pt_out_off)
+                                                                                rx_w = rx_w.BitOr(other = mi_w)
+                                                                                pt_read_done = pt_read_done.BitOr(other = mi_w)
                                                                             end
                                                                         end
                                                                     end
@@ -4513,6 +4530,1164 @@ yields u64
     end
     let sv_w = SaveFlipTableToRam(ram = ram, pt = pt)
     ret w.BitOr(other = sv_w)
+end
+
+// ============================================================================
+// R8-17: Encrypted PQ-FLIP 3-Party Mutual-Persona Introduction Helpers
+//        ("HIMQ", "HIMR", "HIRQ", "HIVH" Ed25519-signed, "HIAC" Ed25519-signed, "HIDC")
+// ============================================================================
+
+func ReadActivePersonaPid
+    ram : uxhw.UxDmaBuf
+    owner_slot : u32
+yields hjob.Hash256
+    if owner_slot >= 8u32 then
+        ret hjob.MakeHash256(w0 = 0u64, w1 = 0u64, w2 = 0u64, w3 = 0u64)
+    end
+    let eoff = RamLocalRosterOff() + (owner_slot * RosterStride())
+    if ram.LoadU32(offset = eoff) == 0u32 then
+        ret hjob.MakeHash256(w0 = 0u64, w1 = 0u64, w2 = 0u64, w3 = 0u64)
+    end
+    ret hjob.MakeHash256(
+        w0 = ram.LoadU64(offset = eoff + 40u32),
+        w1 = ram.LoadU64(offset = eoff + 48u32),
+        w2 = ram.LoadU64(offset = eoff + 56u32),
+        w3 = ram.LoadU64(offset = eoff + 64u32))
+end
+
+func ReadRamHash256
+    ram : uxhw.UxDmaBuf
+    off : u32
+yields hjob.Hash256
+    ret hjob.MakeHash256(
+        w0 = ram.LoadU64(offset = off + 0u32),
+        w1 = ram.LoadU64(offset = off + 8u32),
+        w2 = ram.LoadU64(offset = off + 16u32),
+        w3 = ram.LoadU64(offset = off + 24u32))
+end
+
+func StoreRamHash256
+    ram : uxhw.UxDmaBuf
+    off : u32
+    h : hjob.Hash256
+yields u64
+    var w : u64 = ram.StoreU64(offset = off + 0u32, value = h.w0)
+    w = w.BitOr(other = ram.StoreU64(offset = off + 8u32, value = h.w1))
+    w = w.BitOr(other = ram.StoreU64(offset = off + 16u32, value = h.w2))
+    w = w.BitOr(other = ram.StoreU64(offset = off + 24u32, value = h.w3))
+    ret w
+end
+
+func StoreIoHash256
+    buf : borrow! io.BufferCap
+    off : u32
+    h : hjob.Hash256
+yields u64
+    var w : u64 = buf.StoreU64(offset = off + 0u32, value = h.w0)
+    w = w.BitOr(other = buf.StoreU64(offset = off + 8u32, value = h.w1))
+    w = w.BitOr(other = buf.StoreU64(offset = off + 16u32, value = h.w2))
+    w = w.BitOr(other = buf.StoreU64(offset = off + 24u32, value = h.w3))
+    ret w
+end
+
+func HashBar
+    h : hjob.Hash256
+yields u64
+    ret h.w0.BitOr(other = h.w1).BitOr(other = h.w2).BitOr(other = h.w3)
+end
+
+// Checks an 8-entry u64 replay ring buffer at `ring_off` (64B) to prevent A-B-A nonce replay!
+func HasSeenMutualNonce
+    ram : uxhw.UxDmaBuf
+    ring_off : u32
+    nonce : u64
+yields bool
+    if nonce == 0u64 then
+        ret true
+    end
+    var i : u32 = 0u32
+    while i < 8u32 do
+        if ram.LoadU64(offset = ring_off + (i * 8u32)) == nonce then
+            ret true
+        end
+        i = i + 1u32
+    end
+    ret false
+end
+
+// Records `nonce` into the 8-entry u64 replay ring buffer (`cursor_off` u32, `ring_off` 64B) AND `last_off` u64!
+func RecordSeenMutualNonce
+    ram : uxhw.UxDmaBuf
+    cursor_off : u32
+    ring_off : u32
+    last_off : u32
+    nonce : u64
+yields u64
+    if nonce == 0u64 then
+        ret 0u64
+    end
+    let cur = ram.LoadU32(offset = cursor_off) % 8u32
+    let nxt = (cur + 1u32) % 8u32
+    var w : u64 = ram.StoreU64(offset = ring_off + (cur * 8u32), value = nonce)
+    w = w.BitOr(other = ram.StoreU32(offset = cursor_off, value = nxt))
+    w = w.BitOr(other = ram.StoreU64(offset = last_off, value = nonce))
+    ret w
+end
+
+// Cryptographic 256-bit persona_id lookup in RamContactsTableOff for owner_slot (returns MaxContacts if not found).
+func FindContactSlotByHash256
+    ram : uxhw.UxDmaBuf
+    owner_slot : u32
+    target_pid : hjob.Hash256
+yields u32
+    if (ram.byte_length < 40960u32) or target_pid.IsZero() then
+        ret ir.MaxContacts()
+    end
+    var c : u32 = 0u32
+    while c < ir.MaxContacts() do
+        let coff = ir.RamContactsTableOff() + (c * ir.ContactStride())
+        if ram.LoadU32(offset = coff + 0u32) != 0u32 then
+            if ram.LoadU32(offset = coff + 8u32) == owner_slot then
+                let cpid = ReadRamHash256(ram = ram, off = coff + ir.ContactPersonaIdOff())
+                if cpid.Equals(other = target_pid) then
+                    ret c
+                end
+            end
+        end
+        c = c + 1u32
+    end
+    ret ir.MaxContacts()
+end
+
+// Validates and copies printable ASCII (32..126) from net_crypto_io to ram[dst_off..], zero-padding remaining bytes.
+func ValidateAndCopyPrintableIoToRam
+    ram : uxhw.UxDmaBuf
+    dst_off : u32
+    src_io : borrow! io.BufferCap
+    src_off : u32
+    len : u32
+    max_len : u32
+yields (u64, u32, bool)
+    var eff : u32 = len
+    if eff > max_len then
+        ret (0u64, 0u32, false)
+    end
+    var w : u64 = ram.FillZero(offset = dst_off, length = max_len)
+    var ok : bool = true
+    if ForceU64(v = w) then
+        var i : u32 = 0u32
+        while (i < eff) and ok do
+            let b = src_io.LoadU8(offset = src_off + i)
+            if ForceU8(b = b) then
+                if (b < 32u8) or (b > 126u8) then
+                    ok = false
+                else
+                    w = w.BitOr(other = ram.StoreU8(offset = dst_off + i, value = b))
+                end
+            end
+            if w == 0u64 then i = i + 1u32 else i = i + 1u32 end
+        end
+    end
+    if not ok then
+        if ForceU64(v = w) then
+            w = w.BitOr(other = ram.FillZero(offset = dst_off, length = max_len))
+        end
+        ret (w, 0u32, false)
+    end
+    ret (w, eff, true)
+end
+
+// Writes the exact 128-byte domain-separated Ed25519 transcript into net_crypto_io[off..off+128]:
+//   domain[24] ("HERMJOLL-INTRO-VOUCH-V1\0" or "HERMJOLL-INTRO-ACCPT-V1\0")
+//   || requester_pid[32] || target_pid[32] || introducer_pid[32] || req_nonce[8]
+func WriteMutualIntroTranscriptToIo
+    buf : borrow! io.BufferCap
+    off : u32
+    is_accept : bool
+    req_pid : hjob.Hash256
+    tgt_pid : hjob.Hash256
+    intro_pid : hjob.Hash256
+    nonce : u64
+yields u64
+    var w : u64 = buf.StoreU64(offset = off + 0u32, value = 0x4C4C4F4A4D524548u64)
+    if is_accept then
+        w = w.BitOr(other = buf.StoreU64(offset = off + 8u32, value = 0x412D4F52544E492Du64))
+        w = w.BitOr(other = buf.StoreU64(offset = off + 16u32, value = 0x0031562D54504343u64))
+    else
+        w = w.BitOr(other = buf.StoreU64(offset = off + 8u32, value = 0x562D4F52544E492Du64))
+        w = w.BitOr(other = buf.StoreU64(offset = off + 16u32, value = 0x0031562D4843554Fu64))
+    end
+    w = w.BitOr(other = StoreIoHash256(buf = borrow! buf, off = off + 24u32, h = req_pid))
+    w = w.BitOr(other = StoreIoHash256(buf = borrow! buf, off = off + 56u32, h = tgt_pid))
+    w = w.BitOr(other = StoreIoHash256(buf = borrow! buf, off = off + 88u32, h = intro_pid))
+    w = w.BitOr(other = buf.StoreU64(offset = off + 120u32, value = nonce))
+    ret w
+end
+
+// Signs a 128B mutual intro transcript via CryptoEd25519SignDma using owner_slot's active unlocked Ed25519 key,
+// writes pub[32] -> pub_dst_off and sig[64] -> sig_dst_off in net_crypto_io, and unconditionally wipes scratch!
+func SignEd25519IntroProof
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    owner_slot : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+    is_accept : bool
+    req_pid : hjob.Hash256
+    tgt_pid : hjob.Hash256
+    intro_pid : hjob.Hash256
+    nonce : u64
+    pub_dst_off : u32
+    sig_dst_off : u32
+yields (u64, bool)
+    if owner_slot >= 8u32 then
+        ret (0u64, false)
+    end
+    if ram.LoadU32(offset = ir.RamSysUiOff() + 4u32).BitAnd(other = 1u32.Shl(bits = owner_slot)) == 0u32 then
+        ret (0u64, false)
+    end
+    let koff = ir.RamSysActiveKeysOff() + (owner_slot * 64u32)
+    let pub0 = ram.LoadU64(offset = koff + 0u32)
+    let pub1 = ram.LoadU64(offset = koff + 8u32)
+    let pub2 = ram.LoadU64(offset = koff + 16u32)
+    let pub3 = ram.LoadU64(offset = koff + 24u32)
+    let prv0 = ram.LoadU64(offset = koff + 32u32)
+    let prv1 = ram.LoadU64(offset = koff + 40u32)
+    let prv2 = ram.LoadU64(offset = koff + 48u32)
+    let prv3 = ram.LoadU64(offset = koff + 56u32)
+    if ((pub0.BitOr(other = pub1).BitOr(other = pub2).BitOr(other = pub3)) == 0u64) or ((prv0.BitOr(other = prv1).BitOr(other = prv2).BitOr(other = prv3)) == 0u64) then
+        ret (0u64, false)
+    end
+
+    // Stage priv[32] || transcript[128] at net_crypto_io[512..672] (160B) -> sig[64] at [768..832]!
+    var ws : u64 = net_crypto_io.StoreU64(offset = 512u32, value = prv0)
+    ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = 520u32, value = prv1))
+    ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = 528u32, value = prv2))
+    ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = 536u32, value = prv3))
+    ws = ws.BitOr(other = WriteMutualIntroTranscriptToIo(
+        buf = borrow! net_crypto_io, off = 544u32, is_accept = is_accept,
+        req_pid = req_pid, tgt_pid = tgt_pid, intro_pid = intro_pid, nonce = nonce))
+    ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = pub_dst_off + 0u32, value = pub0))
+    ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = pub_dst_off + 8u32, value = pub1))
+    ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = pub_dst_off + 16u32, value = pub2))
+    ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = pub_dst_off + 24u32, value = pub3))
+
+    var ok : bool = false
+    var w_cp : u64 = ws
+    if ForceU64(v = ws) and (ws == 0u64) then
+        let (sg_st, _) = idhw.CryptoEd25519SignDma(
+            crypto_cap = crypto_cap, buf = net_crypto_id,
+            in_offset = 512u32, in_length = 160u32, out_offset = 768u32)
+        if sg_st == 0u32 then
+            var si : u32 = 0u32
+            while si < 8u32 do
+                let sv = net_crypto_io.LoadU64(offset = 768u32 + (si * 8u32))
+                if ForceU64(v = sv) then
+                    w_cp = w_cp.BitOr(other = net_crypto_io.StoreU64(offset = sig_dst_off + (si * 8u32), value = sv))
+                end
+                if w_cp == 0u64 then si = si + 1u32 else si = si + 1u32 end
+            end
+            if ForceU64(v = w_cp) then
+                ok = w_cp == 0u64
+            end
+        end
+    end
+    var wz : u64 = w_cp
+    if ForceU64(v = w_cp) then
+        wz = wz.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 512u32, qword_count = 48u32))
+    end
+    ret (wz, ok)
+end
+
+// Verifies SHA-256(pub[32]) == expected_signer_pid AND CryptoEd25519VerifyDma(pub || sig || transcript[128]) == 1!
+// Uses strictly disjoint net_crypto_io[512..1023] scratch and wipes it under strict SWI barrier!
+func VerifyEd25519IntroProof
+    crypto_cap : u64
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+    pt_out_off : u32
+    is_accept : bool
+    expected_signer_pid : hjob.Hash256
+    req_pid : hjob.Hash256
+    tgt_pid : hjob.Hash256
+    intro_pid : hjob.Hash256
+    nonce : u64
+yields (u64, bool)
+    if expected_signer_pid.IsZero() then
+        ret (0u64, false)
+    end
+    // Copy pub[32] from pt_out_off+152 to scratch 512..544 & sig[64] from pt_out_off+184 to 544..608
+    var ws : u64 = 0u64
+    var pi : u32 = 0u32
+    while pi < 4u32 do
+        let pv = net_crypto_io.LoadU64(offset = (pt_out_off + 152u32) + (pi * 8u32))
+        if ForceU64(v = pv) then
+            ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = 512u32 + (pi * 8u32), value = pv))
+        end
+        if ws == 0u64 then pi = pi + 1u32 else pi = pi + 1u32 end
+    end
+    var si : u32 = 0u32
+    while si < 8u32 do
+        let sv = net_crypto_io.LoadU64(offset = (pt_out_off + 184u32) + (si * 8u32))
+        if ForceU64(v = sv) then
+            ws = ws.BitOr(other = net_crypto_io.StoreU64(offset = 544u32 + (si * 8u32), value = sv))
+        end
+        if ws == 0u64 then si = si + 1u32 else si = si + 1u32 end
+    end
+    ws = ws.BitOr(other = WriteMutualIntroTranscriptToIo(
+        buf = borrow! net_crypto_io, off = 608u32, is_accept = is_accept,
+        req_pid = req_pid, tgt_pid = tgt_pid, intro_pid = intro_pid, nonce = nonce))
+
+    var valid : bool = false
+    var read_bar : u64 = ws
+    if ForceU64(v = ws) and (ws == 0u64) then
+        let (h_st, _) = idhw.CryptoSha256Dma(
+            crypto_cap = crypto_cap, buf = net_crypto_id,
+            in_offset = 512u32, in_length = 32u32, out_offset = 864u32)
+        if h_st == 0u32 then
+            let derived_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = 864u32)
+            read_bar = read_bar.BitOr(other = derived_pid.w0)
+            if derived_pid.Equals(other = expected_signer_pid) then
+                let (v_st, _) = idhw.CryptoEd25519VerifyDma(
+                    crypto_cap = crypto_cap, buf = net_crypto_id,
+                    in_offset = 512u32, in_length = 224u32, out_offset = 832u32)
+                if v_st == 0u32 then
+                    let vb = net_crypto_io.LoadU8(offset = 832u32)
+                    read_bar = read_bar.BitOr(other = vb.ToU64())
+                    if ForceU8(b = vb) then
+                        valid = vb == 1u8
+                    end
+                end
+            end
+        end
+    end
+    var wz : u64 = read_bar
+    if ForceU64(v = read_bar) then
+        wz = wz.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 512u32, qword_count = 64u32))
+    end
+    ret (wz, valid)
+end
+
+// Handles all 6 encrypted PQ-FLIP 3-party mutual introduction frames in ProcessNicRxFrames ("HIMQ"/"HIMR"/"HIRQ"/"HIVH"/"HIAC"/"HIDC").
+func HandleFlipMutualIntroRx
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    pt : borrow! frouter.FlipPeerTable
+    pidx : i32
+    amsg : fcodec.ActorSendFrame
+    payload_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+    pt_out_off : u32
+yields u64
+    if (ram.byte_length < 40960u32) or ((pidx < 0) or (pidx >= 4)) then
+        ret 0u64
+    end
+    let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+    if owner_slot >= 8u32 then
+        ret 0u64
+    end
+    if ram.LoadU32(offset = ir.RamSysUiOff() + 4u32).BitAnd(other = 1u32.Shl(bits = owner_slot)) == 0u32 then
+        ret 0u64
+    end
+    let self_pid = ReadActivePersonaPid(ram = ram, owner_slot = owner_slot)
+    let sender_pid = hjob.MakeHash256(
+        w0 = pt.node_w0[pidx], w1 = pt.node_w1[pidx],
+        w2 = pt.node_w2[pidx], w3 = pt.node_w3[pidx])
+    if self_pid.IsZero() or sender_pid.IsZero() then
+        ret 0u64
+    end
+    let mbase = ir.RamMutualIntroOff()
+
+    // 1. "HIMQ": Private single-target mutual contact probe (strictly contact-only; zero disclosure to strangers!)
+    if (amsg.reply_token == 0x4849_4D51_0000_0001u64) and ((amsg.body_len == 48u32) and (payload_len == 88u32)) then
+        let magic = net_crypto_io.LoadU32(offset = pt_out_off + 48u32)
+        let pnonce = net_crypto_io.LoadU32(offset = pt_out_off + 52u32).BitAnd(other = 0x00FF_FFFFu32)
+        let tgt_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 56u32)
+        var r_bar : u64 = magic.ToU64().BitOr(other = pnonce.ToU64()).BitOr(other = HashBar(h = tgt_pid))
+        if ((magic == 0x514D_4948u32) and (pnonce != 0u32)) and ((not tgt_pid.IsZero()) and ((not tgt_pid.Equals(other = sender_pid)) and (not tgt_pid.Equals(other = self_pid)))) then
+            // STRICT PRIVACY: BOTH sender (Gordon1) AND target (Gordon3) MUST already be Contacts of owner_slot (Gordon2)!
+            let sender_cslot = FindContactSlotByHash256(ram = ram, owner_slot = owner_slot, target_pid = sender_pid)
+            let tgt_cslot = FindContactSlotByHash256(ram = ram, owner_slot = owner_slot, target_pid = tgt_pid)
+            if (sender_cslot < ir.MaxContacts()) and (tgt_cslot < ir.MaxContacts()) then
+                let qcnt = ram.LoadU32(offset = mbase + 832u32)
+                if qcnt < 2u32 then
+                    let qoff = (mbase + 840u32) + (qcnt * 64u32)
+                    var wq : u64 = ram.StoreU32(offset = qoff + 0u32, value = (pidx + 1).ToU32())
+                    wq = wq.BitOr(other = ram.StoreU32(offset = qoff + 4u32, value = pnonce))
+                    wq = wq.BitOr(other = ram.StoreU32(offset = qoff + 8u32, value = 1u32))
+                    wq = wq.BitOr(other = StoreRamHash256(ram = ram, off = qoff + 16u32, h = tgt_pid))
+                    if ForceU64(v = wq) then
+                        wq = wq.BitOr(other = ram.StoreU32(offset = mbase + 832u32, value = qcnt + 1u32))
+                    end
+                    ret r_bar.BitOr(other = wq)
+                end
+            end
+        end
+        ret r_bar
+    // 2. "HIMR": Mutual contact probe confirmation (Gordon2 -> Gordon1)
+    elsif (amsg.reply_token == 0x4849_4D52_0000_0001u64) and ((amsg.body_len == 48u32) and (payload_len == 88u32)) then
+        let magic = net_crypto_io.LoadU32(offset = pt_out_off + 48u32)
+        let can_v = net_crypto_io.LoadU32(offset = pt_out_off + 52u32)
+        let rnonce = amsg.body_word0.Shr(bits = 32u32).ToU32().BitAnd(other = 0x00FF_FFFFu32)
+        let tgt_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 56u32)
+        var r_bar : u64 = magic.ToU64().BitOr(other = can_v.ToU64()).BitOr(other = rnonce.ToU64()).BitOr(other = HashBar(h = tgt_pid))
+        if ((magic == 0x524D_4948u32) and (can_v == 1u32)) and (ram.LoadU32(offset = mbase + 0u32) == ir.MutualStateProbing()) then
+            let exp_owner = ram.LoadU32(offset = mbase + 8u32)
+            let exp_pn = ram.LoadU32(offset = mbase + 28u32)
+            let exp_tgt = ReadRamHash256(ram = ram, off = mbase + 64u32)
+            if ((exp_owner == owner_slot) and ((exp_pn != 0u32) and (rnonce == exp_pn))) and ((not exp_tgt.IsZero()) and tgt_pid.Equals(other = exp_tgt)) then
+                let vcslot = FindContactSlotByHash256(ram = ram, owner_slot = owner_slot, target_pid = sender_pid)
+                if vcslot < ir.MaxContacts() then
+                    let vcoff = ir.RamContactsTableOff() + (vcslot * ir.ContactStride())
+                    let vcid = ram.LoadU32(offset = vcoff + 4u32)
+                    var vnlen : u32 = ram.LoadU32(offset = vcoff + 24u32)
+                    if vnlen > 24u32 then vnlen = 24u32 end
+                    var wm : u64 = ram.FillZero(offset = mbase + 176u32, length = 24u32)
+                    if ForceU64(v = wm) then
+                        wm = wm.BitOr(other = ram.StoreU32(offset = mbase + 0u32, value = ir.MutualStateFoundVoucher()))
+                        wm = wm.BitOr(other = ram.StoreU32(offset = mbase + 20u32, value = vcslot))
+                        wm = wm.BitOr(other = ram.StoreU32(offset = mbase + 24u32, value = vcid))
+                        wm = wm.BitOr(other = ram.StoreU32(offset = mbase + 48u32, value = vnlen))
+                        wm = wm.BitOr(other = StoreRamHash256(ram = ram, off = mbase + 96u32, h = sender_pid))
+                        wm = wm.BitOr(other = dca.DcaCopyRamBytes(ram = ram, dst_off = mbase + 176u32, src_off = vcoff + 32u32, byte_count = vnlen))
+                        wm = wm.BitOr(other = ram.StoreU32(offset = mbase + 52u32, value = ir.MutualRxFoundVoucher()))
+                    end
+                    ret r_bar.BitOr(other = wm)
+                end
+            end
+        end
+        ret r_bar
+    // 3. "HIRQ": Mutual Introduction Request (Gordon1 -> Gordon2)
+    elsif (amsg.reply_token == 0x4849_5251_0000_0001u64) and ((amsg.body_len == 136u32) and (payload_len == 176u32)) then
+        let magic = net_crypto_io.LoadU32(offset = pt_out_off + 48u32)
+        let lens = net_crypto_io.LoadU32(offset = pt_out_off + 52u32)
+        let req_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 56u32)
+        let tgt_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 88u32)
+        let rnonce = net_crypto_io.LoadU64(offset = pt_out_off + 168u32)
+        var r_bar : u64 = magic.ToU64().BitOr(other = lens.ToU64()).BitOr(other = HashBar(h = req_pid)).BitOr(other = HashBar(h = tgt_pid)).BitOr(other = rnonce)
+        let req_dlen_wire = lens.Shr(bits = 16u32).BitAnd(other = 0xFFFFu32)
+        let last_done = ram.LoadU64(offset = mbase + 488u32)
+        let fresh_nonce = (rnonce != 0u64) and (((rnonce == amsg.body_word0) and (rnonce != last_done)) and (not HasSeenMutualNonce(ram = ram, ring_off = mbase + 504u32, nonce = rnonce)))
+        let valid_hdr = ((magic == 0x5152_4948u32) and fresh_nonce) and ((ram.LoadU32(offset = mbase + 320u32) == 0u32) and (ram.LoadU32(offset = mbase + 324u32) == 0u32))
+        if valid_hdr and (req_pid.Equals(other = sender_pid) and ((not tgt_pid.IsZero()) and ((not tgt_pid.Equals(other = sender_pid)) and (not tgt_pid.Equals(other = self_pid))))) then
+            let req_cslot = FindContactSlotByHash256(ram = ram, owner_slot = owner_slot, target_pid = req_pid)
+            let tgt_cslot = FindContactSlotByHash256(ram = ram, owner_slot = owner_slot, target_pid = tgt_pid)
+            if (req_cslot < ir.MaxContacts()) and (tgt_cslot < ir.MaxContacts()) then
+                let rcoff = ir.RamContactsTableOff() + (req_cslot * ir.ContactStride())
+                let tcoff = ir.RamContactsTableOff() + (tgt_cslot * ir.ContactStride())
+                var rnlen : u32 = ram.LoadU32(offset = rcoff + 24u32)
+                if rnlen > 24u32 then rnlen = 24u32 end
+                var tnlen : u32 = ram.LoadU32(offset = tcoff + 24u32)
+                if tnlen > 24u32 then tnlen = 24u32 end
+                var rdlen : u32 = ram.LoadU32(offset = rcoff + 28u32)
+                if rdlen > 24u32 then rdlen = 24u32 end
+                var wv : u64 = ram.FillZero(offset = mbase + 416u32, length = 72u32)
+                if ForceU64(v = wv) then
+                    wv = wv.BitOr(other = ram.StoreU32(offset = mbase + 320u32, value = 1u32))
+                    wv = wv.BitOr(other = ram.StoreU32(offset = mbase + 324u32, value = ir.MutualVouchCmdNone()))
+                    wv = wv.BitOr(other = ram.StoreU32(offset = mbase + 328u32, value = owner_slot))
+                    wv = wv.BitOr(other = ram.StoreU32(offset = mbase + 332u32, value = rnlen))
+                    wv = wv.BitOr(other = ram.StoreU32(offset = mbase + 336u32, value = tnlen))
+                    wv = wv.BitOr(other = ram.StoreU32(offset = mbase + 340u32, value = rdlen))
+                    wv = wv.BitOr(other = ram.StoreU64(offset = mbase + 344u32, value = rnonce))
+                    wv = wv.BitOr(other = StoreRamHash256(ram = ram, off = mbase + 352u32, h = req_pid))
+                    wv = wv.BitOr(other = StoreRamHash256(ram = ram, off = mbase + 384u32, h = tgt_pid))
+                    // Strictly use Gordon2's LOCAL Zooko petnames for both Gordon1 and Gordon3!
+                    wv = wv.BitOr(other = dca.DcaCopyRamBytes(ram = ram, dst_off = mbase + 416u32, src_off = rcoff + 32u32, byte_count = rnlen))
+                    wv = wv.BitOr(other = dca.DcaCopyRamBytes(ram = ram, dst_off = mbase + 440u32, src_off = tcoff + 32u32, byte_count = tnlen))
+                    wv = wv.BitOr(other = dca.DcaCopyRamBytes(ram = ram, dst_off = mbase + 464u32, src_off = rcoff + 56u32, byte_count = rdlen))
+                    wv = wv.BitOr(other = ram.StoreU32(offset = mbase + 496u32, value = 1u32))
+                end
+                ret r_bar.BitOr(other = req_dlen_wire.ToU64()).BitOr(other = wv)
+            end
+        end
+        ret r_bar
+    // 4. "HIVH": Ed25519-Signed IntroductionVouch (Gordon2 -> Gordon3)
+    elsif (amsg.reply_token == 0x4849_5648_0000_0001u64) and ((amsg.body_len == 264u32) and (payload_len == 304u32)) then
+        let magic = net_crypto_io.LoadU32(offset = pt_out_off + 48u32)
+        let lens = net_crypto_io.LoadU32(offset = pt_out_off + 52u32)
+        let wire_nlen = lens.BitAnd(other = 0xFFFFu32)
+        let wire_dlen = lens.Shr(bits = 16u32).BitAnd(other = 0xFFFFu32)
+        let req_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 56u32)
+        let tgt_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 88u32)
+        let intro_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 120u32)
+        let rnonce = net_crypto_io.LoadU64(offset = pt_out_off + 296u32)
+        var r_bar : u64 = magic.ToU64().BitOr(other = lens.ToU64()).BitOr(other = HashBar(h = req_pid)).BitOr(other = HashBar(h = tgt_pid)).BitOr(other = HashBar(h = intro_pid)).BitOr(other = rnonce)
+        let last_done = ram.LoadU64(offset = mbase + 616u32)
+        let slot_free = (ram.LoadU32(offset = mbase + 576u32) == 0u32) and (ram.LoadU32(offset = mbase + 580u32) == 0u32)
+        let fresh_nonce = (rnonce != 0u64) and (((rnonce == amsg.body_word0) and (rnonce != last_done)) and (not HasSeenMutualNonce(ram = ram, ring_off = mbase + 768u32, nonce = rnonce)))
+        let hdr_ok = (((magic == 0x4856_4948u32) and slot_free) and fresh_nonce) and ((wire_nlen <= 24u32) and (wire_dlen <= 24u32))
+        let ids_ok = (intro_pid.Equals(other = sender_pid) and tgt_pid.Equals(other = self_pid)) and ((not req_pid.IsZero()) and ((not req_pid.Equals(other = self_pid)) and (not req_pid.Equals(other = intro_pid))))
+        if hdr_ok and ids_ok then
+            // STRICT TRUST CHECK: introducer (Gordon2) MUST already be a Contact of Gordon3!
+            let vcslot = FindContactSlotByHash256(ram = ram, owner_slot = owner_slot, target_pid = intro_pid)
+            if vcslot < ir.MaxContacts() then
+                let (w_ver, sig_ok) = VerifyEd25519IntroProof(
+                    crypto_cap = crypto_cap, net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id,
+                    pt_out_off = pt_out_off, is_accept = false,
+                    expected_signer_pid = intro_pid, req_pid = req_pid, tgt_pid = tgt_pid, intro_pid = intro_pid, nonce = rnonce)
+                r_bar = r_bar.BitOr(other = w_ver)
+                if sig_ok and ForceU64(v = w_ver) then
+                    let vcoff = ir.RamContactsTableOff() + (vcslot * ir.ContactStride())
+                    let vcid = ram.LoadU32(offset = vcoff + 4u32)
+                    var vnlen : u32 = ram.LoadU32(offset = vcoff + 24u32)
+                    if vnlen > 24u32 then vnlen = 24u32 end
+                    // Prefer Ed25519-authenticated RamRemoteRosterOff name/domain for Gordon1 if present; else sanitize wire ASCII!
+                    var roster_found : bool = false
+                    var r_roff : u32 = 0u32
+                    var ri : u32 = 0u32
+                    while (ri < 4u32) and (not roster_found) do
+                        let cand_off = RamRemoteRosterOff() + (ri * RosterStride())
+                        if ram.LoadU32(offset = cand_off) != 0u32 then
+                            if ReadRamHash256(ram = ram, off = cand_off + 40u32).Equals(other = req_pid) then
+                                roster_found = true
+                                r_roff = cand_off
+                            end
+                        end
+                        ri = ri + 1u32
+                    end
+                    var wa : u64 = ram.FillZero(offset = mbase + 688u32, length = 72u32)
+                    var name_ok : bool = false
+                    var final_rnlen : u32 = 0u32
+                    var final_rdlen : u32 = 0u32
+                    if ForceU64(v = wa) then
+                        if roster_found then
+                            final_rnlen = ram.LoadU32(offset = r_roff + 8u32)
+                            if final_rnlen > 24u32 then final_rnlen = 24u32 end
+                            final_rdlen = ram.LoadU32(offset = r_roff + 12u32)
+                            if final_rdlen > 24u32 then final_rdlen = 24u32 end
+                            wa = wa.BitOr(other = dca.DcaCopyRamBytes(ram = ram, dst_off = mbase + 712u32, src_off = r_roff + 136u32, byte_count = final_rnlen))
+                            wa = wa.BitOr(other = dca.DcaCopyRamBytes(ram = ram, dst_off = mbase + 736u32, src_off = r_roff + 168u32, byte_count = final_rdlen))
+                            name_ok = final_rnlen > 0u32
+                        else
+                            let (wn, nl, nok) = ValidateAndCopyPrintableIoToRam(ram = ram, dst_off = mbase + 712u32, src_io = borrow! net_crypto_io, src_off = pt_out_off + 248u32, len = wire_nlen, max_len = 24u32)
+                            let (wd, dl, dok) = ValidateAndCopyPrintableIoToRam(ram = ram, dst_off = mbase + 736u32, src_io = borrow! net_crypto_io, src_off = pt_out_off + 272u32, len = wire_dlen, max_len = 24u32)
+                            wa = wa.BitOr(other = wn).BitOr(other = wd)
+                            final_rnlen = nl
+                            final_rdlen = dl
+                            name_ok = (nok and dok) and (nl > 0u32)
+                        end
+                    end
+                    if name_ok and ForceU64(v = wa) then
+                        wa = wa.BitOr(other = ram.StoreU32(offset = mbase + 576u32, value = 1u32))
+                        wa = wa.BitOr(other = ram.StoreU32(offset = mbase + 580u32, value = ir.MutualAccCmdNone()))
+                        wa = wa.BitOr(other = ram.StoreU32(offset = mbase + 584u32, value = owner_slot))
+                        wa = wa.BitOr(other = ram.StoreU32(offset = mbase + 588u32, value = vcid))
+                        wa = wa.BitOr(other = ram.StoreU32(offset = mbase + 592u32, value = vnlen))
+                        wa = wa.BitOr(other = ram.StoreU32(offset = mbase + 596u32, value = final_rnlen))
+                        wa = wa.BitOr(other = ram.StoreU32(offset = mbase + 600u32, value = final_rdlen))
+                        wa = wa.BitOr(other = ram.StoreU64(offset = mbase + 608u32, value = rnonce))
+                        wa = wa.BitOr(other = StoreRamHash256(ram = ram, off = mbase + 624u32, h = req_pid))
+                        wa = wa.BitOr(other = StoreRamHash256(ram = ram, off = mbase + 656u32, h = intro_pid))
+                        wa = wa.BitOr(other = dca.DcaCopyRamBytes(ram = ram, dst_off = mbase + 688u32, src_off = vcoff + 32u32, byte_count = vnlen))
+                        wa = wa.BitOr(other = ram.StoreU32(offset = mbase + 604u32, value = 1u32))
+                    end
+                    ret r_bar.BitOr(other = wa)
+                end
+            end
+        end
+        ret r_bar
+    // 5. "HIAC": Ed25519-Signed IntroductionAccept (Gordon3 -> Gordon1)
+    elsif (amsg.reply_token == 0x4849_4143_0000_0001u64) and ((amsg.body_len == 216u32) and (payload_len == 256u32)) then
+        let magic = net_crypto_io.LoadU32(offset = pt_out_off + 48u32)
+        let req_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 56u32)
+        let tgt_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 88u32)
+        let intro_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 120u32)
+        let rnonce = net_crypto_io.LoadU64(offset = pt_out_off + 248u32)
+        var r_bar : u64 = magic.ToU64().BitOr(other = HashBar(h = req_pid)).BitOr(other = HashBar(h = tgt_pid)).BitOr(other = HashBar(h = intro_pid)).BitOr(other = rnonce)
+        if (((magic == 0x4341_4948u32) and (ram.LoadU32(offset = mbase + 0u32) == ir.MutualStateWaitingVouch())) and (ram.LoadU32(offset = mbase + 8u32) == owner_slot)) and (ram.LoadU32(offset = mbase + 52u32) == ir.MutualRxNone()) then
+            let exp_rn = ram.LoadU64(offset = mbase + 32u32)
+            let exp_tgt = ReadRamHash256(ram = ram, off = mbase + 64u32)
+            let exp_vouch = ReadRamHash256(ram = ram, off = mbase + 96u32)
+            let match_all = (((exp_rn != 0u64) and ((rnonce == exp_rn) and (rnonce == amsg.body_word0))) and (req_pid.Equals(other = self_pid) and tgt_pid.Equals(other = exp_tgt))) and (sender_pid.Equals(other = exp_tgt) and intro_pid.Equals(other = exp_vouch))
+            if match_all then
+                let (w_ver, sig_ok) = VerifyEd25519IntroProof(
+                    crypto_cap = crypto_cap, net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id,
+                    pt_out_off = pt_out_off, is_accept = true,
+                    expected_signer_pid = exp_tgt, req_pid = req_pid, tgt_pid = tgt_pid, intro_pid = intro_pid, nonce = rnonce)
+                r_bar = r_bar.BitOr(other = w_ver)
+                if sig_ok and ForceU64(v = w_ver) then
+                    ret r_bar.BitOr(other = ram.StoreU32(offset = mbase + 52u32, value = ir.MutualRxAccept()))
+                end
+            end
+        end
+        ret r_bar
+    // 6. "HIDC": Mutual Introduction Decline (Gordon2 reason=1 OR Gordon3 reason=2 -> Gordon1)
+    elsif (amsg.reply_token == 0x4849_4443_0000_0001u64) and ((amsg.body_len == 88u32) and (payload_len == 128u32)) then
+        let magic = net_crypto_io.LoadU32(offset = pt_out_off + 48u32)
+        let reason = net_crypto_io.LoadU32(offset = pt_out_off + 52u32)
+        let tgt_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 56u32)
+        let intro_pid = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = pt_out_off + 88u32)
+        let rnonce = net_crypto_io.LoadU64(offset = pt_out_off + 120u32)
+        var r_bar : u64 = magic.ToU64().BitOr(other = reason.ToU64()).BitOr(other = HashBar(h = tgt_pid)).BitOr(other = HashBar(h = intro_pid)).BitOr(other = rnonce)
+        if (((magic == 0x4344_4948u32) and (ram.LoadU32(offset = mbase + 0u32) == ir.MutualStateWaitingVouch())) and (ram.LoadU32(offset = mbase + 8u32) == owner_slot)) and (ram.LoadU32(offset = mbase + 52u32) == ir.MutualRxNone()) then
+            let exp_rn = ram.LoadU64(offset = mbase + 32u32)
+            let exp_tgt = ReadRamHash256(ram = ram, off = mbase + 64u32)
+            let exp_vouch = ReadRamHash256(ram = ram, off = mbase + 96u32)
+            if ((exp_rn != 0u64) and ((rnonce == exp_rn) and (rnonce == amsg.body_word0))) and (tgt_pid.Equals(other = exp_tgt) and intro_pid.Equals(other = exp_vouch)) then
+                if (reason == 1u32) and sender_pid.Equals(other = exp_vouch) then
+                    ret r_bar.BitOr(other = ram.StoreU32(offset = mbase + 52u32, value = ir.MutualRxDeclineVoucher()))
+                elsif (reason == 2u32) and sender_pid.Equals(other = exp_tgt) then
+                    ret r_bar.BitOr(other = ram.StoreU32(offset = mbase + 52u32, value = ir.MutualRxDeclineTarget()))
+                end
+            end
+        end
+        ret r_bar
+    end
+    ret 0u64
+end
+
+// Sends private single-target "HIMQ" probes strictly to existing online Contacts of owner_slot (Gordon1 -> Contacts)!
+func SendFlipMutualProbeToAllContacts
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    let mbase = ir.RamMutualIntroOff()
+    var w : u64 = ram.StoreU32(offset = mbase + 4u32, value = ir.MutualTxNone())
+    if not ForceU64(v = w) then
+        ret w
+    end
+    let owner_slot = ram.LoadU32(offset = mbase + 8u32)
+    if (owner_slot >= 8u32) or (ram.LoadU32(offset = mbase + 0u32) != ir.MutualStateProbing()) then
+        ret w
+    end
+    if ram.LoadU32(offset = ir.RamSysUiOff() + 4u32).BitAnd(other = 1u32.Shl(bits = owner_slot)) == 0u32 then
+        ret w
+    end
+    let pnonce = ram.LoadU32(offset = mbase + 28u32).BitAnd(other = 0x00FF_FFFFu32)
+    let tgt_pid = ReadRamHash256(ram = ram, off = mbase + 64u32)
+    if (pnonce == 0u32) or tgt_pid.IsZero() then
+        ret w
+    end
+    var pt = LoadFlipTableFromRam(ram = ram)
+    var sent_any : bool = false
+    var pi : i32 = 0
+    while pi < 4 do
+        if (pt.occupied[pi] == 1u8) and (pt.states[pi] == frouter.StateEstablished()) then
+            let peer_pid = hjob.MakeHash256(w0 = pt.node_w0[pi], w1 = pt.node_w1[pi], w2 = pt.node_w2[pi], w3 = pt.node_w3[pi])
+            if (not peer_pid.Equals(other = tgt_pid)) and (FindContactSlotByHash256(ram = ram, owner_slot = owner_slot, target_pid = peer_pid) < ir.MaxContacts()) then
+                let next_c = pt.tx_causal_seqs[pi] + 1u64
+                let amsg = fcodec.ActorSendFrame with
+                    dst_flip_addr = 100u64, src_flip_addr = 1u64, causal_seq = next_c,
+                    reply_token = 0x4849_4D51_0000_0001u64, body_len = 48u32,
+                    body_word0 = 0x514D_4948u64.BitOr(other = pnonce.ToU64().Shl(bits = 32u32))
+                end
+                let pt_off : u32 = 4096u32
+                let pt_len = fcodec.EncodeActorSendPlaintextToBuffer(buf = borrow! net_crypto_io, offset = pt_off, msg = amsg)
+                if pt_len == 88u32 then
+                    var wp : u64 = net_crypto_io.StoreU32(offset = pt_off + 48u32, value = 0x514D_4948u32)
+                    wp = wp.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 52u32, value = pnonce))
+                    wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 56u32, h = tgt_pid))
+                    w = w.BitOr(other = wp)
+                    if ForceU64(v = wp) then
+                        let tx_st = EncryptAndSendFlipSessionPacket(
+                            nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                            pt = borrow! pt, peer_idx = pi, pt_len = pt_len, allocate_causal = true,
+                            net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                            net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+                        if tx_st == 0u32 then sent_any = true end
+                        let st_w = tx_st.ToU64()
+                        w = w.BitOr(other = st_w)
+                        if ForceU64(v = st_w) then
+                            w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 16u32))
+                            w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 32u32))
+                        end
+                    end
+                end
+            end
+        end
+        if ForceU64(v = w) then pi = pi + 1 else pi = pi + 1 end
+    end
+    w = w.BitOr(other = SaveFlipTableToRam(ram = ram, pt = pt))
+    if (not sent_any) and ForceU64(v = w) then
+        // No currently online Contacts to probe -> revert quietly to no-mutual state (keeping Offline Passphrase drawer)!
+        w = w.BitOr(other = dca.ClearOutgoingMutualIntro(ram = ram))
+    end
+    ret w
+end
+
+// Flushes staged Section D "HIMR" probe confirmations on Introducer (Gordon2 -> Gordon1) after ProcessNicRxFrames!
+func FlushPendingMutualProbeReplies
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    let mbase = ir.RamMutualIntroOff()
+    let qcnt = ram.LoadU32(offset = mbase + 832u32)
+    if qcnt == 0u32 then
+        ret 0u64
+    end
+    var w : u64 = ram.StoreU32(offset = mbase + 832u32, value = 0u32)
+    if not ForceU64(v = w) then
+        ret w
+    end
+    var pt = LoadFlipTableFromRam(ram = ram)
+    var s : u32 = 0u32
+    while (s < qcnt) and (s < 2u32) do
+        let qoff = (mbase + 840u32) + (s * 64u32)
+        let pidx_p1 = ram.LoadU32(offset = qoff + 0u32)
+        let pnonce = ram.LoadU32(offset = qoff + 4u32).BitAnd(other = 0x00FF_FFFFu32)
+        let can_v = ram.LoadU32(offset = qoff + 8u32)
+        let tgt_pid = ReadRamHash256(ram = ram, off = qoff + 16u32)
+        if ((pidx_p1 >= 1u32) and (pidx_p1 <= 4u32)) and ((can_v == 1u32) and (pnonce != 0u32)) then
+            let pi = (pidx_p1 - 1u32).ToI32()
+            if (pt.occupied[pi] == 1u8) and (pt.states[pi] == frouter.StateEstablished()) then
+                let next_c = pt.tx_causal_seqs[pi] + 1u64
+                let amsg = fcodec.ActorSendFrame with
+                    dst_flip_addr = 100u64, src_flip_addr = 1u64, causal_seq = next_c,
+                    reply_token = 0x4849_4D52_0000_0001u64, body_len = 48u32,
+                    body_word0 = 1u64.BitOr(other = pnonce.ToU64().Shl(bits = 32u32))
+                end
+                let pt_off : u32 = 4096u32
+                let pt_len = fcodec.EncodeActorSendPlaintextToBuffer(buf = borrow! net_crypto_io, offset = pt_off, msg = amsg)
+                if pt_len == 88u32 then
+                    var wp : u64 = net_crypto_io.StoreU32(offset = pt_off + 48u32, value = 0x524D_4948u32)
+                    wp = wp.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 52u32, value = 1u32))
+                    wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 56u32, h = tgt_pid))
+                    w = w.BitOr(other = wp)
+                    if ForceU64(v = wp) then
+                        let tx_st = EncryptAndSendFlipSessionPacket(
+                            nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                            pt = borrow! pt, peer_idx = pi, pt_len = pt_len, allocate_causal = true,
+                            net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                            net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+                        let st_w = tx_st.ToU64()
+                        w = w.BitOr(other = st_w)
+                        if ForceU64(v = st_w) then
+                            w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 16u32))
+                            w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 32u32))
+                        end
+                    end
+                end
+            end
+        end
+        if ForceU64(v = w) then s = s + 1u32 else s = s + 1u32 end
+    end
+    if ForceU64(v = w) then
+        w = w.BitOr(other = ram.FillZero(offset = mbase + 840u32, length = 128u32))
+    end
+    ret w.BitOr(other = SaveFlipTableToRam(ram = ram, pt = pt))
+end
+
+// Sends encrypted "HIRQ" IntroductionRequest from Requester (Gordon1) to discovered Voucher (Gordon2)!
+// Seeds upper 32 bits of out_req_nonce with hardware EntropyEdgeActor session salt on first request after Unlock/Boot
+// so nonces NEVER collide across Lock/Unlock or Cold Reboot! Reverts cleanly if Voucher is offline!
+func SendFlipMutualIntroRequest
+    nic_cap : u64
+    crypto_cap : u64
+    entropy_cap : u64
+    ram : uxhw.UxDmaBuf
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    let mbase = ir.RamMutualIntroOff()
+    var w : u64 = ram.StoreU32(offset = mbase + 4u32, value = ir.MutualTxNone())
+    if not ForceU64(v = w) then
+        ret w
+    end
+    let owner_slot = ram.LoadU32(offset = mbase + 8u32)
+    if (owner_slot >= 8u32) or (ram.LoadU32(offset = mbase + 0u32) != ir.MutualStateWaitingVouch()) then
+        ret w
+    end
+    if ram.LoadU32(offset = ir.RamSysUiOff() + 4u32).BitAnd(other = 1u32.Shl(bits = owner_slot)) == 0u32 then
+        ret w
+    end
+    let self_pid = ReadActivePersonaPid(ram = ram, owner_slot = owner_slot)
+    let tgt_pid = ReadRamHash256(ram = ram, off = mbase + 64u32)
+    let vouch_pid = ReadRamHash256(ram = ram, off = mbase + 96u32)
+    var rnonce : u64 = ram.LoadU64(offset = mbase + 32u32)
+    if (self_pid.IsZero() or tgt_pid.IsZero()) or (vouch_pid.IsZero() or (rnonce == 0u64)) then
+        ret w
+    end
+    // Seed cryptographic 32-bit session salt in upper half of out_req_nonce on first request of an unlocked session!
+    if rnonce.Shr(bits = 32u32) == 0u64 then
+        let (ent_st, _) = idhw.EntropyFillDma(
+            entropy_cap = entropy_cap, dst_buf = net_crypto_id, dst_offset = 512u32, byte_count = 4u32)
+        var salt32 : u32 = 1u32
+        if ent_st == 0u32 then
+            salt32 = net_crypto_io.LoadU32(offset = 512u32)
+            if salt32 == 0u32 then salt32 = 1u32 end
+        end
+        if ForceU64(v = salt32.ToU64().BitOr(other = ent_st.ToU64())) then
+            w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 512u32, qword_count = 2u32))
+            rnonce = salt32.ToU64().Shl(bits = 32u32).BitOr(other = rnonce.BitAnd(other = 0xFFFF_FFFFu64))
+            w = w.BitOr(other = ram.StoreU64(offset = mbase + 32u32, value = rnonce))
+        end
+    end
+    let loff = RamLocalRosterOff() + (owner_slot * RosterStride())
+    var rnlen : u32 = ram.LoadU32(offset = loff + 8u32)
+    if rnlen > 24u32 then rnlen = 24u32 end
+    var rdlen : u32 = ram.LoadU32(offset = loff + 12u32)
+    if rdlen > 24u32 then rdlen = 24u32 end
+
+    var sent_ok : bool = false
+    var pt = LoadFlipTableFromRam(ram = ram)
+    let pi = pt.FindPeerByNodeId(node_id = vouch_pid)
+    if (pi >= 0) and (pi < 4) then
+        if (pt.occupied[pi] == 1u8) and (pt.states[pi] == frouter.StateEstablished()) then
+            let next_c = pt.tx_causal_seqs[pi] + 1u64
+            let amsg = fcodec.ActorSendFrame with
+                dst_flip_addr = 100u64, src_flip_addr = 1u64, causal_seq = next_c,
+                reply_token = 0x4849_5251_0000_0001u64, body_len = 136u32, body_word0 = rnonce
+            end
+            let pt_off : u32 = 4096u32
+            let z0 = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 24u32)
+            w = w.BitOr(other = z0)
+            if ForceU64(v = z0) then
+                let pt_len = fcodec.EncodeActorSendPlaintextToBuffer(buf = borrow! net_crypto_io, offset = pt_off, msg = amsg)
+                if pt_len == 176u32 then
+                    var wp : u64 = net_crypto_io.StoreU32(offset = pt_off + 48u32, value = 0x5152_4948u32)
+                    wp = wp.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 52u32, value = rnlen.BitOr(other = rdlen.Shl(bits = 16u32))))
+                    wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 56u32, h = self_pid))
+                    wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 88u32, h = tgt_pid))
+                    var bi : u32 = 0u32
+                    while bi < rnlen do
+                        let b = ram.LoadU8(offset = (loff + 136u32) + bi)
+                        if ForceU8(b = b) then wp = wp.BitOr(other = net_crypto_io.StoreU8(offset = (pt_off + 120u32) + bi, value = b)) end
+                        if wp == 0u64 then bi = bi + 1u32 else bi = bi + 1u32 end
+                    end
+                    var di : u32 = 0u32
+                    while di < rdlen do
+                        let b = ram.LoadU8(offset = (loff + 168u32) + di)
+                        if ForceU8(b = b) then wp = wp.BitOr(other = net_crypto_io.StoreU8(offset = (pt_off + 144u32) + di, value = b)) end
+                        if wp == 0u64 then di = di + 1u32 else di = di + 1u32 end
+                    end
+                    wp = wp.BitOr(other = net_crypto_io.StoreU64(offset = pt_off + 168u32, value = rnonce))
+                    w = w.BitOr(other = wp)
+                    if ForceU64(v = wp) then
+                        let tx_st = EncryptAndSendFlipSessionPacket(
+                            nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                            pt = borrow! pt, peer_idx = pi, pt_len = pt_len, allocate_causal = true,
+                            net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                            net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+                        if tx_st == 0u32 then sent_ok = true end
+                        let st_w = tx_st.ToU64()
+                        w = w.BitOr(other = st_w)
+                        if ForceU64(v = st_w) then
+                            w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 24u32))
+                            w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 36u32))
+                        end
+                    end
+                end
+            end
+        end
+    end
+    w = w.BitOr(other = SaveFlipTableToRam(ram = ram, pt = pt))
+    if (not sent_ok) and ForceU64(v = w) then
+        // Voucher dropped offline before HIRQ could be delivered -> revert cleanly to avoid indefinite hang!
+        w = w.BitOr(other = dca.ClearOutgoingMutualIntro(ram = ram))
+    end
+    ret w
+end
+
+// Sends encrypted "HIDC" decline back to requester_pid (reason 1 = voucher declined, reason 2 = target declined)!
+func SendFlipMutualIntroDecline
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    requester_pid : hjob.Hash256
+    target_pid : hjob.Hash256
+    introducer_pid : hjob.Hash256
+    req_nonce : u64
+    reason : u32
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    if requester_pid.IsZero() or (req_nonce == 0u64) then
+        ret 0u64
+    end
+    var pt = LoadFlipTableFromRam(ram = ram)
+    var w : u64 = 0u64
+    let pi = pt.FindPeerByNodeId(node_id = requester_pid)
+    if (pi >= 0) and (pi < 4) then
+        if (pt.occupied[pi] == 1u8) and (pt.states[pi] == frouter.StateEstablished()) then
+            let next_c = pt.tx_causal_seqs[pi] + 1u64
+            let amsg = fcodec.ActorSendFrame with
+                dst_flip_addr = 100u64, src_flip_addr = 1u64, causal_seq = next_c,
+                reply_token = 0x4849_4443_0000_0001u64, body_len = 88u32, body_word0 = req_nonce
+            end
+            let pt_off : u32 = 4096u32
+            let pt_len = fcodec.EncodeActorSendPlaintextToBuffer(buf = borrow! net_crypto_io, offset = pt_off, msg = amsg)
+            if pt_len == 128u32 then
+                var wp : u64 = net_crypto_io.StoreU32(offset = pt_off + 48u32, value = 0x4344_4948u32)
+                wp = wp.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 52u32, value = reason))
+                wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 56u32, h = target_pid))
+                wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 88u32, h = introducer_pid))
+                wp = wp.BitOr(other = net_crypto_io.StoreU64(offset = pt_off + 120u32, value = req_nonce))
+                w = w.BitOr(other = wp)
+                if ForceU64(v = wp) then
+                    let tx_st = EncryptAndSendFlipSessionPacket(
+                        nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                        pt = borrow! pt, peer_idx = pi, pt_len = pt_len, allocate_causal = true,
+                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                        net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+                    let st_w = tx_st.ToU64()
+                    w = w.BitOr(other = st_w)
+                    if ForceU64(v = st_w) then
+                        w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 20u32))
+                        w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 32u32))
+                    end
+                end
+            end
+        end
+    end
+    ret w.BitOr(other = SaveFlipTableToRam(ram = ram, pt = pt))
+end
+
+// Executes Introducer's (Gordon2's) pending Vouch ("HIVH" Ed25519-signed -> Gordon3) or Decline ("HIDC" -> Gordon1)!
+func ExecutePendingVouchDecisionTx
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    let mbase = ir.RamMutualIntroOff()
+    let cmd = ram.LoadU32(offset = mbase + 324u32)
+    if cmd == ir.MutualVouchCmdNone() then
+        ret 0u64
+    end
+    let owner_slot = ram.LoadU32(offset = mbase + 328u32)
+    var rnlen : u32 = ram.LoadU32(offset = mbase + 332u32)
+    if rnlen > 24u32 then rnlen = 24u32 end
+    var rdlen : u32 = ram.LoadU32(offset = mbase + 340u32)
+    if rdlen > 24u32 then rdlen = 24u32 end
+    let rnonce = ram.LoadU64(offset = mbase + 344u32)
+    let req_pid = ReadRamHash256(ram = ram, off = mbase + 352u32)
+    let tgt_pid = ReadRamHash256(ram = ram, off = mbase + 384u32)
+    let self_pid = ReadActivePersonaPid(ram = ram, owner_slot = owner_slot)
+
+    var w : u64 = ram.StoreU32(offset = mbase + 324u32, value = ir.MutualVouchCmdNone())
+    var owner_unlocked : bool = false
+    if owner_slot < 8u32 then
+        if ram.LoadU32(offset = ir.RamSysUiOff() + 4u32).BitAnd(other = 1u32.Shl(bits = owner_slot)) != 0u32 then
+            owner_unlocked = true
+        end
+    end
+    if owner_unlocked and ((not self_pid.IsZero()) and ((not req_pid.IsZero()) and ((not tgt_pid.IsZero()) and (rnonce != 0u64)))) then
+        if cmd == ir.MutualVouchCmdDecline() then
+            w = w.BitOr(other = SendFlipMutualIntroDecline(
+                nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                requester_pid = req_pid, target_pid = tgt_pid, introducer_pid = self_pid, req_nonce = rnonce, reason = 1u32,
+                net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id))
+        elsif cmd == ir.MutualVouchCmdSendVouch() then
+            var vouch_sent_ok : bool = false
+            var pt = LoadFlipTableFromRam(ram = ram)
+            let pi = pt.FindPeerByNodeId(node_id = tgt_pid)
+            if (pi >= 0) and (pi < 4) then
+                if (pt.occupied[pi] == 1u8) and (pt.states[pi] == frouter.StateEstablished()) then
+                    let next_c = pt.tx_causal_seqs[pi] + 1u64
+                    let amsg = fcodec.ActorSendFrame with
+                        dst_flip_addr = 100u64, src_flip_addr = 1u64, causal_seq = next_c,
+                        reply_token = 0x4849_5648_0000_0001u64, body_len = 264u32, body_word0 = rnonce
+                    end
+                    let pt_off : u32 = 4096u32
+                    let z0 = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 40u32)
+                    w = w.BitOr(other = z0)
+                    if ForceU64(v = z0) then
+                        let pt_len = fcodec.EncodeActorSendPlaintextToBuffer(buf = borrow! net_crypto_io, offset = pt_off, msg = amsg)
+                        if pt_len == 304u32 then
+                            var wp : u64 = net_crypto_io.StoreU32(offset = pt_off + 48u32, value = 0x4856_4948u32)
+                            wp = wp.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 52u32, value = rnlen.BitOr(other = rdlen.Shl(bits = 16u32))))
+                            wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 56u32, h = req_pid))
+                            wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 88u32, h = tgt_pid))
+                            wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 120u32, h = self_pid))
+                            var bi : u32 = 0u32
+                            while bi < rnlen do
+                                let b = ram.LoadU8(offset = (mbase + 416u32) + bi)
+                                if ForceU8(b = b) then wp = wp.BitOr(other = net_crypto_io.StoreU8(offset = (pt_off + 248u32) + bi, value = b)) end
+                                if wp == 0u64 then bi = bi + 1u32 else bi = bi + 1u32 end
+                            end
+                            var di : u32 = 0u32
+                            while di < rdlen do
+                                let b = ram.LoadU8(offset = (mbase + 464u32) + di)
+                                if ForceU8(b = b) then wp = wp.BitOr(other = net_crypto_io.StoreU8(offset = (pt_off + 272u32) + di, value = b)) end
+                                if wp == 0u64 then di = di + 1u32 else di = di + 1u32 end
+                            end
+                            wp = wp.BitOr(other = net_crypto_io.StoreU64(offset = pt_off + 296u32, value = rnonce))
+                            w = w.BitOr(other = wp)
+                            if ForceU64(v = wp) then
+                                let (w_sg, sg_ok) = SignEd25519IntroProof(
+                                    crypto_cap = crypto_cap, ram = ram, owner_slot = owner_slot,
+                                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id,
+                                    is_accept = false, req_pid = req_pid, tgt_pid = tgt_pid, intro_pid = self_pid, nonce = rnonce,
+                                    pub_dst_off = pt_off + 152u32, sig_dst_off = pt_off + 184u32)
+                                w = w.BitOr(other = w_sg)
+                                var tx_bar : u64 = w_sg
+                                if sg_ok and ForceU64(v = w_sg) then
+                                    let tx_st = EncryptAndSendFlipSessionPacket(
+                                        nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                                        pt = borrow! pt, peer_idx = pi, pt_len = pt_len, allocate_causal = true,
+                                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                                        net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+                                    if tx_st == 0u32 then vouch_sent_ok = true end
+                                    tx_bar = tx_bar.BitOr(other = tx_st.ToU64())
+                                    w = w.BitOr(other = tx_st.ToU64())
+                                end
+                                // Unconditionally zeroize pt_off & [0..416] on BOTH success and error paths!
+                                if ForceU64(v = tx_bar) then
+                                    w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 40u32))
+                                    w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 52u32))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            w = w.BitOr(other = SaveFlipTableToRam(ram = ram, pt = pt))
+            if (not vouch_sent_ok) and ForceU64(v = w) then
+                // Target dropped offline -> send HIDC back to requester so Gordon1 never hangs in WaitingVouch!
+                w = w.BitOr(other = SendFlipMutualIntroDecline(
+                    nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                    requester_pid = req_pid, target_pid = tgt_pid, introducer_pid = self_pid, req_nonce = rnonce, reason = 1u32,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id))
+            end
+        end
+    end
+    // Strict 2-stage SWI causal barrier: force rnonce & TX -> record into 8-entry replay ring -> THEN wipe Section B!
+    if ForceU64(v = w.BitOr(other = rnonce)) then
+        if rnonce != 0u64 then
+            w = w.BitOr(other = RecordSeenMutualNonce(
+                ram = ram, cursor_off = mbase + 500u32, ring_off = mbase + 504u32, last_off = mbase + 488u32, nonce = rnonce))
+        end
+        if ForceU64(v = w) then
+            w = w.BitOr(other = ram.FillZero(offset = mbase + 320u32, length = 168u32))
+            w = w.BitOr(other = ram.StoreU32(offset = mbase + 496u32, value = 0u32))
+        end
+    end
+    ret w
+end
+
+// Executes Target's (Gordon3's) pending Accept ("HIAC" Ed25519-signed -> Gordon1) or Decline ("HIDC" -> Gordon1)!
+func ExecutePendingAcceptDecisionTx
+    nic_cap : u64
+    crypto_cap : u64
+    ram : uxhw.UxDmaBuf
+    net_tx_io : borrow! io.BufferCap
+    net_tx_id : u32
+    net_tx_gen : u32
+    net_tx_len : u32
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+yields u64
+    let mbase = ir.RamMutualIntroOff()
+    let cmd = ram.LoadU32(offset = mbase + 580u32)
+    if cmd == ir.MutualAccCmdNone() then
+        ret 0u64
+    end
+    let owner_slot = ram.LoadU32(offset = mbase + 584u32)
+    let rnonce = ram.LoadU64(offset = mbase + 608u32)
+    let req_pid = ReadRamHash256(ram = ram, off = mbase + 624u32)
+    let vouch_pid = ReadRamHash256(ram = ram, off = mbase + 656u32)
+    let self_pid = ReadActivePersonaPid(ram = ram, owner_slot = owner_slot)
+
+    var w : u64 = ram.StoreU32(offset = mbase + 580u32, value = ir.MutualAccCmdNone())
+    var owner_unlocked : bool = false
+    if owner_slot < 8u32 then
+        if ram.LoadU32(offset = ir.RamSysUiOff() + 4u32).BitAnd(other = 1u32.Shl(bits = owner_slot)) != 0u32 then
+            owner_unlocked = true
+        end
+    end
+    if owner_unlocked and ((not self_pid.IsZero()) and ((not req_pid.IsZero()) and ((not vouch_pid.IsZero()) and (rnonce != 0u64)))) then
+        if cmd == ir.MutualAccCmdDecline() then
+            w = w.BitOr(other = SendFlipMutualIntroDecline(
+                nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                requester_pid = req_pid, target_pid = self_pid, introducer_pid = vouch_pid, req_nonce = rnonce, reason = 2u32,
+                net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id))
+        elsif cmd == ir.MutualAccCmdSendAccept() then
+            var pt = LoadFlipTableFromRam(ram = ram)
+            let pi = pt.FindPeerByNodeId(node_id = req_pid)
+            if (pi >= 0) and (pi < 4) then
+                if (pt.occupied[pi] == 1u8) and (pt.states[pi] == frouter.StateEstablished()) then
+                    let next_c = pt.tx_causal_seqs[pi] + 1u64
+                    let amsg = fcodec.ActorSendFrame with
+                        dst_flip_addr = 100u64, src_flip_addr = 1u64, causal_seq = next_c,
+                        reply_token = 0x4849_4143_0000_0001u64, body_len = 216u32, body_word0 = rnonce
+                    end
+                    let pt_off : u32 = 4096u32
+                    let z0 = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 36u32)
+                    w = w.BitOr(other = z0)
+                    if ForceU64(v = z0) then
+                        let pt_len = fcodec.EncodeActorSendPlaintextToBuffer(buf = borrow! net_crypto_io, offset = pt_off, msg = amsg)
+                        if pt_len == 256u32 then
+                            var wp : u64 = net_crypto_io.StoreU32(offset = pt_off + 48u32, value = 0x4341_4948u32)
+                            wp = wp.BitOr(other = net_crypto_io.StoreU32(offset = pt_off + 52u32, value = 0u32))
+                            wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 56u32, h = req_pid))
+                            wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 88u32, h = self_pid))
+                            wp = wp.BitOr(other = StoreIoHash256(buf = borrow! net_crypto_io, off = pt_off + 120u32, h = vouch_pid))
+                            wp = wp.BitOr(other = net_crypto_io.StoreU64(offset = pt_off + 248u32, value = rnonce))
+                            w = w.BitOr(other = wp)
+                            if ForceU64(v = wp) then
+                                let (w_sg, sg_ok) = SignEd25519IntroProof(
+                                    crypto_cap = crypto_cap, ram = ram, owner_slot = owner_slot,
+                                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id,
+                                    is_accept = true, req_pid = req_pid, tgt_pid = self_pid, intro_pid = vouch_pid, nonce = rnonce,
+                                    pub_dst_off = pt_off + 152u32, sig_dst_off = pt_off + 184u32)
+                                w = w.BitOr(other = w_sg)
+                                var tx_bar : u64 = w_sg
+                                if sg_ok and ForceU64(v = w_sg) then
+                                    let tx_st = EncryptAndSendFlipSessionPacket(
+                                        nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                                        pt = borrow! pt, peer_idx = pi, pt_len = pt_len, allocate_causal = true,
+                                        net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                                        net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id, pt_offset_in_crypto = pt_off)
+                                    tx_bar = tx_bar.BitOr(other = tx_st.ToU64())
+                                    w = w.BitOr(other = tx_st.ToU64())
+                                end
+                                // Unconditionally zeroize pt_off & [0..352] on BOTH success and error paths!
+                                if ForceU64(v = tx_bar) then
+                                    w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = pt_off, qword_count = 36u32))
+                                    w = w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 44u32))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            w = w.BitOr(other = SaveFlipTableToRam(ram = ram, pt = pt))
+        end
+    end
+    // Strict 2-stage SWI causal barrier: force rnonce & TX -> record into 8-entry replay ring -> THEN wipe Section C (preserving +760..+831)!
+    if ForceU64(v = w.BitOr(other = rnonce)) then
+        if rnonce != 0u64 then
+            w = w.BitOr(other = RecordSeenMutualNonce(
+                ram = ram, cursor_off = mbase + 760u32, ring_off = mbase + 768u32, last_off = mbase + 616u32, nonce = rnonce))
+        end
+        if ForceU64(v = w) then
+            w = w.BitOr(other = ram.FillZero(offset = mbase + 576u32, length = 40u32))
+            w = w.BitOr(other = ram.FillZero(offset = mbase + 624u32, length = 136u32))
+        end
+    end
+    ret w
 end
 
 // Verifies the user-entered Offline Introduction Passphrase:
@@ -7455,6 +8630,80 @@ yields u64
                 end
             end
         end
+        // Section 1.2 (R8-17): Flush staged "HIMR" probe confirmations & settle incoming 3-party mutual-intro
+        // RX transitions BEFORE Section 2 HID events (zero TOCTOU, preserves focus Invariant U2)!
+        if (not scene.vault_locked) and ForceU64(v = tick_w) then
+            let mbase_s = ir.RamMutualIntroOff()
+            if ram.LoadU32(offset = mbase_s + 832u32) != 0u32 then
+                tick_w = tick_w.BitOr(other = FlushPendingMutualProbeReplies(
+                    nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id))
+            end
+            let out_ev = ram.LoadU32(offset = mbase_s + 52u32)
+            if out_ev != ir.MutualRxNone() then
+                let clr_o = ram.StoreU32(offset = mbase_s + 52u32, value = ir.MutualRxNone())
+                tick_w = tick_w.BitOr(other = clr_o)
+                if ForceU64(v = clr_o) then
+                    let tgt_cid = ram.LoadU32(offset = mbase_s + 16u32).ToU64()
+                    var drawer_cid : u64 = 4u64
+                    if tgt_cid != 0u64 then drawer_cid = tgt_cid end
+                    let item_id_m = ram.LoadU64(offset = mbase_s + 200u32)
+                    let is_unintro_c = dca.IsSpawnedUnintroducedComp(ram = ram, scene = borrow! scene, comp_id = drawer_cid)
+                    if out_ev == ir.MutualRxFoundVoucher() then
+                        if ram.LoadU32(offset = mbase_s + 0u32) == ir.MutualStateFoundVoucher() then
+                            // Never clobber an active incoming ApproveVouch/AcceptVouch consent drawer; Unintroduced renders inline!
+                            if (not is_unintro_c) and (not dca.HasIncomingConsentDrawer(scene = borrow! scene, comp_id = drawer_cid)) then
+                                let _ = scene.OpenNotificationDrawer(
+                                    target_comp_id = drawer_cid,
+                                    severity = sg.NotifSeverityInfo(),
+                                    action_kind = sg.NotifActionRequestMutualVouch(),
+                                    code = 0x8412u16,
+                                    target_id = item_id_m)
+                            end
+                        end
+                    elsif out_ev == ir.MutualRxAccept() then
+                        tick_w = tick_w.BitOr(other = dca.CompleteOutgoingMutualAccept(ram = ram, scene = borrow! scene))
+                    elsif (out_ev == ir.MutualRxDeclineVoucher()) or (out_ev == ir.MutualRxDeclineTarget()) then
+                        var dst_st : u32 = ir.MutualStateDeclinedByVoucher()
+                        if out_ev == ir.MutualRxDeclineTarget() then dst_st = ir.MutualStateDeclinedByTarget() end
+                        tick_w = tick_w.BitOr(other = ram.StoreU32(offset = mbase_s + 0u32, value = dst_st))
+                        if (not is_unintro_c) and (not dca.HasIncomingConsentDrawer(scene = borrow! scene, comp_id = drawer_cid)) then
+                            let _ = scene.OpenNotificationDrawer(
+                                target_comp_id = drawer_cid,
+                                severity = sg.NotifSeverityWarn(),
+                                action_kind = sg.NotifActionOfflinePassphrase(),
+                                code = 0x8410u16,
+                                target_id = item_id_m)
+                        end
+                    end
+                end
+            end
+            if (ram.LoadU32(offset = mbase_s + 496u32) != 0u32) and (not dca.HasIncomingConsentDrawer(scene = borrow! scene, comp_id = 4u64)) then
+                let clr_v = ram.StoreU32(offset = mbase_s + 496u32, value = 0u32)
+                tick_w = tick_w.BitOr(other = clr_v)
+                if ForceU64(v = clr_v) and (ram.LoadU32(offset = mbase_s + 320u32) != 0u32) then
+                    let _ = scene.OpenNotificationDrawer(
+                        target_comp_id = 4u64,
+                        severity = sg.NotifSeverityWarn(),
+                        action_kind = sg.NotifActionApproveVouch(),
+                        code = 0x8413u16,
+                        target_id = ram.LoadU64(offset = mbase_s + 344u32))
+                end
+            end
+            if (ram.LoadU32(offset = mbase_s + 604u32) != 0u32) and (not dca.HasIncomingConsentDrawer(scene = borrow! scene, comp_id = 4u64)) then
+                let clr_a = ram.StoreU32(offset = mbase_s + 604u32, value = 0u32)
+                tick_w = tick_w.BitOr(other = clr_a)
+                if ForceU64(v = clr_a) and (ram.LoadU32(offset = mbase_s + 576u32) != 0u32) then
+                    let _ = scene.OpenNotificationDrawer(
+                        target_comp_id = 4u64,
+                        severity = sg.NotifSeverityInfo(),
+                        action_kind = sg.NotifActionAcceptVouch(),
+                        code = 0x8414u16,
+                        target_id = ram.LoadU64(offset = mbase_s + 608u32))
+                end
+            end
+        end
     end
 
     // 1.5 U3 Phase 2 (Tick N+1): Strict causal SWI barrier on `tick_w` BEFORE reading pending_op or running
@@ -7810,10 +9059,44 @@ yields u64
                                             let (_, _, n_act, _, _) = scene.GetNotificationDrawer(target_comp_id = pre_hit.target_id)
                                             if nbtn == ir.NotifBtnPrimaryAction() then
                                                 if n_act == sg.NotifActionOfflinePassphrase() then
+                                                    tick_w = tick_w.BitOr(other = dca.ClearOutgoingMutualIntro(ram = ram))
                                                     tick_w = tick_w.BitOr(other = dca.OpenOfflinePassphrasePrompt(
                                                         ram = ram, scene = borrow! scene,
                                                         prompt_mode = 1u32, target_comp_id = pre_hit.target_id, preserve_focus = true))
+                                                elsif n_act == sg.NotifActionRequestMutualVouch() then
+                                                    tick_w = tick_w.BitOr(other = dca.RequestMutualIntroVouch(
+                                                        ram = ram, scene = borrow! scene, comp_id = pre_hit.target_id))
+                                                elsif n_act == sg.NotifActionApproveVouch() then
+                                                    tick_w = tick_w.BitOr(other = dca.DecideIncomingVouch(
+                                                        ram = ram, scene = borrow! scene, comp_id = pre_hit.target_id, approve = true))
+                                                elsif n_act == sg.NotifActionAcceptVouch() then
+                                                    tick_w = tick_w.BitOr(other = dca.DecideIncomingAccept(
+                                                        ram = ram, scene = borrow! scene, comp_id = pre_hit.target_id, accept = true))
                                                 else
+                                                    let (_, _) = ir.DispatchNotificationDrawerClick(
+                                                        scene = borrow! scene,
+                                                        target_comp_id = pre_hit.target_id,
+                                                        local_u = pre_hit.local_u,
+                                                        local_v = pre_hit.local_v)
+                                                end
+                                            elsif nbtn == ir.NotifBtnSecondaryAction() then
+                                                if n_act == sg.NotifActionRequestMutualVouch() then
+                                                    tick_w = tick_w.BitOr(other = dca.ClearOutgoingMutualIntro(ram = ram))
+                                                    tick_w = tick_w.BitOr(other = dca.OpenOfflinePassphrasePrompt(
+                                                        ram = ram, scene = borrow! scene,
+                                                        prompt_mode = 1u32, target_comp_id = pre_hit.target_id, preserve_focus = true))
+                                                end
+                                            elsif nbtn == ir.NotifBtnDismiss() then
+                                                if n_act == sg.NotifActionApproveVouch() then
+                                                    tick_w = tick_w.BitOr(other = dca.DecideIncomingVouch(
+                                                        ram = ram, scene = borrow! scene, comp_id = pre_hit.target_id, approve = false))
+                                                elsif n_act == sg.NotifActionAcceptVouch() then
+                                                    tick_w = tick_w.BitOr(other = dca.DecideIncomingAccept(
+                                                        ram = ram, scene = borrow! scene, comp_id = pre_hit.target_id, accept = false))
+                                                else
+                                                    if (n_act == sg.NotifActionRequestMutualVouch()) or (n_act == sg.NotifActionOfflinePassphrase()) then
+                                                        tick_w = tick_w.BitOr(other = dca.ClearOutgoingMutualIntro(ram = ram))
+                                                    end
                                                     let (_, _) = ir.DispatchNotificationDrawerClick(
                                                         scene = borrow! scene,
                                                         target_comp_id = pre_hit.target_id,
@@ -8319,6 +9602,64 @@ yields u64
                             net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id)
                         tick_w = tick_w.BitOr(other = s_w)
                     end
+                end
+            end
+        end
+        // R8-17: Post-HID encrypted PQ-FLIP 3-party mutual-Persona TX hooks (HIMQ / HIRQ / HIVH / HIAC / HIDC)
+        if ForceU64(v = tick_w) then
+            let mbase_tx = ir.RamMutualIntroOff()
+            let out_tx = ram.LoadU32(offset = mbase_tx + 4u32)
+            if out_tx == ir.MutualTxProbe() then
+                tick_w = tick_w.BitOr(other = SendFlipMutualProbeToAllContacts(
+                    nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id))
+            elsif out_tx == ir.MutualTxIntroReq() then
+                tick_w = tick_w.BitOr(other = SendFlipMutualIntroRequest(
+                    nic_cap = nic_cap, crypto_cap = crypto_cap, entropy_cap = entropy_cap, ram = ram,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id))
+            end
+        end
+        if ForceU64(v = tick_w) then
+            if ram.LoadU32(offset = ir.RamMutualIntroOff() + 324u32) != ir.MutualVouchCmdNone() then
+                tick_w = tick_w.BitOr(other = ExecutePendingVouchDecisionTx(
+                    nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id))
+            end
+        end
+        if ForceU64(v = tick_w) then
+            if ram.LoadU32(offset = ir.RamMutualIntroOff() + 580u32) != ir.MutualAccCmdNone() then
+                tick_w = tick_w.BitOr(other = ExecutePendingAcceptDecisionTx(
+                    nic_cap = nic_cap, crypto_cap = crypto_cap, ram = ram,
+                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len,
+                    net_crypto_io = borrow! net_crypto_io, net_crypto_id = net_crypto_id))
+            end
+        end
+        // Re-surface any deferred incoming consent drawer (Section B / Section C) or discovered voucher on Contacts (comp_id=4)
+        // whenever comp_id=4 has no open drawer so concurrent mutual-intro traffic can NEVER wedge a pending section!
+        if ForceU64(v = tick_w) then
+            let (d4_act, _, _, _, _) = scene.GetNotificationDrawer(target_comp_id = 4u64)
+            if not d4_act then
+                let mbase_r = ir.RamMutualIntroOff()
+                if ram.LoadU32(offset = mbase_r + 320u32) != 0u32 then
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = mbase_r + 496u32, value = 0u32))
+                    let _ = scene.OpenNotificationDrawer(
+                        target_comp_id = 4u64, severity = sg.NotifSeverityWarn(),
+                        action_kind = sg.NotifActionApproveVouch(), code = 0x8413u16,
+                        target_id = ram.LoadU64(offset = mbase_r + 344u32))
+                elsif ram.LoadU32(offset = mbase_r + 576u32) != 0u32 then
+                    tick_w = tick_w.BitOr(other = ram.StoreU32(offset = mbase_r + 604u32, value = 0u32))
+                    let _ = scene.OpenNotificationDrawer(
+                        target_comp_id = 4u64, severity = sg.NotifSeverityInfo(),
+                        action_kind = sg.NotifActionAcceptVouch(), code = 0x8414u16,
+                        target_id = ram.LoadU64(offset = mbase_r + 608u32))
+                elsif (ram.LoadU32(offset = mbase_r + 0u32) == ir.MutualStateFoundVoucher()) and (ram.LoadU32(offset = mbase_r + 16u32) == 4u32) then
+                    let _ = scene.OpenNotificationDrawer(
+                        target_comp_id = 4u64, severity = sg.NotifSeverityInfo(),
+                        action_kind = sg.NotifActionRequestMutualVouch(), code = 0x8412u16,
+                        target_id = ram.LoadU64(offset = mbase_r + 200u32))
                 end
             end
         end

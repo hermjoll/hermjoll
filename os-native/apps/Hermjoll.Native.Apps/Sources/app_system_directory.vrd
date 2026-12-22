@@ -1445,6 +1445,13 @@ yields (u64, u32)
             if not is_intro then
                 let cur_u = ram.LoadU32(offset = ir.RamDirUiOff() + 64u32)
                 wout = wout.BitOr(other = ram.StoreU32(offset = ir.RamDirUiOff() + 64u32, value = cur_u + 1u32))
+                if is_remote then
+                    dca.DismissOutgoingDrawerIfSafe(scene = borrow! scene, comp_id = 4u64)
+                    let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
+                    wout = wout.BitOr(other = dca.StartMutualIntroProbeIfContacts(
+                        ram = ram, owner_slot = owner_slot, target_ridx = item_idx,
+                        target_comp_id = sp_res.comp_id, item_id = item_id))
+                end
             end
         end
         ret (wout, 0xFFFF_FFFFu32)

@@ -84,6 +84,9 @@ func NotifActionNone yields u8 ret 0u8 end
 func NotifActionOfflinePassphrase yields u8 ret 1u8 end
 func NotifActionRetryUnlock yields u8 ret 2u8 end
 func NotifActionOpenAttenuation yields u8 ret 3u8 end
+func NotifActionRequestMutualVouch yields u8 ret 4u8 end
+func NotifActionApproveVouch yields u8 ret 5u8 end
+func NotifActionAcceptVouch yields u8 ret 6u8 end
 
 // Universal private Annotation anchor target kinds (SPEC-UX-INITIAL-GALLERY Section 5).
 func AnchorKindNone yields u8 ret 0u8 end
@@ -1446,7 +1449,7 @@ has
         if input_lock_active then
             ret ErrInputLocked()
         end
-        if (severity > NotifSeverityError()) or (action_kind > NotifActionOpenAttenuation()) then
+        if (severity > NotifSeverityError()) or (action_kind > NotifActionAcceptVouch()) then
             ret ErrInvalidArgument()
         end
         let cidx = FindCompartmentIdx(active = comp_active, ids = comp_id, comp_id = target_comp_id)

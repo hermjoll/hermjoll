@@ -3814,4 +3814,218 @@ public sealed class NativeUxShellTests
         Assert.Equal(SimValueKind.U64, val.Kind);
         Assert.Equal(8150UL, val.AsU64());
     }
+
+    [Fact]
+    public void R8_17_MutualIntro_NotificationDrawers_HitTest_RenderParity_And_PartialLockWipe_OnChip()
+    {
+        const string TestSource = """
+            import std/math as math
+            import ux/hw_bridge as hw
+            import ux/scene_graph as sg
+            import ux/input_router as ir
+            import ux/hvgf_typography as typo
+            import ux/h3dc_compositor as comp
+            import apps/system_directory as sysdir
+            import apps/docs_contacts_annotations as dca
+
+            func StoreAscii
+                ram : hw.UxDmaBuf
+                off : u32
+                w0 : u64
+                w1 : u64
+            yields u64
+                var w : u64 = ram.StoreU64(offset = off, value = w0)
+                w = w.BitOr(other = ram.StoreU64(offset = off + 8u32, value = w1))
+                ret w
+            end
+
+            func HashFbRegion
+                fb : hw.UxDmaBuf
+                stride_px : u32
+                x0 : u32
+                y0 : u32
+                rw : u32
+                rh : u32
+            yields u64
+                var h : u64 = 14695981039346656037u64
+                var y : u32 = 0u32
+                while y < rh do
+                    var x : u32 = 0u32
+                    while x < rw do
+                        let px = fb.LoadU32(offset = (((y0 + y) * stride_px) + (x0 + x)) * 4u32)
+                        h = h.BitXor(other = px.ToU64()).MulWrap(other = 1099511628211u64)
+                        x = x + 4u32
+                    end
+                    y = y + 4u32
+                end
+                ret h
+            end
+
+            func RunTest
+                display_cap : u64
+                ram_cap : u64
+                ram_id : u32
+                ram_gen : u32
+                cmd_cap : u64
+                cmd_id : u32
+                cmd_gen : u32
+                fb_cap : u64
+                fb_id : u32
+                fb_gen : u32
+                fb_len : u32
+            yields u64
+                let ram = hw.MakeUxDmaBuf(cap_handle = ram_cap, buffer_id = ram_id, generation = ram_gen, byte_length = 65536u32, permissions = 24u16, owner_actor_id = 0u32)
+                let cmd_buf = hw.MakeUxDmaBuf(cap_handle = cmd_cap, buffer_id = cmd_id, generation = cmd_gen, byte_length = 262144u32, permissions = 24u16, owner_actor_id = 0u32)
+                let fb_buf = hw.MakeUxDmaBuf(cap_handle = fb_cap, buffer_id = fb_id, generation = fb_gen, byte_length = fb_len, permissions = 24u16, owner_actor_id = 0u32)
+                if ram.FillZero(offset = 0u32, length = 40960u32) != 0u64 then ret 100u64 end
+
+                var scene = sg.NewAtelierGalleryScene()
+                let _ = sg.SeedInitialAtelierGallery(scene = borrow! scene, gallery_id = 0u32, owner_persona_id = 1u32)
+                let _ = sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! scene, active_slot = 0u32, nic_hw_addr = 0x112233445566u64)
+                let _ = scene.FocusCompartment(target_comp_id = 3u64)
+                if scene.focused_comp_id != 3u64 then ret 1001u64 end
+
+                // 1. OpenNotificationDrawer bounds & in-place update preserving focus (Invariant U2)
+                if scene.OpenNotificationDrawer(target_comp_id = 4u64, severity = sg.NotifSeverityInfo(), action_kind = 7u8, code = 1u16, target_id = 1u64) != sg.ErrInvalidArgument() then ret 101u64 end
+                if scene.OpenNotificationDrawer(target_comp_id = 4u64, severity = sg.NotifSeverityWarn(), action_kind = sg.NotifActionOfflinePassphrase(), code = 0x8410u16, target_id = 10u64) != sg.UxOk() then ret 102u64 end
+                // Secondary button MUST NOT hit on NotifActionOfflinePassphrase
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 4u64, local_u = 60.0 / 390.0, local_v = 499.0 / 520.0) != ir.NotifBtnBody() then ret 103u64 end
+
+                // Upgrade drawer in-place to NotifActionRequestMutualVouch (4) -> secondary [Offline] MUST hit!
+                if scene.OpenNotificationDrawer(target_comp_id = 4u64, severity = sg.NotifSeverityInfo(), action_kind = sg.NotifActionRequestMutualVouch(), code = 0x8412u16, target_id = 10u64) != sg.UxOk() then ret 104u64 end
+                if scene.focused_comp_id != 3u64 then ret 105u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 4u64, local_u = 60.0 / 390.0, local_v = 499.0 / 520.0) != ir.NotifBtnSecondaryAction() then ret 106u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 4u64, local_u = 195.0 / 390.0, local_v = 499.0 / 520.0) != ir.NotifBtnPrimaryAction() then ret 107u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 4u64, local_u = 330.0 / 390.0, local_v = 499.0 / 520.0) != ir.NotifBtnDismiss() then ret 108u64 end
+
+                // Populate RamMutualIntroOff live Zooko petnames & render parity across all 3 new drawer modes!
+                let mb = ir.RamMutualIntroOff()
+                var wm : u64 = ram.StoreU32(offset = mb + 0u32, value = ir.MutualStateFoundVoucher())
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 8u32, value = 0u32))
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 40u32, value = 7u32))
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 48u32, value = 7u32))
+                wm = wm.BitOr(other = StoreAscii(ram = ram, off = mb + 128u32, w0 = 0x00336E6F64726F47u64, w1 = 0u64)) // "Gordon3"
+                wm = wm.BitOr(other = StoreAscii(ram = ram, off = mb + 176u32, w0 = 0x00326E6F64726F47u64, w1 = 0u64)) // "Gordon2"
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 320u32, value = 1u32))
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 328u32, value = 0u32))
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 332u32, value = 7u32))
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 336u32, value = 7u32))
+                wm = wm.BitOr(other = StoreAscii(ram = ram, off = mb + 416u32, w0 = 0x00316E6F64726F47u64, w1 = 0u64)) // "Gordon1"
+                wm = wm.BitOr(other = StoreAscii(ram = ram, off = mb + 440u32, w0 = 0x00336E6F64726F47u64, w1 = 0u64)) // "Gordon3"
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 576u32, value = 1u32))
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 584u32, value = 1u32)) // owned by Persona 1!
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 592u32, value = 7u32))
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 596u32, value = 7u32))
+                wm = wm.BitOr(other = StoreAscii(ram = ram, off = mb + 688u32, w0 = 0x00326E6F64726F47u64, w1 = 0u64))
+                wm = wm.BitOr(other = StoreAscii(ram = ram, off = mb + 712u32, w0 = 0x00316E6F64726F47u64, w1 = 0u64))
+                wm = wm.BitOr(other = ram.StoreU32(offset = mb + 832u32, value = 1u32))
+                if wm != 0u64 then ret 109u64 end
+
+                let a11y = ir.MakeAccessibilitySettings(high_contrast = false, reduced_motion = false, text_scale = 1.0)
+                let jd = math.JulianDateFromGregorianUtc(year = 2026i64, month = 12, day = 22, hour = 16, minute = 30, second = 0, nanosecond = 0i64)
+                let ui = comp.DefaultShellUiRenderState()
+                let empty_font = typo.EmptyFontView()
+
+                let fr_req = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if (not fr_req.ok) or (fr_req.commands_emitted == 0u32) then ret 110u64 end
+                let h_req = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 240u32, rw = 230u32, rh = 110u32)
+                if h_req == 14695981039346656037u64 then ret 111u64 end
+
+                if scene.OpenNotificationDrawer(target_comp_id = 4u64, severity = sg.NotifSeverityWarn(), action_kind = sg.NotifActionApproveVouch(), code = 0x8413u16, target_id = 11u64) != sg.UxOk() then ret 112u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 4u64, local_u = 60.0 / 390.0, local_v = 499.0 / 520.0) != ir.NotifBtnBody() then ret 113u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 4u64, local_u = 195.0 / 390.0, local_v = 499.0 / 520.0) != ir.NotifBtnPrimaryAction() then ret 114u64 end
+                let fr_app = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_app.ok then ret 115u64 end
+                let h_app = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 240u32, rw = 230u32, rh = 110u32)
+                if h_app == h_req then ret 116u64 end
+
+                if scene.OpenNotificationDrawer(target_comp_id = 4u64, severity = sg.NotifSeverityInfo(), action_kind = sg.NotifActionAcceptVouch(), code = 0x8414u16, target_id = 12u64) != sg.UxOk() then ret 117u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 4u64, local_u = 60.0 / 390.0, local_v = 499.0 / 520.0) != ir.NotifBtnBody() then ret 118u64 end
+                let fr_acc = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_acc.ok then ret 119u64 end
+                let h_acc = HashFbRegion(fb = fb_buf, stride_px = 640u32, x0 = 400u32, y0 = 240u32, rw = 230u32, rh = 110u32)
+                if (h_acc == h_app) or (h_acc == h_req) then ret 120u64 end
+
+                // 1b. Span=1 (surf_h=244, comp_id=2) NotifActionRequestMutualVouch hit-test & render parity!
+                if scene.OpenNotificationDrawer(target_comp_id = 2u64, severity = sg.NotifSeverityInfo(), action_kind = sg.NotifActionRequestMutualVouch(), code = 0x8412u16, target_id = 13u64) != sg.UxOk() then ret 128u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 2u64, local_u = 60.0 / 390.0, local_v = 223.0 / 244.0) != ir.NotifBtnSecondaryAction() then ret 129u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 2u64, local_u = 195.0 / 390.0, local_v = 223.0 / 244.0) != ir.NotifBtnPrimaryAction() then ret 130u64 end
+                if ir.HitTestNotificationDrawerButton(scene = borrow! scene, target_comp_id = 2u64, local_u = 330.0 / 390.0, local_v = 223.0 / 244.0) != ir.NotifBtnDismiss() then ret 131u64 end
+                let fr_s1 = comp.ComposeAndPresentFrameEx(
+                    display_cap = display_cap, scene = scene, a11y = a11y, jd = jd, ui = ui,
+                    ram_buf = ram, has_ram_buf = true, cmd_buf = cmd_buf, fb_buf = fb_buf,
+                    font_buf = cmd_buf, font = empty_font, use_hvgf_font = false, vp_w = 640, vp_h = 360)
+                if not fr_s1.ok then ret 132u64 end
+                let _ = scene.DismissNotificationDrawer(target_comp_id = 2u64)
+
+                // 2. Partial Persona Lock (slot 0) MUST wipe slot 0's Section A, Section B, & Section D,
+                //    while preserving Persona 1's unrelated Section C AND its open NotifActionAcceptVouch drawer on comp_id=4!
+                //    Then locking slot 1 MUST wipe Section C AND dismiss its stale AcceptVouch drawer!
+                if dca.PurgePersonaDocsContactsAnnot(ram = ram, scene = borrow! scene, locked_slot = 0u32) != 0u64 then ret 121u64 end
+                if ram.LoadU32(offset = mb + 0u32) != 0u32 then ret 122u64 end
+                if ram.LoadU32(offset = mb + 320u32) != 0u32 then ret 123u64 end
+                if ram.LoadU32(offset = mb + 832u32) != 0u32 then ret 124u64 end
+                if ram.LoadU32(offset = mb + 576u32) != 1u32 then ret 125u64 end
+                let (d4_after0, _, d4_ak0, _, _) = scene.GetNotificationDrawer(target_comp_id = 4u64)
+                if (not d4_after0) or (d4_ak0 != sg.NotifActionAcceptVouch()) then ret 133u64 end
+                if dca.PurgePersonaDocsContactsAnnot(ram = ram, scene = borrow! scene, locked_slot = 1u32) != 0u64 then ret 126u64 end
+                if ram.LoadU32(offset = mb + 576u32) != 0u32 then ret 127u64 end
+                let (d4_after1, _, _, _, _) = scene.GetNotificationDrawer(target_comp_id = 4u64)
+                if d4_after1 then ret 134u64 end
+
+                ret 8170u64
+            end
+
+            func Main yields i32 ret 0 end
+            """;
+
+        var linked = NativeAppsCatalog.CompileAndLinkWithApps(TestSource, "ux_r8_17_mutual_test", extraRootTemplates: ["Main", "RunTest"]);
+        var container = linked.Container!;
+        var cfg = SimulatorConfig.FromProfile(ChipProfileKind.DesktopNative, maxSteps: 60_000_000, enableSpilling: true);
+        var sim = new ChipSimulator(container, cfg);
+        var bus = new PeripheralBus(sim, enableReplayRecording: false);
+        var display = new DisplayEdgeActor(
+            bus.Directory.AllocatePeripheralActorId(),
+            bus.Buffers,
+            sim.ClockActor,
+            features: DisplayFeatures.CommandList | DisplayFeatures.DirtyRect | DisplayFeatures.Mailbox | DisplayFeatures.DynamicResize | DisplayFeatures.HotplugConnector);
+        var dispDesc = bus.AttachPeripheral(display);
+        _ = bus.Send(bus.RootDirectoryCap, PeripheralCommandIds.ClaimDevice, dispDesc.DeviceId);
+        display.SetDynamicViewportSize(640, 360);
+
+        var fbSize = (ulong)display.ActiveMode.StrideBytes * display.ActiveMode.Height;
+        Assert.True(bus.Buffers.TryAllocate(0, 65536, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var ramCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, 262144, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var cmdCap, out _));
+        Assert.True(bus.Buffers.TryAllocate(0, fbSize, CapPermissions.Read | CapPermissions.Write, 32 * 1024 * 1024, out var fbCap, out _));
+
+        var tile0 = sim.GetTile(0);
+        var args = PackTuple(tile0, [
+            sim.CreateBootCapability(0, display.ActorId, CapPermissions.All),
+            sim.CreateBufferCapability(0, ramCap.BufferId, ramCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(ramCap.BufferId),
+            tile0.AllocateImmU32Node(ramCap.Generation),
+            sim.CreateBufferCapability(0, cmdCap.BufferId, cmdCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(cmdCap.BufferId),
+            tile0.AllocateImmU32Node(cmdCap.Generation),
+            sim.CreateBufferCapability(0, fbCap.BufferId, fbCap.Generation, CapPermissions.Read | CapPermissions.Write),
+            tile0.AllocateImmU32Node(fbCap.BufferId),
+            tile0.AllocateImmU32Node(fbCap.Generation),
+            tile0.AllocateImmU32Node((uint)fbCap.ByteLength),
+        ]);
+        tile0.LoadTemplateWithRoots(FindTemplate(container, "RunTest"), [PortValue.FromSlot(args, PortSlot.Principal), PortValue.FromRoot(0)]);
+        var res = sim.RunParallel(maxSteps: 60_000_000, epochBatchSize: 128);
+        Assert.True(res.ReachedNormalForm, $"R8-17 mutual-intro unit/render test did not reach normal form (interactions={res.TotalInteractions}).");
+        var val = sim.ReadRootValue(0);
+        Assert.Equal(SimValueKind.U64, val.Kind);
+        Assert.Equal(8170UL, val.AsU64());
+    }
 }

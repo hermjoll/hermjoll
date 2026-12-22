@@ -2215,6 +2215,8 @@ end
 func DrawCompartmentNotificationDrawer
     w : borrow! H3dcWriter
     pal : ThemePalette
+    ram_buf : hw.UxDmaBuf
+    has_ram_buf : bool
     surf_w : i32
     surf_h : i32
     severity : u8
@@ -2240,14 +2242,86 @@ yields None
     end
     w.EmitRaw(opcode = OpFillRect(), flags = 0u16, a0 = dx + 4, a1 = dy, a2 = dw - 8, a3 = 2, rgba = top_col, f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
 
-    // Concise drawer message
-    if action_kind == sg.NotifActionOfflinePassphrase() then
-        // "Cannot add contact: no mutual Persona"
-        let _ = EmitText5(
-            w = borrow! w,
-            w0 = 0x6120746F6E6E6143u64, w1 = 0x61746E6F63206464u64, w2 = 0x6D206F6E203A7463u64,
-            w3 = 0x6550206C61757475u64, w4 = 0x000000616E6F7372u64,
-            x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+    var live_ram : bool = false
+    if has_ram_buf then
+        if ram_buf.byte_length >= 40960u32 then
+            live_ram = true
+        end
+    end
+    let mbase = ir.RamMutualIntroOff()
+
+    // Concise drawer message (live Zooko petnames for R8-17 mutual introductions!)
+    if action_kind == sg.NotifActionRequestMutualVouch() then
+        // "Mutual: <Voucher> -> <Target>"
+        var mx : i32 = EmitText1(w = borrow! w, w0 = 0x203A6C617574754Du64, x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.accent)
+        if live_ram then
+            let vnlen = ram_buf.LoadU32(offset = mbase + 48u32)
+            let tnlen = ram_buf.LoadU32(offset = mbase + 40u32)
+            mx = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = mbase + 176u32, len = vnlen, max_chars = 11u32, x = mx, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+            mx = EmitText1(w = borrow! w, w0 = 0x00000000203E2D20u64, x = mx, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = mbase + 128u32, len = tnlen, max_chars = 11u32, x = mx, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        end
+    elsif action_kind == sg.NotifActionApproveVouch() then
+        // "Intro: <Requester> -> <Target>"
+        var ix : i32 = EmitText1(w = borrow! w, w0 = 0x00203A6F72746E49u64, x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.annot_amber)
+        if live_ram then
+            let rnlen = ram_buf.LoadU32(offset = mbase + 332u32)
+            let tnlen = ram_buf.LoadU32(offset = mbase + 336u32)
+            ix = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = mbase + 416u32, len = rnlen, max_chars = 11u32, x = ix, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+            ix = EmitText1(w = borrow! w, w0 = 0x00000000203E2D20u64, x = ix, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = mbase + 440u32, len = tnlen, max_chars = 11u32, x = ix, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        end
+    elsif action_kind == sg.NotifActionAcceptVouch() then
+        // "<Voucher> vouches: <Requester>"
+        if live_ram then
+            let vnlen = ram_buf.LoadU32(offset = mbase + 592u32)
+            let rnlen = ram_buf.LoadU32(offset = mbase + 596u32)
+            var ax : i32 = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = mbase + 688u32, len = vnlen, max_chars = 11u32, x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.accent)
+            ax = EmitText2(w = borrow! w, w0 = 0x73656863756F7620u64, w1 = 0x000000000000203Au64, x = ax, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+            let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = mbase + 712u32, len = rnlen, max_chars = 11u32, x = ax, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        else
+            let _ = EmitText2(w = borrow! w, w0 = 0x5620747065636341u64, w1 = 0x000000006863756Fu64, x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        end
+    elsif action_kind == sg.NotifActionOfflinePassphrase() then
+        var mst : u32 = 0u32
+        if live_ram then
+            mst = ram_buf.LoadU32(offset = mbase + 0u32)
+        end
+        if mst == ir.MutualStateProbing() then
+            // "Checking mutual contacts..."
+            let _ = EmitText4(
+                w = borrow! w,
+                w0 = 0x676E696B63656843u64, w1 = 0x206C617574756D20u64,
+                w2 = 0x73746361746E6F63u64, w3 = 0x00000000002E2E2Eu64,
+                x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.accent)
+        elsif mst == ir.MutualStateWaitingVouch() then
+            // "Waiting for <Voucher> to vouch..."
+            let vnlen = ram_buf.LoadU32(offset = mbase + 48u32)
+            var wx : i32 = EmitText2(w = borrow! w, w0 = 0x20676E6974696157u64, w1 = 0x0000000020726F66u64, x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.accent)
+            wx = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = mbase + 176u32, len = vnlen, max_chars = 12u32, x = wx, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+            let _ = EmitText2(w = borrow! w, w0 = 0x63756F76206F7420u64, w1 = 0x000000002E2E2E68u64, x = wx, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        elsif mst == ir.MutualStateDeclinedByVoucher() then
+            // "Intro declined by voucher"
+            let _ = EmitText4(
+                w = borrow! w,
+                w0 = 0x6564206F72746E49u64, w1 = 0x622064656E696C63u64,
+                w2 = 0x656863756F762079u64, w3 = 0x0000000000000072u64,
+                x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.error_text)
+        elsif mst == ir.MutualStateDeclinedByTarget() then
+            // "Intro declined by target"
+            let _ = EmitText3(
+                w = borrow! w,
+                w0 = 0x6564206F72746E49u64, w1 = 0x622064656E696C63u64,
+                w2 = 0x7465677261742079u64,
+                x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.error_text)
+        else
+            // "Cannot add contact: no mutual Persona"
+            let _ = EmitText5(
+                w = borrow! w,
+                w0 = 0x6120746F6E6E6143u64, w1 = 0x61746E6F63206464u64, w2 = 0x6D206F6E203A7463u64,
+                w3 = 0x6550206C61757475u64, w4 = 0x000000616E6F7372u64,
+                x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        end
     elsif action_kind == sg.NotifActionRetryUnlock() then
         // "Vault unlock required (Argon2id)"
         let _ = EmitText4(
@@ -2270,16 +2344,39 @@ yields None
     end
 
     // Tactile buttons aligned with HitTestNotificationDrawerButton exact UV rects:
-    //   Primary Action (all non-None kinds): bx=(surf_w*28)/100, end=(surf_w*72)/100; Dismiss: (surf_w*74)/100..(surf_w*96)/100
+    //   Secondary (only NotifActionRequestMutualVouch): 16..103 ("Offline")
+    //   Primary Action (all non-None kinds): bx=(surf_w*28)/100, end=(surf_w*72)/100; Dismiss/Decline: (surf_w*74)/100..(surf_w*96)/100
     let btn_y = (dy + dh) - 28
     let btn_h = 22
+    if action_kind == sg.NotifActionRequestMutualVouch() then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = btn_y, a2 = 87, a3 = btn_h, rgba = pal.content_well, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 16, a1 = btn_y, a2 = 87, a3 = btn_h, rgba = pal.border, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let ow = MeasureText1Px(w = borrow! w, w0 = 0x00656E696C66664Fu64, gh = 8, step = 6)
+        let _ = EmitText1(w = borrow! w, w0 = 0x00656E696C66664Fu64, x = 16 + ((87 - ow) / 2), y = btn_y + 6, gw = 6, gh = 8, step = 6, rgba = pal.primary_text)
+    end
     if action_kind != sg.NotifActionNone() then
         let bx = (surf_w * 28) / 100
         let bw = ((surf_w * 72) / 100) - bx
-        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = bx, a1 = btn_y, a2 = bw, a3 = btn_h, rgba = pal.amber_btn, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        var pri_bg : u32 = pal.amber_btn
+        if (action_kind == sg.NotifActionRequestMutualVouch()) or (action_kind == sg.NotifActionAcceptVouch()) then
+            pri_bg = pal.accent
+        end
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = bx, a1 = btn_y, a2 = bw, a3 = btn_h, rgba = pri_bg, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         if action_kind == sg.NotifActionOfflinePassphrase() then
             let pw = MeasureText3Px(w = borrow! w, w0 = 0x20656E696C66664Fu64, w1 = 0x6172687073736150u64, w2 = 0x0000000000006573u64, gh = 8, step = 6)
             let _ = EmitText3(w = borrow! w, w0 = 0x20656E696C66664Fu64, w1 = 0x6172687073736150u64, w2 = 0x0000000000006573u64, x = bx + ((bw - pw) / 2), y = btn_y + 6, gw = 6, gh = 8, step = 6, rgba = pal.btn_text)
+        elsif action_kind == sg.NotifActionRequestMutualVouch() then
+            // "Request Vouch"
+            let rw = MeasureText2Px(w = borrow! w, w0 = 0x2074736575716552u64, w1 = 0x0000006863756F56u64, gh = 8, step = 6)
+            let _ = EmitText2(w = borrow! w, w0 = 0x2074736575716552u64, w1 = 0x0000006863756F56u64, x = bx + ((bw - rw) / 2), y = btn_y + 6, gw = 6, gh = 8, step = 6, rgba = pal.btn_text)
+        elsif action_kind == sg.NotifActionApproveVouch() then
+            // "Vouch"
+            let vw = MeasureText1Px(w = borrow! w, w0 = 0x0000006863756F56u64, gh = 8, step = 6)
+            let _ = EmitText1(w = borrow! w, w0 = 0x0000006863756F56u64, x = bx + ((bw - vw) / 2), y = btn_y + 6, gw = 6, gh = 8, step = 6, rgba = pal.btn_text)
+        elsif action_kind == sg.NotifActionAcceptVouch() then
+            // "Accept"
+            let aw = MeasureText1Px(w = borrow! w, w0 = 0x0000747065636341u64, gh = 8, step = 6)
+            let _ = EmitText1(w = borrow! w, w0 = 0x0000747065636341u64, x = bx + ((bw - aw) / 2), y = btn_y + 6, gw = 6, gh = 8, step = 6, rgba = pal.btn_text)
         elsif action_kind == sg.NotifActionRetryUnlock() then
             // "Retry Unlock"
             let rw = MeasureText2Px(w = borrow! w, w0 = 0x6E55207972746552u64, w1 = 0x000000006B636F6Cu64, gh = 8, step = 6)
@@ -2295,8 +2392,14 @@ yields None
     let dis_w = ((surf_w * 96) / 100) - dis_x
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = dis_x, a1 = btn_y, a2 = dis_w, a3 = btn_h, rgba = pal.content_well, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = dis_x, a1 = btn_y, a2 = dis_w, a3 = btn_h, rgba = pal.border, f0 = 5.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
-    let dw_t = MeasureText1Px(w = borrow! w, w0 = 0x007373696D736944u64, gh = 8, step = 6)
-    let _ = EmitText1(w = borrow! w, w0 = 0x007373696D736944u64, x = dis_x + ((dis_w - dw_t) / 2), y = btn_y + 6, gw = 6, gh = 8, step = 6, rgba = pal.primary_text)
+    if (action_kind == sg.NotifActionApproveVouch()) or (action_kind == sg.NotifActionAcceptVouch()) then
+        // "Decline"
+        let dc_w = MeasureText1Px(w = borrow! w, w0 = 0x00656E696C636544u64, gh = 8, step = 6)
+        let _ = EmitText1(w = borrow! w, w0 = 0x00656E696C636544u64, x = dis_x + ((dis_w - dc_w) / 2), y = btn_y + 6, gw = 6, gh = 8, step = 6, rgba = pal.primary_text)
+    else
+        let dw_t = MeasureText1Px(w = borrow! w, w0 = 0x007373696D736944u64, gh = 8, step = 6)
+        let _ = EmitText1(w = borrow! w, w0 = 0x007373696D736944u64, x = dis_x + ((dis_w - dw_t) / 2), y = btn_y + 6, gw = 6, gh = 8, step = 6, rgba = pal.primary_text)
+    end
     ret
 end
 
@@ -4312,11 +4415,28 @@ yields None
     if is_rem then roff = CompRamRemoteRosterOff() + (item_i * CompRosterStride()) end
     var dlen : u32 = 0u32
     var has_mutual : bool = false
+    var live_mutual_waiting : bool = false
+    var live_mutual_declined : u32 = 0u32
+    let mbase = ir.RamMutualIntroOff()
     if ram_buf.LoadU32(offset = roff) != 0u32 then
         dlen = ram_buf.LoadU32(offset = roff + 12u32)
         if dlen > 24u32 then dlen = 24u32 end
         let owner_s = ram_buf.LoadU32(offset = ir.RamSysUiOff() + 12u32)
-        has_mutual = CompHasMutualIntroPath(ram_buf = ram_buf, owner_slot = owner_s, dom_off = roff + 168u32, dom_len = dlen)
+        if not is_rem then
+            has_mutual = CompHasMutualIntroPath(ram_buf = ram_buf, owner_slot = owner_s, dom_off = roff + 168u32, dom_len = dlen)
+        elsif ram_buf.byte_length >= 40960u32 then
+            let mst = ram_buf.LoadU32(offset = mbase + 0u32)
+            let mown = ram_buf.LoadU32(offset = mbase + 8u32)
+            let mtgt = ram_buf.LoadU32(offset = mbase + 12u32)
+            if (mown == owner_s) and (mtgt == item_i) then
+                if (mst == ir.MutualStateFoundVoucher()) or (mst == ir.MutualStateWaitingVouch()) then
+                    has_mutual = true
+                    live_mutual_waiting = mst == ir.MutualStateWaitingVouch()
+                elsif (mst == ir.MutualStateDeclinedByVoucher()) or (mst == ir.MutualStateDeclinedByTarget()) then
+                    live_mutual_declined = mst
+                end
+            end
+        end
     end
 
     let _ = EmitText3(w = borrow! w, w0 = 0x646F72746E696E55u64, w1 = 0x7265502064656375u64, w2 = 0x00000000616E6F73u64, x = 18, y = 42, gw = 7, gh = 11, step = 8, rgba = pal.annot_amber)
@@ -4355,9 +4475,17 @@ yields None
     end
 
     if has_mutual then
-        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 140, a2 = 354, a3 = 30, rgba = pal.accent, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-        let mw = MeasureText3Px(w = borrow! w, w0 = 0x2074736575716552u64, w1 = 0x49206C617574754Du64, w2 = 0x000000006F72746Eu64, gh = 9, step = 7)
-        let _ = EmitText3(w = borrow! w, w0 = 0x2074736575716552u64, w1 = 0x49206C617574754Du64, w2 = 0x000000006F72746Eu64, x = 18 + ((354 - mw) / 2), y = 150, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+        var mut_bg : u32 = pal.accent
+        if live_mutual_waiting then mut_bg = pal.border end
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 140, a2 = 354, a3 = 30, rgba = mut_bg, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if live_mutual_waiting then
+            // "Waiting for vouch..."
+            let ww = MeasureText3Px(w = borrow! w, w0 = 0x20676E6974696157u64, w1 = 0x63756F7620726F66u64, w2 = 0x000000002E2E2E68u64, gh = 9, step = 7)
+            let _ = EmitText3(w = borrow! w, w0 = 0x20676E6974696157u64, w1 = 0x63756F7620726F66u64, w2 = 0x000000002E2E2E68u64, x = 18 + ((354 - ww) / 2), y = 150, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+        else
+            let mw = MeasureText3Px(w = borrow! w, w0 = 0x2074736575716552u64, w1 = 0x49206C617574754Du64, w2 = 0x000000006F72746Eu64, gh = 9, step = 7)
+            let _ = EmitText3(w = borrow! w, w0 = 0x2074736575716552u64, w1 = 0x49206C617574754Du64, w2 = 0x000000006F72746Eu64, x = 18 + ((354 - mw) / 2), y = 150, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+        end
 
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 180, a2 = 354, a3 = 30, rgba = pal.amber_btn, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         let pw = MeasureText3Px(w = borrow! w, w0 = 0x664F207265746E45u64, w1 = 0x615020656E696C66u64, w2 = 0x6573617268707373u64, gh = 9, step = 7)
@@ -4366,6 +4494,11 @@ yields None
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 18, a1 = 140, a2 = 354, a3 = 32, rgba = pal.amber_btn, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         let pw = MeasureText3Px(w = borrow! w, w0 = 0x664F207265746E45u64, w1 = 0x615020656E696C66u64, w2 = 0x6573617268707373u64, gh = 9, step = 7)
         let _ = EmitText3(w = borrow! w, w0 = 0x664F207265746E45u64, w1 = 0x615020656E696C66u64, w2 = 0x6573617268707373u64, x = 18 + ((354 - pw) / 2), y = 151, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
+        if live_mutual_declined == ir.MutualStateDeclinedByVoucher() then
+            let _ = EmitText4(w = borrow! w, w0 = 0x6564206F72746E49u64, w1 = 0x622064656E696C63u64, w2 = 0x656863756F762079u64, w3 = 0x0000000000000072u64, x = 18, y = 184, gw = 6, gh = 9, step = 7, rgba = pal.error_text)
+        elsif live_mutual_declined == ir.MutualStateDeclinedByTarget() then
+            let _ = EmitText3(w = borrow! w, w0 = 0x6564206F72746E49u64, w1 = 0x622064656E696C63u64, w2 = 0x7465677261742079u64, x = 18, y = 184, gw = 6, gh = 9, step = 7, rgba = pal.error_text)
+        end
     end
     ret
 end
@@ -4485,6 +4618,8 @@ yields None
         DrawCompartmentNotificationDrawer(
             w = borrow! w,
             pal = pal,
+            ram_buf = ram_buf,
+            has_ram_buf = has_ram_buf,
             surf_w = surf_w,
             surf_h = surf_h,
             severity = notif_severity,

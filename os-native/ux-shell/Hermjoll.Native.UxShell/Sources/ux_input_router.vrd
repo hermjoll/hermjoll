@@ -313,6 +313,7 @@ func NotifBtnNone yields u8 ret 0u8 end
 func NotifBtnPrimaryAction yields u8 ret 1u8 end
 func NotifBtnDismiss yields u8 ret 2u8 end
 func NotifBtnBody yields u8 ret 3u8 end
+func NotifBtnSecondaryAction yields u8 ret 4u8 end
 
 // Result of empty Gallery grid slot raycast.
 struct EmptySlotHit
@@ -899,6 +900,11 @@ yields u8
         if (n_action != sg.NotifActionNone()) and ((local_u >= pri_u0) and (local_u <= pri_u1)) then
             ret NotifBtnPrimaryAction()
         end
+        let sec_u0 = 16.0 / surf_w
+        let sec_u1 = 103.0 / surf_w
+        if (n_action == sg.NotifActionRequestMutualVouch()) and ((local_u >= sec_u0) and (local_u <= sec_u1)) then
+            ret NotifBtnSecondaryAction()
+        end
     end
     ret NotifBtnBody()
 end
@@ -1358,7 +1364,38 @@ func RamContactsComposeUiOff yields u32 ret 38912u32 end
 // R8-16 Disjoint Single-Use Offline Invite Code & Peer Verification State (38976..39103 = 128B)
 // Strictly inside 16384..40959 so atomically wiped on Cold Boot & Vault Lock!
 func RamOfflineInviteOff yields u32 ret 38976u32 end
+// R8-17 Disjoint 3-Party Mutual-Persona Introduction State (39104..40127 = 1024B)
+// Strictly inside 16384..40959 so atomically wiped on Cold Boot & Vault Lock!
+func RamMutualIntroOff yields u32 ret 39104u32 end
 func RamAtelierWipeLen yields u32 ret 24576u32 end
+
+// R8-17 Outgoing mutual introduction requester states (RamMutualIntroOff + 0).
+func MutualStateNone yields u32 ret 0u32 end
+func MutualStateProbing yields u32 ret 1u32 end
+func MutualStateFoundVoucher yields u32 ret 2u32 end
+func MutualStateWaitingVouch yields u32 ret 3u32 end
+func MutualStateDeclinedByVoucher yields u32 ret 4u32 end
+func MutualStateDeclinedByTarget yields u32 ret 5u32 end
+
+// R8-17 Outgoing TX commands (RamMutualIntroOff + 4).
+func MutualTxNone yields u32 ret 0u32 end
+func MutualTxProbe yields u32 ret 1u32 end
+func MutualTxIntroReq yields u32 ret 2u32 end
+
+// R8-17 Staged Section-1 -> Section-1.2 incoming requester events (RamMutualIntroOff + 52).
+func MutualRxNone yields u32 ret 0u32 end
+func MutualRxFoundVoucher yields u32 ret 1u32 end
+func MutualRxAccept yields u32 ret 2u32 end
+func MutualRxDeclineVoucher yields u32 ret 3u32 end
+func MutualRxDeclineTarget yields u32 ret 4u32 end
+
+// R8-17 Introducer & target post-decision TX commands (RamMutualIntroOff + 324 / + 580).
+func MutualVouchCmdNone yields u32 ret 0u32 end
+func MutualVouchCmdSendVouch yields u32 ret 1u32 end
+func MutualVouchCmdDecline yields u32 ret 2u32 end
+func MutualAccCmdNone yields u32 ret 0u32 end
+func MutualAccCmdSendAccept yields u32 ret 1u32 end
+func MutualAccCmdDecline yields u32 ret 2u32 end
 
 func DirEntryStride yields u32 ret 128u32 end
 func SpawnMetaStride yields u32 ret 64u32 end

@@ -510,6 +510,33 @@ yields u64
     end
     w = w.BitOr(other = ram.StoreU32(offset = inv_b_p + 48u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = inv_b_p + 52u32, value = 0u32))
+    // Wipe any R8-17 3-party mutual-intro state owned by the locked Persona + matching stale drawers + pending probe replies!
+    let mb_p = ir.RamMutualIntroOff()
+    if (ram.LoadU32(offset = mb_p + 0u32) != 0u32) and (ram.LoadU32(offset = mb_p + 8u32) == locked_slot) then
+        let out_cid = ram.LoadU32(offset = mb_p + 16u32).ToU64()
+        if out_cid != 0u64 then
+            DismissOutgoingDrawerIfSafe(scene = borrow! scene, comp_id = out_cid)
+        end
+        DismissOutgoingDrawerIfSafe(scene = borrow! scene, comp_id = 4u64)
+        w = w.BitOr(other = ClearOutgoingMutualIntro(ram = ram))
+    end
+    if (ram.LoadU32(offset = mb_p + 320u32) != 0u32) and (ram.LoadU32(offset = mb_p + 328u32) == locked_slot) then
+        let (da4, _, ak4, _, _) = scene.GetNotificationDrawer(target_comp_id = 4u64)
+        if da4 and (ak4 == sg.NotifActionApproveVouch()) then
+            let _ = scene.DismissNotificationDrawer(target_comp_id = 4u64)
+        end
+        w = w.BitOr(other = ram.FillZero(offset = mb_p + 320u32, length = 168u32))
+        w = w.BitOr(other = ram.StoreU32(offset = mb_p + 496u32, value = 0u32))
+    end
+    if (ram.LoadU32(offset = mb_p + 576u32) != 0u32) and (ram.LoadU32(offset = mb_p + 584u32) == locked_slot) then
+        let (dc4, _, ck4, _, _) = scene.GetNotificationDrawer(target_comp_id = 4u64)
+        if dc4 and (ck4 == sg.NotifActionAcceptVouch()) then
+            let _ = scene.DismissNotificationDrawer(target_comp_id = 4u64)
+        end
+        w = w.BitOr(other = ram.FillZero(offset = mb_p + 576u32, length = 40u32))
+        w = w.BitOr(other = ram.FillZero(offset = mb_p + 624u32, length = 136u32))
+    end
+    w = w.BitOr(other = ram.FillZero(offset = mb_p + 832u32, length = 192u32))
     // Wipe inline tag draft & unconditionally cancel/zeroize any volatile Offline Passphrase buffer!
     w = w.BitOr(other = ram.FillZero(offset = ir.RamContactsTagInputOff(), length = 32u32))
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 32u32, value = 0u32))
@@ -1590,7 +1617,8 @@ yields u64
     if existing < ir.MaxContacts() then
         let coff_e = ir.RamContactsTableOff() + (existing * ir.ContactStride())
         let cid = ram.LoadU32(offset = coff_e + 4u32)
-        var w : u64 = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = cid)
+        var w : u64 = ClearOutgoingMutualIntro(ram = ram)
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = cid))
         if is_remote then
             w = w.BitOr(other = ram.StoreU32(offset = coff_e + 12u32, value = peer_idx))
         end
@@ -1622,10 +1650,12 @@ yields u64
         end
     end
 
-    // 3. Shared-domain Auto-Intro OR common mutual contact vouch?
+    // 3. Shared-domain Auto-Intro (local & remote) OR local-only same-domain vouch.
+    //    Remote mesh Personas NEVER bypass consent via a domain-string shortcut: they run the live R8-17 3-party
+    //    auto-probe -> explicit Vouch -> explicit Accept protocol below!
     let (path_kind, vouch_cid) = CheckAutoOrMutualIntroPath(
         ram = ram, owner_slot = owner_slot, dom_off = roff + 168u32, dom_len = dlen)
-    if path_kind != 0u32 then
+    if (path_kind == 1u32) or ((path_kind == 2u32) and (not is_remote)) then
         var iflags : u32 = 1u32
         var ires : u32 = ir.IntroResAutoIntroDomain()
         if path_kind == 2u32 then
@@ -1646,8 +1676,9 @@ yields u64
         ret w_out
     end
 
-    // 4. Refuse to add! Cache target info, clear any stale peer waiting state, preserve persisted per-target attempts/burn status (NEVER reset!),
-    //    and show non-focus-stealing Notification Drawer (U2)!
+    // 4. Refuse immediate add! Cache target info, clear stale peer waiting state, preserve persisted per-target
+    //    attempts/burn status, auto-probe existing online contacts for a mutual voucher if remote, and open
+    //    the non-focus-stealing Notification Drawer (U2)!
     var is_rem_u : u32 = 0u32
     if is_remote then is_rem_u = 1u32 end
     let tbit = OfflineTargetBitIdx(item_idx = item_idx, is_remote = is_remote)
@@ -1679,14 +1710,372 @@ yields u64
         wr = wr.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 92u32, value = ir.IntroResRefusedNeedsOffline()))
         wr = wr.BitOr(other = DcaCopyRamBytes(ram = ram, dst_off = ir.RamOfflineTargetNameOff(), src_off = roff + 136u32, byte_count = plen))
         wr = wr.BitOr(other = DcaCopyRamBytes(ram = ram, dst_off = ir.RamOfflineTargetDomOff(), src_off = roff + 168u32, byte_count = dlen))
+        if is_remote then
+            wr = wr.BitOr(other = StartMutualIntroProbeIfContacts(
+                ram = ram, owner_slot = owner_slot, target_ridx = item_idx,
+                target_comp_id = target_comp_id, item_id = item_id))
+        else
+            wr = wr.BitOr(other = ClearOutgoingMutualIntro(ram = ram))
+        end
     end
-    let _ = scene.OpenNotificationDrawer(
-        target_comp_id = target_comp_id,
-        severity = sg.NotifSeverityWarn(),
-        action_kind = sg.NotifActionOfflinePassphrase(),
-        code = 0x8410u16,
-        target_id = item_id)
+    if not HasIncomingConsentDrawer(scene = borrow! scene, comp_id = target_comp_id) then
+        let _ = scene.OpenNotificationDrawer(
+            target_comp_id = target_comp_id,
+            severity = sg.NotifSeverityWarn(),
+            action_kind = sg.NotifActionOfflinePassphrase(),
+            code = 0x8410u16,
+            target_id = item_id)
+    end
     ret wr
+end
+
+// ============================================================================
+// R8-17: 3-Party Mutual-Persona Introduction State Machine (Auto-Probe + Explicit Vouch/Accept)
+// ============================================================================
+func HasIncomingConsentDrawer
+    scene : borrow! sg.GalleryScene
+    comp_id : u64
+yields bool
+    let (act, _, ak, _, _) = scene.GetNotificationDrawer(target_comp_id = comp_id)
+    if not act then
+        ret false
+    end
+    ret (ak == sg.NotifActionApproveVouch()) or (ak == sg.NotifActionAcceptVouch())
+end
+
+func DismissOutgoingDrawerIfSafe
+    scene : borrow! sg.GalleryScene
+    comp_id : u64
+yields None
+    let (act, _, ak, _, _) = scene.GetNotificationDrawer(target_comp_id = comp_id)
+    if act and ((ak == sg.NotifActionRequestMutualVouch()) or (ak == sg.NotifActionOfflinePassphrase())) then
+        let _ = scene.DismissNotificationDrawer(target_comp_id = comp_id)
+    end
+    ret
+end
+
+func IsSpawnedUnintroducedComp
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    comp_id : u64
+yields bool
+    let sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = comp_id)
+    if (sidx >= 0) and (sidx < 16) then
+        let sm_off = ir.RamSpawnMetaOff() + (sidx.ToU32() * ir.SpawnMetaStride())
+        if ram.LoadU32(offset = sm_off) == ir.SpawnMetaContactsUnintroduced() then
+            ret true
+        end
+    end
+    ret false
+end
+
+func HasFreeContactSlot
+    ram : hw.UxDmaBuf
+yields bool
+    if ram.byte_length < 40960u32 then
+        ret false
+    end
+    var c : u32 = 0u32
+    while c < ir.MaxContacts() do
+        if ram.LoadU32(offset = ir.RamContactsTableOff() + (c * ir.ContactStride())) == 0u32 then
+            ret true
+        end
+        c = c + 1u32
+    end
+    ret false
+end
+
+func HasAnyContactWithPersonaId
+    ram : hw.UxDmaBuf
+    owner_slot : u32
+yields bool
+    if ram.byte_length < 40960u32 then
+        ret false
+    end
+    var c : u32 = 0u32
+    while c < ir.MaxContacts() do
+        let coff = ir.RamContactsTableOff() + (c * ir.ContactStride())
+        if ram.LoadU32(offset = coff + 0u32) != 0u32 then
+            if ram.LoadU32(offset = coff + 8u32) == owner_slot then
+                if DcaPersonaIdIsNonZero(ram = ram, off = coff + ir.ContactPersonaIdOff()) then
+                    ret true
+                end
+            end
+        end
+        c = c + 1u32
+    end
+    ret false
+end
+
+// Clears outgoing mutual-intro state while strictly preserving monotonic out_probe_nonce (+28) and out_req_nonce (+32)!
+func ClearOutgoingMutualIntro
+    ram : hw.UxDmaBuf
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let mbase = ir.RamMutualIntroOff()
+    var w : u64 = ram.FillZero(offset = mbase + 0u32, length = 28u32)
+    w = w.BitOr(other = ram.FillZero(offset = mbase + 40u32, length = 24u32))
+    w = w.BitOr(other = ram.FillZero(offset = mbase + 64u32, length = 144u32))
+    ret w
+end
+
+// Arms automatic private single-target "HIMQ" probing to existing online contacts if owner_slot has >= 1 Contact and a free slot!
+func StartMutualIntroProbeIfContacts
+    ram : hw.UxDmaBuf
+    owner_slot : u32
+    target_ridx : u32
+    target_comp_id : u64
+    item_id : u64
+yields u64
+    if (ram.byte_length < 40960u32) or ((owner_slot >= 8u32) or (target_ridx >= 4u32)) then
+        ret 0u64
+    end
+    if (not HasAnyContactWithPersonaId(ram = ram, owner_slot = owner_slot)) or (not HasFreeContactSlot(ram = ram)) then
+        ret ClearOutgoingMutualIntro(ram = ram)
+    end
+    let roff = comp.CompRamRemoteRosterOff() + (target_ridx * comp.CompRosterStride())
+    if ram.LoadU32(offset = roff) == 0u32 then
+        ret ClearOutgoingMutualIntro(ram = ram)
+    end
+    if not DcaPersonaIdIsNonZero(ram = ram, off = roff + 40u32) then
+        ret ClearOutgoingMutualIntro(ram = ram)
+    end
+    var nlen : u32 = ram.LoadU32(offset = roff + 8u32)
+    if nlen > 24u32 then nlen = 24u32 end
+    var dlen : u32 = ram.LoadU32(offset = roff + 12u32)
+    if dlen > 24u32 then dlen = 24u32 end
+
+    let mbase = ir.RamMutualIntroOff()
+    var next_pn : u32 = (ram.LoadU32(offset = mbase + 28u32) + 1u32).BitAnd(other = 0x00FF_FFFFu32)
+    if next_pn == 0u32 then next_pn = 1u32 end
+    var w : u64 = ClearOutgoingMutualIntro(ram = ram)
+    if DcaForceU64(v = w) then
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 0u32, value = ir.MutualStateProbing()))
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 4u32, value = ir.MutualTxProbe()))
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 8u32, value = owner_slot))
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 12u32, value = target_ridx))
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 16u32, value = target_comp_id.ToU32()))
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 28u32, value = next_pn))
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 40u32, value = nlen))
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 44u32, value = dlen))
+        w = w.BitOr(other = DcaCopyPersonaId(ram = ram, dst_off = mbase + 64u32, src_off = roff + 40u32))
+        w = w.BitOr(other = DcaCopyRamBytes(ram = ram, dst_off = mbase + 128u32, src_off = roff + 136u32, byte_count = nlen))
+        w = w.BitOr(other = DcaCopyRamBytes(ram = ram, dst_off = mbase + 152u32, src_off = roff + 168u32, byte_count = dlen))
+        w = w.BitOr(other = ram.StoreU64(offset = mbase + 200u32, value = item_id))
+    end
+    ret w
+end
+
+// Requester clicks [Request Vouch] on discovered mutual voucher -> queues encrypted "HIRQ" & updates Drawer to Waiting!
+func RequestMutualIntroVouch
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    comp_id : u64
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let mbase = ir.RamMutualIntroOff()
+    if ram.LoadU32(offset = mbase + 0u32) != ir.MutualStateFoundVoucher() then
+        ret 0u64
+    end
+    var next_rn : u64 = ram.LoadU64(offset = mbase + 32u32) + 1u64
+    if next_rn == 0u64 then next_rn = 1u64 end
+    let item_id = ram.LoadU64(offset = mbase + 200u32)
+    var w : u64 = ram.StoreU32(offset = mbase + 0u32, value = ir.MutualStateWaitingVouch())
+    w = w.BitOr(other = ram.StoreU32(offset = mbase + 4u32, value = ir.MutualTxIntroReq()))
+    w = w.BitOr(other = ram.StoreU64(offset = mbase + 32u32, value = next_rn))
+    w = w.BitOr(other = ram.StoreU32(offset = mbase + 52u32, value = ir.MutualRxNone()))
+    if (not IsSpawnedUnintroducedComp(ram = ram, scene = borrow! scene, comp_id = comp_id)) and (not HasIncomingConsentDrawer(scene = borrow! scene, comp_id = comp_id)) then
+        let _ = scene.OpenNotificationDrawer(
+            target_comp_id = comp_id,
+            severity = sg.NotifSeverityInfo(),
+            action_kind = sg.NotifActionOfflinePassphrase(),
+            code = 0x8412u16,
+            target_id = item_id)
+    end
+    ret w
+end
+
+// Introducer (Gordon2) clicks [Vouch] or [Decline] in its Contacts Notification Drawer!
+func DecideIncomingVouch
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    comp_id : u64
+    approve : bool
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let mbase = ir.RamMutualIntroOff()
+    let _ = scene.DismissNotificationDrawer(target_comp_id = comp_id)
+    if ram.LoadU32(offset = mbase + 320u32) == 0u32 then
+        ret 0u64
+    end
+    var cmd : u32 = ir.MutualVouchCmdDecline()
+    if approve then cmd = ir.MutualVouchCmdSendVouch() end
+    var w : u64 = ram.StoreU32(offset = mbase + 320u32, value = 0u32)
+    w = w.BitOr(other = ram.StoreU32(offset = mbase + 324u32, value = cmd))
+    w = w.BitOr(other = ram.StoreU32(offset = mbase + 496u32, value = 0u32))
+    ret w
+end
+
+// Target (Gordon3) clicks [Accept] or [Decline] on a cryptographically verified Ed25519 IntroductionVouch!
+func DecideIncomingAccept
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+    comp_id : u64
+    accept : bool
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let mbase = ir.RamMutualIntroOff()
+    let _ = scene.DismissNotificationDrawer(target_comp_id = comp_id)
+    if ram.LoadU32(offset = mbase + 576u32) == 0u32 then
+        ret 0u64
+    end
+    var w : u64 = ram.StoreU32(offset = mbase + 576u32, value = 0u32)
+    w = w.BitOr(other = ram.StoreU32(offset = mbase + 604u32, value = 0u32))
+    if not accept then
+        ret w.BitOr(other = ram.StoreU32(offset = mbase + 580u32, value = ir.MutualAccCmdDecline()))
+    end
+    // Verify owner_slot is still unlocked before adding Contact & queueing signed "HIAC"!
+    let owner_slot = ram.LoadU32(offset = mbase + 584u32)
+    var owner_unlocked : bool = false
+    if owner_slot < 8u32 then
+        if ram.LoadU32(offset = ir.RamSysUiOff() + 4u32).BitAnd(other = 1u32.Shl(bits = owner_slot)) != 0u32 then
+            owner_unlocked = true
+        end
+    end
+    if not owner_unlocked then
+        ret w.BitOr(other = ram.StoreU32(offset = mbase + 580u32, value = ir.MutualAccCmdNone()))
+    end
+
+    // Resolve requester in RamRemoteRosterOff (if present) for peer_roster_idx binding; dedup by 256-bit persona_id!
+    var pidx : u32 = 0xFFFF_FFFFu32
+    var ri : u32 = 0u32
+    while (ri < 4u32) and (pidx >= 4u32) do
+        let roff = comp.CompRamRemoteRosterOff() + (ri * comp.CompRosterStride())
+        if ram.LoadU32(offset = roff) != 0u32 then
+            if DcaPersonaIdsEq(ram = ram, a_off = roff + 40u32, b_off = mbase + 624u32) then
+                pidx = ri
+            end
+        end
+        ri = ri + 1u32
+    end
+    let existing = FindContactSlotByPersonaId(ram = ram, owner_slot = owner_slot, pid_off = mbase + 624u32)
+    if existing < ir.MaxContacts() then
+        let ecoff = ir.RamContactsTableOff() + (existing * ir.ContactStride())
+        let ecid = ram.LoadU32(offset = ecoff + 4u32)
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = ecid))
+        if pidx < 4u32 then
+            w = w.BitOr(other = ram.StoreU32(offset = ecoff + 12u32, value = pidx))
+        end
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 580u32, value = ir.MutualAccCmdSendAccept()))
+        ret w
+    end
+    var rnlen : u32 = ram.LoadU32(offset = mbase + 596u32)
+    if rnlen > 24u32 then rnlen = 24u32 end
+    var rdlen : u32 = ram.LoadU32(offset = mbase + 600u32)
+    if rdlen > 24u32 then rdlen = 24u32 end
+    let vcid = ram.LoadU32(offset = mbase + 588u32)
+    let (wa, new_cid) = AddContactToTable(
+        ram = ram, owner_slot = owner_slot,
+        name_off = mbase + 712u32, name_len = rnlen,
+        dom_off = mbase + 736u32, dom_len = rdlen,
+        peer_roster_idx = pidx, intro_flags = 2u32, vouch_cid = vcid)
+    w = w.BitOr(other = wa)
+    if (new_cid != 0u32) and DcaForceU64(v = wa) then
+        w = w.BitOr(other = BindContactPersonaId(ram = ram, contact_id = new_cid, pid_src_off = mbase + 624u32))
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 580u32, value = ir.MutualAccCmdSendAccept()))
+    else
+        w = w.BitOr(other = ram.StoreU32(offset = mbase + 580u32, value = ir.MutualAccCmdDecline()))
+    end
+    ret w
+end
+
+// Completes a cryptographically verified Ed25519 "HIAC" accept on Requester (Gordon1), adding Target (Gordon3)
+// reciprocally, transitioning any spawned Unintroduced compartment, and clearing outgoing mutual state!
+func CompleteOutgoingMutualAccept
+    ram : hw.UxDmaBuf
+    scene : borrow! sg.GalleryScene
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let mbase = ir.RamMutualIntroOff()
+    if ram.LoadU32(offset = mbase + 0u32) != ir.MutualStateWaitingVouch() then
+        ret 0u64
+    end
+    let owner_slot = ram.LoadU32(offset = mbase + 8u32)
+    var owner_unlocked : bool = false
+    if owner_slot < 8u32 then
+        if ram.LoadU32(offset = ir.RamSysUiOff() + 4u32).BitAnd(other = 1u32.Shl(bits = owner_slot)) != 0u32 then
+            owner_unlocked = true
+        end
+    end
+    if not owner_unlocked then
+        ret ClearOutgoingMutualIntro(ram = ram)
+    end
+    let target_ridx = ram.LoadU32(offset = mbase + 12u32)
+    let target_comp_id = ram.LoadU32(offset = mbase + 16u32).ToU64()
+    let vcid = ram.LoadU32(offset = mbase + 24u32)
+    var tnlen : u32 = ram.LoadU32(offset = mbase + 40u32)
+    if tnlen > 24u32 then tnlen = 24u32 end
+    var tdlen : u32 = ram.LoadU32(offset = mbase + 44u32)
+    if tdlen > 24u32 then tdlen = 24u32 end
+
+    var w : u64 = 0u64
+    var final_cid : u32 = 0u32
+    let existing = FindContactSlotByPersonaId(ram = ram, owner_slot = owner_slot, pid_off = mbase + 64u32)
+    if existing < ir.MaxContacts() then
+        let ecoff = ir.RamContactsTableOff() + (existing * ir.ContactStride())
+        final_cid = ram.LoadU32(offset = ecoff + 4u32)
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = final_cid))
+        if target_ridx < 4u32 then
+            w = w.BitOr(other = ram.StoreU32(offset = ecoff + 12u32, value = target_ridx))
+        end
+    else
+        var pidx : u32 = 0xFFFF_FFFFu32
+        if target_ridx < 4u32 then pidx = target_ridx end
+        let (wa, new_cid) = AddContactToTable(
+            ram = ram, owner_slot = owner_slot,
+            name_off = mbase + 128u32, name_len = tnlen,
+            dom_off = mbase + 152u32, dom_len = tdlen,
+            peer_roster_idx = pidx, intro_flags = 2u32, vouch_cid = vcid)
+        w = w.BitOr(other = wa)
+        final_cid = new_cid
+        if (new_cid != 0u32) and DcaForceU64(v = wa) then
+            w = w.BitOr(other = BindContactPersonaId(ram = ram, contact_id = new_cid, pid_src_off = mbase + 64u32))
+        end
+    end
+    if (final_cid != 0u32) and DcaForceU64(v = w) then
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 92u32, value = ir.IntroResMutualVouch()))
+        if target_comp_id != 0u64 then
+            let sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = target_comp_id)
+            if (sidx >= 0) and (sidx < 16) then
+                let sm_off = ir.RamSpawnMetaOff() + (sidx.ToU32() * ir.SpawnMetaStride())
+                if ram.LoadU32(offset = sm_off) == ir.SpawnMetaContactsUnintroduced() then
+                    w = w.BitOr(other = ram.StoreU32(offset = sm_off + 0u32, value = ir.SpawnMetaContactsIntroduced()))
+                    w = w.BitOr(other = ram.StoreU32(offset = sm_off + 4u32, value = final_cid))
+                end
+            end
+        end
+    end
+    // Always dismiss ONLY the outgoing drawer (even if table was full) and NEVER clobber incoming ApproveVouch/AcceptVouch!
+    if target_comp_id != 0u64 then
+        DismissOutgoingDrawerIfSafe(scene = borrow! scene, comp_id = target_comp_id)
+    end
+    if (target_comp_id == 0u64) or (target_comp_id == 4u64) then
+        DismissOutgoingDrawerIfSafe(scene = borrow! scene, comp_id = 4u64)
+    end
+    if DcaForceU64(v = w) then
+        w = w.BitOr(other = ClearOutgoingMutualIntro(ram = ram))
+    end
+    ret w
 end
 
 // Opens the inline Offline Introduction Passphrase prompt (mode 1 = Contacts drawer, 2 = Unintroduced view).
@@ -2274,8 +2663,18 @@ yields u64
             if ram.LoadU32(offset = unintro_roff) != 0u32 then
                 var dlen : u32 = ram.LoadU32(offset = unintro_roff + 12u32)
                 if dlen > 24u32 then dlen = 24u32 end
-                let (pk, _) = CheckAutoOrMutualIntroPath(ram = ram, owner_slot = owner_slot, dom_off = unintro_roff + 168u32, dom_len = dlen)
-                has_mutual = pk != 0u32
+                if not unintro_rem then
+                    let (pk, _) = CheckAutoOrMutualIntroPath(ram = ram, owner_slot = owner_slot, dom_off = unintro_roff + 168u32, dom_len = dlen)
+                    has_mutual = pk != 0u32
+                else
+                    let mbase_u = ir.RamMutualIntroOff()
+                    let mst_u = ram.LoadU32(offset = mbase_u + 0u32)
+                    let mown_u = ram.LoadU32(offset = mbase_u + 8u32)
+                    let mtgt_u = ram.LoadU32(offset = mbase_u + 12u32)
+                    if ((mown_u == owner_slot) and (mtgt_u == unintro_idx)) and ((mst_u == ir.MutualStateFoundVoucher()) or (mst_u == ir.MutualStateWaitingVouch())) then
+                        has_mutual = true
+                    end
+                end
             end
         end
     end
@@ -2327,29 +2726,34 @@ yields u64
     elsif hit_kind == ir.CntHitUnintroMutual() then
         if is_unintro and (unintro_roff > 0u32) then
             if DcaForceU64(v = wc_mask) then
-                var plen : u32 = ram.LoadU32(offset = unintro_roff + 8u32)
-                if plen > 24u32 then plen = 24u32 end
-                var dlen : u32 = ram.LoadU32(offset = unintro_roff + 12u32)
-                if dlen > 24u32 then dlen = 24u32 end
-                let (pk, vcid) = CheckAutoOrMutualIntroPath(ram = ram, owner_slot = owner_slot, dom_off = unintro_roff + 168u32, dom_len = dlen)
-                if pk != 0u32 then
-                    var pidx : u32 = 0xFFFF_FFFFu32
-                    if unintro_rem then pidx = unintro_idx end
-                    var iflags : u32 = 1u32
-                    if pk == 2u32 then iflags = 2u32 end
-                    let (wa, new_cid) = AddContactToTable(
-                        ram = ram, owner_slot = owner_slot,
-                        name_off = unintro_roff + 136u32, name_len = plen,
-                        dom_off = unintro_roff + 168u32, dom_len = dlen,
-                        peer_roster_idx = pidx, intro_flags = iflags, vouch_cid = vcid)
-                    wc_mask = wc_mask.BitOr(other = wa)
-                    if (new_cid != 0u32) and DcaForceU64(v = wa) then
-                        wc_mask = wc_mask.BitOr(other = BindContactPersonaId(ram = ram, contact_id = new_cid, pid_src_off = unintro_roff + 40u32))
-                        let sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = comp_id)
-                        if (sidx >= 0) and (sidx < 16) then
-                            let sm_off = ir.RamSpawnMetaOff() + (sidx.ToU32() * ir.SpawnMetaStride())
-                            wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = sm_off + 0u32, value = ir.SpawnMetaContactsIntroduced()))
-                            wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = sm_off + 4u32, value = new_cid))
+                if unintro_rem then
+                    let mbase_c = ir.RamMutualIntroOff()
+                    if ((ram.LoadU32(offset = mbase_c + 0u32) == ir.MutualStateFoundVoucher()) and (ram.LoadU32(offset = mbase_c + 8u32) == owner_slot)) and (ram.LoadU32(offset = mbase_c + 12u32) == unintro_idx) then
+                        ret wc_mask.BitOr(other = RequestMutualIntroVouch(ram = ram, scene = borrow! scene, comp_id = comp_id))
+                    end
+                else
+                    var plen : u32 = ram.LoadU32(offset = unintro_roff + 8u32)
+                    if plen > 24u32 then plen = 24u32 end
+                    var dlen : u32 = ram.LoadU32(offset = unintro_roff + 12u32)
+                    if dlen > 24u32 then dlen = 24u32 end
+                    let (pk, vcid) = CheckAutoOrMutualIntroPath(ram = ram, owner_slot = owner_slot, dom_off = unintro_roff + 168u32, dom_len = dlen)
+                    if pk != 0u32 then
+                        var iflags : u32 = 1u32
+                        if pk == 2u32 then iflags = 2u32 end
+                        let (wa, new_cid) = AddContactToTable(
+                            ram = ram, owner_slot = owner_slot,
+                            name_off = unintro_roff + 136u32, name_len = plen,
+                            dom_off = unintro_roff + 168u32, dom_len = dlen,
+                            peer_roster_idx = 0xFFFF_FFFFu32, intro_flags = iflags, vouch_cid = vcid)
+                        wc_mask = wc_mask.BitOr(other = wa)
+                        if (new_cid != 0u32) and DcaForceU64(v = wa) then
+                            wc_mask = wc_mask.BitOr(other = BindContactPersonaId(ram = ram, contact_id = new_cid, pid_src_off = unintro_roff + 40u32))
+                            let sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = comp_id)
+                            if (sidx >= 0) and (sidx < 16) then
+                                let sm_off = ir.RamSpawnMetaOff() + (sidx.ToU32() * ir.SpawnMetaStride())
+                                wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = sm_off + 0u32, value = ir.SpawnMetaContactsIntroduced()))
+                                wc_mask = wc_mask.BitOr(other = ram.StoreU32(offset = sm_off + 4u32, value = new_cid))
+                            end
                         end
                     end
                 end
@@ -2358,6 +2762,9 @@ yields u64
         ret wc_mask
     elsif hit_kind == ir.CntHitUnintroOffline() then
         if is_unintro and (unintro_roff > 0u32) then
+            if ram.LoadU32(offset = ir.RamMutualIntroOff() + 8u32) == owner_slot then
+                wc_mask = wc_mask.BitOr(other = ClearOutgoingMutualIntro(ram = ram))
+            end
             var plen : u32 = ram.LoadU32(offset = unintro_roff + 8u32)
             if plen > 24u32 then plen = 24u32 end
             var dlen : u32 = ram.LoadU32(offset = unintro_roff + 12u32)
