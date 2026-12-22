@@ -1355,12 +1355,16 @@ func MessageBodyStride yields u32 ret 256u32 end
 func MaxMessageBodyBytes yields u32 ret 255u32 end
 func RamContactsComposeModalOff yields u32 ret 38656u32 end
 func RamContactsComposeUiOff yields u32 ret 38912u32 end
+// R8-16 Disjoint Single-Use Offline Invite Code & Peer Verification State (38976..39103 = 128B)
+// Strictly inside 16384..40959 so atomically wiped on Cold Boot & Vault Lock!
+func RamOfflineInviteOff yields u32 ret 38976u32 end
 func RamAtelierWipeLen yields u32 ret 24576u32 end
 
 func DirEntryStride yields u32 ret 128u32 end
 func SpawnMetaStride yields u32 ret 64u32 end
 func ContactStride yields u32 ret 192u32 end
 func ContactCheckedOff yields u32 ret 152u32 end
+func ContactPersonaIdOff yields u32 ret 160u32 end
 func MaxContacts yields u32 ret 12u32 end
 func MessageStride yields u32 ret 160u32 end
 func MaxMessages yields u32 ret 16u32 end
@@ -1389,6 +1393,7 @@ func OfflineErrTooShort yields u32 ret 1u32 end
 func OfflineErrMismatch yields u32 ret 2u32 end
 func OfflineErrBurned yields u32 ret 3u32 end
 func OfflineErrTableFull yields u32 ret 4u32 end
+func OfflineErrWaitingPeer yields u32 ret 5u32 end
 
 // Contacts introduction result codes (RamContactsUiOff + 92).
 func IntroResNone yields u32 ret 0u32 end
@@ -1397,6 +1402,8 @@ func IntroResAutoIntroDomain yields u32 ret 2u32 end
 func IntroResMutualVouch yields u32 ret 3u32 end
 func IntroResRefusedNeedsOffline yields u32 ret 4u32 end
 func IntroResOfflineSucceeded yields u32 ret 5u32 end
+func IntroResSelfRejected yields u32 ret 6u32 end
+func IntroResLocalUnlocked yields u32 ret 7u32 end
 
 // AttenuationCard pending workflow kinds (RamContactsUiOff + 96) & interactive buttons.
 func AttenPendingNone yields u32 ret 0u32 end
@@ -2592,6 +2599,9 @@ func CntHitModalEditor yields u8 ret 31u8 end
 func CntHitModalCancel yields u8 ret 32u8 end
 func CntHitModalSend yields u8 ret 33u8 end
 func CntHitModalBody yields u8 ret 34u8 end
+func CntHitHeaderInvite yields u8 ret 35u8 end
+func CntHitInviteRegen yields u8 ret 36u8 end
+func CntHitInviteClose yields u8 ret 37u8 end
 
 // Tri-state header / per-row checkbox display states (SPEC-UX-INITIAL-GALLERY Section 4.4).
 func CheckboxStateUnchecked yields u8 ret 0u8 end
@@ -2959,6 +2969,14 @@ yields (u8, u32)
         end
     end
 
+    // 0. Slim Header "+ Invite" single-use Offline Passphrase generator button (x=172..232, y=4..24)
+    if (py >= 4) and (py <= 24) then
+        if (px >= 172) and (px <= 232) then
+            ret (CntHitHeaderInvite(), 0u32)
+        end
+        ret (CntHitNone(), 0u32)
+    end
+
     // 1. Top Half: Search Bar (x=12..378, y=36..58)
     if (py >= 36) and (py <= 58) then
         if (px >= 12) and (px <= 378) then
@@ -2986,7 +3004,7 @@ yields (u8, u32)
         ret (CntHitNone(), 0u32)
     end
 
-    // 3. Inline "+ tag" bar when active (y=204..228)
+    // 3. Inline "+ tag" bar (y=204..228) when tag_edit_active
     if tag_edit_active then
         if (py >= 204) and (py <= 228) then
             if (px >= 286) and (px <= 332) then
@@ -3399,6 +3417,14 @@ yields (u8, u32)
         end
     end
 
+    // 0. Slim Header "+ Invite" single-use Offline Passphrase generator button (x=172..232, y=4..24)
+    if (py >= 4) and (py <= 24) then
+        if (px >= 172) and (px <= 232) then
+            ret (CntHitHeaderInvite(), 0u32)
+        end
+        ret (CntHitNone(), 0u32)
+    end
+
     // 1. Top Half: Search Bar (x=12..378, y=36..58)
     if (py >= 36) and (py <= 58) then
         if (px >= 12) and (px <= 378) then
@@ -3426,7 +3452,14 @@ yields (u8, u32)
         ret (CntHitNone(), 0u32)
     end
 
-    // 3. Inline "+ tag" bar when active (y=204..228)
+    var invite_banner_active : bool = false
+    if (not tag_edit_active) and (ram.byte_length >= 40960u32) then
+        if ram.LoadU32(offset = RamOfflineInviteOff() + 0u32) != 0u32 then
+            invite_banner_active = true
+        end
+    end
+
+    // 3. Inline "+ tag" bar OR active single-use Offline Invite Code banner (y=204..228)
     if tag_edit_active then
         if (py >= 204) and (py <= 228) then
             if (px >= 286) and (px <= 332) then
@@ -3436,11 +3469,20 @@ yields (u8, u32)
             end
             ret (CntHitNone(), 0u32)
         end
+    elsif invite_banner_active then
+        if (py >= 204) and (py <= 228) then
+            if (px >= 286) and (px <= 330) then
+                ret (CntHitInviteRegen(), 0u32)
+            elsif (px >= 334) and (px <= 376) then
+                ret (CntHitInviteClose(), 0u32)
+            end
+            ret (CntHitNone(), 0u32)
+        end
     end
 
-    // 4. Visible Contact Rows (up to 4 rows at y = 84 + r * 34, height = 34; max 3 when tag_edit_active)
+    // 4. Visible Contact Rows (up to 4 rows at y = 84 + r * 34, height = 34; max 3 when tag_edit_active or invite_banner_active)
     var max_cr : u32 = 4u32
-    if tag_edit_active then
+    if tag_edit_active or invite_banner_active then
         max_cr = 3u32
     end
     var eff_c : u32 = visible_contacts

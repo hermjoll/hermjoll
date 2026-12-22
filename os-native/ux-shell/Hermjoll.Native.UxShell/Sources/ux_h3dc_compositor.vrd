@@ -2144,6 +2144,26 @@ yields None
         end
     elsif app_kind == sg.AppKindContactsV2() then
         let _ = EmitText1(w = borrow! w, w0 = 0x73746361746E6F43u64, x = 12, y = 8, gw = 7, gh = 11, step = 8, rgba = pal.primary_text)
+        if (not has_custom_meta) or (meta_kind != ir.SpawnMetaContactsUnintroduced()) then
+            var inv_act : bool = false
+            if has_ram_buf then
+                if ram_buf.byte_length >= 40960u32 then
+                    inv_act = ram_buf.LoadU32(offset = ir.RamOfflineInviteOff() + 0u32) != 0u32
+                end
+            end
+            var inv_bg : u32 = pal.content_well
+            var inv_brd : u32 = pal.border
+            var inv_fg : u32 = pal.primary_text
+            if inv_act then
+                inv_bg = pal.pill
+                inv_brd = pal.annot_amber
+                inv_fg = pal.annot_amber
+            end
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 172, a1 = 5, a2 = 60, a3 = 18, rgba = inv_bg, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 172, a1 = 5, a2 = 60, a3 = 18, rgba = inv_brd, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+            let iw = MeasureText1Px(w = borrow! w, w0 = 0x657469766E49202Bu64, gh = 8, step = 6)
+            let _ = EmitText1(w = borrow! w, w0 = 0x657469766E49202Bu64, x = 172 + ((60 - iw) / 2), y = 9, gw = 5, gh = 8, step = 6, rgba = inv_fg)
+        end
     else
         let _ = EmitText2(w = borrow! w, w0 = 0x697461746F6E6E41u64, w1 = 0x0000000000006E6Fu64, x = 12, y = 8, gw = 7, gh = 11, step = 8, rgba = pal.primary_text)
     end
@@ -2234,6 +2254,13 @@ yields None
             w = borrow! w,
             w0 = 0x6E7520746C756156u64, w1 = 0x716572206B636F6Cu64,
             w2 = 0x4128206465726975u64, w3 = 0x296469326E6F6772u64,
+            x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+    elsif code == 0x8411u16 then
+        // "Cannot add active Persona as contact"
+        let _ = EmitText5(
+            w = borrow! w,
+            w0 = 0x6120746F6E6E6143u64, w1 = 0x7669746361206464u64, w2 = 0x6E6F737265502065u64,
+            w3 = 0x6E6F632073612061u64, w4 = 0x0000000074636174u64,
             x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
     else
         let cx = EmitText2(w = borrow! w, w0 = 0x6163696669746F4Eu64, w1 = 0x000023206E6F6974u64, x = dx + 10, y = dy + 9, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
@@ -3519,6 +3546,9 @@ yields None
         let _ = EmitText3(w = borrow! w, w0 = 0x75622065636E6F4Eu64, w1 = 0x2F35282064656E72u64, w2 = 0x0000000000002935u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.error_text)
     elsif err_code == ir.OfflineErrTableFull() then
         let _ = EmitText2(w = borrow! w, w0 = 0x756620656C626154u64, w1 = 0x0000000000006C6Cu64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.error_text)
+    elsif err_code == ir.OfflineErrWaitingPeer() then
+        // "Verifying with peer..."
+        let _ = EmitText3(w = borrow! w, w0 = 0x6E69796669726556u64, w1 = 0x7020687469772067u64, w2 = 0x00002E2E2E726565u64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.accent)
     else
         let ax = EmitText2(w = borrow! w, w0 = 0x7374706D65747441u64, w1 = 0x000000000000203Au64, x = x, y = y, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
         w.use_mono = true
@@ -3676,6 +3706,19 @@ yields None
     let cview = ir.BuildContactsViewRows(ram = ram_buf, vis_persona_mask = vis_mask, filter_contact_id = filter_contact_id)
     let mview = ir.BuildVisibleMessagesView(ram = ram_buf, visible_contact_mask = cview.checked_visible_contact_mask, vis_persona_mask = vis_mask)
 
+    let invite_active = (not tag_edit_active) and (ram_buf.LoadU32(offset = ir.RamOfflineInviteOff() + 0u32) != 0u32)
+    var drag_persona : bool = false
+    if ram_buf.LoadU32(offset = ir.RamDragStateOff() + 0u32) != 0u32 then
+        if ram_buf.LoadU32(offset = ir.RamDragStateOff() + 36u32) != 0u32 then
+            if ram_buf.LoadU32(offset = ir.RamDragStateOff() + 4u32) == ir.DragTagPersona().ToU32() then
+                drag_persona = true
+            end
+        end
+    end
+    if drag_persona then
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 10, a1 = 34, a2 = 370, a3 = 196, rgba = pal.annot_amber, f0 = 5.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+    end
+
     // 1. Top Half: Live Search Bar (x=12..378, y=36..58)
     let search_foc = is_focused and (focus_f == ir.ContactsFocusSearch())
     w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 36, a2 = 366, a3 = 22, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
@@ -3713,11 +3756,17 @@ yields None
 
     // 3. Visible Contact Rows (y = 84 + r * 34, height = 34)
     var max_cr : u32 = 4u32
-    if tag_edit_active then max_cr = 3u32 end
+    if tag_edit_active or invite_active then max_cr = 3u32 end
     var vis_c : u32 = cview.count
     if vis_c > max_cr then vis_c = max_cr end
     if vis_c == 0u32 then
-        let _ = EmitText3(w = borrow! w, w0 = 0x686374616D206F4Eu64, w1 = 0x746E6F6320676E69u64, w2 = 0x0000000073746361u64, x = 18, y = 98, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        if search_len > 0u32 then
+            let _ = EmitText3(w = borrow! w, w0 = 0x686374616D206F4Eu64, w1 = 0x746E6F6320676E69u64, w2 = 0x0000000073746361u64, x = 18, y = 98, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        else
+            // "No contacts yet" / "Drag a Persona from Directory"
+            let _ = EmitText2(w = borrow! w, w0 = 0x61746E6F63206F4Eu64, w1 = 0x0074657920737463u64, x = 18, y = 94, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+            let _ = EmitText4(w = borrow! w, w0 = 0x5020612067617244u64, w1 = 0x6620616E6F737265u64, w2 = 0x65726944206D6F72u64, w3 = 0x00000079726F7463u64, x = 18, y = 110, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        end
     end
     var r : u32 = 0u32
     while r < vis_c do
@@ -3782,6 +3831,25 @@ yields None
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 336, a1 = 204, a2 = 40, a3 = 24, rgba = pal.chrome, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 336, a1 = 204, a2 = 40, a3 = 24, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
         let _ = EmitText1(w = borrow! w, w0 = 0x0000000000637345u64, x = 346, y = 211, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+    elsif invite_active then
+        // Inline single-use Offline Invite Code banner (y=204..228): "Invite: xxxx-xxxx" | [New] | [Close]
+        let code_len = ram_buf.LoadU32(offset = ir.RamOfflineInviteOff() + 12u32)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 204, a2 = 270, a3 = 24, rgba = pal.code_bg, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 12, a1 = 204, a2 = 270, a3 = 24, rgba = pal.annot_amber, f0 = 4.0, f1 = 1.2, f2 = 0.0, f3 = 0.0)
+        let ix0 = EmitText1(w = borrow! w, w0 = 0x203A657469766E49u64, x = 18, y = 211, gw = 5, gh = 8, step = 6, rgba = pal.annot_amber)
+        w.use_mono = true
+        let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamOfflineInviteOff() + 32u32, len = code_len, max_chars = 16u32, x = ix0 + 2, y = 211, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+        w.use_mono = false
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 286, a1 = 204, a2 = 44, a3 = 24, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 286, a1 = 204, a2 = 44, a3 = 24, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let nw_i = MeasureText1Px(w = borrow! w, w0 = 0x000000000077654Eu64, gh = 8, step = 6)
+        let _ = EmitText1(w = borrow! w, w0 = 0x000000000077654Eu64, x = 286 + ((44 - nw_i) / 2), y = 211, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
+
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 334, a1 = 204, a2 = 42, a3 = 24, rgba = pal.chrome, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 334, a1 = 204, a2 = 42, a3 = 24, rgba = pal.border, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+        let cw_i = MeasureText1Px(w = borrow! w, w0 = 0x00000065736F6C43u64, gh = 8, step = 6)
+        let _ = EmitText1(w = borrow! w, w0 = 0x00000065736F6C43u64, x = 334 + ((42 - cw_i) / 2), y = 211, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
     end
 
     // 4. 50/50 Split Divider
@@ -3795,6 +3863,9 @@ yields None
         if (cview.count > 0u32) and (cview.checked_visible_count == 0u32) then
             // "No contacts selected"
             let _ = EmitText3(w = borrow! w, w0 = 0x61746E6F63206F4Eu64, w1 = 0x656C657320737463u64, w2 = 0x0000000064657463u64, x = 18, y = 252, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
+        elsif (cview.count == 0u32) and (search_len == 0u32) then
+            // "Drag a Persona or click + Invite"
+            let _ = EmitText4(w = borrow! w, w0 = 0x5020612067617244u64, w1 = 0x6F20616E6F737265u64, w2 = 0x206B63696C632072u64, w3 = 0x657469766E49202Bu64, x = 18, y = 252, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
         else
             // "No visible messages"
             let _ = EmitText3(w = borrow! w, w0 = 0x6269736976206F4Eu64, w1 = 0x617373656D20656Cu64, w2 = 0x0000000000736567u64, x = 18, y = 252, gw = 6, gh = 9, step = 7, rgba = pal.secondary_text)
@@ -3957,20 +4028,30 @@ yields None
             end
         end
 
-        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.content_well, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-        if cmp_foc then
+        let has_rcpt = cview.count > 0u32
+        var inp_bg : u32 = pal.content_well
+        var send_btn_bg : u32 = pal.amber_btn
+        if not has_rcpt then
+            inp_bg = pal.pill
+            send_btn_bg = pal.border
+        end
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = inp_bg, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        if has_rcpt and cmp_foc then
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.accent, f0 = 4.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
         else
             w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 110, a1 = 476, a2 = 212, a3 = 28, rgba = pal.hairline, f0 = 4.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
         end
         let preview_for_this = (modal_tgt == 0u64) or (modal_tgt == comp_id)
-        if (compose_len > 0u32) and preview_for_this then
+        if not has_rcpt then
+            // "Add a contact to message..."
+            let _ = EmitText4(w = borrow! w, w0 = 0x6F63206120646441u64, w1 = 0x6F7420746361746Eu64, w2 = 0x6567617373656D20u64, w3 = 0x00000000002E2E2Eu64, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
+        elsif (compose_len > 0u32) and preview_for_this then
             let _ = EmitDmaAscii(w = borrow! w, src = ram_buf, offset = ir.RamContactsComposeModalOff(), len = compose_len, max_chars = 28u32, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.primary_text)
         else
             let _ = EmitText3(w = borrow! w, w0 = 0x2061206574697257u64, w1 = 0x2E6567617373656Du64, w2 = 0x0000000000002E2Eu64, x = 116, y = 485, gw = 5, gh = 8, step = 6, rgba = pal.secondary_text)
         end
 
-        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 326, a1 = 476, a2 = 52, a3 = 28, rgba = pal.amber_btn, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = 326, a1 = 476, a2 = 52, a3 = 28, rgba = send_btn_bg, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
         let sw_t = MeasureText1Px(w = borrow! w, w0 = 0x00000000646E6553u64, gh = 9, step = 7)
         let _ = EmitText1(w = borrow! w, w0 = 0x00000000646E6553u64, x = 326 + ((52 - sw_t) / 2), y = 485, gw = 6, gh = 9, step = 7, rgba = pal.btn_text)
         ret
@@ -5701,29 +5782,29 @@ yields FrameComposeSummary
             if ram_buf.LoadU32(offset = ir.RamDragStateOff() + 0u32) != 0u32 then
                 if ram_buf.LoadU32(offset = ir.RamDragStateOff() + 36u32) != 0u32 then
                     if (vp_w >= 148) and (vp_h >= 36) then
-                        let max_raw_x = vp_w - 148
-                        let max_raw_y = vp_h - 36
+                        let max_gx = vp_w - 140
+                        let max_gy = vp_h - 28
                         let raw_x = ram_buf.LoadI32(offset = ir.RamDragStateOff() + 28u32)
                         let raw_y = ram_buf.LoadI32(offset = ir.RamDragStateOff() + 32u32)
-                        if (raw_x >= 0) and (raw_x <= max_raw_x) then
-                            if (raw_y >= 0) and (raw_y <= max_raw_y) then
-                                let gx = raw_x + 12
-                                let gy = raw_y + 12
-                                let gtag = ram_buf.LoadU32(offset = ir.RamDragStateOff() + 4u32).ToU8()
-                                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = gx, a1 = gy, a2 = 136, a3 = 24, rgba = pal.chrome, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
-                                w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = gx, a1 = gy, a2 = 136, a3 = 24, rgba = pal.annot_amber, f0 = 6.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
-                                if gtag == ir.DragTagPersona() then
-                                    let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x616E6F7372655020u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-                                elsif gtag == ir.DragTagMesh() then
-                                    let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006873654D20u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-                                elsif gtag == ir.DragTagTool() then
-                                    let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006C6F6F5420u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-                                elsif gtag == ir.DragTagDocLink() then
-                                    let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006B6E694C20u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-                                else
-                                    let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x006E69616D6F4420u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
-                                end
-                            end
+                        var gx : i32 = raw_x + 12
+                        var gy : i32 = raw_y + 12
+                        if gx < 4 then gx = 4 end
+                        if gx > max_gx then gx = max_gx end
+                        if gy < 4 then gy = 4 end
+                        if gy > max_gy then gy = max_gy end
+                        let gtag = ram_buf.LoadU32(offset = ir.RamDragStateOff() + 4u32).ToU8()
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = gx, a1 = gy, a2 = 136, a3 = 24, rgba = pal.chrome, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+                        w.EmitRaw(opcode = OpDrawRoundedRectQuad(), flags = 0u16, a0 = gx, a1 = gy, a2 = 136, a3 = 24, rgba = pal.annot_amber, f0 = 6.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+                        if gtag == ir.DragTagPersona() then
+                            let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x616E6F7372655020u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                        elsif gtag == ir.DragTagMesh() then
+                            let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006873654D20u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                        elsif gtag == ir.DragTagTool() then
+                            let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006C6F6F5420u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                        elsif gtag == ir.DragTagDocLink() then
+                            let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x0000006B6E694C20u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
+                        else
+                            let _ = EmitText2(w = borrow! w, w0 = 0x676E696767617244u64, w1 = 0x006E69616D6F4420u64, x = gx + 10, y = gy + 7, gw = 6, gh = 9, step = 7, rgba = pal.primary_text)
                         end
                     end
                 end

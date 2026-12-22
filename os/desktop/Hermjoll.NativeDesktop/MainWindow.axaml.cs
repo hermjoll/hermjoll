@@ -27,6 +27,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     private uint _pendingWidth;
     private uint _pendingHeight;
     private bool _hasPendingResize;
+    private bool _isLeftDragging;
     private bool _isMiddleDragging;
     private Point _lastPointerPos;
     private volatile bool _disposed;
@@ -310,8 +311,14 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         var props = e.GetCurrentPoint(ViewportHost).Properties;
-        var buttons = PackButtons(props);
+        var buttons = PackButtons(props) | (PackKeyModifiers(e.KeyModifiers) << 8);
         _lastPointerPos = pos;
+        if (props.IsLeftButtonPressed)
+        {
+            _isLeftDragging = true;
+            e.Pointer.Capture(ViewportHost);
+        }
+
         if (props.IsMiddleButtonPressed)
         {
             _isMiddleDragging = true;
@@ -344,10 +351,23 @@ internal sealed partial class MainWindow : Window, IDisposable
         var dy = double.IsFinite(rawDy) ? (int)Math.Clamp(Math.Round(rawDy), -10_000.0, 10_000.0) : 0;
         _lastPointerPos = pos;
 
-        if (_isMiddleDragging || props.IsMiddleButtonPressed)
+        var leftActive = _isLeftDragging || props.IsLeftButtonPressed;
+        var middleActive = _isMiddleDragging || props.IsMiddleButtonPressed;
+        if (leftActive || middleActive)
         {
+            var effectiveButtons = buttons;
+            if (leftActive)
+            {
+                effectiveButtons |= 1u;
+            }
+
+            if (middleActive)
+            {
+                effectiveButtons |= 4u;
+            }
+
             var (px, py) = MapToFramebufferCoords(pos);
-            _machine.InjectPointerEvent(NativeMachineHost.EventPointerMove, px, py, buttons | 4u, dx, dy);
+            _machine.InjectPointerEvent(NativeMachineHost.EventPointerMove, px, py, effectiveButtons, dx, dy);
             e.Handled = true;
         }
     }
@@ -362,22 +382,44 @@ internal sealed partial class MainWindow : Window, IDisposable
         var pos = e.GetPosition(ViewportHost);
         if (!double.IsFinite(pos.X) || !double.IsFinite(pos.Y))
         {
-            return;
+            pos = _lastPointerPos;
         }
 
         var props = e.GetCurrentPoint(ViewportHost).Properties;
-        if (_isMiddleDragging)
+        if (_isLeftDragging && !props.IsLeftButtonPressed)
+        {
+            _isLeftDragging = false;
+        }
+
+        if (_isMiddleDragging && !props.IsMiddleButtonPressed)
         {
             _isMiddleDragging = false;
-            if (Equals(e.Pointer.Captured, ViewportHost))
-            {
-                e.Pointer.Capture(null);
-            }
+        }
+
+        if (!_isLeftDragging && !_isMiddleDragging && Equals(e.Pointer.Captured, ViewportHost))
+        {
+            e.Pointer.Capture(null);
         }
 
         var (px, py) = MapToFramebufferCoords(pos);
         _machine.InjectPointerEvent(NativeMachineHost.EventPointerUp, px, py, PackButtons(props));
         e.Handled = true;
+    }
+
+    private void OnViewportPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (_isLeftDragging || _isMiddleDragging)
+        {
+            _isLeftDragging = false;
+            _isMiddleDragging = false;
+            var (px, py) = MapToFramebufferCoords(_lastPointerPos);
+            _machine.InjectPointerEvent(NativeMachineHost.EventPointerUp, px, py, 0u);
+        }
     }
 
     private void OnViewportPointerWheelChanged(object? sender, PointerWheelEventArgs e)

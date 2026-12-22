@@ -309,6 +309,7 @@ public sealed class R815MessageViewerAcceptanceTests
         var diskPath = Path.Combine(Path.GetTempPath(), $"hermjoll-r815-g16-{Guid.NewGuid():N}.hdsk");
         var image = NativeOsAcceptanceTests.SharedImage;
 
+        var dirRect = ProjectOptionCSlot(-1, 1, 1, vpW, vpH);
         var contactsRect = ProjectOptionCSlot(1, 0, 2, vpW, vpH);
         var rail = ComputeFlowBLeftRail(vpW, vpH);
 
@@ -334,7 +335,15 @@ public sealed class R815MessageViewerAcceptanceTests
                 InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
                 Assert.True(host.StepFrameTick() > 0UL);
                 CreatePersonaViaFlowB(host, "Research", researchPass);
-                Assert.Equal(2u, ReadRamU32(host, 352));
+                host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+                InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
+                Assert.True(host.StepFrameTick() > 0UL);
+                CreatePersonaViaFlowB(host, "Alice", "AliceR815!16");
+                host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+                InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
+                Assert.True(host.StepFrameTick() > 0UL);
+                CreatePersonaViaFlowB(host, "Bob", "BobR815!16");
+                Assert.Equal(4u, ReadRamU32(host, 352));
 
                 host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
                 InjectClick(host, (rail.Row0X, rail.Row0Y)); // Gordon (slot 0)
@@ -344,93 +353,115 @@ public sealed class R815MessageViewerAcceptanceTests
                 Assert.Equal(0u, ReadRamU32(host, 356));
 
                 // -------------------------------------------------------------
-                // 1. Seeded initial state: multi-sentence full bodies with distinct
-                //    auto-derived subjects; m0 expanded, m1/m2/m3 collapsed!
+                // 0. R8-16 clean boot: ZERO pre-seeded demo contacts & messages!
+                //    Introduce Alice (row 0, cid=1) & Bob (row 1, cid=2) via live DnD!
+                // -------------------------------------------------------------
+                Assert.Empty(ReadAllMessages(host));
+                Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 124));
+
+                void IntroduceDirRow(int dirRowIdx, string nonceText)
+                {
+                    var rowY = 114.0 + (dirRowIdx * 26.0);
+                    DragBetween(host, SurfacePx(dirRect, 120.0, rowY, 244.0), SurfacePx(contactsRect, 195.0, 260.0));
+                    ClickAt(host, SurfacePx(contactsRect, 195.0, 500.0));
+                    host.InjectHardwareSignal(TrigProvisionOfflineIntroHash, u64Arg: 0UL, auxPayload: Encoding.ASCII.GetBytes(nonceText));
+                    ClickAt(host, SurfacePx(contactsRect, 150.0, 420.0));
+                    TypeAscii(host, nonceText);
+                    host.InjectKeyEvent(13u, 0u, isPressed: true);
+                    Assert.True(host.StepFrameTick() > 0UL);
+                    Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 92));
+                }
+
+                IntroduceDirRow(0, "r815-intro-alice"); // Alice (cid=1, slot 0 msg 1)
+                IntroduceDirRow(1, "r815-intro-bob");   // Bob   (cid=2, slot 1 msg 2)
+
+                // Compose a child reply under Alice (slot 2, mid=3, >90 B) so Alice has a root + child thread!
+                const string aliceReplyBody =
+                    "Ready to test PQ-FLIP? The post-quantum tunnel negotiated cleanly over loopback UDP with zero replay errors.";
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 250.0)); // Select Alice root (mid=1)
+                ClickAt(host, SurfacePx(contactsRect, 200.0, 490.0)); // Open modal
+                Assert.True(host.StepFrameTick() > 0UL);
+                Assert.True(host.StepFrameTick() > 0UL);
+                TypeAsciiChunked(host, aliceReplyBody);
+                ClickAt(host, SurfacePx(contactsRect, 350.0, 488.0)); // [Send] -> slot 2 (mid=3, child of 1; auto-expands m0!)
+
+                // -------------------------------------------------------------
+                // 1. Live messages: m0 (Alice root, expanded, h=35), m2 (Alice child reply,
+                //    collapsed, h=25, >100 B body with derived subject), m1 (Bob root, collapsed, h=25)!
                 // -------------------------------------------------------------
                 Assert.Equal(0u, ReadMsgCollapsed(host, 0)); // m0 expanded
-                Assert.Equal(1u, ReadMsgCollapsed(host, 1)); // m1 collapsed
-                Assert.Equal(1u, ReadMsgCollapsed(host, 2)); // m2 collapsed
-                Assert.Equal(1u, ReadMsgCollapsed(host, 3)); // m3 collapsed
+                Assert.Equal(1u, ReadMsgCollapsed(host, 2)); // m2 child collapsed
+                Assert.Equal(1u, ReadMsgCollapsed(host, 1)); // m1 Bob collapsed
 
-                var sub0 = ReadMsgDerivedSubject(host, 0);
-                var body0 = ReadMsgFullBody(host, 0);
-                var sub1 = ReadMsgDerivedSubject(host, 1);
-                var body1 = ReadMsgFullBody(host, 1);
-                var sub2 = ReadMsgDerivedSubject(host, 2);
-                var body2 = ReadMsgFullBody(host, 2);
-                var sub3 = ReadMsgDerivedSubject(host, 3);
-                var body3 = ReadMsgFullBody(host, 3);
-
-                Assert.Equal("Welcome to Hermjoll!...", sub0);
-                Assert.Equal("Ready to test PQ-FLIP?...", sub1);
-                Assert.Equal("Atelier layout synced...", sub2);
-                Assert.Equal("Linear types review...", sub3);
-                Assert.True(body0.Length >= 80 && body0.Length > sub0.Length);
-                Assert.True(body1.Length >= 80 && body1.Length > sub1.Length);
-                Assert.True(body2.Length >= 80 && body2.Length > sub2.Length);
-                Assert.True(body3.Length >= 80 && body3.Length > sub3.Length);
+                var subReply = ReadMsgDerivedSubject(host, 2);
+                var bodyReply = ReadMsgFullBody(host, 2);
+                Assert.Equal("Ready to test PQ-FLIP?...", subReply);
+                Assert.Equal(aliceReplyBody, bodyReply);
+                Assert.True(bodyReply.Length >= 80 && bodyReply.Length > subReply.Length);
                 Assert.True(ReadRamU32(host, 80) > 0u);
                 Assert.True(CountDistinctFrontBufferRedLevels(host) >= 40);
 
                 var msgHashInitial = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 238.0, 376.0, 466.0);
 
                 // -------------------------------------------------------------
-                // 2. Simultaneous multi-open: click ▸ on child m1 (29, 296) and
-                //    Bob root m2 at shifted Y (20, 353) -> m0, m1, m2 ALL expanded!
-                //    Then click m2's Note glyph (354, 353) below expanded m0 & m1!
+                // 2. Simultaneous multi-open:
+                //    Row 0 = m0 (expanded, 1 line body -> h=35: y=240..275)
+                //    Row 1 = m2 (child of m0, collapsed -> y=275..300) -> click child chevron (29, 285)!
+                //    Once m2 expands (3 lines -> h=57: y=275..332), Row 2 = m1 (Bob root) shifts to y=332..357!
+                //    Click Bob root chevron at shifted Y (20, 342) -> ALL 3 expanded simultaneously!
+                //    Then click Bob's Note glyph at shifted Y (354, 342) -> opens anchor_id == 2!
                 // -------------------------------------------------------------
-                ClickAt(host, SurfacePx(contactsRect, 29.0, 296.0)); // child m1 chevron
+                ClickAt(host, SurfacePx(contactsRect, 29.0, 285.0)); // child m2 chevron
                 Assert.Equal(0u, ReadMsgCollapsed(host, 0));
-                Assert.Equal(0u, ReadMsgCollapsed(host, 1));
-                Assert.Equal(1u, ReadMsgCollapsed(host, 2));
-
-                ClickAt(host, SurfacePx(contactsRect, 20.0, 353.0)); // Bob root m2 chevron (240+46+57=343..363)
-                Assert.Equal(0u, ReadMsgCollapsed(host, 0));
-                Assert.Equal(0u, ReadMsgCollapsed(host, 1));
                 Assert.Equal(0u, ReadMsgCollapsed(host, 2));
-                Assert.Equal(1u, ReadMsgCollapsed(host, 3));
+                Assert.Equal(1u, ReadMsgCollapsed(host, 1));
+
+                ClickAt(host, SurfacePx(contactsRect, 20.0, 342.0)); // Bob root m1 chevron (240+35+57=332..357)
+                Assert.Equal(0u, ReadMsgCollapsed(host, 0));
+                Assert.Equal(0u, ReadMsgCollapsed(host, 2));
+                Assert.Equal(0u, ReadMsgCollapsed(host, 1));
                 Assert.True(ReadRamU32(host, 80) > 0u);
 
                 var msgHashMultiOpen = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 238.0, 376.0, 466.0);
                 Assert.NotEqual(msgHashInitial, msgHashMultiOpen);
 
-                // Pixel-exact dynamic hit-test parity below expanded m0 (46px) & m1 (57px):
-                // clicking m2's Note glyph at (354, 353) opens Layer-2 Annotation anchored specifically to m2 (anchor_id == 3)!
-                ClickAt(host, SurfacePx(contactsRect, 354.0, 353.0));
-                Assert.True(ReadRamU32(host, 100) >= 1u); // Layer-2 sheet open
+                // Pixel-exact dynamic hit-test parity below expanded m0 (35px) & m2 (57px):
+                // clicking Bob's Note glyph at (354, 342) opens Layer-2 Annotation anchored specifically to m1 (mid=2)!
+                ClickAt(host, SurfacePx(contactsRect, 354.0, 342.0));
+                Assert.True(ReadRamU32(host, 100) >= 1u);
                 Assert.Equal(7u, ReadRamU32(host, RamAnnotUiOff + 4)); // AnnotKindMessage (7)
-                Assert.Equal(3UL, ReadRamU64(host, RamAnnotUiOff + 8)); // Anchor == m2 (mid=3)!
-                host.InjectKeyEvent(27u, 0u, isPressed: true); // Esc closes annotation sheet cleanly
+                Assert.Equal(2UL, ReadRamU64(host, RamAnnotUiOff + 8)); // Anchor == m1 (mid=2)!
+                host.InjectKeyEvent(27u, 0u, isPressed: true);
                 Assert.True(host.StepFrameTick() > 0UL);
                 Assert.Equal(0u, ReadRamU32(host, 100));
 
                 // -------------------------------------------------------------
-                // 3. Collapsing root m0 collapses BOTH m0's inline body AND hides child m1
-                //    (while m2 stays expanded!), and re-expanding m0 restores m0 & m1 expanded!
+                // 3. Collapsing root m0 collapses BOTH m0's inline body AND hides child m2
+                //    (while m1 stays expanded!), and re-expanding m0 restores m0 & m2 expanded!
                 // -------------------------------------------------------------
                 ClickAt(host, SurfacePx(contactsRect, 20.0, 250.0)); // Collapse m0
                 Assert.Equal(1u, ReadMsgCollapsed(host, 0));
-                Assert.Equal(0u, ReadMsgCollapsed(host, 1)); // m1 remembers its own expanded state!
-                Assert.Equal(0u, ReadMsgCollapsed(host, 2)); // m2 stays expanded!
+                Assert.Equal(0u, ReadMsgCollapsed(host, 2)); // m2 remembers its own expanded state!
+                Assert.Equal(0u, ReadMsgCollapsed(host, 1)); // m1 stays expanded!
                 var msgHashRootCollapsed = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 238.0, 376.0, 466.0);
                 Assert.NotEqual(msgHashMultiOpen, msgHashRootCollapsed);
 
                 ClickAt(host, SurfacePx(contactsRect, 20.0, 250.0)); // Re-expand m0
                 Assert.Equal(0u, ReadMsgCollapsed(host, 0));
-                Assert.Equal(0u, ReadMsgCollapsed(host, 1));
                 Assert.Equal(0u, ReadMsgCollapsed(host, 2));
+                Assert.Equal(0u, ReadMsgCollapsed(host, 1));
                 var msgHashRestored = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 238.0, 376.0, 466.0);
                 Assert.Equal(msgHashMultiOpen, msgHashRestored);
 
                 // Collapse m1 & m2 cleanly before composing so our newly composed message fits with room to expand!
-                ClickAt(host, SurfacePx(contactsRect, 20.0, 353.0)); // Collapse m2
-                ClickAt(host, SurfacePx(contactsRect, 29.0, 296.0)); // Collapse m1
+                ClickAt(host, SurfacePx(contactsRect, 20.0, 342.0)); // Collapse m1
+                ClickAt(host, SurfacePx(contactsRect, 29.0, 285.0)); // Collapse m2
                 Assert.Equal(1u, ReadMsgCollapsed(host, 1));
                 Assert.Equal(1u, ReadMsgCollapsed(host, 2));
 
-                // Select Clara (row 2: y=84+2*34+16=168) as compose recipient (so composed message starts a new root thread on Clara!)
-                ClickAt(host, SurfacePx(contactsRect, 80.0, 168.0));
-                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 0));
+                // Select Bob (row 1: y=84+34+16=134) as compose recipient (so composed message starts a new root thread on Bob!)
+                ClickAt(host, SurfacePx(contactsRect, 80.0, 134.0));
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 0));
 
                 // -------------------------------------------------------------
                 // 4. Slide-up modal compose overlay:
@@ -465,7 +496,7 @@ public sealed class R815MessageViewerAcceptanceTests
                 Assert.All(ReadRamSlice(host, RamContactsComposeModalOff, 256), static b => Assert.Equal(0, b));
                 Assert.Equal(0u, ReadRamU32(host, 100)); // Chrome Notes sheet NOT opened mid-slide!
                 Assert.Equal(1u, ReadContactChecked(host, 0)); // Alice checkbox untouched!
-                Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 44)); // Zero messages sent!
+                Assert.Equal(4u, ReadRamU32(host, RamContactsUiOff + 44)); // Zero messages sent (next_msg_id stayed 4)!
                 var modalHashStep2 = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 238.0, 376.0, 506.0);
                 Assert.NotEqual(modalHashStep1, modalHashStep2);
 
@@ -502,15 +533,15 @@ public sealed class R815MessageViewerAcceptanceTests
                 Assert.All(ReadRamSlice(host, RamContactsComposeOff, 96), static b => Assert.Equal(0, b));
 
                 var sentMsg = Assert.Single(ReadAllMessages(host), static m => m.FullBody == composedLongBody);
-                Assert.Equal(3u, sentMsg.ContactId);
+                Assert.Equal(2u, sentMsg.ContactId);
                 Assert.Equal(1u, sentMsg.Collapsed); // Starts collapsed with ▸ chevron!
                 Assert.Equal("Quarterly architecture...", sentMsg.Subject);
 
-                // Expand the newly composed message via its ▸ chevron (row 4: 240+46+25+25+25 = 361 -> click 20, 372)!
-                var hashBeforeNewExpand = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 358.0, 376.0, 466.0);
-                ClickAt(host, SurfacePx(contactsRect, 20.0, 372.0));
+                // Expand the newly composed message via its ▸ chevron (row 3: m0=35 + m2=25 + m1=25 -> y=240+85=325 -> click 20, 336)!
+                var hashBeforeNewExpand = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 322.0, 376.0, 466.0);
+                ClickAt(host, SurfacePx(contactsRect, 20.0, 336.0));
                 Assert.Equal(0u, ReadMsgCollapsed(host, sentMsg.Slot));
-                var hashAfterNewExpand = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 358.0, 376.0, 466.0);
+                var hashAfterNewExpand = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 322.0, 376.0, 466.0);
                 Assert.NotEqual(hashBeforeNewExpand, hashAfterNewExpand);
 
                 // -------------------------------------------------------------
@@ -709,7 +740,13 @@ public sealed class R815MessageViewerAcceptanceTests
         Assert.True(discovered, "Expected autonomous HDP2 + PQ-FLIP StateEstablished + remote Bob over real loopback UDP.");
         Assert.Equal("Bob", ReadRosterString(hostA, 13312, 0, 136, 8));
 
-        // 2. Alice filters Directory -> Personas to Scope: Mesh, drags Bob to Contacts, completes Offline Passphrase intro!
+        // 2. Bob clicks "+ Invite" in Contacts slim header -> Alice drags Bob from Directory -> Personas onto Contacts
+        //    and redeems Bob's single-use code over encrypted PQ-FLIP ("HIO1"/"HIO2") -> RECIPROCAL Contacts on BOTH!
+        ClickAt(hostB, SurfacePx(contactsRect, 202.0, 14.0)); // [+ Invite]
+        Assert.Equal(1u, ReadRamU32(hostB, 38976));           // invite_active == 1
+        var bobInviteCode = ReadAsciiString(hostB, 38976 + 32, (int)ReadRamU32(hostB, 38976 + 12));
+        Assert.Equal(9, bobInviteCode.Length);
+
         InjectClick(hostA, SurfacePx(dirRect, 340.0, 40.0, 244.0));
         InjectClick(hostA, SurfacePx(dirRect, 340.0, 40.0, 244.0));
         InjectClick(hostA, SurfacePx(dirRect, 340.0, 40.0, 244.0));
@@ -718,14 +755,28 @@ public sealed class R815MessageViewerAcceptanceTests
 
         DragBetween(hostA, SurfacePx(dirRect, 120.0, 114.0, 244.0), SurfacePx(contactsRect, 195.0, 260.0));
         ClickAt(hostA, SurfacePx(contactsRect, 195.0, 500.0)); // [Offline Passphrase]
-        hostA.InjectHardwareSignal(TrigProvisionOfflineIntroHash, u64Arg: 0UL, auxPayload: Encoding.ASCII.GetBytes("r815-udp-intro-99"));
-        Assert.True(hostA.StepFrameTick() > 0UL);
         ClickAt(hostA, SurfacePx(contactsRect, 150.0, 420.0));
-        TypeAscii(hostA, "r815-udp-intro-99");
+        TypeAscii(hostA, bobInviteCode);
         hostA.InjectKeyEvent(13u, 0u, isPressed: true);
-        Assert.True(hostA.StepFrameTick() > 0UL);
+        Assert.True(hostA.StepFrameTick() > 0UL); // Sends encrypted "HIO1"
+
+        // Pump loopback UDP ticks until Bob verifies "HIO1", reciprocally adds Alice, and replies "HIO2" to Alice!
+        sw.Restart();
+        for (var r = 0; r < 20 && sw.Elapsed < TimeSpan.FromMinutes(2); r++)
+        {
+            Thread.Sleep(5);
+            Assert.True(hostB.StepFrameTick() > 0UL);
+            Thread.Sleep(5);
+            Assert.True(hostA.StepFrameTick() > 0UL);
+            if (ReadRamU32(hostA, RamContactsUiOff + 92) == 5u && ReadRamU32(hostB, RamContactsUiOff + 124) != 0u)
+            {
+                break;
+            }
+        }
+
         Assert.Equal(5u, ReadRamU32(hostA, RamContactsUiOff + 92)); // IntroResOfflineSucceeded!
-        Assert.Equal(4u, ReadRamU32(hostA, RamContactsUiOff + 0));  // Bob (cid=4) selected!
+        Assert.Equal(1u, ReadRamU32(hostA, RamContactsUiOff + 0));  // Bob (cid=1) selected on Alice!
+        Assert.Equal(1u, ReadRamU32(hostB, RamContactsUiOff + 0));  // Alice (cid=1) reciprocally added on Bob!
 
         // 3. Alice opens slide-up modal composer, waits until settled, types >90-byte message, and clicks [Send]!
         ClickAt(hostA, SurfacePx(contactsRect, 200.0, 490.0)); // slide_step == 1
@@ -743,13 +794,14 @@ public sealed class R815MessageViewerAcceptanceTests
         Assert.Equal("Post-quantum delivery...", sentOnA.Subject);
 
         // 4. Pump loopback UDP ticks until Machine B (Bob) receives & ingests the full body over PQ-FLIP!
+        var bobRxBeforeMsg = ReadRamU32(hostB, 144);
         sw.Restart();
         var delivered = false;
         for (var rx = 0; rx < 20 && sw.Elapsed < TimeSpan.FromMinutes(2); rx++)
         {
             Thread.Sleep(5);
             Assert.True(hostB.StepFrameTick() > 0UL);
-            if (ReadRamU32(hostB, 144) >= 1u)
+            if (ReadRamU32(hostB, 144) > bobRxBeforeMsg)
             {
                 delivered = true;
                 break;
@@ -770,12 +822,12 @@ public sealed class R815MessageViewerAcceptanceTests
         Assert.Equal(1u, receivedOnB.ContactId);
         Assert.Equal(1u, receivedOnB.Collapsed);
 
-        var hashBobBefore = HashFrontBufferSurfaceRegion(hostB, contactsRect, 12.0, 358.0, 376.0, 466.0);
-        // Row 4 on Bob (m0=46 + m1=25 + m2=25 + m3=25 -> y = 240+121 = 361..386): click ▸ at (20, 372)!
-        ClickAt(hostB, SurfacePx(contactsRect, 20.0, 372.0));
+        var hashBobBefore = HashFrontBufferSurfaceRegion(hostB, contactsRect, 12.0, 260.0, 376.0, 420.0);
+        // Row 1 on Bob (m0 welcome=25 -> y=240+25=265..290): click ▸ at (20, 275)!
+        ClickAt(hostB, SurfacePx(contactsRect, 20.0, 275.0));
         Assert.Equal(0u, ReadMsgCollapsed(hostB, receivedOnB.Slot));
         Assert.True(ReadRamU32(hostB, 80) > 0u);
-        var hashBobAfter = HashFrontBufferSurfaceRegion(hostB, contactsRect, 12.0, 358.0, 376.0, 466.0);
+        var hashBobAfter = HashFrontBufferSurfaceRegion(hostB, contactsRect, 12.0, 260.0, 376.0, 420.0);
         Assert.NotEqual(hashBobBefore, hashBobAfter);
     }
 
@@ -858,16 +910,18 @@ public sealed class R815MessageViewerAcceptanceTests
             Assert.True(hostB.StepFrameTick() > 0UL);
 
             // AEAD & causal delivery genuinely reached HMSG ingestion (flip_msgs_rx == 1),
-            // yet Contacts strictly REJECTED the unintroduced peer (0 messages added to Alice's thread)!
+            // yet Contacts strictly REJECTED the unintroduced peer (0 messages added)!
             Assert.Equal(1u, ReadRamU32(hostB, 144));
-            Assert.Equal(4, ReadAllMessages(hostB).Count);
+            Assert.Empty(ReadAllMessages(hostB));
             Assert.DoesNotContain(ReadAllMessages(hostB), static m => m.FullBody.Contains("Spoofed", StringComparison.Ordinal));
         }
 
         // --- PART 2 & 3: Introduced peer "Alice" <-> "Bob":
         //     (a) Embedded 0x00 & 0x07 control bytes REJECTED; printable + '\n' with spoofed wire sender ACCEPTED as "Alice"!
-        //     (b) Sending to unconnected Clara (0xFFFF_FFFF) or mismatched Alice leaks ZERO PQ-FLIP packets to Bob! ---
+        //     (b) Sending to unconnected local contact Clara (peer_roster_idx = 0xFFFF_FFFF) leaks ZERO PQ-FLIP packets to Bob! ---
         {
+            var dirRect = ProjectOptionCSlot(-1, 1, 1, vpW, vpH);
+            var rail = ComputeFlowBLeftRail(vpW, vpH);
             var switchAb = new CapturingSwitchBackend();
             using var hostA = new NativeMachineHost(new NativeMachineConfig(
                 Profile: ChipProfileKind.DesktopNative,
@@ -889,9 +943,19 @@ public sealed class R815MessageViewerAcceptanceTests
             Assert.True(hostA.BootFromSignedImage(image.SignedHnbiBytes.Span, image.TrustAnchor).Succeeded);
             Assert.True(hostB.BootFromSignedImage(image.SignedHnbiBytes.Span, image.TrustAnchor).Succeeded);
             CreatePersonaViaFlowB(hostA, "Alice", "AliceSecR815!16");
+            // Enroll an unconnected local persona "Clara" on hostA for TX peer-leakage negative control!
+            hostA.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u);
+            InjectClick(hostA, (rail.NewBtnX, rail.NewBtnY));
+            Assert.True(hostA.StepFrameTick() > 0UL);
+            CreatePersonaViaFlowB(hostA, "Clara", "ClaraSecR815!16");
+            hostA.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u);
+            InjectClick(hostA, (rail.Row0X, rail.Row0Y));
+            Assert.True(hostA.StepFrameTick() > 0UL);
+            TypePassphraseAndSubmit(hostA, "AliceSecR815!16");
+
             CreatePersonaViaFlowB(hostB, "Bob", "BobSecR815!16");
 
-            for (var r = 0; r < 8; r++)
+            for (var r = 0; r < 10; r++)
             {
                 Assert.True(hostA.StepFrameTick() > 0UL);
                 Assert.True(hostB.StepFrameTick() > 0UL);
@@ -905,11 +969,30 @@ public sealed class R815MessageViewerAcceptanceTests
             Assert.Equal("Bob", ReadRosterString(hostA, 13312, 0, 136, 8));
             Assert.Equal("Alice", ReadRosterString(hostB, 13312, 0, 136, 8));
 
+            // Reciprocally introduce Alice <-> Bob via live "+ Invite" ("HIO1"/"HIO2") so Bob legitimately has Alice (cid=1)!
+            ClickAt(hostB, SurfacePx(contactsRect, 202.0, 14.0));
+            var bobInvite = ReadAsciiString(hostB, 38976 + 32, (int)ReadRamU32(hostB, 38976 + 12));
+            InjectClick(hostA, SurfacePx(dirRect, 340.0, 40.0, 244.0));
+            InjectClick(hostA, SurfacePx(dirRect, 340.0, 40.0, 244.0));
+            InjectClick(hostA, SurfacePx(dirRect, 340.0, 40.0, 244.0));
+            Assert.True(hostA.StepFrameTick() > 0UL);
+            DragBetween(hostA, SurfacePx(dirRect, 120.0, 114.0, 244.0), SurfacePx(contactsRect, 195.0, 260.0));
+            ClickAt(hostA, SurfacePx(contactsRect, 195.0, 500.0));
+            ClickAt(hostA, SurfacePx(contactsRect, 150.0, 420.0));
+            TypeAscii(hostA, bobInvite);
+            hostA.InjectKeyEvent(13u, 0u, isPressed: true);
+            Assert.True(hostA.StepFrameTick() > 0UL);
+            Assert.True(hostB.StepFrameTick() > 0UL);
+            Assert.True(hostA.StepFrameTick() > 0UL);
+            Assert.Equal(1u, ReadRamU32(hostB, RamContactsUiOff + 0)); // Alice (cid=1) on Bob!
+            Assert.Single(ReadAllMessages(hostB));                     // 1 welcome message ("Introduced Offline")
+
             var slotOffB = RamFlipPeersOff;
             var bobRxKey = ReadRamSlice(hostB, slotOffB + 136, 32);
             var localSidB = ReadRamU64(hostB, slotOffB + 24);
             var rxSeqBase = ReadRamU64(hostB, slotOffB + 56);
             var nextCausal = ReadRamU64(hostB, slotOffB + 64);
+            var rxCountBefore = ReadRamU32(hostB, 144);
 
             // (2a) Embedded NUL (0x00) byte from introduced Alice -> REJECTED!
             var nulBody = Encoding.ASCII.GetBytes("HelloXWorld");
@@ -917,8 +1000,8 @@ public sealed class R815MessageViewerAcceptanceTests
             var nulPt = BuildHmsgActorSendPlaintext(nextCausal, 910u, 725u, nulBody, "Alice");
             switchAb.InjectRawFrame(aliceHw, bobHw, NicProtocolTags.Flip, SealFlipSessionPacket(bobRxKey, localSidB, rxSeqBase + 1UL, nulPt));
             Assert.True(hostB.StepFrameTick() > 0UL);
-            Assert.Equal(1u, ReadRamU32(hostB, 144));
-            Assert.Equal(4, ReadAllMessages(hostB).Count);
+            Assert.Equal(rxCountBefore + 1u, ReadRamU32(hostB, 144));
+            Assert.Single(ReadAllMessages(hostB));
 
             // (2b) Embedded control byte 0x07 (BEL) from introduced Alice -> REJECTED!
             var belBody = Encoding.ASCII.GetBytes("AlertXMsg");
@@ -926,8 +1009,8 @@ public sealed class R815MessageViewerAcceptanceTests
             var belPt = BuildHmsgActorSendPlaintext(nextCausal + 1UL, 911u, 726u, belBody, "Alice");
             switchAb.InjectRawFrame(aliceHw, bobHw, NicProtocolTags.Flip, SealFlipSessionPacket(bobRxKey, localSidB, rxSeqBase + 2UL, belPt));
             Assert.True(hostB.StepFrameTick() > 0UL);
-            Assert.Equal(2u, ReadRamU32(hostB, 144));
-            Assert.Equal(4, ReadAllMessages(hostB).Count);
+            Assert.Equal(rxCountBefore + 2u, ReadRamU32(hostB, 144));
+            Assert.Single(ReadAllMessages(hostB));
 
             // (2c) Positive falsifiability control: printable ASCII + '\n' from introduced Alice with spoofed wire
             //      sender="Impostor" -> ACCEPTED into Alice's thread displaying local Zooko petname "Alice"!
@@ -935,34 +1018,33 @@ public sealed class R815MessageViewerAcceptanceTests
             var okPt = BuildHmsgActorSendPlaintext(nextCausal + 2UL, 912u, 727u, Encoding.ASCII.GetBytes(validBody), "Impostor");
             switchAb.InjectRawFrame(aliceHw, bobHw, NicProtocolTags.Flip, SealFlipSessionPacket(bobRxKey, localSidB, rxSeqBase + 3UL, okPt));
             Assert.True(hostB.StepFrameTick() > 0UL);
-            Assert.Equal(3u, ReadRamU32(hostB, 144));
+            Assert.Equal(rxCountBefore + 3u, ReadRamU32(hostB, 144));
             var accepted = Assert.Single(ReadAllMessages(hostB), m => m.FullBody == validBody);
             Assert.Equal(1u, accepted.ContactId);
             Assert.Equal("Alice", accepted.Sender);
 
-            // (3) TX Wrong-Peer Leakage Negative Controls:
-            //     Alice has an established PQ-FLIP peer (Bob at RamRemoteRosterOff[0]).
-            //     (3a) Send private message to unconnected Clara (cid=3, peer_roster_idx=0xFFFF_FFFF) -> ZERO TX packets to Bob!
+            // (3) TX Wrong-Peer Leakage Negative Control:
+            //     Introduce unconnected local Clara (cid=2, peer_roster_idx=0xFFFF_FFFF) on hostA,
+            //     then send a private message to Clara -> ZERO PQ-FLIP SessionData packets transmitted to Bob!
+            ClickAt(hostA, SurfacePx(dirRect, 340.0, 40.0, 244.0)); // Scope: Mesh -> All (Alice=0, Bob=1, Clara=2)
+            DragBetween(hostA, SurfacePx(dirRect, 120.0, 166.0, 244.0), SurfacePx(contactsRect, 195.0, 260.0));
+            ClickAt(hostA, SurfacePx(contactsRect, 195.0, 500.0));
+            hostA.InjectHardwareSignal(TrigProvisionOfflineIntroHash, u64Arg: 0UL, auxPayload: Encoding.ASCII.GetBytes("clara-local-only"));
+            ClickAt(hostA, SurfacePx(contactsRect, 150.0, 420.0));
+            TypeAscii(hostA, "clara-local-only");
+            hostA.InjectKeyEvent(13u, 0u, isPressed: true);
+            Assert.True(hostA.StepFrameTick() > 0UL);
+            Assert.Equal(2u, ReadRamU32(hostA, RamContactsUiOff + 0)); // Clara (cid=2) selected!
+
             var bobRxBeforeTx = ReadRamU32(hostB, 144);
             switchAb.CapturedFrames.Clear();
 
-            ClickAt(hostA, SurfacePx(contactsRect, 80.0, 168.0)); // Select Clara (row 2, cid=3)
-            Assert.Equal(3u, ReadRamU32(hostA, RamContactsUiOff + 0));
             ClickAt(hostA, SurfacePx(contactsRect, 200.0, 490.0)); // Open modal
             Assert.True(hostA.StepFrameTick() > 0UL);
             Assert.True(hostA.StepFrameTick() > 0UL);
             TypeAscii(hostA, "Private note strictly for Clara");
             ClickAt(hostA, SurfacePx(contactsRect, 350.0, 488.0)); // [Send]
-            Assert.Contains(ReadAllMessages(hostA), static m => m.ContactId == 3u && m.FullBody == "Private note strictly for Clara");
-
-            // (3b) Also send to seeded Contact 0 (Alice, peer_roster_idx=0, mismatches RamRemoteRosterOff[0]=Bob!) -> ZERO TX packets!
-            ClickAt(hostA, SurfacePx(contactsRect, 80.0, 100.0)); // Select Alice (row 0, cid=1)
-            Assert.Equal(1u, ReadRamU32(hostA, RamContactsUiOff + 0));
-            ClickAt(hostA, SurfacePx(contactsRect, 200.0, 490.0)); // Open modal
-            Assert.True(hostA.StepFrameTick() > 0UL);
-            Assert.True(hostA.StepFrameTick() > 0UL);
-            TypeAscii(hostA, "Local note on seeded Alice");
-            ClickAt(hostA, SurfacePx(contactsRect, 350.0, 488.0)); // [Send]
+            Assert.Contains(ReadAllMessages(hostA), static m => m.ContactId == 2u && m.FullBody == "Private note strictly for Clara");
 
             for (var t = 0; t < 4; t++)
             {
@@ -975,7 +1057,6 @@ public sealed class R815MessageViewerAcceptanceTests
                 static f => f.SrcHw == aliceHw && f.Proto == NicProtocolTags.Flip && f.Payload.Length >= 4 && f.Payload[3] == 4);
             Assert.Equal(bobRxBeforeTx, ReadRamU32(hostB, 144));
             Assert.DoesNotContain(ReadAllMessages(hostB), static m => m.FullBody.Contains("Clara", StringComparison.Ordinal));
-            Assert.DoesNotContain(ReadAllMessages(hostB), static m => m.FullBody.Contains("seeded Alice", StringComparison.Ordinal));
         }
     }
 

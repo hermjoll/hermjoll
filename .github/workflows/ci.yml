@@ -139,11 +139,11 @@ jobs:
               os-native/payments/Hermjoll.Native.IdPay.Tests/Hermjoll.Native.IdPay.Tests.csproj
               os-native/apps/Hermjoll.Native.Ux.Tests/Hermjoll.Native.Ux.Tests.csproj
           - shard: native-acceptance-1
-            filter: "FullyQualifiedName~ZeroCSharpOsLogic|FullyQualifiedName~SignedHnbiBootImage|FullyQualifiedName~ColdBoot_VaultLock|FullyQualifiedName~MultiInstance_TwoNode|FullyQualifiedName~OnChip_LiveVerdandiCode|FullyQualifiedName~R8_10_InitialGalleryOptionC|FullyQualifiedName~R8_12_Gate13|FullyQualifiedName~R813_ConeDualNat|FullyQualifiedName~R813_SymmetricCgnat|FullyQualifiedName~R8_14_Gate15"
+            filter: "FullyQualifiedName~ZeroCSharpOsLogic|FullyQualifiedName~SignedHnbiBootImage|FullyQualifiedName~ColdBoot_VaultLock|FullyQualifiedName~MultiInstance_TwoNode|FullyQualifiedName~OnChip_LiveVerdandiCode|FullyQualifiedName~R8_10_InitialGalleryOptionC|FullyQualifiedName~R8_12_Gate13|FullyQualifiedName~R813_ConeDualNat|FullyQualifiedName~R813_SymmetricCgnat|FullyQualifiedName~R8_14_Gate15|FullyQualifiedName~R8_16_Gate17"
             projects: |
               tests/native-os-acceptance/Hermjoll.NativeOsAcceptance.Tests/Hermjoll.NativeOsAcceptance.Tests.csproj
           - shard: native-acceptance-2
-            filter: "FullyQualifiedName!~ZeroCSharpOsLogic&FullyQualifiedName!~SignedHnbiBootImage&FullyQualifiedName!~ColdBoot_VaultLock&FullyQualifiedName!~MultiInstance_TwoNode&FullyQualifiedName!~OnChip_LiveVerdandiCode&FullyQualifiedName!~R8_10_InitialGalleryOptionC&FullyQualifiedName!~R8_12_Gate13&FullyQualifiedName!~R813_ConeDualNat&FullyQualifiedName!~R813_SymmetricCgnat&FullyQualifiedName!~R8_14_Gate15"
+            filter: "FullyQualifiedName!~ZeroCSharpOsLogic&FullyQualifiedName!~SignedHnbiBootImage&FullyQualifiedName!~ColdBoot_VaultLock&FullyQualifiedName!~MultiInstance_TwoNode&FullyQualifiedName!~OnChip_LiveVerdandiCode&FullyQualifiedName!~R8_10_InitialGalleryOptionC&FullyQualifiedName!~R8_12_Gate13&FullyQualifiedName!~R813_ConeDualNat&FullyQualifiedName!~R813_SymmetricCgnat&FullyQualifiedName!~R8_14_Gate15&FullyQualifiedName!~R8_16_Gate17"
             projects: |
               tests/native-os-acceptance/Hermjoll.NativeOsAcceptance.Tests/Hermjoll.NativeOsAcceptance.Tests.csproj
     steps:

@@ -244,14 +244,22 @@ public sealed class R814ContactsCheckboxAcceptanceTests
                 var boot = host.BootFromSignedImage(image.SignedHnbiBytes.Span, image.TrustAnchor);
                 Assert.True(boot.Succeeded, boot.ErrorReason);
 
-                // Enroll Gordon (slot 0) and Research (slot 1), then unlock Gordon cleanly!
+                // Enroll Gordon (slot 0), Research (slot 1), Alice (slot 2), Bob (slot 3), then unlock Gordon cleanly!
                 CreatePersonaViaFlowB(host, "Gordon", gordonPass);
                 Assert.Equal(0u, ReadRamU32(host, 8)); // Unlocked
                 host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
                 InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
                 Assert.True(host.StepFrameTick() > 0UL);
                 CreatePersonaViaFlowB(host, "Research", researchPass);
-                Assert.Equal(2u, ReadRamU32(host, 352));
+                host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+                InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
+                Assert.True(host.StepFrameTick() > 0UL);
+                CreatePersonaViaFlowB(host, "Alice", "AliceR814!15");
+                host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+                InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
+                Assert.True(host.StepFrameTick() > 0UL);
+                CreatePersonaViaFlowB(host, "Bob", "BobR814!15");
+                Assert.Equal(4u, ReadRamU32(host, 352));
 
                 host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
                 InjectClick(host, (rail.Row0X, rail.Row0Y)); // Select Gordon (slot 0)
@@ -261,38 +269,74 @@ public sealed class R814ContactsCheckboxAcceptanceTests
                 Assert.Equal(0u, ReadRamU32(host, 356));
 
                 // -------------------------------------------------------------
-                // 1. Fresh unlock: ALL 3 seeded contacts (Alice, Bob, Clara) start checked
-                //    and ALL 4 messages are visible, zero H3DC error at 1920x1080 & 1280x720!
+                // 0. R8-16 clean boot: 0 demo contacts & 0 demo messages!
+                //    Introduce Alice (row 0, cid=1) & Bob (row 1, cid=2, tag #dsp)
+                //    via live Directory -> Contacts drags!
+                // -------------------------------------------------------------
+                Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 120));
+                Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 124));
+
+                void IntroduceDirRow(int dirRowIdx, string nonceText)
+                {
+                    var rowY = 114.0 + (dirRowIdx * 26.0);
+                    DragBetween(host, SurfacePx(dirRect, 120.0, rowY, 244.0), SurfacePx(contactsRect, 195.0, 260.0));
+                    Assert.Equal(1u, ReadRamU32(host, 21592)); // Notification drawer open
+                    ClickAt(host, SurfacePx(contactsRect, 195.0, 500.0)); // [Offline Passphrase]
+                    Assert.Equal(1u, ReadRamU32(host, RamContactsUiOff + 48));
+                    host.InjectHardwareSignal(TrigProvisionOfflineIntroHash, u64Arg: 0UL, auxPayload: Encoding.ASCII.GetBytes(nonceText));
+                    ClickAt(host, SurfacePx(contactsRect, 150.0, 420.0));
+                    TypeAscii(host, nonceText);
+                    host.InjectKeyEvent(13u, 0u, isPressed: true);
+                    Assert.True(host.StepFrameTick() > 0UL);
+                    Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 48));
+                    Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 92));
+                }
+
+                IntroduceDirRow(0, "r814-intro-alice"); // Alice (slot 0, cid=1, msg 1)
+                IntroduceDirRow(1, "r814-intro-bob");   // Bob   (slot 1, cid=2, msg 2)
+                // Add #dsp tag to Bob (row 1, y=84+34+10=128) for search-scoped Select All/None!
+                InjectClick(host, SurfacePx(contactsRect, 322.0, 128.0));
+                TypeAscii(host, "dsp");
+                host.InjectKeyEvent(13u, 0u, isPressed: true);
+                Assert.True(host.StepFrameTick() > 0UL);
+                // Add a reply message under Alice (cid=1, msg 3) so Alice has 2 messages & Bob has 1!
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 250.0)); // Select Alice's root msg (mid=1)
+                ClickAt(host, SurfacePx(contactsRect, 200.0, 490.0)); // Open modal
+                Assert.True(host.StepFrameTick() > 0UL);
+                Assert.True(host.StepFrameTick() > 0UL);
+                TypeAscii(host, "Alice reply thread");
+                ClickAt(host, SurfacePx(contactsRect, 350.0, 488.0)); // [Send] -> mid=3 (child of 1, auto-expands m0!)
+
+                // -------------------------------------------------------------
+                // 1. All 2 introduced contacts (Alice, Bob) start checked
+                //    and ALL 3 messages (mid=1 expanded + mid=3 child + mid=2 Bob) are visible!
                 // -------------------------------------------------------------
                 Assert.Equal(1u, ReadContactChecked(host, 0)); // Alice checked
                 Assert.Equal(1u, ReadContactChecked(host, 1)); // Bob checked
-                Assert.Equal(1u, ReadContactChecked(host, 2)); // Clara checked
-                Assert.Equal(14u, ReadRamU32(host, RamContactsUiOff + 120)); // checked_visible_contact_mask = bits 1,2,3
-                Assert.Equal(14u, ReadRamU32(host, RamContactsUiOff + 124)); // visible_contact_mask = bits 1,2,3
-                Assert.True(ReadRamU32(host, 80) > 0u); // Zero H3DC error (commands_emitted > 0)
+                Assert.Equal(6u, ReadRamU32(host, RamContactsUiOff + 120)); // bits 1,2
+                Assert.Equal(6u, ReadRamU32(host, RamContactsUiOff + 124)); // bits 1,2
+                Assert.True(ReadRamU32(host, 80) > 0u);
                 Assert.True(CountDistinctFrontBufferRedLevels(host) >= 40);
 
-                // Verify all 4 messages are selectable when all 3 contacts are checked:
-                // row 0 = Alice root (1), row 1 = Alice reply (2), row 2 = Bob (3), row 3 = Clara (4)
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 344.0)); // msg row 3 -> Clara (mid=4)
-                Assert.Equal(4u, ReadRamU32(host, RamContactsUiOff + 4));
-                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 0)); // selected_contact_id = Clara (3)
+                // Row 0 = Alice root (expanded, h=35: 240..275), row 1 = Alice reply (h=25: 275..300), row 2 = Bob (h=25: 300..325)
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 310.0)); // msg row 2 -> Bob (mid=2)
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 4));
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 0)); // selected_contact_id = Bob (2)
 
                 var hdrHashChecked = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 62.0, 32.0, 80.0);
                 var msgHashChecked = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 238.0, 376.0, 370.0);
 
                 // -------------------------------------------------------------
                 // 2. Click Alice's row checkbox -> unchecks ONLY Alice, header becomes
-                //    indeterminate [-], Alice's 2 messages disappear (Bob & Clara remain),
-                //    AND clicking Alice's row text selects Alice as compose recipient WITHOUT re-checking her!
+                //    indeterminate [-], Alice's 2 messages disappear (Bob remains),
+                //    AND clicking Alice's row text selects Alice WITHOUT re-checking her!
                 // -------------------------------------------------------------
                 ClickAt(host, SurfacePx(contactsRect, 21.0, 101.0)); // Row 0 checkbox (Alice)
                 Assert.Equal(0u, ReadContactChecked(host, 0)); // Alice UNCHECKED
                 Assert.Equal(1u, ReadContactChecked(host, 1)); // Bob still checked
-                Assert.Equal(1u, ReadContactChecked(host, 2)); // Clara still checked
-                Assert.Equal((1u << 2) | (1u << 3), ReadRamU32(host, RamContactsUiOff + 120)); // Bob + Clara only
-                Assert.Equal(14u, ReadRamU32(host, RamContactsUiOff + 124)); // All 3 still visible
-                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 0)); // selected_contact_id stayed Clara (3)!
+                Assert.Equal(1u << 2, ReadRamU32(host, RamContactsUiOff + 120)); // Bob only
+                Assert.Equal(6u, ReadRamU32(host, RamContactsUiOff + 124)); // Both still visible
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 0)); // selected_contact_id stayed Bob (2)!
                 Assert.True(ReadRamU32(host, 80) > 0u);
 
                 var hdrHashIndeterminate = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 62.0, 32.0, 80.0);
@@ -300,35 +344,31 @@ public sealed class R814ContactsCheckboxAcceptanceTests
                 Assert.NotEqual(hdrHashChecked, hdrHashIndeterminate);
                 Assert.NotEqual(msgHashChecked, msgHashIndeterminate);
 
-                // Message tree now contains ONLY Bob (row 0, mid=3) and Clara (row 1, mid=4); row 2 is empty!
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 254.0)); // msg row 0 -> Bob (mid=3)
-                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 4));
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 284.0)); // msg row 1 -> Clara (mid=4)
-                Assert.Equal(4u, ReadRamU32(host, RamContactsUiOff + 4));
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 314.0)); // msg row 2 -> empty (no change!)
-                Assert.Equal(4u, ReadRamU32(host, RamContactsUiOff + 4));
+                // Message tree now contains ONLY Bob (row 0, mid=2); row 1 is empty!
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 250.0)); // msg row 0 -> Bob (mid=2)
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 4));
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 280.0)); // msg row 1 -> empty (no change!)
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 4));
 
                 // Click Alice's row text OUTSIDE checkbox (x=80, y=101) -> selects Alice without re-checking!
                 ClickAt(host, SurfacePx(contactsRect, 80.0, 101.0));
                 Assert.Equal(1u, ReadRamU32(host, RamContactsUiOff + 0)); // selected_contact_id == Alice (1)
                 Assert.Equal(0u, ReadContactChecked(host, 0));            // Alice STILL unchecked!
-                Assert.Equal((1u << 2) | (1u << 3), ReadRamU32(host, RamContactsUiOff + 120));
+                Assert.Equal(1u << 2, ReadRamU32(host, RamContactsUiOff + 120));
 
                 // -------------------------------------------------------------
                 // 3. Click header checkbox while indeterminate [-] -> checks ALL visible contacts [x],
-                //    restoring all 4 messages!
+                //    restoring all 3 messages!
                 // -------------------------------------------------------------
                 ClickAt(host, SurfacePx(contactsRect, 21.0, 71.0)); // Header checkbox
                 Assert.Equal(1u, ReadContactChecked(host, 0));
                 Assert.Equal(1u, ReadContactChecked(host, 1));
-                Assert.Equal(1u, ReadContactChecked(host, 2));
-                Assert.Equal(14u, ReadRamU32(host, RamContactsUiOff + 120));
+                Assert.Equal(6u, ReadRamU32(host, RamContactsUiOff + 120));
 
-                // Alice's root message is back at msg row 0 (mid=1) and Bob is back at msg row 2 (mid=3)!
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 254.0));
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 250.0)); // Alice root (mid=1)
                 Assert.Equal(1u, ReadRamU32(host, RamContactsUiOff + 4));
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 314.0));
-                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 4));
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 310.0)); // Bob (mid=2)
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 4));
 
                 // -------------------------------------------------------------
                 // 4. Click header checkbox while all checked [x] -> unchecks ALL visible contacts [ ],
@@ -338,9 +378,8 @@ public sealed class R814ContactsCheckboxAcceptanceTests
                 ClickAt(host, SurfacePx(contactsRect, 21.0, 71.0)); // Header checkbox -> Select None!
                 Assert.Equal(0u, ReadContactChecked(host, 0));
                 Assert.Equal(0u, ReadContactChecked(host, 1));
-                Assert.Equal(0u, ReadContactChecked(host, 2));
                 Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 120));
-                Assert.Equal(14u, ReadRamU32(host, RamContactsUiOff + 124));
+                Assert.Equal(6u, ReadRamU32(host, RamContactsUiOff + 124));
                 Assert.True(ReadRamU32(host, 80) > 0u);
 
                 var hdrHashUnchecked = HashFrontBufferSurfaceRegion(host, contactsRect, 12.0, 62.0, 32.0, 80.0);
@@ -352,7 +391,7 @@ public sealed class R814ContactsCheckboxAcceptanceTests
 
                 // Clicking message row 0 does nothing while 0 contacts are checked!
                 var selectedMsgBeforeEmptyClick = ReadRamU32(host, RamContactsUiOff + 4);
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 254.0));
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 250.0));
                 Assert.Equal(selectedMsgBeforeEmptyClick, ReadRamU32(host, RamContactsUiOff + 4));
 
                 // Verify clean zero-error rendering AND interactive checkbox parity at 1280x720 too!
@@ -361,7 +400,6 @@ public sealed class R814ContactsCheckboxAcceptanceTests
                 Assert.True(ReadRamU32(host, 80) > 0u);
                 Assert.True(CountDistinctFrontBufferRedLevels(host) >= 40);
                 var hdrHash720Unchecked = HashFrontBufferSurfaceRegion(host, contactsRect720, 12.0, 62.0, 32.0, 80.0);
-                // Toggle Alice at 1280x720 -> verify pixel update, then toggle Alice back off before returning to 1920x1080!
                 ClickAt(host, SurfacePx(contactsRect720, 21.0, 101.0));
                 Assert.Equal(1u, ReadContactChecked(host, 0));
                 var hdrHash720Partial = HashFrontBufferSurfaceRegion(host, contactsRect720, 12.0, 62.0, 32.0, 80.0);
@@ -374,7 +412,7 @@ public sealed class R814ContactsCheckboxAcceptanceTests
                 // -------------------------------------------------------------
                 // 5. Search-scoped Select All/None:
                 //    Filter search to "#dsp" (Bob only), click header checkbox -> checks ONLY Bob!
-                //    Clear search -> header shows [-] (1/3), Alice=0, Bob=1, Clara=0, ONLY Bob's message visible!
+                //    Clear search -> header shows [-] (1/2), Alice=0, Bob=1, ONLY Bob's message visible!
                 // -------------------------------------------------------------
                 InjectClick(host, SurfacePx(contactsRect, 150.0, 47.0)); // Focus Contacts search
                 TypeAscii(host, "#dsp");
@@ -385,39 +423,26 @@ public sealed class R814ContactsCheckboxAcceptanceTests
                 ClickAt(host, SurfacePx(contactsRect, 21.0, 71.0)); // Header Select All scoped to "#dsp" -> Bob ONLY!
                 Assert.Equal(0u, ReadContactChecked(host, 0)); // Alice STILL unchecked!
                 Assert.Equal(1u, ReadContactChecked(host, 1)); // Bob CHECKED!
-                Assert.Equal(0u, ReadContactChecked(host, 2)); // Clara STILL unchecked!
                 Assert.Equal(1u << 2, ReadRamU32(host, RamContactsUiOff + 120));
 
-                // Clear search -> header becomes indeterminate [-], ONLY Bob's message (mid=3) appears in tree!
+                // Clear search -> header becomes indeterminate [-], ONLY Bob's message (mid=2) appears in tree!
                 ClickAt(host, SurfacePx(contactsRect, 366.0, 47.0)); // Search clear 'x'
                 Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 16));
-                Assert.Equal(14u, ReadRamU32(host, RamContactsUiOff + 124));
+                Assert.Equal(6u, ReadRamU32(host, RamContactsUiOff + 124));
                 Assert.Equal(1u << 2, ReadRamU32(host, RamContactsUiOff + 120));
 
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 254.0)); // msg row 0 -> Bob (mid=3)
-                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 4));
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 284.0)); // msg row 1 -> empty (no change!)
-                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 4));
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 250.0)); // msg row 0 -> Bob (mid=2)
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 4));
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 280.0)); // msg row 1 -> empty (no change!)
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 4));
 
                 // -------------------------------------------------------------
-                // 6. Newly introduced contact (Research via Offline Passphrase) defaults to checked = 1!
+                // 6. Newly introduced contact (Research, row 3 in Directory -> Personas) defaults to checked = 1!
                 // -------------------------------------------------------------
-                Assert.Equal(0u, ReadRamU32(host, RamDirUiOff + 0)); // Directory on Personas tab (row 0=Gordon, row 1=Research)
-                DragBetween(host, SurfacePx(dirRect, 120.0, 140.0, 244.0), SurfacePx(contactsRect, 195.0, 260.0));
-                Assert.Equal(1u, ReadRamU32(host, 21592)); // Notification drawer open
-                ClickAt(host, SurfacePx(contactsRect, 195.0, 500.0)); // [Offline Passphrase]
-                Assert.Equal(1u, ReadRamU32(host, RamContactsUiOff + 48));
-
-                var introNonce = Encoding.ASCII.GetBytes("r814-checked-default");
-                host.InjectHardwareSignal(TrigProvisionOfflineIntroHash, u64Arg: 0UL, auxPayload: introNonce);
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 420.0)); // Focus offline pass input
-                TypeAscii(host, "r814-checked-default");
-                host.InjectKeyEvent(13u, 0u, isPressed: true);
-                Assert.True(host.StepFrameTick() > 0UL);
-                Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 48)); // Closed cleanly!
-                Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 92)); // IntroResOfflineSucceeded!
-                Assert.Equal(1u, ReadContactChecked(host, 3));             // Newly introduced Research (slot 3, cid=4) defaults to CHECKED!
-                Assert.Equal((1u << 2) | (1u << 4), ReadRamU32(host, RamContactsUiOff + 120)); // Bob (2) + Research (4) checked!
+                Assert.Equal(0u, ReadRamU32(host, RamDirUiOff + 0));
+                IntroduceDirRow(3, "r814-checked-default"); // Research -> slot 2, cid=3!
+                Assert.Equal(1u, ReadContactChecked(host, 2)); // Newly introduced Research defaults to CHECKED!
+                Assert.Equal((1u << 2) | (1u << 3), ReadRamU32(host, RamContactsUiOff + 120)); // Bob (2) + Research (3) checked!
 
                 // -------------------------------------------------------------
                 // 7. Lock (Super+L): full 24 KiB volatile wipe including all checkbox state!
@@ -443,18 +468,17 @@ public sealed class R814ContactsCheckboxAcceptanceTests
             Assert.True(reboot.Succeeded, reboot.ErrorReason);
             Assert.Equal(2u, ReadRamU32(rebootHost, 4)); // ColdReboot
 
-            // Unlock Research (slot 1): starts cleanly with ALL 3 seeded contacts checked & ZERO Gordon leakage!
+            // Unlock Research (slot 1): starts cleanly with 0 contacts (zero demo data & ZERO Gordon leakage!)
             ClickAt(rebootHost, (rail.Row1X, rail.Row1Y));
             TypePassphraseAndSubmit(rebootHost, researchPass);
             Assert.Equal(0u, ReadRamU32(rebootHost, 8));
-            Assert.Equal(1u, ReadContactChecked(rebootHost, 0));
-            Assert.Equal(1u, ReadContactChecked(rebootHost, 1));
-            Assert.Equal(1u, ReadContactChecked(rebootHost, 2));
-            Assert.Equal(0u, ReadContactChecked(rebootHost, 3)); // Gordon's 4th contact NOT leaked!
-            Assert.Equal(14u, ReadRamU32(rebootHost, RamContactsUiOff + 120));
-            Assert.Equal(14u, ReadRamU32(rebootHost, RamContactsUiOff + 124));
+            Assert.Equal(0u, ReadContactChecked(rebootHost, 0));
+            Assert.Equal(0u, ReadContactChecked(rebootHost, 1));
+            Assert.Equal(0u, ReadContactChecked(rebootHost, 2));
+            Assert.Equal(0u, ReadRamU32(rebootHost, RamContactsUiOff + 120));
+            Assert.Equal(0u, ReadRamU32(rebootHost, RamContactsUiOff + 124));
 
-            // Lock Research & unlock Gordon (slot 0): Gordon's 4 persisted HANT contacts hydrate ALL checked on unlock!
+            // Lock Research & unlock Gordon (slot 0): Gordon's 3 persisted HANT contacts hydrate ALL checked on unlock!
             rebootHost.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u);
             Assert.True(rebootHost.StepFrameTick() > 0UL);
             ClickAt(rebootHost, (rail.Row0X, rail.Row0Y));
@@ -463,8 +487,7 @@ public sealed class R814ContactsCheckboxAcceptanceTests
             Assert.Equal(1u, ReadContactChecked(rebootHost, 0));
             Assert.Equal(1u, ReadContactChecked(rebootHost, 1));
             Assert.Equal(1u, ReadContactChecked(rebootHost, 2));
-            Assert.Equal(1u, ReadContactChecked(rebootHost, 3));
-            Assert.Equal((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4), ReadRamU32(rebootHost, RamContactsUiOff + 120));
+            Assert.Equal((1u << 1) | (1u << 2) | (1u << 3), ReadRamU32(rebootHost, RamContactsUiOff + 120));
         }
         finally
         {

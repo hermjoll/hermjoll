@@ -399,7 +399,7 @@ public sealed class R812InitialGalleryAcceptanceTests
                 Assert.True(host.ResizeDisplay(vpW, vpH));
                 Assert.True(host.StepFrameTick() > 0UL);
 
-                // Enroll second local Persona "Research" (slot 1, Standard), then unlock Gordon (slot 0)!
+                // Enroll Research (slot 1, Standard), Alice (slot 2), Bob (slot 3), then unlock Gordon (slot 0)!
                 host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
                 InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
                 Assert.True(host.StepFrameTick() > 0UL);
@@ -408,11 +408,53 @@ public sealed class R812InitialGalleryAcceptanceTests
                 Assert.Equal(0u, ReadRamU32(host, 376)); // Standard (non-admin)
 
                 host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+                InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
+                Assert.True(host.StepFrameTick() > 0UL);
+                CreatePersonaViaFlowB(host, "Alice", "AliceR812!13");
+                host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
+                InjectClick(host, (rail.NewBtnX, rail.NewBtnY));
+                Assert.True(host.StepFrameTick() > 0UL);
+                CreatePersonaViaFlowB(host, "Bob", "BobR812!13");
+                Assert.Equal(4u, ReadRamU32(host, 352));
+
+                host.InjectKeyEvent(76u, 0u, isPressed: true, modifiers: 8u); // Super+L
                 InjectClick(host, (rail.Row0X, rail.Row0Y)); // Select Gordon (slot 0)
                 Assert.True(host.StepFrameTick() > 0UL);
                 TypePassphraseAndSubmit(host, gordonPass);
                 Assert.Equal(0u, ReadRamU32(host, 8));
                 Assert.Equal(0u, ReadRamU32(host, 356)); // Active slot 0 (Gordon)
+
+                // R8-16 clean boot: ZERO pre-seeded demo contacts & ZERO demo messages!
+                Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 124));
+                Assert.Empty(ReadLiveMessages(host));
+
+                // Introduce Alice (Directory -> Personas row 0, cid=1) & Bob (row 1, cid=2) via live DnD + Offline Passphrase!
+                void IntroduceDirRow(int dirRowIdx, string nonceText)
+                {
+                    var rowY = 114.0 + (dirRowIdx * 26.0);
+                    DragBetween(host, SurfacePx(dirRect, 120.0, rowY, 244.0), SurfacePx(contactsRect, 195.0, 260.0, 520.0));
+                    ClickAt(host, SurfacePx(contactsRect, 195.0, 500.0, 520.0)); // [Offline Passphrase]
+                    host.InjectHardwareSignal(TrigProvisionOfflineIntroHash, u64Arg: 0UL, auxPayload: Encoding.ASCII.GetBytes(nonceText));
+                    ClickAt(host, SurfacePx(contactsRect, 150.0, 420.0, 520.0)); // Focus offline input
+                    TypeAscii(host, nonceText);
+                    host.InjectKeyEvent(13u, 0u, isPressed: true);
+                    Assert.True(host.StepFrameTick() > 0UL);
+                    Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 92)); // IntroResOfflineSucceeded
+                }
+
+                IntroduceDirRow(0, "g13-intro-alice"); // Alice -> cid=1, msg 1 ("Introduced Offline")
+                IntroduceDirRow(1, "g13-intro-bob");   // Bob   -> cid=2, msg 2 ("Introduced Offline")
+                // Add #core tag to Alice (row 0) so #tag filtering & message-tree narrowing run on live Contacts!
+                InjectClick(host, SurfacePx(contactsRect, 322.0, 94.0, 520.0));
+                TypeAscii(host, "core");
+                host.InjectKeyEvent(13u, 0u, isPressed: true);
+                Assert.True(host.StepFrameTick() > 0UL);
+                Assert.Equal(1u, ReadRamU32(host, RamContactsTableOff + 80));
+                // Select Alice (row 0, cid=1) so capability drop targets Alice!
+                ClickAt(host, SurfacePx(contactsRect, 80.0, 100.0, 520.0));
+                Assert.Equal(1u, ReadRamU32(host, RamContactsUiOff + 0));
+                // Re-focus Documentation (comp_id=3) before Section 1!
+                ClickAt(host, SurfacePx(docRect, 195.0, 80.0, 520.0));
 
                 // =============================================================
                 // 1. DOCUMENTATION END-TO-END (Tabs, Shift+Click, Drag-Spawn, Guided Tour + AttenuationCard Suppression)
@@ -518,9 +560,10 @@ public sealed class R812InitialGalleryAcceptanceTests
                 // 2. CONTACTS END-TO-END (#tag Filter & Message-Tree Narrowing, Inline Tag CRUD,
                 //    Thread Collapse/Expand, Compose From: Gordon, Unintroduced -> Offline Intro)
                 // =============================================================
-                // Unfiltered: message row 2 is Bob's root thread (mid=3).
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 314.0, 520.0));
-                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 4)); // Bob's msg 3 selected when unfiltered!
+                // Unfiltered: row 0 = Alice intro (mid=1), row 1 = Bob intro (mid=2), row 2 = Alice Cap Grant (mid=3)
+                // (each starts collapsed at height 25: y=240, 265, 290).
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 275.0, 520.0));
+                Assert.Equal(2u, ReadRamU32(host, RamContactsUiOff + 4)); // Bob's msg 2 selected when unfiltered!
 
                 // Filter Contacts by #core -> narrows BOTH Contacts AND bottom message tree strictly to Alice (cid=1)!
                 InjectClick(host, SurfacePx(contactsRect, 150.0, 47.0, 520.0)); // Focus Contacts search
@@ -530,11 +573,11 @@ public sealed class R812InitialGalleryAcceptanceTests
                 Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 16));
                 Assert.Equal(1u << 1, ReadRamU32(host, RamContactsUiOff + 124)); // ONLY Alice visible!
 
-                // Message row 2 now selects Alice's Cap Grant message (mid=5), NOT Bob's (mid=3)! Row 3 is empty (no hit)!
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 314.0, 520.0));
-                Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 4));
-                ClickAt(host, SurfacePx(contactsRect, 150.0, 344.0, 520.0));
-                Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 4)); // Bob & Clara threads excluded!
+                // Message row 1 selects Alice's Cap Grant (mid=3), NOT Bob's (mid=2)! Row 2 is empty (no hit)!
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 275.0, 520.0));
+                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 4));
+                ClickAt(host, SurfacePx(contactsRect, 150.0, 298.0, 520.0));
+                Assert.Equal(3u, ReadRamU32(host, RamContactsUiOff + 4)); // Bob thread excluded!
 
                 // Clear #core filter + inline #tag CRUD: [+] on Alice (row 0) -> type "vip" + Enter!
                 InjectClick(host, SurfacePx(contactsRect, 366.0, 47.0, 520.0));
@@ -543,8 +586,8 @@ public sealed class R812InitialGalleryAcceptanceTests
                 host.InjectKeyEvent(13u, 0u, isPressed: true);
                 Assert.True(host.StepFrameTick() > 0UL);
                 Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 16));
-                Assert.Equal(3u, ReadRamU32(host, RamContactsTableOff + 80)); // Alice now has 3 tags!
-                Assert.Equal("vip", ReadAsciiString(host, RamContactsTableOff + 128, (int)ReadRamU32(host, RamContactsTableOff + 92)));
+                Assert.Equal(2u, ReadRamU32(host, RamContactsTableOff + 80)); // Alice now has 2 tags (#core, #vip)!
+                Assert.Equal("vip", ReadAsciiString(host, RamContactsTableOff + 112, (int)ReadRamU32(host, RamContactsTableOff + 88)));
 
                 InjectClick(host, SurfacePx(contactsRect, 150.0, 47.0, 520.0));
                 TypeAscii(host, "#vip");
@@ -553,15 +596,16 @@ public sealed class R812InitialGalleryAcceptanceTests
                 Assert.Equal(1u << 1, ReadRamU32(host, RamContactsUiOff + 124)); // Filtered cleanly on #vip!
 
                 InjectClick(host, SurfacePx(contactsRect, 366.0, 47.0, 520.0));  // Clear search
-                InjectClick(host, SurfacePx(contactsRect, 294.0, 94.0, 520.0));  // Click Tag2 pill (#vip) -> remove!
+                InjectClick(host, SurfacePx(contactsRect, 250.0, 94.0, 520.0));  // Click Tag1 pill (#vip) -> remove!
                 Assert.True(host.StepFrameTick() > 0UL);
-                Assert.Equal(2u, ReadRamU32(host, RamContactsTableOff + 80));    // Back to 2 tags!
+                Assert.Equal(1u, ReadRamU32(host, RamContactsTableOff + 80));    // Back to 1 tag (#core)!
 
-                // Collapse & expand message thread (v/> on msg row 0 = Alice's root thread)
-                ClickAt(host, SurfacePx(contactsRect, 20.0, 254.0, 520.0));
+                // Expand & collapse message row 0 (▸/▾ on Alice's root thread: starts collapsed==1 -> 0 -> 1)
+                Assert.Equal(1u, ReadRamU32(host, RamMessagesOff + 20));
+                ClickAt(host, SurfacePx(contactsRect, 20.0, 250.0, 520.0));
+                Assert.Equal(0u, ReadRamU32(host, RamMessagesOff + 20)); // expanded == 0
+                ClickAt(host, SurfacePx(contactsRect, 20.0, 250.0, 520.0));
                 Assert.Equal(1u, ReadRamU32(host, RamMessagesOff + 20)); // collapsed == 1
-                ClickAt(host, SurfacePx(contactsRect, 20.0, 254.0, 520.0));
-                Assert.Equal(0u, ReadRamU32(host, RamMessagesOff + 20)); // collapsed == 0
 
                 // Compose & send a live message using From: Gordon (let slide-up modal settle step 1 -> 2 -> 3 under U3!)
                 Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 24)); // compose_from_slot == 0 (Gordon)
@@ -575,7 +619,7 @@ public sealed class R812InitialGalleryAcceptanceTests
                     ReadLiveMessages(host),
                     static m => m.Body == "Hello from Gordon" && m.Sender == "Gordon" && m.FromSlot == 0u);
 
-                // Drag unintroduced Persona "Research" from Directory -> Empty Gallery Slot (-2, 0)!
+                // Drag unintroduced Persona "Research" (Directory -> Personas row 3, y=192) -> Empty Gallery Slot (-2, 0)!
                 InjectClick(host, SurfacePx(dirRect, 40.0, 40.0, 244.0)); // Directory -> Personas tab
                 InjectClick(host, (24, vpH / 2)); // HudRotateLeft -> yaw = -16 deg (Directory at relCol=0, empty (-2,0) at relCol=-1)
                 Assert.True(host.StepFrameTick() > 0UL);
@@ -584,7 +628,7 @@ public sealed class R812InitialGalleryAcceptanceTests
                 var unintroRect = ProjectOptionCSlot(-1, 0, 2, vpW, vpH);
                 DragBetween(
                     host,
-                    SurfacePx(dirCenter, 120.0, 140.0, 244.0), // Research (row 1)
+                    SurfacePx(dirCenter, 120.0, 192.0, 244.0), // Research (row 3 alphabetically: Alice, Bob, Gordon, Research)
                     (unintroRect.X + (unintroRect.W / 2), unintroRect.Y + (unintroRect.H / 2)));
 
                 var slotsAfterUnintro = ReadHgalSlots(host);
@@ -614,7 +658,7 @@ public sealed class R812InitialGalleryAcceptanceTests
                 Assert.Equal(0u, ReadRamU32(host, RamContactsUiOff + 48));          // Closed cleanly!
                 Assert.Equal(5u, ReadRamU32(host, RamContactsUiOff + 92));          // IntroResOfflineSucceeded!
                 Assert.Equal(2u, ReadRamU32(host, RamSpawnMetaOff + (5 * 64) + 0)); // Transitioned in-place -> SpawnMetaContactsIntroduced!
-                Assert.Equal(4u, ReadRamU32(host, RamSpawnMetaOff + (5 * 64) + 4)); // Filtered to Research (cid=4)!
+                Assert.Equal(3u, ReadRamU32(host, RamSpawnMetaOff + (5 * 64) + 4)); // Filtered to Research (cid=3)!
                 Assert.All(ReadRamSlice(host, RamOfflinePassOff, 64), static b => Assert.Equal(0, b));
 
                 // Now messaging inside the newly introduced filtered Contacts compartment WORKS!
@@ -627,7 +671,7 @@ public sealed class R812InitialGalleryAcceptanceTests
                 Assert.True(host.StepFrameTick() > 0UL);
                 Assert.Contains(
                     ReadLiveMessages(host),
-                    static m => m.Body == "Now introduced!" && m.ContactId == 4u && m.FromSlot == 0u);
+                    static m => m.Body == "Now introduced!" && m.ContactId == 3u && m.FromSlot == 0u);
                 Assert.Equal(0.0f, ReadRamF32(host, 104), precision: 1);
 
                 // =============================================================
@@ -758,7 +802,7 @@ public sealed class R812InitialGalleryAcceptanceTests
 
             var gordonMsgs = ReadLiveMessages(rebootHost);
             Assert.Contains(gordonMsgs, static m => m.Body == "Hello from Gordon" && m.Sender == "Gordon");
-            Assert.Contains(gordonMsgs, static m => m.Body == "Now introduced!" && m.ContactId == 4u);
+            Assert.Contains(gordonMsgs, static m => m.Body == "Now introduced!" && m.ContactId == 3u);
             Assert.Contains(gordonMsgs, static m => m.Direction == 2u && m.Body.Contains("Cap Grant [Comment]", StringComparison.Ordinal));
         }
         finally
@@ -909,7 +953,7 @@ public sealed class R812InitialGalleryAcceptanceTests
         Assert.True(hostA.StepFrameTick() > 0UL);
         Assert.Equal(0u, ReadRamU32(hostA, RamContactsUiOff + 48)); // Closed cleanly!
         Assert.Equal(5u, ReadRamU32(hostA, RamContactsUiOff + 92)); // IntroResOfflineSucceeded!
-        Assert.Equal(4u, ReadRamU32(hostA, RamContactsUiOff + 0));  // Newly introduced Bob selected (cid=4)!
+        Assert.Equal(1u, ReadRamU32(hostA, RamContactsUiOff + 0));  // Newly introduced Bob selected (cid=1, zero demo contacts!)
         Assert.All(ReadRamSlice(hostA, RamOfflinePassOff, 64), static b => Assert.Equal(0, b));
         Assert.All(ReadRamSlice(hostA, RamOfflineExpectedHashOff, 32), static b => Assert.Equal(0, b));
 
@@ -927,10 +971,10 @@ public sealed class R812InitialGalleryAcceptanceTests
         ClickAt(hostA, SurfacePx(contactsRect, 300.0, 450.0, 520.0)); // Cancel cleanly
         Assert.Equal(0u, ReadRamU32(hostA, RamContactsUiOff + 48));
 
-        // 6. Compose & send a live message from Alice (From: Alice) to newly introduced Bob (cid=4, row 2) ->
+        // 6. Compose & send a live message from Alice (From: Alice) to newly introduced Bob (cid=1, row 0) ->
         //    step ticks over real loopback UDP -> Machine B receives encrypted PQ-FLIP ActorSend (flip_msgs_rx >= 1)!
-        ClickAt(hostA, SurfacePx(contactsRect, 80.0, 169.0, 520.0)); // Select newly introduced Bob (bob.personal, cid=4)
-        Assert.Equal(4u, ReadRamU32(hostA, RamContactsUiOff + 0));
+        ClickAt(hostA, SurfacePx(contactsRect, 80.0, 100.0, 520.0)); // Select newly introduced Bob (bob.personal, cid=1)
+        Assert.Equal(1u, ReadRamU32(hostA, RamContactsUiOff + 0));
         Assert.Equal(0u, ReadRamU32(hostA, RamContactsUiOff + 24)); // From: Alice (slot 0)
 
         ClickAt(hostA, SurfacePx(contactsRect, 200.0, 490.0, 520.0));
@@ -945,7 +989,7 @@ public sealed class R812InitialGalleryAcceptanceTests
         var sentMsgId = ReadRamU32(hostA, RamContactsUiOff + 4);
         Assert.Contains(
             ReadLiveMessages(hostA),
-            m => m.MsgId == sentMsgId && m.ContactId == 4u && m.FromSlot == 0u && m.Body == "Live PQ-FLIP hi Bob!");
+            m => m.MsgId == sentMsgId && m.ContactId == 1u && m.FromSlot == 0u && m.Body == "Live PQ-FLIP hi Bob!");
 
         sw.Restart();
         var delivered = false;

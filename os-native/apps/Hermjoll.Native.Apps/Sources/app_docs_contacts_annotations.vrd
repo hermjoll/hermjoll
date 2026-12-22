@@ -159,6 +159,81 @@ yields (u64, u32)
     ret (w, out_len)
 end
 
+// Unconditionally closes the live peer Offline Invite banner and wipes its plaintext code + SHA-256 hash.
+// Preserves intra-tick pending_hio2_tx (+48..+55) and waiting/target_pid fields so redeeming/burning an invite
+// during ProcessNicRxFrames NEVER clobbers the staged encrypted HIO2 reply!
+func CloseOfflineInviteBanner
+    ram : hw.UxDmaBuf
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let base = ir.RamOfflineInviteOff()
+    var w : u64 = ram.StoreU32(offset = base + 0u32, value = 0u32)
+    w = w.BitOr(other = ram.StoreU32(offset = base + 4u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = base + 12u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = base + 16u32, value = 0u32))
+    w = w.BitOr(other = ram.FillZero(offset = base + 32u32, length = 16u32))
+    w = w.BitOr(other = ram.FillZero(offset = base + 64u32, length = 32u32))
+    ret w
+end
+
+func DcaCopyPersonaId
+    ram : hw.UxDmaBuf
+    dst_off : u32
+    src_off : u32
+yields u64
+    if ram.byte_length < 40960u32 then
+        ret 0u64
+    end
+    let q0 = ram.LoadU64(offset = src_off + 0u32)
+    let q1 = ram.LoadU64(offset = src_off + 8u32)
+    let q2 = ram.LoadU64(offset = src_off + 16u32)
+    let q3 = ram.LoadU64(offset = src_off + 24u32)
+    let tok = q0.BitOr(other = q1).BitOr(other = q2).BitOr(other = q3)
+    var w : u64 = 0u64
+    if DcaForceU64(v = tok) then
+        w = w.BitOr(other = ram.StoreU64(offset = dst_off + 0u32, value = q0))
+        w = w.BitOr(other = ram.StoreU64(offset = dst_off + 8u32, value = q1))
+        w = w.BitOr(other = ram.StoreU64(offset = dst_off + 16u32, value = q2))
+        w = w.BitOr(other = ram.StoreU64(offset = dst_off + 24u32, value = q3))
+    end
+    ret w
+end
+
+func DcaPersonaIdIsNonZero
+    ram : hw.UxDmaBuf
+    off : u32
+yields bool
+    if ram.byte_length < 40960u32 then
+        ret false
+    end
+    let q0 = ram.LoadU64(offset = off + 0u32)
+    let q1 = ram.LoadU64(offset = off + 8u32)
+    let q2 = ram.LoadU64(offset = off + 16u32)
+    let q3 = ram.LoadU64(offset = off + 24u32)
+    ret q0.BitOr(other = q1).BitOr(other = q2).BitOr(other = q3) != 0u64
+end
+
+func DcaPersonaIdsEq
+    ram : hw.UxDmaBuf
+    a_off : u32
+    b_off : u32
+yields bool
+    if ram.byte_length < 40960u32 then
+        ret false
+    end
+    var diff : u64 = 0u64
+    var q : u32 = 0u32
+    while q < 4u32 do
+        let a = ram.LoadU64(offset = a_off + (q * 8u32))
+        let b = ram.LoadU64(offset = b_off + (q * 8u32))
+        diff = diff.BitOr(other = a.BitXor(other = b))
+        q = q + 1u32
+    end
+    ret diff == 0u64
+end
+
 // Unconditionally closes the slide-up modal compose overlay and zeroizes ALL volatile compose draft buffers!
 func CloseContactsComposeModal
     ram : hw.UxDmaBuf
@@ -306,181 +381,17 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamDocUiOff() + 20u32, value = 1u32)) // has_transient_overlay_cap = 1
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamDocUiOff() + 28u32, value = 0u32)) // tabs[0] = Overview (0)
 
-    // 2. Contacts UI defaults
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = 1u32))        // selected_contact_id = 1 (Alice)
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 4u32, value = 1u32))        // selected_msg_id = 1
+    // 2. Contacts UI defaults — ZERO pre-seeded demo contacts or demo messages (R8-16)!
+    //    Contacts are added live from Directory -> Personas or via reciprocal + Invite Offline Introduction.
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = 0u32))        // selected_contact_id = 0 (none)
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 4u32, value = 0u32))        // selected_msg_id = 0 (none)
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 24u32, value = eff_slot))   // compose_from_slot
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 40u32, value = 4u32))       // next_contact_id = 4
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 44u32, value = 5u32))       // next_msg_id = 5
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = 14u32))     // checked_visible mask bits 1,2,3
-    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = 14u32))     // visible mask bits 1,2,3
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 40u32, value = 1u32))       // next_contact_id = 1
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 44u32, value = 1u32))       // next_msg_id = 1
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = 0u32))      // checked_visible mask = 0
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = 0u32))      // visible mask = 0
 
-    // 3. Seed 3 Contacts owned by active_slot: Alice (#core #ux), Bob (#dsp), Clara (#verdandi)
-    // All seeded contacts start checked (ContactCheckedOff = 1) per SPEC-UX-INITIAL-GALLERY Section 4.4!
-    // Contact 0: Alice (cid=1, alice.personal, 420 uJ, #core, #ux)
-    let c0 = ir.RamContactsTableOff() + (0u32 * ir.ContactStride())
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 0u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 4u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 8u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 12u32, value = 0u32)) // peer_roster_idx 0 if connected
-    w = w.BitOr(other = ram.StoreU64(offset = c0 + 16u32, value = 420u64))
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 24u32, value = 5u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 28u32, value = 14u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c0 + 32u32, w0 = 0x0000006563696C41u64)) // "Alice"
-    w = w.BitOr(other = DcaStoreAscii2(ram = ram, dst_off = c0 + 56u32, w0 = 0x65702E6563696C61u64, w1 = 0x00006C616E6F7372u64)) // "alice.personal"
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 80u32, value = 2u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 84u32, value = 4u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 88u32, value = 2u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c0 + 96u32, w0 = 0x0000000065726F63u64))  // "core"
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c0 + 112u32, w0 = 0x0000000000007875u64)) // "ux"
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + 144u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c0 + ir.ContactCheckedOff(), value = 1u32))
-
-    // Contact 1: Bob (cid=2, atelier.studio, 185 uJ, #dsp)
-    let c1 = ir.RamContactsTableOff() + (1u32 * ir.ContactStride())
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 0u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 4u32, value = 2u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 8u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 12u32, value = 0xFFFF_FFFFu32))
-    w = w.BitOr(other = ram.StoreU64(offset = c1 + 16u32, value = 185u64))
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 24u32, value = 3u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 28u32, value = 14u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c1 + 32u32, w0 = 0x0000000000626F42u64)) // "Bob"
-    w = w.BitOr(other = DcaStoreAscii2(ram = ram, dst_off = c1 + 56u32, w0 = 0x2E7265696C657461u64, w1 = 0x00006F6964757473u64)) // "atelier.studio"
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 80u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 84u32, value = 3u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c1 + 96u32, w0 = 0x0000000000707364u64)) // "dsp"
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + 144u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c1 + ir.ContactCheckedOff(), value = 1u32))
-
-    // Contact 2: Clara (cid=3, verdandi.dev, 960 uJ, #lang)
-    let c2 = ir.RamContactsTableOff() + (2u32 * ir.ContactStride())
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 0u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 4u32, value = 3u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 8u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 12u32, value = 0xFFFF_FFFFu32))
-    w = w.BitOr(other = ram.StoreU64(offset = c2 + 16u32, value = 960u64))
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 24u32, value = 5u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 28u32, value = 12u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c2 + 32u32, w0 = 0x0000006172616C43u64)) // "Clara"
-    w = w.BitOr(other = DcaStoreAscii2(ram = ram, dst_off = c2 + 56u32, w0 = 0x69646E6164726576u64, w1 = 0x000000007665642Eu64)) // "verdandi.dev"
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 80u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 84u32, value = 4u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = c2 + 96u32, w0 = 0x00000000676E616Cu64)) // "lang"
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + 144u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = c2 + ir.ContactCheckedOff(), value = 1u32))
-
-    // 4. Seed 4 indented Netscape-style threaded messages with realistic multi-sentence full bodies (91..123 B)
-    //    and auto-derived first-few-words subject previews (R8-15: m0 starts expanded [collapsed=0] so full body
-    //    & child m1 are visible immediately; m1, m2, m3 start collapsed [collapsed=1] ready for simultaneous multi-open!).
-    // Msg 0 (id=1, root, Alice, expanded, 91 B -> 2 wrapped lines):
-    //   "Welcome to Hermjoll! Your Atelier gallery is ready, encrypted, and synced with Alice today."
-    let m0 = ir.RamMessagesOff() + (0u32 * ir.MessageStride())
-    let b0 = ir.RamMessageBodiesOff() + (0u32 * ir.MessageBodyStride())
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 0u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 4u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 8u32, value = 0u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 12u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 16u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 20u32, value = 0u32)) // m0 starts EXPANDED
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 24u32, value = 0u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 28u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 32u32, value = 555u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m0 + 136u32, value = 5u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = m0 + 140u32, w0 = 0x0000006563696C41u64))
-    var wb0 : u64 = ram.StoreU8(offset = b0, value = 91u8)
-    wb0 = wb0.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b0 + 1u32, w0 = 0x20656D6F636C6557u64, w1 = 0x6A6D726548206F74u64, w2 = 0x756F5920216C6C6Fu64, w3 = 0x65696C6574412072u64))
-    wb0 = wb0.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b0 + 33u32, w0 = 0x72656C6C61672072u64, w1 = 0x6165722073692079u64, w2 = 0x72636E65202C7964u64, w3 = 0x61202C6465747079u64))
-    wb0 = wb0.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b0 + 65u32, w0 = 0x65636E797320646Eu64, w1 = 0x4120687469772064u64, w2 = 0x646F74206563696Cu64, w3 = 0x00000000002E7961u64))
-    w = w.BitOr(other = wb0)
-    if DcaForceU64(v = wb0) then
-        let (ws0, sl0) = DeriveMessageSubjectPreview(ram = ram, src_off = b0 + 1u32, src_len = 91u32, dst_off = m0 + 40u32)
-        w = w.BitOr(other = ws0)
-        w = w.BitOr(other = ram.StoreU32(offset = m0 + 36u32, value = sl0))
-    end
-
-    // Msg 1 (id=2, child of 1, Alice, collapsed, 108 B -> 3 wrapped lines):
-    //   "Ready to test PQ-FLIP? The post-quantum tunnel negotiated cleanly over loopback UDP with zero replay errors."
-    let m1 = ir.RamMessagesOff() + (1u32 * ir.MessageStride())
-    let b1 = ir.RamMessageBodiesOff() + (1u32 * ir.MessageBodyStride())
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 0u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 4u32, value = 2u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 8u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 12u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 16u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 20u32, value = 1u32)) // m1 starts COLLAPSED
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 24u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 28u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 32u32, value = 562u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m1 + 136u32, value = 6u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = m1 + 140u32, w0 = 0x00006E6F64726F47u64))
-    var wb1 : u64 = ram.StoreU8(offset = b1, value = 108u8)
-    wb1 = wb1.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b1 + 1u32, w0 = 0x6F74207964616552u64, w1 = 0x5150207473657420u64, w2 = 0x54203F50494C462Du64, w3 = 0x2D74736F70206568u64))
-    wb1 = wb1.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b1 + 33u32, w0 = 0x206D75746E617571u64, w1 = 0x6E206C656E6E7574u64, w2 = 0x65746169746F6765u64, w3 = 0x6C6E61656C632064u64))
-    wb1 = wb1.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b1 + 65u32, w0 = 0x6C207265766F2079u64, w1 = 0x206B636162706F6Fu64, w2 = 0x6874697720504455u64, w3 = 0x6572206F72657A20u64))
-    wb1 = wb1.BitOr(other = DcaStoreAscii2(ram = ram, dst_off = b1 + 97u32, w0 = 0x7272652079616C70u64, w1 = 0x000000002E73726Fu64))
-    w = w.BitOr(other = wb1)
-    if DcaForceU64(v = wb1) then
-        let (ws1, sl1) = DeriveMessageSubjectPreview(ram = ram, src_off = b1 + 1u32, src_len = 108u32, dst_off = m1 + 40u32)
-        w = w.BitOr(other = ws1)
-        w = w.BitOr(other = ram.StoreU32(offset = m1 + 36u32, value = sl1))
-    end
-
-    // Msg 2 (id=3, root, Bob, collapsed, 117 B -> 3 wrapped lines):
-    //   "Atelier layout synced cleanly across all columns. Check the crisp high-density typography and inline message threads."
-    let m2 = ir.RamMessagesOff() + (2u32 * ir.MessageStride())
-    let b2 = ir.RamMessageBodiesOff() + (2u32 * ir.MessageBodyStride())
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 0u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 4u32, value = 3u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 8u32, value = 0u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 12u32, value = 2u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 16u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 20u32, value = 1u32)) // m2 starts COLLAPSED
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 24u32, value = 0u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 28u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 32u32, value = 604u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m2 + 136u32, value = 3u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = m2 + 140u32, w0 = 0x0000000000626F42u64))
-    var wb2 : u64 = ram.StoreU8(offset = b2, value = 117u8)
-    wb2 = wb2.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b2 + 1u32, w0 = 0x207265696C657441u64, w1 = 0x732074756F79616Cu64, w2 = 0x6C63206465636E79u64, w3 = 0x636120796C6E6165u64))
-    wb2 = wb2.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b2 + 33u32, w0 = 0x6C6C612073736F72u64, w1 = 0x736E6D756C6F6320u64, w2 = 0x206B63656843202Eu64, w3 = 0x7369726320656874u64))
-    wb2 = wb2.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b2 + 65u32, w0 = 0x642D686769682070u64, w1 = 0x7420797469736E65u64, w2 = 0x68706172676F7079u64, w3 = 0x6E6920646E612079u64))
-    wb2 = wb2.BitOr(other = DcaStoreAscii3(ram = ram, dst_off = b2 + 97u32, w0 = 0x73656D20656E696Cu64, w1 = 0x7268742065676173u64, w2 = 0x0000002E73646165u64))
-    w = w.BitOr(other = wb2)
-    if DcaForceU64(v = wb2) then
-        let (ws2, sl2) = DeriveMessageSubjectPreview(ram = ram, src_off = b2 + 1u32, src_len = 117u32, dst_off = m2 + 40u32)
-        w = w.BitOr(other = ws2)
-        w = w.BitOr(other = ram.StoreU32(offset = m2 + 36u32, value = sl2))
-    end
-
-    // Msg 3 (id=4, root, Clara, collapsed, 123 B -> 3 wrapped lines):
-    //   "Linear types review complete for Verdandi. Zero aliasing leaks found across the interaction net templates and DMA barriers."
-    let m3 = ir.RamMessagesOff() + (3u32 * ir.MessageStride())
-    let b3 = ir.RamMessageBodiesOff() + (3u32 * ir.MessageBodyStride())
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 0u32, value = 1u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 4u32, value = 4u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 8u32, value = 0u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 12u32, value = 3u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 16u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 20u32, value = 1u32)) // m3 starts COLLAPSED
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 24u32, value = 0u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 28u32, value = eff_slot))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 32u32, value = 690u32))
-    w = w.BitOr(other = ram.StoreU32(offset = m3 + 136u32, value = 5u32))
-    w = w.BitOr(other = DcaStoreAscii1(ram = ram, dst_off = m3 + 140u32, w0 = 0x0000006172616C43u64))
-    var wb3 : u64 = ram.StoreU8(offset = b3, value = 123u8)
-    wb3 = wb3.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b3 + 1u32, w0 = 0x74207261656E694Cu64, w1 = 0x7665722073657079u64, w2 = 0x706D6F6320776569u64, w3 = 0x726F66206574656Cu64))
-    wb3 = wb3.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b3 + 33u32, w0 = 0x646E616472655620u64, w1 = 0x206F72655A202E69u64, w2 = 0x676E697361696C61u64, w3 = 0x6620736B61656C20u64))
-    wb3 = wb3.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b3 + 65u32, w0 = 0x72636120646E756Fu64, w1 = 0x206568742073736Fu64, w2 = 0x7463617265746E69u64, w3 = 0x2074656E206E6F69u64))
-    wb3 = wb3.BitOr(other = DcaStoreAscii4(ram = ram, dst_off = b3 + 97u32, w0 = 0x6574616C706D6574u64, w1 = 0x4D4420646E612073u64, w2 = 0x6569727261622041u64, w3 = 0x00000000002E7372u64))
-    w = w.BitOr(other = wb3)
-    if DcaForceU64(v = wb3) then
-        let (ws3, sl3) = DeriveMessageSubjectPreview(ram = ram, src_off = b3 + 1u32, src_len = 123u32, dst_off = m3 + 40u32)
-        w = w.BitOr(other = ws3)
-        w = w.BitOr(other = ram.StoreU32(offset = m3 + 36u32, value = sl3))
-    end
-
-    // 5. Initialize Annotation UI indices to 0xFFFF_FFFF (unallocated until text typed!)
+    // 3. Initialize Annotation UI indices to 0xFFFF_FFFF (unallocated until text typed!)
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamAnnotUiOff() + 0u32, value = 0xFFFF_FFFFu32))
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamAnnotUiOff() + 16u32, value = eff_slot))
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamAnnotUiOff() + 176u32, value = 0xFFFF_FFFFu32))
@@ -590,6 +501,15 @@ yields u64
             w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 24u32, value = def_s))
         end
     end
+    // Wipe active OR queued Invite code if owned by the locked Persona, plus any pending HIO2 TX state!
+    let inv_b_p = ir.RamOfflineInviteOff()
+    if (ram.LoadU32(offset = inv_b_p + 0u32) != 0u32) or (ram.LoadU32(offset = inv_b_p + 4u32) != 0u32) then
+        if ram.LoadU32(offset = inv_b_p + 8u32) == locked_slot then
+            w = w.BitOr(other = CloseOfflineInviteBanner(ram = ram))
+        end
+    end
+    w = w.BitOr(other = ram.StoreU32(offset = inv_b_p + 48u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = inv_b_p + 52u32, value = 0u32))
     // Wipe inline tag draft & unconditionally cancel/zeroize any volatile Offline Passphrase buffer!
     w = w.BitOr(other = ram.FillZero(offset = ir.RamContactsTagInputOff(), length = 32u32))
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 32u32, value = 0u32))
@@ -600,6 +520,12 @@ yields u64
         let rem_cv = ir.BuildContactsViewRows(ram = ram, vis_persona_mask = rem_vis, filter_contact_id = 0u32)
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = rem_cv.checked_visible_contact_mask))
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = rem_cv.visible_contact_mask))
+        let sel_c = ram.LoadU32(offset = ir.RamContactsUiOff() + 0u32)
+        if (sel_c != 0u32) and (FindContactSlotById(ram = ram, contact_id = sel_c) >= ir.MaxContacts()) then
+            var next_sel : u32 = 0u32
+            if rem_cv.count > 0u32 then next_sel = rem_cv.contact_id[0] end
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = next_sel))
+        end
     end
     ret w
 end
@@ -1186,6 +1112,59 @@ yields u32
     ret 0xFFFF_FFFFu32
 end
 
+// Binds a 256-bit cryptographic persona_id from ram[pid_src_off..+32] onto contact_id and marks HANT dirty!
+func BindContactPersonaId
+    ram : hw.UxDmaBuf
+    contact_id : u32
+    pid_src_off : u32
+yields u64
+    if (ram.byte_length < 40960u32) or (contact_id == 0u32) then
+        ret 0u64
+    end
+    if not DcaPersonaIdIsNonZero(ram = ram, off = pid_src_off) then
+        ret 0u64
+    end
+    let cslot = FindContactSlotById(ram = ram, contact_id = contact_id)
+    if cslot >= ir.MaxContacts() then
+        ret 0u64
+    end
+    let coff = ir.RamContactsTableOff() + (cslot * ir.ContactStride())
+    let owner = ram.LoadU32(offset = coff + 8u32)
+    var w : u64 = DcaCopyPersonaId(ram = ram, dst_off = coff + ir.ContactPersonaIdOff(), src_off = pid_src_off)
+    w = w.BitOr(other = MarkPersonaHantDirty(ram = ram, owner_slot = owner))
+    ret w
+end
+
+// Finds a contact slot (0..11) owned by `owner_slot` matching a non-zero 256-bit persona_id, or 0xFFFF_FFFF.
+func FindContactSlotByPersonaId
+    ram : hw.UxDmaBuf
+    owner_slot : u32
+    pid_off : u32
+yields u32
+    if ram.byte_length < 40960u32 then
+        ret 0xFFFF_FFFFu32
+    end
+    if not DcaPersonaIdIsNonZero(ram = ram, off = pid_off) then
+        ret 0xFFFF_FFFFu32
+    end
+    var i : u32 = 0u32
+    while i < ir.MaxContacts() do
+        let coff = ir.RamContactsTableOff() + (i * ir.ContactStride())
+        if ram.LoadU32(offset = coff + 0u32) != 0u32 then
+            if ram.LoadU32(offset = coff + 8u32) == owner_slot then
+                let c_pid_off = coff + ir.ContactPersonaIdOff()
+                if DcaPersonaIdIsNonZero(ram = ram, off = c_pid_off) then
+                    if DcaPersonaIdsEq(ram = ram, a_off = c_pid_off, b_off = pid_off) then
+                        ret i
+                    end
+                end
+            end
+        end
+        i = i + 1u32
+    end
+    ret 0xFFFF_FFFFu32
+end
+
 // Maps a Directory Persona (item_idx, is_remote) into a 12-bit burn/attempt slot (0..7 local, 8..11 remote, 12 invalid).
 func OfflineTargetBitIdx
     item_idx : u32
@@ -1234,10 +1213,20 @@ yields (bool, u32)
     var dlen : u32 = ram.LoadU32(offset = roff + 12u32)
     if dlen > 24u32 then dlen = 24u32 end
     let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
-    let cslot = FindContactSlotByNameAndDomain(
-        ram = ram, owner_slot = owner_slot,
-        name_off = roff + 136u32, name_len = plen,
-        dom_off = roff + 168u32, dom_len = dlen)
+    // Prefer cryptographic 256-bit persona_id binding; only fall back to (name, domain) if contact has zero persona_id!
+    var cslot : u32 = FindContactSlotByPersonaId(ram = ram, owner_slot = owner_slot, pid_off = roff + 40u32)
+    if cslot >= ir.MaxContacts() then
+        let cand = FindContactSlotByNameAndDomain(
+            ram = ram, owner_slot = owner_slot,
+            name_off = roff + 136u32, name_len = plen,
+            dom_off = roff + 168u32, dom_len = dlen)
+        if cand < ir.MaxContacts() then
+            let coff_cand = ir.RamContactsTableOff() + (cand * ir.ContactStride())
+            if not DcaPersonaIdIsNonZero(ram = ram, off = coff_cand + ir.ContactPersonaIdOff()) then
+                cslot = cand
+            end
+        end
+    end
     if cslot < ir.MaxContacts() then
         let cid = ram.LoadU32(offset = (ir.RamContactsTableOff() + (cslot * ir.ContactStride())) + 4u32)
         ret (true, cid)
@@ -1388,22 +1377,34 @@ yields (u64, u32)
     if (r_plen == 0u32) or (r_dlen == 0u32) then
         ret (0u64, 0u32)
     end
-    let cslot = FindContactSlotByNameAndDomain(
-        ram = ram, owner_slot = owner_slot,
-        name_off = roff + 136u32, name_len = r_plen,
-        dom_off = roff + 168u32, dom_len = r_dlen)
+    // Match authenticated remote peer by 256-bit cryptographic persona_id first; fall back to (name, domain) ONLY for legacy unbound contacts!
+    var cslot : u32 = FindContactSlotByPersonaId(ram = ram, owner_slot = owner_slot, pid_off = roff + 40u32)
+    if cslot >= ir.MaxContacts() then
+        let cand = FindContactSlotByNameAndDomain(
+            ram = ram, owner_slot = owner_slot,
+            name_off = roff + 136u32, name_len = r_plen,
+            dom_off = roff + 168u32, dom_len = r_dlen)
+        if cand < ir.MaxContacts() then
+            let coff_cand = ir.RamContactsTableOff() + (cand * ir.ContactStride())
+            if not DcaPersonaIdIsNonZero(ram = ram, off = coff_cand + ir.ContactPersonaIdOff()) then
+                cslot = cand
+            end
+        end
+    end
     if cslot >= ir.MaxContacts() then
         ret (0u64, 0u32)
     end
     let coff = ir.RamContactsTableOff() + (cslot * ir.ContactStride())
     let cid = ram.LoadU32(offset = coff + 4u32)
+    var w_ref : u64 = ram.StoreU32(offset = coff + 12u32, value = roster_idx)
     var local_slen : u32 = ram.LoadU32(offset = coff + 24u32)
     if local_slen > 20u32 then local_slen = 20u32 end
-    ret AppendMessageRecord(
+    let (w_app, new_mid) = AppendMessageRecord(
         ram = ram, parent_msg_id = 0u32, contact_id = cid,
         owner_slot = owner_slot, direction = 0u32, from_slot = owner_slot,
         hhmm = hhmm, body_src_off = body_src_off, body_len = body_len,
         sender_src_off = coff + 32u32, sender_len = local_slen)
+    ret (w_ref.BitOr(other = w_app), new_mid)
 end
 
 // Inserts a new introduced Contact record into RamContactsTableOff and appends a welcome thread message!
@@ -1489,10 +1490,16 @@ yields (u64, u32)
         bw1 = 0x696C66664F206465u64
         bw2 = 0x000000000000656Eu64
         blen = 18u32
+    elsif intro_flags == 8u32 then
+        bw0 = 0x6375646F72746E49u64
+        bw1 = 0x6C61636F4C206465u64
+        bw2 = 0u64
+        blen = 16u32
     end
     let wb_tmp = DcaStoreAscii3(ram = ram, dst_off = 25280u32, w0 = bw0, w1 = bw1, w2 = bw2)
     w = w.BitOr(other = wb_tmp)
-    if DcaForceU64(v = wb_tmp) then
+    // Strict SWI barrier forcing BOTH contact copy (coff+32) AND scratch welcome text (25280) BEFORE AppendMessageRecord!
+    if DcaForceU64(v = w) then
         let (wm, _) = AppendMessageRecord(
             ram = ram, parent_msg_id = 0u32, contact_id = cid, owner_slot = owner_slot,
             direction = 0u32, from_slot = owner_slot, hhmm = 720u32,
@@ -1543,19 +1550,79 @@ yields u64
     if dlen > 24u32 then dlen = 24u32 end
     let owner_slot = ram.LoadU32(offset = ir.RamSysUiOff() + 12u32)
 
-    // 1. Already a contact? (Match BOTH petname and domain to prevent Zooko petname spoofing!)
-    let existing = FindContactSlotByNameAndDomain(
-        ram = ram, owner_slot = owner_slot,
-        name_off = roff + 136u32, name_len = plen,
-        dom_off = roff + 168u32, dom_len = dlen)
+    // 0. Self-drop guard: reject adding the currently active Persona as a Contact!
+    var is_self : bool = (not is_remote) and (item_idx == owner_slot)
+    if (not is_self) and (owner_slot < 8u32) then
+        let owner_roff = comp.CompRamLocalRosterOff() + (owner_slot * comp.CompRosterStride())
+        if DcaPersonaIdIsNonZero(ram = ram, off = roff + 40u32) then
+            if DcaPersonaIdsEq(ram = ram, a_off = roff + 40u32, b_off = owner_roff + 40u32) then
+                is_self = true
+            end
+        end
+    end
+    if is_self then
+        let ws = ram.StoreU32(offset = ir.RamContactsUiOff() + 92u32, value = ir.IntroResSelfRejected())
+        let _ = scene.OpenNotificationDrawer(
+            target_comp_id = target_comp_id,
+            severity = sg.NotifSeverityInfo(),
+            action_kind = sg.NotifActionNone(),
+            code = 0x8411u16,
+            target_id = item_id)
+        ret ws
+    end
+
+    // 1. Already a contact? (Prefer 256-bit persona_id; fall back to (name, domain) only if unbound!)
+    var existing : u32 = FindContactSlotByPersonaId(ram = ram, owner_slot = owner_slot, pid_off = roff + 40u32)
+    var need_bind_existing : bool = false
+    if existing >= ir.MaxContacts() then
+        let cand = FindContactSlotByNameAndDomain(
+            ram = ram, owner_slot = owner_slot,
+            name_off = roff + 136u32, name_len = plen,
+            dom_off = roff + 168u32, dom_len = dlen)
+        if cand < ir.MaxContacts() then
+            let coff_c = ir.RamContactsTableOff() + (cand * ir.ContactStride())
+            if not DcaPersonaIdIsNonZero(ram = ram, off = coff_c + ir.ContactPersonaIdOff()) then
+                existing = cand
+                need_bind_existing = true
+            end
+        end
+    end
     if existing < ir.MaxContacts() then
-        let cid = ram.LoadU32(offset = (ir.RamContactsTableOff() + (existing * ir.ContactStride())) + 4u32)
+        let coff_e = ir.RamContactsTableOff() + (existing * ir.ContactStride())
+        let cid = ram.LoadU32(offset = coff_e + 4u32)
         var w : u64 = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = cid)
+        if is_remote then
+            w = w.BitOr(other = ram.StoreU32(offset = coff_e + 12u32, value = peer_idx))
+        end
+        if need_bind_existing then
+            w = w.BitOr(other = BindContactPersonaId(ram = ram, contact_id = cid, pid_src_off = roff + 40u32))
+        end
+        let _ = scene.DismissNotificationDrawer(target_comp_id = target_comp_id)
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 92u32, value = ir.IntroResAlreadyContact()))
         ret w
     end
 
-    // 2. Shared-domain Auto-Intro OR common mutual contact vouch?
+    // 2. Already-unlocked local Persona on this machine? (User already unlocked both Argon2id vaults!)
+    //    Locked local Personas are NOT in unlocked_mask and MUST continue to Auto-Intro / Mutual / Offline fail-closed!
+    if (not is_remote) and (item_idx < 8u32) then
+        let unlocked_mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
+        if unlocked_mask.BitAnd(other = 1u32.Shl(bits = item_idx)) != 0u32 then
+            let (wl, new_cid) = AddContactToTable(
+                ram = ram, owner_slot = owner_slot,
+                name_off = roff + 136u32, name_len = plen,
+                dom_off = roff + 168u32, dom_len = dlen,
+                peer_roster_idx = 0xFFFF_FFFFu32, intro_flags = 8u32, vouch_cid = 0u32)
+            var w_out : u64 = wl
+            if (new_cid != 0u32) and DcaForceU64(v = wl) then
+                w_out = w_out.BitOr(other = BindContactPersonaId(ram = ram, contact_id = new_cid, pid_src_off = roff + 40u32))
+                w_out = w_out.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 92u32, value = ir.IntroResLocalUnlocked()))
+                let _ = scene.DismissNotificationDrawer(target_comp_id = target_comp_id)
+            end
+            ret w_out
+        end
+    end
+
+    // 3. Shared-domain Auto-Intro OR common mutual contact vouch?
     let (path_kind, vouch_cid) = CheckAutoOrMutualIntroPath(
         ram = ram, owner_slot = owner_slot, dom_off = roff + 168u32, dom_len = dlen)
     if path_kind != 0u32 then
@@ -1570,13 +1637,16 @@ yields u64
             name_off = roff + 136u32, name_len = plen,
             dom_off = roff + 168u32, dom_len = dlen,
             peer_roster_idx = peer_idx, intro_flags = iflags, vouch_cid = vouch_cid)
-        if new_cid != 0u32 then
-            ret wa.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 92u32, value = ires))
+        var w_out : u64 = wa
+        if (new_cid != 0u32) and DcaForceU64(v = wa) then
+            w_out = w_out.BitOr(other = BindContactPersonaId(ram = ram, contact_id = new_cid, pid_src_off = roff + 40u32))
+            w_out = w_out.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 92u32, value = ires))
+            let _ = scene.DismissNotificationDrawer(target_comp_id = target_comp_id)
         end
-        ret wa
+        ret w_out
     end
 
-    // 3. Refuse to add! Cache target info, preserve persisted per-target attempts/burn status (NEVER reset!),
+    // 4. Refuse to add! Cache target info, clear any stale peer waiting state, preserve persisted per-target attempts/burn status (NEVER reset!),
     //    and show non-focus-stealing Notification Drawer (U2)!
     var is_rem_u : u32 = 0u32
     if is_remote then is_rem_u = 1u32 end
@@ -1593,6 +1663,10 @@ yields u64
         end
     end
     var wr : u64 = ram.FillZero(offset = ir.RamOfflineTargetNameOff(), length = 64u32)
+    wr = wr.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 20u32, value = 0u32))
+    wr = wr.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 24u32, value = 0u32))
+    wr = wr.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 56u32, value = 0u32))
+    wr = wr.BitOr(other = ram.FillZero(offset = ir.RamOfflineInviteOff() + 96u32, length = 32u32))
     if DcaForceU64(v = wr) then
         wr = wr.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 52u32, value = 0u32))
         wr = wr.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 56u32, value = item_idx))
@@ -1643,8 +1717,13 @@ yields u64
     end
     var w : u64 = CloseContactsComposeModal(ram = ram)
     // Strict SWI barrier: ensure CloseContactsComposeModal completes its focus_f clear BEFORE setting Offline Passphrase focus & state!
+    // Also unconditionally clear any in-flight remote HIO1/HIO2 waiting state so switching targets can NEVER cross-bind an in-flight HIO2!
     if DcaForceU64(v = w) then
         w = w.BitOr(other = ram.FillZero(offset = ir.RamOfflinePassOff(), length = 64u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 20u32, value = 0u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 24u32, value = 0u32))
+        w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 56u32, value = 0u32))
+        w = w.BitOr(other = ram.FillZero(offset = ir.RamOfflineInviteOff() + 96u32, length = 32u32))
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 48u32, value = prompt_mode))
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 52u32, value = target_comp_id.ToU32()))
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 72u32, value = 0u32))
@@ -1673,6 +1752,10 @@ yields u64
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 72u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 84u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 88u32, value = ir.OfflineErrNone()))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 20u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 24u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 56u32, value = 0u32))
+    w = w.BitOr(other = ram.FillZero(offset = ir.RamOfflineInviteOff() + 96u32, length = 32u32))
     if ram.LoadU32(offset = ir.RamContactsUiOff() + 20u32) == ir.ContactsFocusOfflinePass() then
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusNone()))
     end
@@ -1690,10 +1773,14 @@ yields u64
     if ram.byte_length < 40960u32 then
         ret 0u64
     end
-    // Always wipe volatile plaintext passphrase first under strict SWI barrier!
+    // Always wipe volatile plaintext passphrase & in-flight remote claim waiting state first under strict SWI barrier!
     var w : u64 = ram.FillZero(offset = ir.RamOfflinePassOff(), length = 64u32)
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 72u32, value = 0u32))
     w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 84u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 20u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 24u32, value = 0u32))
+    w = w.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 56u32, value = 0u32))
+    w = w.BitOr(other = ram.FillZero(offset = ir.RamOfflineInviteOff() + 96u32, length = 32u32))
 
     let tidx = ram.LoadU32(offset = ir.RamContactsUiOff() + 56u32)
     let is_rem = ram.LoadU32(offset = ir.RamContactsUiOff() + 60u32) != 0u32
@@ -1716,18 +1803,52 @@ yields u64
         let nlen = ram.LoadU32(offset = ir.RamContactsUiOff() + 64u32)
         let dlen = ram.LoadU32(offset = ir.RamContactsUiOff() + 68u32)
         var pidx : u32 = 0xFFFF_FFFFu32
+        var roff_bind : u32 = 0u32
         if is_rem then
             pidx = tidx
+            if tidx < 4u32 then
+                roff_bind = comp.CompRamRemoteRosterOff() + (tidx * comp.CompRosterStride())
+            end
+        else
+            if tidx < 8u32 then
+                roff_bind = comp.CompRamLocalRosterOff() + (tidx * comp.CompRosterStride())
+            end
         end
-        let (wa, new_cid) = AddContactToTable(
-            ram = ram, owner_slot = owner_slot,
-            name_off = ir.RamOfflineTargetNameOff(), name_len = nlen,
-            dom_off = ir.RamOfflineTargetDomOff(), dom_len = dlen,
-            peer_roster_idx = pidx, intro_flags = 4u32, vouch_cid = 0u32)
-        w = w.BitOr(other = wa)
-        if new_cid == 0u32 then
-            w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 88u32, value = ir.OfflineErrTableFull()))
-            ret w
+        // Deduplicate on concurrent reciprocal intro: if target persona_id is already a Contact, reuse it!
+        var existing_cslot : u32 = 0xFFFF_FFFFu32
+        if roff_bind > 0u32 then
+            if ram.LoadU32(offset = roff_bind) != 0u32 then
+                existing_cslot = FindContactSlotByPersonaId(ram = ram, owner_slot = owner_slot, pid_off = roff_bind + 40u32)
+            end
+        end
+        var new_cid : u32 = 0u32
+        if existing_cslot < ir.MaxContacts() then
+            let ecoff = ir.RamContactsTableOff() + (existing_cslot * ir.ContactStride())
+            new_cid = ram.LoadU32(offset = ecoff + 4u32)
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = new_cid))
+            if is_rem then
+                w = w.BitOr(other = ram.StoreU32(offset = ecoff + 12u32, value = pidx))
+            end
+        else
+            let (wa, added_cid) = AddContactToTable(
+                ram = ram, owner_slot = owner_slot,
+                name_off = ir.RamOfflineTargetNameOff(), name_len = nlen,
+                dom_off = ir.RamOfflineTargetDomOff(), dom_len = dlen,
+                peer_roster_idx = pidx, intro_flags = 4u32, vouch_cid = 0u32)
+            w = w.BitOr(other = wa)
+            new_cid = added_cid
+            if new_cid == 0u32 then
+                w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 88u32, value = ir.OfflineErrTableFull()))
+                ret w
+            end
+            // Cryptographically bind target Persona's 256-bit persona_id onto the new Contact record!
+            if DcaForceU64(v = wa) then
+                if roff_bind > 0u32 then
+                    if ram.LoadU32(offset = roff_bind) != 0u32 then
+                        w = w.BitOr(other = BindContactPersonaId(ram = ram, contact_id = new_cid, pid_src_off = roff_bind + 40u32))
+                    end
+                end
+            end
         end
         // Single-use nonce consumed -> wipe expected hash so replay ALWAYS fails closed!
         w = w.BitOr(other = ram.FillZero(offset = ir.RamOfflineExpectedHashOff(), length = 32u32))
@@ -2178,9 +2299,10 @@ yields u64
         is_unintroduced_view = is_unintro, has_mutual_option = has_mutual,
         compose_modal_open = modal_open, compose_modal_slide_step = modal_slide)
 
-    // Clicking anywhere away from the Offline Passphrase drawer wipes its volatile buffer cleanly!
+    // Clicking anywhere away from the Offline Passphrase drawer (including switching to an Unintroduced target)
+    // unconditionally wipes its volatile buffer & in-flight remote claim state cleanly!
     if off_act != 0u32 then
-        let keep_off = ((hit_kind == ir.CntHitOfflineInput()) or (hit_kind == ir.CntHitOfflineVerify())) or ((hit_kind == ir.CntHitOfflineCancel()) or (hit_kind == ir.CntHitUnintroOffline()))
+        let keep_off = ((hit_kind == ir.CntHitOfflineInput()) or (hit_kind == ir.CntHitOfflineVerify())) or (hit_kind == ir.CntHitOfflineCancel())
         if not keep_off then
             wc_mask = wc_mask.BitOr(other = CancelOfflinePassphrasePrompt(ram = ram))
         end
@@ -2221,7 +2343,8 @@ yields u64
                         dom_off = unintro_roff + 168u32, dom_len = dlen,
                         peer_roster_idx = pidx, intro_flags = iflags, vouch_cid = vcid)
                     wc_mask = wc_mask.BitOr(other = wa)
-                    if new_cid != 0u32 then
+                    if (new_cid != 0u32) and DcaForceU64(v = wa) then
+                        wc_mask = wc_mask.BitOr(other = BindContactPersonaId(ram = ram, contact_id = new_cid, pid_src_off = unintro_roff + 40u32))
                         let sidx = sg.FindCompartmentIdx(active = scene.comp_active, ids = scene.comp_id, comp_id = comp_id)
                         if (sidx >= 0) and (sidx < 16) then
                             let sm_off = ir.RamSpawnMetaOff() + (sidx.ToU32() * ir.SpawnMetaStride())
@@ -2255,6 +2378,29 @@ yields u64
             end
         end
         ret wc_mask
+    elsif hit_kind == ir.CntHitHeaderInvite() then
+        if is_unintro then
+            ret wc_mask
+        end
+        if ram.LoadU32(offset = ir.RamOfflineInviteOff() + 0u32) != 0u32 then
+            ret wc_mask.BitOr(other = CloseOfflineInviteBanner(ram = ram))
+        end
+        var wi_req : u64 = wc_mask.BitOr(other = CloseContactsComposeModal(ram = ram))
+        wi_req = wi_req.BitOr(other = ram.FillZero(offset = ir.RamContactsTagInputOff(), length = 32u32))
+        wi_req = wi_req.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 32u32, value = 0u32))
+        wi_req = wi_req.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 36u32, value = 0u32))
+        wi_req = wi_req.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 4u32, value = 1u32))
+        wi_req = wi_req.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 8u32, value = owner_slot))
+        ret wi_req
+    elsif hit_kind == ir.CntHitInviteRegen() then
+        if is_unintro then
+            ret wc_mask
+        end
+        var wr_req : u64 = wc_mask.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 4u32, value = 1u32))
+        wr_req = wr_req.BitOr(other = ram.StoreU32(offset = ir.RamOfflineInviteOff() + 8u32, value = owner_slot))
+        ret wr_req
+    elsif hit_kind == ir.CntHitInviteClose() then
+        ret wc_mask.BitOr(other = CloseOfflineInviteBanner(ram = ram))
     elsif hit_kind == ir.CntHitOfflineInput() then
         ret wc_mask.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 20u32, value = ir.ContactsFocusOfflinePass()))
     elsif hit_kind == ir.CntHitOfflineVerify() then
@@ -2322,7 +2468,8 @@ yields u64
     elsif hit_kind == ir.CntHitContactAddTag() then
         if hit_idx < cview.count then
             let cid = cview.contact_id[hit_idx.ToI32()]
-            var wt : u64 = wc_mask.BitOr(other = ram.FillZero(offset = ir.RamContactsTagInputOff(), length = 32u32))
+            var wt : u64 = wc_mask.BitOr(other = CloseOfflineInviteBanner(ram = ram))
+            wt = wt.BitOr(other = ram.FillZero(offset = ir.RamContactsTagInputOff(), length = 32u32))
             wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = cid))
             wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 32u32, value = cid))
             wt = wt.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 36u32, value = 0u32))
@@ -2391,7 +2538,7 @@ yields u64
     elsif hit_kind == ir.CntHitFromPersona() then
         ret wc_mask.BitOr(other = CycleComposeFromPersona(ram = ram))
     elsif hit_kind == ir.CntHitComposeInput() then
-        if off_act != 0u32 then
+        if (off_act != 0u32) or (cview.count == 0u32) then
             ret wc_mask
         end
         ret wc_mask.BitOr(other = OpenContactsComposeModal(ram = ram, comp_id = comp_id))
@@ -2590,7 +2737,6 @@ yields u64
             if target_cid == 0u32 then
                 target_cid = ram.LoadU32(offset = ir.RamContactsUiOff() + 0u32)
             end
-            if target_cid == 0u32 then target_cid = 1u32 end
             let unlocked_mask = ram.LoadU32(offset = ir.RamSysUiOff() + 4u32)
             var from_slot : u32 = ram.LoadU32(offset = ir.RamContactsUiOff() + 24u32)
             var sender_ok : bool = false
@@ -2608,7 +2754,7 @@ yields u64
                     end
                 end
             end
-            if sender_ok then
+            if sender_ok and (FindContactSlotById(ram = ram, contact_id = target_cid) < ir.MaxContacts()) then
                 let feoff = comp.CompRamLocalRosterOff() + (from_slot * comp.CompRosterStride())
                 var slen : u32 = 0u32
                 if ram.LoadU32(offset = feoff) != 0u32 then
@@ -2753,19 +2899,26 @@ yields (u64, u32)
                     tl2 = ram.LoadU32(offset = coff + 92u32)
                     if tl2 > 16u32 then tl2 = 16u32 end
                 end
-                let payload_len = (((plen + dlen) + tl0) + tl1) + tl2
+                let has_pid = DcaPersonaIdIsNonZero(ram = ram, off = coff + ir.ContactPersonaIdOff())
+                var pid_bytes : u32 = 0u32
+                if has_pid then pid_bytes = 32u32 end
+                let payload_len = ((((plen + dlen) + tl0) + tl1) + tl2) + pid_bytes
                 let rec_len = Align4(v = 28u32 + payload_len)
                 if (pos + rec_len) <= limit then
                     let base = dst_off + pos
                     let bal = ram.LoadU64(offset = coff + 16u32)
                     let vouch = ram.LoadU32(offset = coff + 148u32).BitAnd(other = 0xFFFFu32)
+                    var wire_iflags : u32 = ram.LoadU32(offset = coff + 144u32).BitAnd(other = 0x7FFFu32)
+                    if has_pid then
+                        wire_iflags = wire_iflags.BitOr(other = 0x8000u32)
+                    end
                     let h4 = plen.BitOr(other = dlen.Shl(bits = 8u32)).BitOr(other = tcnt.Shl(bits = 16u32)).BitOr(other = tl0.Shl(bits = 24u32))
                     let h5 = tl1.BitOr(other = tl2.Shl(bits = 8u32)).BitOr(other = vouch.Shl(bits = 16u32))
                     w = w.BitOr(other = dst_buf.StoreU32(offset = base + 0u32, value = ram.LoadU32(offset = coff + 4u32)))
                     w = w.BitOr(other = dst_buf.StoreU32(offset = base + 4u32, value = ram.LoadU32(offset = coff + 12u32)))
                     w = w.BitOr(other = dst_buf.StoreU32(offset = base + 8u32, value = bal.ToU32()))
                     w = w.BitOr(other = dst_buf.StoreU32(offset = base + 12u32, value = bal.Shr(bits = 32u32).ToU32()))
-                    w = w.BitOr(other = dst_buf.StoreU32(offset = base + 16u32, value = ram.LoadU32(offset = coff + 144u32)))
+                    w = w.BitOr(other = dst_buf.StoreU32(offset = base + 16u32, value = wire_iflags))
                     w = w.BitOr(other = dst_buf.StoreU32(offset = base + 20u32, value = h4))
                     w = w.BitOr(other = dst_buf.StoreU32(offset = base + 24u32, value = h5))
                     var cur : u32 = base + 28u32
@@ -2787,6 +2940,10 @@ yields (u64, u32)
                     end
                     if tl2 > 0u32 then
                         w = w.BitOr(other = DcaCopyAcrossBufs(dst = dst_buf, dst_off = cur, src = ram, src_off = coff + 128u32, byte_count = tl2))
+                        cur = cur + tl2
+                    end
+                    if has_pid then
+                        w = w.BitOr(other = DcaCopyAcrossBufs(dst = dst_buf, dst_off = cur, src = ram, src_off = coff + ir.ContactPersonaIdOff(), byte_count = 32u32))
                     end
                     pos = pos + rec_len
                     cnt_cnt = cnt_cnt + 1u32
@@ -2897,6 +3054,9 @@ yields u64
         let base = src_off + vpos
         let cid = src_buf.LoadU32(offset = base + 0u32)
         if (cid == 0u32) or (cid > 31u32) then ret 13u64 end
+        let viflags = src_buf.LoadU32(offset = base + 16u32)
+        var vpid_bytes : u32 = 0u32
+        if viflags.BitAnd(other = 0x8000u32) != 0u32 then vpid_bytes = 32u32 end
         let h4 = src_buf.LoadU32(offset = base + 20u32)
         let h5 = src_buf.LoadU32(offset = base + 24u32)
         let plen = h4.BitAnd(other = 0xFFu32)
@@ -2908,7 +3068,7 @@ yields u64
         if (((plen > 24u32) or (dlen > 24u32)) or (tcnt > 3u32)) or (((tl0 > 16u32) or (tl1 > 16u32)) or (tl2 > 16u32)) then
             ret 8u64
         end
-        let rec_len = Align4(v = 28u32 + ((((plen + dlen) + tl0) + tl1) + tl2))
+        let rec_len = Align4(v = 28u32 + (((((plen + dlen) + tl0) + tl1) + tl2) + vpid_bytes))
         if (vpos + rec_len) > pt_len then ret 9u64 end
         vpos = vpos + rec_len
         vc = vc + 1u32
@@ -3013,6 +3173,7 @@ yields u64
 
         // 2. Hydrate Contacts (all hydrated contacts default to checked = 1 on unlock!)
         var max_cid : u32 = ram.LoadU32(offset = ir.RamContactsUiOff() + 40u32)
+        var first_hydrated_cid : u32 = 0u32
         var hydrated_mask : u32 = 0u32
         var c : u32 = 0u32
         while c < cnt_cnt do
@@ -3022,7 +3183,11 @@ yields u64
             let bal_lo = src_buf.LoadU32(offset = base + 8u32).ToU64()
             let bal_hi = src_buf.LoadU32(offset = base + 12u32).ToU64()
             let bal = bal_lo.BitOr(other = bal_hi.Shl(bits = 32u32))
-            let iflags = src_buf.LoadU32(offset = base + 16u32)
+            let raw_iflags = src_buf.LoadU32(offset = base + 16u32)
+            let has_pid = raw_iflags.BitAnd(other = 0x8000u32) != 0u32
+            let iflags = raw_iflags.BitAnd(other = 0x7FFFu32)
+            var pid_bytes : u32 = 0u32
+            if has_pid then pid_bytes = 32u32 end
             let h4 = src_buf.LoadU32(offset = base + 20u32)
             let h5 = src_buf.LoadU32(offset = base + 24u32)
             let plen = h4.BitAnd(other = 0xFFu32)
@@ -3032,7 +3197,7 @@ yields u64
             let tl1 = h5.BitAnd(other = 0xFFu32)
             let tl2 = h5.Shr(bits = 8u32).BitAnd(other = 0xFFu32)
             let vouch = h5.Shr(bits = 16u32).BitAnd(other = 0xFFFFu32)
-            let rec_len = Align4(v = 28u32 + ((((plen + dlen) + tl0) + tl1) + tl2))
+            let rec_len = Align4(v = 28u32 + (((((plen + dlen) + tl0) + tl1) + tl2) + pid_bytes))
 
             var dst_c : u32 = 0xFFFF_FFFFu32
             var k : u32 = 0u32
@@ -3060,6 +3225,7 @@ yields u64
                 w = w.BitOr(other = ram.StoreU32(offset = coff + ir.ContactCheckedOff(), value = 1u32))
                 if (cid >= 1u32) and (cid <= 31u32) then
                     hydrated_mask = hydrated_mask.BitOr(other = 1u32.Shl(bits = cid))
+                    if first_hydrated_cid == 0u32 then first_hydrated_cid = cid end
                 end
                 var cur : u32 = base + 28u32
                 if plen > 0u32 then
@@ -3080,6 +3246,10 @@ yields u64
                 end
                 if tl2 > 0u32 then
                     w = w.BitOr(other = DcaCopyAcrossBufs(dst = ram, dst_off = coff + 128u32, src = src_buf, src_off = cur, byte_count = tl2))
+                    cur = cur + tl2
+                end
+                if has_pid then
+                    w = w.BitOr(other = DcaCopyAcrossBufs(dst = ram, dst_off = coff + ir.ContactPersonaIdOff(), src = src_buf, src_off = cur, byte_count = 32u32))
                 end
                 if cid >= max_cid then max_cid = cid + 1u32 end
             end
@@ -3088,6 +3258,9 @@ yields u64
         end
         if max_cid > 31u32 then max_cid = 31u32 end
         w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 40u32, value = max_cid))
+        if (first_hydrated_cid != 0u32) and (ram.LoadU32(offset = ir.RamContactsUiOff() + 0u32) == 0u32) then
+            w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = first_hydrated_cid))
+        end
         if DcaForceU64(v = w) then
             w = w.BitOr(other = RefreshContactsFilterMasks(ram = ram, vis_mask = ir.ActiveVisiblePersonaMask(ram = ram), filter_contact_id = 0u32))
         end

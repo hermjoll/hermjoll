@@ -553,6 +553,169 @@ internal static class Program
                     ret w
                 end
 
+                // Benchmark-only fixture populating 3 contacts & 4 multi-sentence messages after clean zero-demo init.
+                func SeedBenchContactsFixture
+                    ram : hw.UxDmaBuf
+                    eff_slot : u32
+                yields u64
+                    var w : u64 = ram.StoreU32(offset = ir.RamContactsUiOff() + 0u32, value = 1u32)
+                    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 4u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 40u32, value = 4u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 44u32, value = 5u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 120u32, value = 14u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = ir.RamContactsUiOff() + 124u32, value = 14u32))
+
+                    let c0 = ir.RamContactsTableOff() + (0u32 * ir.ContactStride())
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 0u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 4u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 8u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 12u32, value = 0u32))
+                    w = w.BitOr(other = ram.StoreU64(offset = c0 + 16u32, value = 420u64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 24u32, value = 5u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 28u32, value = 14u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = c0 + 32u32, w0 = 0x0000006563696C41u64))
+                    w = w.BitOr(other = dca.DcaStoreAscii2(ram = ram, dst_off = c0 + 56u32, w0 = 0x65702E6563696C61u64, w1 = 0x00006C616E6F7372u64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 80u32, value = 2u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 84u32, value = 4u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 88u32, value = 2u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = c0 + 96u32, w0 = 0x0000000065726F63u64))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = c0 + 112u32, w0 = 0x0000000000007875u64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + 144u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c0 + ir.ContactCheckedOff(), value = 1u32))
+
+                    let c1 = ir.RamContactsTableOff() + (1u32 * ir.ContactStride())
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 0u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 4u32, value = 2u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 8u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 12u32, value = 0xFFFF_FFFFu32))
+                    w = w.BitOr(other = ram.StoreU64(offset = c1 + 16u32, value = 185u64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 24u32, value = 3u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 28u32, value = 14u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = c1 + 32u32, w0 = 0x0000000000626F42u64))
+                    w = w.BitOr(other = dca.DcaStoreAscii2(ram = ram, dst_off = c1 + 56u32, w0 = 0x2E7265696C657461u64, w1 = 0x00006F6964757473u64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 80u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 84u32, value = 3u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = c1 + 96u32, w0 = 0x0000000000707364u64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + 144u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c1 + ir.ContactCheckedOff(), value = 1u32))
+
+                    let c2 = ir.RamContactsTableOff() + (2u32 * ir.ContactStride())
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 0u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 4u32, value = 3u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 8u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 12u32, value = 0xFFFF_FFFFu32))
+                    w = w.BitOr(other = ram.StoreU64(offset = c2 + 16u32, value = 960u64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 24u32, value = 5u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 28u32, value = 12u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = c2 + 32u32, w0 = 0x0000006172616C43u64))
+                    w = w.BitOr(other = dca.DcaStoreAscii2(ram = ram, dst_off = c2 + 56u32, w0 = 0x69646E6164726576u64, w1 = 0x000000007665642Eu64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 80u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 84u32, value = 4u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = c2 + 96u32, w0 = 0x00000000676E616Cu64))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + 144u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = c2 + ir.ContactCheckedOff(), value = 1u32))
+
+                    let m0 = ir.RamMessagesOff() + (0u32 * ir.MessageStride())
+                    let b0 = ir.RamMessageBodiesOff() + (0u32 * ir.MessageBodyStride())
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 0u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 4u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 8u32, value = 0u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 12u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 16u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 20u32, value = 0u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 24u32, value = 0u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 28u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 32u32, value = 555u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m0 + 136u32, value = 5u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = m0 + 140u32, w0 = 0x0000006563696C41u64))
+                    var wb0 : u64 = ram.StoreU8(offset = b0, value = 91u8)
+                    wb0 = wb0.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b0 + 1u32, w0 = 0x20656D6F636C6557u64, w1 = 0x6A6D726548206F74u64, w2 = 0x756F5920216C6C6Fu64, w3 = 0x65696C6574412072u64))
+                    wb0 = wb0.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b0 + 33u32, w0 = 0x72656C6C61672072u64, w1 = 0x6165722073692079u64, w2 = 0x72636E65202C7964u64, w3 = 0x61202C6465747079u64))
+                    wb0 = wb0.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b0 + 65u32, w0 = 0x65636E797320646Eu64, w1 = 0x4120687469772064u64, w2 = 0x646F74206563696Cu64, w3 = 0x00000000002E7961u64))
+                    w = w.BitOr(other = wb0)
+                    if dca.DcaForceU64(v = wb0) then
+                        let (ws0, sl0) = dca.DeriveMessageSubjectPreview(ram = ram, src_off = b0 + 1u32, src_len = 91u32, dst_off = m0 + 40u32)
+                        w = w.BitOr(other = ws0)
+                        w = w.BitOr(other = ram.StoreU32(offset = m0 + 36u32, value = sl0))
+                    end
+
+                    let m1 = ir.RamMessagesOff() + (1u32 * ir.MessageStride())
+                    let b1 = ir.RamMessageBodiesOff() + (1u32 * ir.MessageBodyStride())
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 0u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 4u32, value = 2u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 8u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 12u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 16u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 20u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 24u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 28u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 32u32, value = 562u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m1 + 136u32, value = 6u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = m1 + 140u32, w0 = 0x00006E6F64726F47u64))
+                    var wb1 : u64 = ram.StoreU8(offset = b1, value = 108u8)
+                    wb1 = wb1.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b1 + 1u32, w0 = 0x6F74207964616552u64, w1 = 0x5150207473657420u64, w2 = 0x54203F50494C462Du64, w3 = 0x2D74736F70206568u64))
+                    wb1 = wb1.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b1 + 33u32, w0 = 0x206D75746E617571u64, w1 = 0x6E206C656E6E7574u64, w2 = 0x65746169746F6765u64, w3 = 0x6C6E61656C632064u64))
+                    wb1 = wb1.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b1 + 65u32, w0 = 0x6C207265766F2079u64, w1 = 0x206B636162706F6Fu64, w2 = 0x6874697720504455u64, w3 = 0x6572206F72657A20u64))
+                    wb1 = wb1.BitOr(other = dca.DcaStoreAscii2(ram = ram, dst_off = b1 + 97u32, w0 = 0x7272652079616C70u64, w1 = 0x000000002E73726Fu64))
+                    w = w.BitOr(other = wb1)
+                    if dca.DcaForceU64(v = wb1) then
+                        let (ws1, sl1) = dca.DeriveMessageSubjectPreview(ram = ram, src_off = b1 + 1u32, src_len = 108u32, dst_off = m1 + 40u32)
+                        w = w.BitOr(other = ws1)
+                        w = w.BitOr(other = ram.StoreU32(offset = m1 + 36u32, value = sl1))
+                    end
+
+                    let m2 = ir.RamMessagesOff() + (2u32 * ir.MessageStride())
+                    let b2 = ir.RamMessageBodiesOff() + (2u32 * ir.MessageBodyStride())
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 0u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 4u32, value = 3u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 8u32, value = 0u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 12u32, value = 2u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 16u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 20u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 24u32, value = 0u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 28u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 32u32, value = 604u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m2 + 136u32, value = 3u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = m2 + 140u32, w0 = 0x0000000000626F42u64))
+                    var wb2 : u64 = ram.StoreU8(offset = b2, value = 117u8)
+                    wb2 = wb2.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b2 + 1u32, w0 = 0x207265696C657441u64, w1 = 0x732074756F79616Cu64, w2 = 0x6C63206465636E79u64, w3 = 0x636120796C6E6165u64))
+                    wb2 = wb2.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b2 + 33u32, w0 = 0x6C6C612073736F72u64, w1 = 0x736E6D756C6F6320u64, w2 = 0x206B63656843202Eu64, w3 = 0x7369726320656874u64))
+                    wb2 = wb2.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b2 + 65u32, w0 = 0x642D686769682070u64, w1 = 0x7420797469736E65u64, w2 = 0x68706172676F7079u64, w3 = 0x6E6920646E612079u64))
+                    wb2 = wb2.BitOr(other = dca.DcaStoreAscii3(ram = ram, dst_off = b2 + 97u32, w0 = 0x73656D20656E696Cu64, w1 = 0x7268742065676173u64, w2 = 0x0000002E73646165u64))
+                    w = w.BitOr(other = wb2)
+                    if dca.DcaForceU64(v = wb2) then
+                        let (ws2, sl2) = dca.DeriveMessageSubjectPreview(ram = ram, src_off = b2 + 1u32, src_len = 117u32, dst_off = m2 + 40u32)
+                        w = w.BitOr(other = ws2)
+                        w = w.BitOr(other = ram.StoreU32(offset = m2 + 36u32, value = sl2))
+                    end
+
+                    let m3 = ir.RamMessagesOff() + (3u32 * ir.MessageStride())
+                    let b3 = ir.RamMessageBodiesOff() + (3u32 * ir.MessageBodyStride())
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 0u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 4u32, value = 4u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 8u32, value = 0u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 12u32, value = 3u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 16u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 20u32, value = 1u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 24u32, value = 0u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 28u32, value = eff_slot))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 32u32, value = 690u32))
+                    w = w.BitOr(other = ram.StoreU32(offset = m3 + 136u32, value = 5u32))
+                    w = w.BitOr(other = dca.DcaStoreAscii1(ram = ram, dst_off = m3 + 140u32, w0 = 0x0000006172616C43u64))
+                    var wb3 : u64 = ram.StoreU8(offset = b3, value = 123u8)
+                    wb3 = wb3.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b3 + 1u32, w0 = 0x74207261656E694Cu64, w1 = 0x7665722073657079u64, w2 = 0x706D6F6320776569u64, w3 = 0x726F66206574656Cu64))
+                    wb3 = wb3.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b3 + 33u32, w0 = 0x646E616472655620u64, w1 = 0x206F72655A202E69u64, w2 = 0x676E697361696C61u64, w3 = 0x6620736B61656C20u64))
+                    wb3 = wb3.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b3 + 65u32, w0 = 0x72636120646E756Fu64, w1 = 0x206568742073736Fu64, w2 = 0x7463617265746E69u64, w3 = 0x2074656E206E6F69u64))
+                    wb3 = wb3.BitOr(other = dca.DcaStoreAscii4(ram = ram, dst_off = b3 + 97u32, w0 = 0x6574616C706D6574u64, w1 = 0x4D4420646E612073u64, w2 = 0x6569727261622041u64, w3 = 0x00000000002E7372u64))
+                    w = w.BitOr(other = wb3)
+                    if dca.DcaForceU64(v = wb3) then
+                        let (ws3, sl3) = dca.DeriveMessageSubjectPreview(ram = ram, src_off = b3 + 1u32, src_len = 123u32, dst_off = m3 + 40u32)
+                        w = w.BitOr(other = ws3)
+                        w = w.BitOr(other = ram.StoreU32(offset = m3 + 36u32, value = sl3))
+                    end
+                    ret w
+                end
+
                 func BenchAtelierQueryAnnot
                     ram_cap : u64
                     ram_id : u32
@@ -599,6 +762,10 @@ internal static class Program
 
                     let wi = sysdir.InitUnlockedAtelierSessionState(ram = ram, scene = borrow! init_sc, active_slot = 0u32, nic_hw_addr = 0x0248_4A00_0000_0001u64)
                     if wi != 0u64 then
+                        ret 1003u64
+                    end
+                    let wf = SeedBenchContactsFixture(ram = ram, eff_slot = 0u32)
+                    if wf != 0u64 then
                         ret 1003u64
                     end
 

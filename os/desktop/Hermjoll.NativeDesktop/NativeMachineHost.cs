@@ -107,7 +107,7 @@ public sealed class NativeMachineHost : IDisposable
 
     private readonly Lock _hostLock = new();
     private readonly Lock _nicCallbackLock = new();
-    private readonly Queue<RawHwEvent> _pendingEvents = new();
+    private readonly List<RawHwEvent> _pendingEvents = new(MaxQueuedEventsPerTick);
     private readonly ConcurrentQueue<RawNicRxFrame> _pendingNicRx = new();
     private ReplayLog? _lastChipReplayLog;
     private readonly UdpEncapBackend? _ownedUdpBackend;
@@ -632,18 +632,15 @@ public sealed class NativeMachineHost : IDisposable
                 modifiers: (KeyModifiers)(modifiers & 0xFFu),
                 utf8Codepoint: unicodeCodepoint);
 
-            if (_pendingEvents.Count < MaxQueuedEventsPerTick)
-            {
-                _pendingEvents.Enqueue(new RawHwEvent(
-                    isPressed ? EventKeyDown : EventKeyUp,
-                    unchecked((int)keyCode),
-                    unchecked((int)unicodeCodepoint),
-                    unchecked((int)modifiers),
-                    0,
-                    0,
-                    0,
-                    null));
-            }
+            EnqueueHardwareEventLocked(new RawHwEvent(
+                isPressed ? EventKeyDown : EventKeyUp,
+                unchecked((int)keyCode),
+                unchecked((int)unicodeCodepoint),
+                unchecked((int)modifiers),
+                0,
+                0,
+                0,
+                null));
         }
     }
 
@@ -671,11 +668,8 @@ public sealed class NativeMachineHost : IDisposable
                 PointerDevice.InjectScroll(0, wheelDeltaY);
             }
 
-            if (_pendingEvents.Count < MaxQueuedEventsPerTick)
-            {
-                var arg2 = kind == EventPointerWheel ? wheelDeltaY : unchecked((int)buttons);
-                _pendingEvents.Enqueue(new RawHwEvent(kind, x, y, arg2, dx, dy, 0, null));
-            }
+            var arg2 = kind == EventPointerWheel ? wheelDeltaY : unchecked((int)buttons);
+            EnqueueHardwareEventLocked(new RawHwEvent(kind, x, y, arg2, dx, dy, 0, null));
         }
     }
 
@@ -702,11 +696,7 @@ public sealed class NativeMachineHost : IDisposable
                 _fbCap = AllocateSharedDma(requiredBytes);
             }
 
-            if (_pendingEvents.Count < MaxQueuedEventsPerTick)
-            {
-                _pendingEvents.Enqueue(new RawHwEvent(EventViewportResize, (int)clampedW, (int)clampedH, 0, 0, 0, 0, null));
-            }
-
+            EnqueueHardwareEventLocked(new RawHwEvent(EventViewportResize, (int)clampedW, (int)clampedH, 0, 0, 0, 0, null));
             return true;
         }
     }
@@ -725,11 +715,6 @@ public sealed class NativeMachineHost : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         lock (_hostLock)
         {
-            if (_pendingEvents.Count >= MaxQueuedEventsPerTick)
-            {
-                return;
-            }
-
             byte[]? payloadCopy = null;
             var effectiveArg0 = arg0;
             if (!auxPayload.IsEmpty)
@@ -739,7 +724,57 @@ public sealed class NativeMachineHost : IDisposable
                 effectiveArg0 = clampedLen;
             }
 
-            _pendingEvents.Enqueue(new RawHwEvent(EventHardwareTrigger, triggerCode, effectiveArg0, arg1, 0, 0, u64Arg, payloadCopy));
+            EnqueueHardwareEventLocked(new RawHwEvent(EventHardwareTrigger, triggerCode, effectiveArg0, arg1, 0, 0, u64Arg, payloadCopy));
+        }
+    }
+
+    private void EnqueueHardwareEventLocked(RawHwEvent ev)
+    {
+        // Hardware HID motion coalescing: collapse consecutive pointer moves with identical button state
+        // so high-rate mouse movement during drag never saturates the 64-event per-tick ring or drops PointerUp.
+        if (ev.Kind == EventPointerMove)
+        {
+            if (_pendingEvents.Count > 0)
+            {
+                var last = _pendingEvents[^1];
+                if (last.Kind == EventPointerMove && last.A2 == ev.A2)
+                {
+                    var sumDx = (int)Math.Clamp((long)last.A3 + ev.A3, -10_000L, 10_000L);
+                    var sumDy = (int)Math.Clamp((long)last.A4 + ev.A4, -10_000L, 10_000L);
+                    _pendingEvents[^1] = last with { A0 = ev.A0, A1 = ev.A1, A3 = sumDx, A4 = sumDy };
+                    return;
+                }
+            }
+
+            if (_pendingEvents.Count < MaxQueuedEventsPerTick)
+            {
+                _pendingEvents.Add(ev);
+            }
+
+            return;
+        }
+
+        if (_pendingEvents.Count >= MaxQueuedEventsPerTick)
+        {
+            for (var i = _pendingEvents.Count - 1; i >= 0; i--)
+            {
+                if (_pendingEvents[i].Kind == EventPointerMove)
+                {
+                    _pendingEvents.RemoveAt(i);
+                    break;
+                }
+            }
+        }
+
+        if (_pendingEvents.Count < MaxQueuedEventsPerTick)
+        {
+            _pendingEvents.Add(ev);
+        }
+        else if ((ev.Kind == EventPointerUp || ev.Kind == EventPointerDown)
+            && _pendingEvents.Count < MaxQueuedEventsPerTick * 4)
+        {
+            // Never drop EventPointerUp/Down even during a 64-event non-move burst (drained FIFO <= 64/tick).
+            _pendingEvents.Add(ev);
         }
     }
 
@@ -954,11 +989,11 @@ public sealed class NativeMachineHost : IDisposable
     private uint StagePendingEvents()
     {
         var auxCursor = EventAuxBaseOffset;
-        uint count = 0;
+        var batchCount = Math.Min(_pendingEvents.Count, MaxQueuedEventsPerTick);
         Span<byte> rec = stackalloc byte[32];
-        while (count < MaxQueuedEventsPerTick && _pendingEvents.Count > 0)
+        for (var i = 0; i < batchCount; i++)
         {
-            var ev = _pendingEvents.Dequeue();
+            var ev = _pendingEvents[i];
             var arg1 = ev.A1;
             var arg2 = ev.A2;
             if (ev.AuxPayload is { Length: > 0 } aux)
@@ -987,11 +1022,15 @@ public sealed class NativeMachineHost : IDisposable
             BinaryPrimitives.WriteInt32LittleEndian(rec[16..20], ev.A3);
             BinaryPrimitives.WriteInt32LittleEndian(rec[20..24], ev.A4);
             BinaryPrimitives.WriteUInt64LittleEndian(rec[24..32], ev.U64Arg);
-            _ = Bus.Buffers.TryWriteComputeBytes(_eventCap, 256 + (int)(count * 32u), rec, out _);
-            count++;
+            _ = Bus.Buffers.TryWriteComputeBytes(_eventCap, 256 + (i * 32), rec, out _);
         }
 
-        return count;
+        if (batchCount > 0)
+        {
+            _pendingEvents.RemoveRange(0, batchCount);
+        }
+
+        return (uint)batchCount;
     }
 
     private void WriteHardwareDescriptorTable(uint eventCount, uint nicRxCount)
