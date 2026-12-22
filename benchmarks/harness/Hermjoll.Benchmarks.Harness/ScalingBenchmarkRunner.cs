@@ -323,6 +323,22 @@ public static partial class ScalingBenchmarkRunner
         return sb.ToString();
     }
 
+    public static double ComputePureWorkNs(double cpuElapsedNs, double wallElapsedNs, double gcPauseNs)
+    {
+        var cpu = Math.Max(0.0, cpuElapsedNs);
+        var pause = Math.Max(0.0, gcPauseNs);
+        if (pause <= 0.0)
+        {
+            return cpu;
+        }
+
+        // GC.GetTotalPauseDuration() is wall-clock time while CLOCK_THREAD_CPUTIME_ID is per-thread
+        // CPU time. Subtract pause strictly from the matching wall-clock delta so VM preemption or
+        // background GC pauses can never over-subtract thread CPU time down to 0.0 (Infinityx).
+        var wallNonGc = wallElapsedNs - pause;
+        return wallNonGc > 0.0 ? Math.Min(cpu, wallNonGc) : cpu;
+    }
+
     private static (double WorkNs, double AllocBytes, long Sink) MeasureOnce(
         IScalingBenchmark benchmark,
         int size,
@@ -330,13 +346,15 @@ public static partial class ScalingBenchmarkRunner
     {
         var allocBefore = GC.GetAllocatedBytesForCurrentThread();
         var gcPauseBefore = GC.GetTotalPauseDuration();
+        var wallStart = Stopwatch.GetTimestamp();
         var startNs = GetWorkTimestampNs();
         var sink = benchmark.Run(size, state);
         var elapsedNs = GetWorkTimestampNs() - startNs;
+        var wallElapsedNs = (Stopwatch.GetTimestamp() - wallStart) * NanosecondsPerTick;
         var gcPauseNs = (GC.GetTotalPauseDuration() - gcPauseBefore).TotalNanoseconds;
         var allocAfter = GC.GetAllocatedBytesForCurrentThread();
 
-        var pureWorkNs = Math.Max(0.0, elapsedNs - Math.Max(0.0, gcPauseNs));
+        var pureWorkNs = ComputePureWorkNs(elapsedNs, wallElapsedNs, gcPauseNs);
         return (pureWorkNs, Math.Max(0L, allocAfter - allocBefore), sink);
     }
 }

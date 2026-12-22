@@ -168,6 +168,26 @@ public sealed class ScalingBenchmarkHarnessTests
     }
 
     [Fact]
+    public void ComputePureWorkNs_never_zeroes_thread_cpu_time_on_wall_clock_gc_pause()
+    {
+        // No GC pause -> pure thread CPU time unchanged.
+        Assert.Equal(2_500_000.0, ScalingBenchmarkRunner.ComputePureWorkNs(2_500_000.0, 2_700_000.0, 0.0));
+
+        // Same-thread Workstation GC without preemption -> removes GC pause exactly.
+        Assert.Equal(2_500_000.0, ScalingBenchmarkRunner.ComputePureWorkNs(6_000_000.0, 6_000_000.0, 3_500_000.0));
+
+        // VM-preempted / background GC pause where wall-clock gcPauseNs > thread cpuElapsedNs:
+        // must NOT clamp to 0.0 (which would manufacture Infinityx); yields exact non-GC wall delta.
+        Assert.Equal(2_500_000.0, ScalingBenchmarkRunner.ComputePureWorkNs(2_800_000.0, 6_000_000.0, 3_500_000.0));
+
+        // Simultaneous GC + non-GC VM preemption -> bounded by thread CPU time.
+        Assert.Equal(2_800_000.0, ScalingBenchmarkRunner.ComputePureWorkNs(2_800_000.0, 16_000_000.0, 3_500_000.0));
+
+        // Extreme clock skew where gcPauseNs >= wallElapsedNs -> falls back to positive CPU time.
+        Assert.Equal(2_500_000.0, ScalingBenchmarkRunner.ComputePureWorkNs(2_500_000.0, 2_000_000.0, 3_000_000.0));
+    }
+
+    [Fact]
     public void Null_guards_throw_ArgumentNullException()
     {
         Assert.Throws<ArgumentNullException>(() => ScalingBenchmarkRunner.Run(null!));
