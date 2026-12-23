@@ -11,6 +11,7 @@ artifacts/
 *.userosscache
 *.sln.docstates
 .vs/
+temp/
 
 # OS junk
 .DS_Store
