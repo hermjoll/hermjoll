@@ -1,0 +1,906 @@
+// HermjollOS Native Governance Epoch Reset ("HESN" v1) & Selective Local Archive ("HLAR" v1)
+// Normative Spec: SPEC-GOV-PROTOCOL-RESET (R9-03 / R9-06, Accepted — Option A)
+// 100% pure native Verdandi — ZERO C# governance/protocol logic, unprivileged (AllowExternLasm = false).
+// ZERO PRIVATE KEYS IN CODE: strictly stores, stages, and verifies public Steward trust-anchor keys only!
+//
+// Provides:
+//   1. "HESN" v1 EpochSunsetNotice wire codec & 3-of-5 Steward threshold verifier over real CryptoEdgeActor
+//      Ed25519 verification ("HERMJOLL-HESN-V1\0" || canonical_body), rejecting < 3 sigs, duplicate or
+//      out-of-range steward_index, non-monotonic new_epoch != old_epoch + 1, invalid severity/policy,
+//      control characters or malformed UTF-8 in reason_bytes, or any 1-bit tamper fail-closed (0x8545).
+//   2. "HLAR" v1 Selective Local Archive export/import manifest enforcing Zero Carry-Over of toxic old-epoch
+//      state (rejecting EnergyCreditBalance, RemoteCachePin, OldEpochKey, SignedRootCredential, and
+//      non-data HJOB kinds such as RegionImage / SignedRoot with ErrArchiveDisallowedKind = 0x8548).
+
+import std/io as io
+import persist/hjob_store as hjob
+import net/flip_codec as codec
+
+// "HESN" v1 EpochSunsetNotice constants (SPEC-GOV-PROTOCOL-RESET Section 3.3).
+func HesnMagic yields u32 ret 0x4E53_4548u32 end // ASCII "HESN" LE
+func HesnVersion yields u8 ret 1u8 end
+func HesnHeaderFixedSize yields u32 ret 46u32 end
+func HesnSigEntrySize yields u32 ret 69u32 end // steward_index(1) + sig_alg(2) + sig_len(2) + sig(64)
+func HesnDomainPrefixSize yields u32 ret 17u32 end // "HERMJOLL-HESN-V1\0"
+func HesnMaxReasonBytes yields u16 ret 256u16 end
+
+// Governance Steward quorum constants (Option A: 3-of-5).
+func StewardCount yields u8 ret 5u8 end
+func StewardQuorumThreshold yields u8 ret 3u8 end
+func StewardPubKeySize yields u32 ret 32u32 end
+func StewardAnchorTableBytes yields u32 ret 160u32 end // 5 * 32B Ed25519 public keys (ZERO private keys!)
+
+// Severity values.
+func SeverityAdvisoryUpgrade yields u8 ret 1u8 end
+func SeverityScheduledMigration yields u8 ret 2u8 end
+func SeverityEmergencyReset yields u8 ret 3u8 end
+
+// Migration policy values.
+func MigrationCleanSlateOnly yields u8 ret 1u8 end
+func MigrationSelectiveLocalArchiveAllowed yields u8 ret 2u8 end
+
+// "HLAR" v1 Selective Local Archive constants.
+func HlarMagic yields u32 ret 0x5241_4C48u32 end // ASCII "HLAR" LE
+func HlarVersion yields u8 ret 1u8 end
+func HlarHeaderSize yields u32 ret 32u32 end
+func HlarEntrySize yields u32 ret 48u32 end
+func HlarTrailerSize yields u32 ret 4u32 end
+func HlarMaxEntries yields u16 ret 64u16 end
+
+// Allowed clean local archive entry classes (pure immutable user data).
+func ArchiveClassLocalDocument yields u8 ret 1u8 end
+func ArchiveClassLocalNote yields u8 ret 2u8 end
+func ArchiveClassVerdandiCode yields u8 ret 3u8 end
+
+// Explicitly quarantined / disallowed toxic old-epoch state classes (always fail closed!).
+func ArchiveClassEnergyCreditBalance yields u8 ret 0x81u8 end
+func ArchiveClassRemoteCachePin yields u8 ret 0x82u8 end
+func ArchiveClassOldEpochKey yields u8 ret 0x83u8 end
+func ArchiveClassSignedRootCredential yields u8 ret 0x84u8 end
+
+// ProtocolGovError codes (0x8540..0x857F).
+func GovOk yields u16 ret 0u16 end
+func ErrInvalidSunsetNotice yields u16 ret 0x8545u16 end
+func ErrArchiveInvalidFormat yields u16 ret 0x8546u16 end
+func ErrArchiveEpochMismatch yields u16 ret 0x8547u16 end
+func ErrArchiveDisallowedKind yields u16 ret 0x8548u16 end
+func ErrArchivePolicyForbidden yields u16 ret 0x8549u16 end
+func ErrArchiveCrcMismatch yields u16 ret 0x854Au16 end
+
+// BufferCap little-endian u16 helpers (safe at any byte offset).
+func LoadU16LeFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields u16
+    let lo = buf.LoadU8(offset = offset).ToU16()
+    let hi = buf.LoadU8(offset = offset + 1u32).ToU16().Shl(bits = 8u32)
+    ret lo.BitOr(other = hi)
+end
+
+func StoreU16LeToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    value : u16
+yields u64
+    let lo = value.BitAnd(other = 0xFFu16).ToU8()
+    let hi = value.Shr(bits = 8u32).BitAnd(other = 0xFFu16).ToU8()
+    let w0 = buf.StoreU8(offset = offset, value = lo)
+    let w1 = buf.StoreU8(offset = offset + 1u32, value = hi)
+    ret w0.BitOr(other = w1)
+end
+
+// Live hardware @tcb_io_send capability probe verifying CryptoEdgeActor supports Ed25519 (bit 2 = 0x04).
+func ProbeCryptoEd25519Capability
+    crypto_cap : io.DeviceCap
+yields bool
+    let mask = crypto_cap.Send(command = io.CmdCryptoGetInfo(), argument = 0u64, payload_buf = 0u64)
+    let _ = crypto_cap.Release()
+    ret mask.BitAnd(other = 4u64) != 0u64
+end
+
+// Validates reason_bytes[0..reason_len-1] is strictly valid UTF-8 with ZERO control characters
+// (rejects C0 0x00..0x1F including NUL/CR/LF/TAB/ESC, DEL 0x7F, C1 U+0080..U+009F, overlongs, and surrogates).
+func ValidateReasonUtf8NoControl
+    buf : borrow! io.BufferCap
+    offset : u32
+    reason_len : u16
+yields u16
+    if reason_len > 256u16 then
+        ret 0x8545u16
+    end
+    let len_u32 = reason_len.ToU32()
+    if offset > buf.byte_length then
+        ret 0x8545u16
+    end
+    if len_u32 > (buf.byte_length - offset) then
+        ret 0x8545u16
+    end
+    var i : u32 = 0u32
+    while i < len_u32 do
+        let b0 = buf.LoadU8(offset = offset + i)
+        if b0 < 0x80u8 then
+            // Printable ASCII only: 0x20..0x7E (zero C0 control bytes, zero DEL 0x7F).
+            if (b0 < 0x20u8) or (b0 == 0x7Fu8) then
+                ret 0x8545u16
+            end
+            i = i + 1u32
+        elsif (b0 >= 0xC2u8) and (b0 <= 0xDFu8) then
+            if (len_u32 - i) < 2u32 then
+                ret 0x8545u16
+            end
+            let b1 = buf.LoadU8(offset = (offset + i) + 1u32)
+            if (b1 < 0x80u8) or (b1 > 0xBFu8) then
+                ret 0x8545u16
+            end
+            // Reject C1 control characters U+0080..U+009F (0xC2 0x80..0x9F).
+            if (b0 == 0xC2u8) and (b1 < 0xA0u8) then
+                ret 0x8545u16
+            end
+            i = i + 2u32
+        elsif (b0 >= 0xE0u8) and (b0 <= 0xEFu8) then
+            if (len_u32 - i) < 3u32 then
+                ret 0x8545u16
+            end
+            let b1 = buf.LoadU8(offset = (offset + i) + 1u32)
+            let b2 = buf.LoadU8(offset = (offset + i) + 2u32)
+            if ((b1 < 0x80u8) or (b1 > 0xBFu8)) or ((b2 < 0x80u8) or (b2 > 0xBFu8)) then
+                ret 0x8545u16
+            end
+            // Reject overlong 3-byte sequences (E0 80..9F) and UTF-16 surrogates (ED A0..BF).
+            if (b0 == 0xE0u8) and (b1 < 0xA0u8) then
+                ret 0x8545u16
+            end
+            if (b0 == 0xEDu8) and (b1 >= 0xA0u8) then
+                ret 0x8545u16
+            end
+            i = i + 3u32
+        elsif (b0 >= 0xF0u8) and (b0 <= 0xF4u8) then
+            if (len_u32 - i) < 4u32 then
+                ret 0x8545u16
+            end
+            let b1 = buf.LoadU8(offset = (offset + i) + 1u32)
+            let b2 = buf.LoadU8(offset = (offset + i) + 2u32)
+            let b3 = buf.LoadU8(offset = (offset + i) + 3u32)
+            let bad_cont = (((b1 < 0x80u8) or (b1 > 0xBFu8)) or ((b2 < 0x80u8) or (b2 > 0xBFu8))) or ((b3 < 0x80u8) or (b3 > 0xBFu8))
+            if bad_cont then
+                ret 0x8545u16
+            end
+            if (b0 == 0xF0u8) and (b1 < 0x90u8) then
+                ret 0x8545u16
+            end
+            if (b0 == 0xF4u8) and (b1 > 0x8Fu8) then
+                ret 0x8545u16
+            end
+            i = i + 4u32
+        else
+            ret 0x8545u16
+        end
+    end
+    ret 0u16
+end
+
+// Decoded "HESN" v1 EpochSunsetNotice metadata (zero private keys!).
+struct EpochSunsetNotice
+has
+    version : u8
+    severity : u8
+    migration_policy : u8
+    sig_count : u8
+    network_id : u32
+    old_epoch : u32
+    new_epoch : u32
+    issued_jd_ticks : u64
+    sunset_jd_ticks : u64
+    min_new_hnbi_boot_epoch : u64
+    reason_len : u16
+    canonical_body_len : u32
+    steward_mask : u8
+end
+
+func EmptyEpochSunsetNotice yields EpochSunsetNotice
+    ret EpochSunsetNotice with
+        version = 0u8
+        severity = 0u8
+        migration_policy = 0u8
+        sig_count = 0u8
+        network_id = 0u32
+        old_epoch = 0u32
+        new_epoch = 0u32
+        issued_jd_ticks = 0u64
+        sunset_jd_ticks = 0u64
+        min_new_hnbi_boot_epoch = 0u64
+        reason_len = 0u16
+        canonical_body_len = 0u32
+        steward_mask = 0u8
+    end
+end
+
+func ValidateHesnHeaderFields
+    notice : EpochSunsetNotice
+yields u16
+    if notice.version != 1u8 then
+        ret 0x8545u16
+    end
+    if (notice.severity < 1u8) or (notice.severity > 3u8) then
+        ret 0x8545u16
+    end
+    if (notice.migration_policy < 1u8) or (notice.migration_policy > 2u8) then
+        ret 0x8545u16
+    end
+    if (notice.sig_count < 3u8) or (notice.sig_count > 5u8) then
+        ret 0x8545u16
+    end
+    if notice.network_id == 0u32 then
+        ret 0x8545u16
+    end
+    if (notice.old_epoch == 0u32) or (notice.old_epoch == 0xFFFF_FFFFu32) then
+        ret 0x8545u16
+    end
+    if notice.new_epoch != (notice.old_epoch + 1u32) then
+        ret 0x8545u16
+    end
+    if notice.sunset_jd_ticks < notice.issued_jd_ticks then
+        ret 0x8545u16
+    end
+    if notice.min_new_hnbi_boot_epoch == 0u64 then
+        ret 0x8545u16
+    end
+    if notice.reason_len > 256u16 then
+        ret 0x8545u16
+    end
+    ret 0u16
+end
+
+// Encodes the canonical "HESN" v1 body (46B fixed header + reason_bytes[reason_len]) into buf[offset..].
+// Production code NEVER holds or signs with private keys; signatures are appended separately offline.
+func EncodeHesnBodyToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    notice : EpochSunsetNotice
+    reason_buf : borrow! io.BufferCap
+    reason_offset : u32
+yields (u16, u32)
+    let st_h = ValidateHesnHeaderFields(notice = notice)
+    if st_h != 0u16 then
+        ret (st_h, 0u32)
+    end
+    let st_r = ValidateReasonUtf8NoControl(buf = borrow! reason_buf, offset = reason_offset, reason_len = notice.reason_len)
+    if st_r != 0u16 then
+        ret (st_r, 0u32)
+    end
+    let body_len = 46u32 + notice.reason_len.ToU32()
+    if offset > buf.byte_length then
+        ret (0x8545u16, 0u32)
+    end
+    if body_len > (buf.byte_length - offset) then
+        ret (0x8545u16, 0u32)
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 0u32, value = 0x4E53_4548u32)) // "HESN"
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 4u32, value = notice.version))
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 5u32, value = notice.severity))
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 6u32, value = notice.migration_policy))
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 7u32, value = notice.sig_count))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 8u32, value = notice.network_id))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 12u32, value = notice.old_epoch))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 16u32, value = notice.new_epoch))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 20u32, value = notice.issued_jd_ticks))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 28u32, value = notice.sunset_jd_ticks))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 36u32, value = notice.min_new_hnbi_boot_epoch))
+    w = w.BitOr(other = StoreU16LeToBuffer(buf = borrow! buf, offset = offset + 44u32, value = notice.reason_len))
+    var i : u32 = 0u32
+    let rlen_u32 = notice.reason_len.ToU32()
+    while i < rlen_u32 do
+        let b = reason_buf.LoadU8(offset = reason_offset + i)
+        w = w.BitOr(other = buf.StoreU8(offset = (offset + 46u32) + i, value = b))
+        i = i + 1u32
+    end
+    if w != 0u64 then
+        ret (0x8545u16, 0u32)
+    end
+    ret (0u16, body_len)
+end
+
+// Appends a 69-byte Steward signature entry (steward_index: u8, sig_alg: u16, sig_len: u16, sig[64]) at buf[offset..].
+func AppendHesnSignatureEntry
+    buf : borrow! io.BufferCap
+    offset : u32
+    steward_index : u8
+    sig_alg : u16
+    sig_buf : borrow! io.BufferCap
+    sig_offset : u32
+yields u16
+    if (steward_index >= 5u8) or (sig_alg != codec.SigAlgEd25519()) then
+        ret 0x8545u16
+    end
+    if offset > buf.byte_length then
+        ret 0x8545u16
+    end
+    if (buf.byte_length - offset) < 69u32 then
+        ret 0x8545u16
+    end
+    if sig_offset > sig_buf.byte_length then
+        ret 0x8545u16
+    end
+    if (sig_buf.byte_length - sig_offset) < 64u32 then
+        ret 0x8545u16
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 0u32, value = steward_index))
+    w = w.BitOr(other = StoreU16LeToBuffer(buf = borrow! buf, offset = offset + 1u32, value = sig_alg))
+    w = w.BitOr(other = StoreU16LeToBuffer(buf = borrow! buf, offset = offset + 3u32, value = 64u16))
+    var i : u32 = 0u32
+    while i < 64u32 do
+        let b = sig_buf.LoadU8(offset = sig_offset + i)
+        w = w.BitOr(other = buf.StoreU8(offset = (offset + 5u32) + i, value = b))
+        i = i + 1u32
+    end
+    if w != 0u64 then
+        ret 0x8545u16
+    end
+    ret 0u16
+end
+
+// Decodes and fail-closed validates complete "HESN" v1 wire structure including:
+//   - Magic, version, severity (1..3), migration_policy (1..2), sig_count (3..5)
+//   - Non-zero network_id, old_epoch >= 1, new_epoch == old_epoch + 1, sunset >= issued, min_new_hnbi_boot_epoch >= 1
+//   - reason_len <= 256, printable ASCII/UTF-8 with zero control bytes
+//   - Exact total byte length (zero truncation, zero trailing bytes)
+//   - Strictly ascending unique steward_index < 5, sig_alg == Ed25519, sig_len == 64 for all sig_count entries
+func DecodeAndValidateHesnStructure
+    hesn_buf : borrow! io.BufferCap
+    hesn_offset : u32
+    hesn_len : u32
+yields (u16, EpochSunsetNotice)
+    if hesn_offset > hesn_buf.byte_length then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    if (hesn_len < 46u32) or (hesn_len > (hesn_buf.byte_length - hesn_offset)) then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    let magic = hesn_buf.LoadU32(offset = hesn_offset)
+    if magic != 0x4E53_4548u32 then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    let ver = hesn_buf.LoadU8(offset = hesn_offset + 4u32)
+    let sev = hesn_buf.LoadU8(offset = hesn_offset + 5u32)
+    let pol = hesn_buf.LoadU8(offset = hesn_offset + 6u32)
+    let sc = hesn_buf.LoadU8(offset = hesn_offset + 7u32)
+    let net_id = hesn_buf.LoadU32(offset = hesn_offset + 8u32)
+    let old_ep = hesn_buf.LoadU32(offset = hesn_offset + 12u32)
+    let new_ep = hesn_buf.LoadU32(offset = hesn_offset + 16u32)
+    let issued = hesn_buf.LoadU64(offset = hesn_offset + 20u32)
+    let sunset = hesn_buf.LoadU64(offset = hesn_offset + 28u32)
+    let min_hnbi = hesn_buf.LoadU64(offset = hesn_offset + 36u32)
+    let rlen = LoadU16LeFromBuffer(buf = borrow! hesn_buf, offset = hesn_offset + 44u32)
+    let pre = EpochSunsetNotice with
+        version = ver
+        severity = sev
+        migration_policy = pol
+        sig_count = sc
+        network_id = net_id
+        old_epoch = old_ep
+        new_epoch = new_ep
+        issued_jd_ticks = issued
+        sunset_jd_ticks = sunset
+        min_new_hnbi_boot_epoch = min_hnbi
+        reason_len = rlen
+        canonical_body_len = 0u32
+        steward_mask = 0u8
+    end
+    let st_h = ValidateHesnHeaderFields(notice = pre)
+    if st_h != 0u16 then
+        ret (st_h, EmptyEpochSunsetNotice())
+    end
+    let body_len = 46u32 + rlen.ToU32()
+    let expected_total = body_len + (sc.ToU32() * 69u32)
+    if hesn_len != expected_total then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    let st_r = ValidateReasonUtf8NoControl(buf = borrow! hesn_buf, offset = hesn_offset + 46u32, reason_len = rlen)
+    if st_r != 0u16 then
+        ret (st_r, EmptyEpochSunsetNotice())
+    end
+
+    // Validate all sig_count entries have strictly ascending unique steward_index < 5, sig_alg == 1, sig_len == 64!
+    var sig_mask : u8 = 0u8
+    var prev_idx : u8 = 0u8
+    var has_prev : bool = false
+    var k : u32 = 0u32
+    let sc_u32 = sc.ToU32()
+    while k < sc_u32 do
+        let entry_off = (hesn_offset + body_len) + (k * 69u32)
+        let s_idx = hesn_buf.LoadU8(offset = entry_off)
+        let s_alg = LoadU16LeFromBuffer(buf = borrow! hesn_buf, offset = entry_off + 1u32)
+        let s_len = LoadU16LeFromBuffer(buf = borrow! hesn_buf, offset = entry_off + 3u32)
+        if (s_idx >= 5u8) or ((s_alg != 1u16) or (s_len != 64u16)) then
+            ret (0x8545u16, EmptyEpochSunsetNotice())
+        end
+        if has_prev and (s_idx <= prev_idx) then
+            ret (0x8545u16, EmptyEpochSunsetNotice())
+        end
+        let bit = 1u8.Shl(bits = s_idx.ToU32())
+        if sig_mask.BitAnd(other = bit) != 0u8 then
+            ret (0x8545u16, EmptyEpochSunsetNotice())
+        end
+        sig_mask = sig_mask.BitOr(other = bit)
+        prev_idx = s_idx
+        has_prev = true
+        k = k + 1u32
+    end
+
+    ret (0u16, EpochSunsetNotice with
+        version = ver
+        severity = sev
+        migration_policy = pol
+        sig_count = sc
+        network_id = net_id
+        old_epoch = old_ep
+        new_epoch = new_ep
+        issued_jd_ticks = issued
+        sunset_jd_ticks = sunset
+        min_new_hnbi_boot_epoch = min_hnbi
+        reason_len = rlen
+        canonical_body_len = body_len
+        steward_mask = sig_mask
+    end)
+end
+
+// Writes the 17-byte canonical domain-separation prefix "HERMJOLL-HESN-V1\0" into buf[offset..+17].
+func WriteHesnDomainPrefixToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields u64
+    let w0 = buf.StoreU64(offset = offset + 0u32, value = 0x4C4C_4F4A_4D52_4548u64) // "HERMJOLL"
+    let w1 = buf.StoreU64(offset = offset + 8u32, value = 0x3156_2D4E_5345_482Du64) // "-HESN-V1"
+    let w2 = buf.StoreU8(offset = offset + 16u32, value = 0u8)                      // "\0"
+    ret (w0.BitOr(other = w1)).BitOr(other = w2)
+end
+
+// Stages canonical domain-separated signing/hashing message:
+//   "HERMJOLL-HESN-V1\0" (17B) || canonical_body (46B + reason_len)
+// into msg_out_buf[out_offset..]. Used for CryptoEdgeActor.Sha256 (sunset_notice_hash) and signing.
+func StageHesnSigningMessage
+    hesn_buf : borrow! io.BufferCap
+    hesn_offset : u32
+    body_len : u32
+    msg_out_buf : borrow! io.BufferCap
+    out_offset : u32
+yields (u16, u32)
+    if (body_len < 46u32) or (body_len > 302u32) then
+        ret (0x8545u16, 0u32)
+    end
+    if hesn_offset > hesn_buf.byte_length then
+        ret (0x8545u16, 0u32)
+    end
+    if body_len > (hesn_buf.byte_length - hesn_offset) then
+        ret (0x8545u16, 0u32)
+    end
+    let total_msg = 17u32 + body_len
+    if out_offset > msg_out_buf.byte_length then
+        ret (0x8545u16, 0u32)
+    end
+    if total_msg > (msg_out_buf.byte_length - out_offset) then
+        ret (0x8545u16, 0u32)
+    end
+    var w : u64 = WriteHesnDomainPrefixToBuffer(buf = borrow! msg_out_buf, offset = out_offset)
+    var i : u32 = 0u32
+    while i < body_len do
+        let b = hesn_buf.LoadU8(offset = hesn_offset + i)
+        w = w.BitOr(other = msg_out_buf.StoreU8(offset = (out_offset + 17u32) + i, value = b))
+        i = i + 1u32
+    end
+    if w != 0u64 then
+        ret (0x8545u16, 0u32)
+    end
+    ret (0u16, total_msg)
+end
+
+// Stages the exact CryptoEdgeActor.Ed25519Verify DMA input buffer for signature slot `sig_slot_idx`:
+//   steward_pubkey[32] || sig[64] || "HERMJOLL-HESN-V1\0" (17B) || canonical_body (46B + reason_len)
+// Strictly validates full "HESN" structure and rejects zero public keys in steward_pubkeys_dma!
+// Returns (status, crypto_in_len, steward_index).
+func StageHesnEd25519VerifyInput
+    hesn_buf : borrow! io.BufferCap
+    hesn_offset : u32
+    hesn_len : u32
+    steward_pubkeys_dma : borrow! io.BufferCap
+    pubkeys_offset : u32
+    sig_slot_idx : u8
+    crypto_in_buf : borrow! io.BufferCap
+    out_offset : u32
+yields (u16, u32, u8)
+    let (st_dec, notice) = DecodeAndValidateHesnStructure(hesn_buf = borrow! hesn_buf, hesn_offset = hesn_offset, hesn_len = hesn_len)
+    if st_dec != 0u16 then
+        ret (st_dec, 0u32, 0u8)
+    end
+    if sig_slot_idx >= notice.sig_count then
+        ret (0x8545u16, 0u32, 0u8)
+    end
+    if pubkeys_offset > steward_pubkeys_dma.byte_length then
+        ret (0x8545u16, 0u32, 0u8)
+    end
+    if (steward_pubkeys_dma.byte_length - pubkeys_offset) < 160u32 then
+        ret (0x8545u16, 0u32, 0u8)
+    end
+    let entry_off = (hesn_offset + notice.canonical_body_len) + (sig_slot_idx.ToU32() * 69u32)
+    let s_idx = hesn_buf.LoadU8(offset = entry_off)
+    if s_idx >= 5u8 then
+        ret (0x8545u16, 0u32, 0u8)
+    end
+    let pk_off = pubkeys_offset + (s_idx.ToU32() * 32u32)
+    let pk_h = hjob.ReadHash256FromBuffer(buf = borrow! steward_pubkeys_dma, offset = pk_off)
+    if pk_h.IsZero() then
+        ret (0x8545u16, 0u32, 0u8)
+    end
+    let total_in = 113u32 + notice.canonical_body_len // 32(pub) + 64(sig) + 17(domain) + body_len
+    if out_offset > crypto_in_buf.byte_length then
+        ret (0x8545u16, 0u32, 0u8)
+    end
+    if total_in > (crypto_in_buf.byte_length - out_offset) then
+        ret (0x8545u16, 0u32, 0u8)
+    end
+
+    // 1. Copy 32B Steward public key from steward_pubkeys_dma[s_idx * 32 .. +32].
+    var w : u64 = hjob.WriteHash256ToBuffer(buf = borrow! crypto_in_buf, offset = out_offset, h = pk_h)
+    // 2. Copy 64B Ed25519 signature from entry_off + 5 .. +69.
+    var s_i : u32 = 0u32
+    while s_i < 64u32 do
+        let sb = hesn_buf.LoadU8(offset = (entry_off + 5u32) + s_i)
+        w = w.BitOr(other = crypto_in_buf.StoreU8(offset = (out_offset + 32u32) + s_i, value = sb))
+        s_i = s_i + 1u32
+    end
+    // 3. Append "HERMJOLL-HESN-V1\0" || canonical_body.
+    let (st_msg, msg_len) = StageHesnSigningMessage(
+        hesn_buf = borrow! hesn_buf,
+        hesn_offset = hesn_offset,
+        body_len = notice.canonical_body_len,
+        msg_out_buf = borrow! crypto_in_buf,
+        out_offset = out_offset + 96u32)
+    if (w != 0u64) or ((st_msg != 0u16) or (msg_len != (17u32 + notice.canonical_body_len))) then
+        ret (0x8545u16, 0u32, 0u8)
+    end
+    ret (0u16, total_in, s_idx)
+end
+
+// Finalizes on-chip 3-of-5 Steward threshold verification after CryptoEdgeActor.Ed25519Verify writes
+// 1-byte boolean results (1u8 = valid, 0u8 = invalid) for each signature slot `0..sig_count-1` into verify_results_dma.
+// Fails closed with ErrInvalidSunsetNotice (0x8545) if ANY signature fails, < 3 distinct stewards verified,
+// network_id mismatches expected_network_id, or (when expected_old_epoch != 0) old_epoch mismatches.
+func VerifyHesnQuorumResults
+    hesn_buf : borrow! io.BufferCap
+    hesn_offset : u32
+    hesn_len : u32
+    expected_network_id : u32
+    expected_old_epoch : u32
+    verify_results_dma : borrow! io.BufferCap
+    results_offset : u32
+yields (u16, EpochSunsetNotice)
+    let (st_dec, notice) = DecodeAndValidateHesnStructure(hesn_buf = borrow! hesn_buf, hesn_offset = hesn_offset, hesn_len = hesn_len)
+    if st_dec != 0u16 then
+        ret (st_dec, EmptyEpochSunsetNotice())
+    end
+    if (expected_network_id == 0u32) or (notice.network_id != expected_network_id) then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    if (expected_old_epoch != 0u32) and (notice.old_epoch != expected_old_epoch) then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    let sc_u32 = notice.sig_count.ToU32()
+    if results_offset > verify_results_dma.byte_length then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    if sc_u32 > (verify_results_dma.byte_length - results_offset) then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    var verified_count : u8 = 0u8
+    var verified_mask : u8 = 0u8
+    var k : u32 = 0u32
+    while k < sc_u32 do
+        let ok = verify_results_dma.LoadU8(offset = results_offset + k)
+        if ok != 1u8 then
+            ret (0x8545u16, EmptyEpochSunsetNotice())
+        end
+        let entry_off = (hesn_offset + notice.canonical_body_len) + (k * 69u32)
+        let s_idx = hesn_buf.LoadU8(offset = entry_off)
+        let bit = 1u8.Shl(bits = s_idx.ToU32())
+        if verified_mask.BitAnd(other = bit) != 0u8 then
+            ret (0x8545u16, EmptyEpochSunsetNotice())
+        end
+        verified_mask = verified_mask.BitOr(other = bit)
+        verified_count = verified_count + 1u8
+        k = k + 1u32
+    end
+    if verified_count < 3u8 then
+        ret (0x8545u16, EmptyEpochSunsetNotice())
+    end
+    ret (0u16, notice)
+end
+
+// ============================================================================
+// "HLAR" v1 Selective Local Archive Export/Import Manifest (SPEC-GOV-PROTOCOL-RESET §2 & §4)
+// Preserves verified local immutable HJOB user documents/notes/Verdandi code across
+// Epoch E -> E+1 while structurally quarantining EnergyCredit balances, remote cache pins,
+// old-epoch keys, and SignedRoot credentials (Zero Carry-Over of Toxic/Old-Epoch State!).
+// ============================================================================
+
+struct LocalArchiveHeader
+has
+    network_id : u32
+    source_epoch : u32
+    target_epoch : u32
+    exported_jd_ticks : u64
+    entry_count : u16
+end
+
+func EmptyLocalArchiveHeader yields LocalArchiveHeader
+    ret LocalArchiveHeader with
+        network_id = 0u32
+        source_epoch = 0u32
+        target_epoch = 0u32
+        exported_jd_ticks = 0u64
+        entry_count = 0u16
+    end
+end
+
+struct LocalArchiveEntry
+has
+    content_hash : hjob.Hash256
+    hjob_kind : u8
+    entry_class : u8
+    entry_flags : u16
+    byte_len : u32
+end
+
+func EmptyLocalArchiveEntry yields LocalArchiveEntry
+    ret LocalArchiveEntry with
+        content_hash = hjob.ZeroHash256()
+        hjob_kind = 0u8
+        entry_class = 0u8
+        entry_flags = 0u16
+        byte_len = 0u32
+    end
+end
+
+// Fail-closed archive entry classifier enforcing Zero Carry-Over of toxic old-epoch state:
+//   - Accepts ONLY hjob_kind in {RawLeaf=1, MerkleBranch=2, StructNode=3, CodeBundle=4}
+//   - Accepts ONLY entry_class in {LocalDocument=1, LocalNote=2, VerdandiCode=3}
+//   - Rejects EnergyCreditBalance (0x81), RemoteCachePin (0x82), OldEpochKey (0x83),
+//     SignedRootCredential (0x84), KindRegionImage (5), KindSignedRoot (6), or any non-zero entry_flags!
+func ValidateArchiveEntry
+    entry : LocalArchiveEntry
+yields u16
+    if (entry.entry_class < 1u8) or (entry.entry_class > 3u8) then
+        ret 0x8548u16
+    end
+    if (entry.hjob_kind < 1u8) or (entry.hjob_kind > 4u8) then
+        ret 0x8548u16
+    end
+    if entry.entry_flags != 0u16 then
+        ret 0x8548u16
+    end
+    if entry.content_hash.IsZero() or (entry.byte_len == 0u32) then
+        ret 0x8546u16
+    end
+    ret 0u16
+end
+
+func BeginLocalArchiveExport
+    buf : borrow! io.BufferCap
+    offset : u32
+    hdr : LocalArchiveHeader
+    migration_policy : u8
+yields u16
+    if migration_policy != 2u8 then
+        ret 0x8549u16 // ErrArchivePolicyForbidden (CleanSlateOnly or invalid policy)
+    end
+    if hdr.network_id == 0u32 then
+        ret 0x8546u16
+    end
+    if (hdr.source_epoch == 0u32) or (hdr.source_epoch == 0xFFFF_FFFFu32) then
+        ret 0x8547u16
+    end
+    if hdr.target_epoch != (hdr.source_epoch + 1u32) then
+        ret 0x8547u16
+    end
+    if (hdr.entry_count == 0u16) or (hdr.entry_count > 64u16) then
+        ret 0x8546u16
+    end
+    let total_needed = 36u32 + (hdr.entry_count.ToU32() * 48u32)
+    if offset > buf.byte_length then
+        ret 0x8546u16
+    end
+    if total_needed > (buf.byte_length - offset) then
+        ret 0x8546u16
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 0u32, value = 0x5241_4C48u32)) // "HLAR"
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 4u32, value = 1u8))
+    w = w.BitOr(other = buf.StoreU8(offset = offset + 5u32, value = 0u8))
+    w = w.BitOr(other = StoreU16LeToBuffer(buf = borrow! buf, offset = offset + 6u32, value = hdr.entry_count))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 8u32, value = hdr.network_id))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 12u32, value = hdr.source_epoch))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 16u32, value = hdr.target_epoch))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 20u32, value = hdr.exported_jd_ticks))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 28u32, value = 0u32))
+    if w != 0u64 then
+        ret 0x8546u16
+    end
+    ret 0u16
+end
+
+func WriteLocalArchiveEntry
+    buf : borrow! io.BufferCap
+    archive_offset : u32
+    entry_idx : u16
+    entry : LocalArchiveEntry
+yields u16
+    let v_st = ValidateArchiveEntry(entry = entry)
+    if v_st != 0u16 then
+        ret v_st
+    end
+    if entry_idx >= 64u16 then
+        ret 0x8546u16
+    end
+    if archive_offset > buf.byte_length then
+        ret 0x8546u16
+    end
+    let required_end = 32u32 + ((entry_idx.ToU32() + 1u32) * 48u32)
+    if (buf.byte_length - archive_offset) < required_end then
+        ret 0x8546u16
+    end
+    let entry_off = (archive_offset + 32u32) + (entry_idx.ToU32() * 48u32)
+    var w : u64 = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = entry_off, h = entry.content_hash)
+    w = w.BitOr(other = buf.StoreU8(offset = entry_off + 32u32, value = entry.hjob_kind))
+    w = w.BitOr(other = buf.StoreU8(offset = entry_off + 33u32, value = entry.entry_class))
+    w = w.BitOr(other = StoreU16LeToBuffer(buf = borrow! buf, offset = entry_off + 34u32, value = entry.entry_flags))
+    w = w.BitOr(other = buf.StoreU32(offset = entry_off + 36u32, value = entry.byte_len))
+    w = w.BitOr(other = buf.StoreU64(offset = entry_off + 40u32, value = 0u64))
+    if w != 0u64 then
+        ret 0x8546u16
+    end
+    ret 0u16
+end
+
+func FinalizeLocalArchiveExport
+    buf : borrow! io.BufferCap
+    archive_offset : u32
+    entry_count : u16
+yields (u16, u32)
+    if (entry_count == 0u16) or (entry_count > 64u16) then
+        ret (0x8546u16, 0u32)
+    end
+    let payload_len = 32u32 + (entry_count.ToU32() * 48u32)
+    let total_len = payload_len + 4u32
+    if archive_offset > buf.byte_length then
+        ret (0x8546u16, 0u32)
+    end
+    if total_len > (buf.byte_length - archive_offset) then
+        ret (0x8546u16, 0u32)
+    end
+    let crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = archive_offset, length = payload_len)
+    let w = buf.StoreU32(offset = archive_offset + payload_len, value = crc)
+    if w != 0u64 then
+        ret (0x8546u16, 0u32)
+    end
+    ret (0u16, total_len)
+end
+
+func ReadLocalArchiveEntry
+    buf : borrow! io.BufferCap
+    archive_offset : u32
+    entry_idx : u16
+yields (u16, LocalArchiveEntry)
+    if entry_idx >= 64u16 then
+        ret (0x8546u16, EmptyLocalArchiveEntry())
+    end
+    if archive_offset > buf.byte_length then
+        ret (0x8546u16, EmptyLocalArchiveEntry())
+    end
+    let required_end = 32u32 + ((entry_idx.ToU32() + 1u32) * 48u32)
+    if (buf.byte_length - archive_offset) < required_end then
+        ret (0x8546u16, EmptyLocalArchiveEntry())
+    end
+    let entry_off = (archive_offset + 32u32) + (entry_idx.ToU32() * 48u32)
+    let resv = buf.LoadU64(offset = entry_off + 40u32)
+    if resv != 0u64 then
+        ret (0x8546u16, EmptyLocalArchiveEntry())
+    end
+    let entry = LocalArchiveEntry with
+        content_hash = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = entry_off)
+        hjob_kind = buf.LoadU8(offset = entry_off + 32u32)
+        entry_class = buf.LoadU8(offset = entry_off + 33u32)
+        entry_flags = LoadU16LeFromBuffer(buf = borrow! buf, offset = entry_off + 34u32)
+        byte_len = buf.LoadU32(offset = entry_off + 36u32)
+    end
+    let v_st = ValidateArchiveEntry(entry = entry)
+    if v_st != 0u16 then
+        ret (v_st, EmptyLocalArchiveEntry())
+    end
+    ret (0u16, entry)
+end
+
+// Validates an entire "HLAR" v1 Selective Local Archive for import into a freshly generated Epoch E+1
+// Persona/vault (EnergyCredit = 0, fresh keys). Fails closed on CleanSlateOnly policy, CRC tamper,
+// epoch/network mismatch, duplicate content_hash entries, or ANY disallowed/toxic entry class!
+// Returns (status, header, total_imported_bytes).
+func ValidateAndImportLocalArchive
+    buf : borrow! io.BufferCap
+    archive_offset : u32
+    total_len : u32
+    target_network_id : u32
+    target_epoch : u32
+    migration_policy : u8
+yields (u16, LocalArchiveHeader, u64)
+    if migration_policy != 2u8 then
+        ret (0x8549u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    if archive_offset > buf.byte_length then
+        ret (0x8546u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    if (total_len < 84u32) or (total_len > (buf.byte_length - archive_offset)) then
+        ret (0x8546u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    let magic = buf.LoadU32(offset = archive_offset + 0u32)
+    let ver = buf.LoadU8(offset = archive_offset + 4u32)
+    let flags = buf.LoadU8(offset = archive_offset + 5u32)
+    let count = LoadU16LeFromBuffer(buf = borrow! buf, offset = archive_offset + 6u32)
+    let resv = buf.LoadU32(offset = archive_offset + 28u32)
+    if ((magic != 0x5241_4C48u32) or (ver != 1u8)) or ((flags != 0u8) or (resv != 0u32)) then
+        ret (0x8546u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    if (count == 0u16) or (count > 64u16) then
+        ret (0x8546u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    let payload_len = 32u32 + (count.ToU32() * 48u32)
+    if total_len != (payload_len + 4u32) then
+        ret (0x8546u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    let stored_crc = buf.LoadU32(offset = archive_offset + payload_len)
+    let calc_crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = archive_offset, length = payload_len)
+    if stored_crc != calc_crc then
+        ret (0x854Au16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    let net_id = buf.LoadU32(offset = archive_offset + 8u32)
+    let src_ep = buf.LoadU32(offset = archive_offset + 12u32)
+    let dst_ep = buf.LoadU32(offset = archive_offset + 16u32)
+    let exp_ts = buf.LoadU64(offset = archive_offset + 20u32)
+    if (target_network_id == 0u32) or (net_id != target_network_id) then
+        ret (0x8547u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    if (src_ep == 0u32) or (src_ep == 0xFFFF_FFFFu32) then
+        ret (0x8547u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+    if (dst_ep != (src_ep + 1u32)) or (dst_ep != target_epoch) then
+        ret (0x8547u16, EmptyLocalArchiveHeader(), 0u64)
+    end
+
+    var total_bytes : u64 = 0u64
+    var i : u16 = 0u16
+    while i < count do
+        let (est, entry) = ReadLocalArchiveEntry(buf = borrow! buf, archive_offset = archive_offset, entry_idx = i)
+        if est != 0u16 then
+            ret (est, EmptyLocalArchiveHeader(), 0u64)
+        end
+        // Reject duplicate ContentHash entries in the manifest fail-closed (0x8546).
+        var j : u16 = 0u16
+        while j < i do
+            let prev_off = (archive_offset + 32u32) + (j.ToU32() * 48u32)
+            let prev_hash = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = prev_off)
+            if entry.content_hash.Equals(other = prev_hash) then
+                ret (0x8546u16, EmptyLocalArchiveHeader(), 0u64)
+            end
+            j = j + 1u16
+        end
+        total_bytes = total_bytes.AddWrap(other = entry.byte_len.ToU64())
+        i = i + 1u16
+    end
+
+    ret (0u16, LocalArchiveHeader with
+        network_id = net_id
+        source_epoch = src_ep
+        target_epoch = dst_ep
+        exported_jd_ticks = exp_ts
+        entry_count = count
+    end, total_bytes)
+end

@@ -81,6 +81,8 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
     private long _directPeerLivenessWindowTicks = DefaultDirectPeerLivenessWindow.Ticks;
     private long _pendingPunchTtlTicks = DefaultPendingPunchTtl.Ticks;
     private IPEndPoint? _observedReflexiveEndPoint;
+    private readonly Lock _advisoryLock = new();
+    private UdpRelayEpochMismatchAdvisory? _lastEpochMismatchAdvisory;
     private long _endpointObserveResponses;
     private long _punchCoordinatesSent;
     private long _punchCoordinatesReceived;
@@ -89,11 +91,28 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
     private long _relayedFramesReceived;
     private long _directFramesSent;
     private long _directFramesReceived;
+    private long _epochMismatchAdvisoriesReceived;
+    private long _crossEpochDatagramsDropped;
     private int _disposed;
 
-    public UdpEncapBackend(IPEndPoint localEndPoint, uint linkSpeedMbps = 1_000, bool dualMode = false)
+    public UdpEncapBackend(
+        IPEndPoint localEndPoint,
+        uint linkSpeedMbps = 1_000,
+        bool dualMode = false,
+        uint networkId = UdpRelayProtocol.DefaultNetworkId,
+        uint networkEpoch = UdpRelayProtocol.DefaultNetworkEpoch)
     {
         ArgumentNullException.ThrowIfNull(localEndPoint);
+        if (networkId == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(networkId), "NetworkId must be non-zero.");
+        }
+
+        if (networkEpoch == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(networkEpoch), "NetworkEpoch must be >= 1.");
+        }
+
         if (dualMode && localEndPoint.AddressFamily != AddressFamily.InterNetworkV6)
         {
             throw new ArgumentException("Dual-mode UDP sockets require an IPv6 local endpoint (e.g. IPAddress.IPv6Any).", nameof(localEndPoint));
@@ -129,6 +148,8 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
         LocalEndPoint = (IPEndPoint)_udp.Client.LocalEndPoint!;
         IsDualMode = _udp.Client.AddressFamily == AddressFamily.InterNetworkV6 && _udp.Client.DualMode;
         LinkSpeedMbps = linkSpeedMbps;
+        NetworkId = networkId;
+        NetworkEpoch = networkEpoch;
         IsLinkUp = true;
         _cts = new CancellationTokenSource();
         var receiveToken = _cts.Token;
@@ -138,6 +159,10 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
     public IPEndPoint LocalEndPoint { get; }
 
     public bool IsDualMode { get; }
+
+    public uint NetworkId { get; }
+
+    public uint NetworkEpoch { get; }
 
     public bool IsLinkUp { get; set; }
 
@@ -258,6 +283,21 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
     public long DirectFramesSent => Volatile.Read(ref _directFramesSent);
 
     public long DirectFramesReceived => Volatile.Read(ref _directFramesReceived);
+
+    public long EpochMismatchAdvisoriesReceived => Volatile.Read(ref _epochMismatchAdvisoriesReceived);
+
+    public long CrossEpochDatagramsDropped => Volatile.Read(ref _crossEpochDatagramsDropped);
+
+    public UdpRelayEpochMismatchAdvisory? LastEpochMismatchAdvisory
+    {
+        get
+        {
+            lock (_advisoryLock)
+            {
+                return _lastEpochMismatchAdvisory;
+            }
+        }
+    }
 
     public UdpUnderlayStatusSnapshot GetUnderlayStatusSnapshot() =>
         new(
@@ -497,7 +537,9 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
                         RelayHopLimit,
                         header.SrcAddr,
                         header.DstAddr,
-                        datagram);
+                        datagram,
+                        NetworkId,
+                        NetworkEpoch);
                     foreach (var relayEp in _relayEndPoints.Keys)
                     {
                         if (!TrySendDatagram(relayEnvelope, relayEp))
@@ -526,7 +568,9 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
                     RelayHopLimit,
                     header.SrcAddr,
                     header.DstAddr,
-                    datagram);
+                    datagram,
+                    NetworkId,
+                    NetworkEpoch);
                 if (!TrySendDatagram(relayEnvelope, peerRelayEp))
                 {
                     return TxStatus.LinkDown;
@@ -547,7 +591,9 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
                     RelayHopLimit,
                     header.SrcAddr,
                     header.DstAddr,
-                    datagram);
+                    datagram,
+                    NetworkId,
+                    NetworkEpoch);
                 foreach (var relayEp in _relayEndPoints.Keys)
                 {
                     if (!TrySendDatagram(relayEnvelope, relayEp))
@@ -708,7 +754,7 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
 
         var nonce = GenerateNonZeroNonce();
         _pendingObserveNonces[nonce] = nowTicks;
-        var pkt = UdpRelayProtocol.EncodeEndpointObserve(localHwAddr, nonce);
+        var pkt = UdpRelayProtocol.EncodeEndpointObserve(localHwAddr, nonce, NetworkId, NetworkEpoch);
         _ = TrySendDatagram(pkt, relayEndPoint);
     }
 
@@ -744,7 +790,7 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
     private void SendPunchCoordinateRequest(ulong localHwAddr, ulong targetHwAddr, IPEndPoint relayEndPoint)
     {
         var nonce = GenerateNonZeroNonce();
-        var pkt = UdpRelayProtocol.EncodePunchRequest(localHwAddr, targetHwAddr, nonce);
+        var pkt = UdpRelayProtocol.EncodePunchRequest(localHwAddr, targetHwAddr, nonce, NetworkId, NetworkEpoch);
         if (TrySendDatagram(pkt, relayEndPoint))
         {
             Interlocked.Increment(ref _punchCoordinatesSent);
@@ -759,7 +805,7 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
         CancellationToken cancellationToken)
     {
         int[] retryDelaysMs = [25, 65];
-        var probe = UdpRelayProtocol.EncodeHolePunchProbe(localHwAddr, peerHwAddr, punchNonce, isAck: false);
+        var probe = UdpRelayProtocol.EncodeHolePunchProbe(localHwAddr, peerHwAddr, punchNonce, isAck: false, NetworkId, NetworkEpoch);
         foreach (var delayMs in retryDelaysMs)
         {
             try
@@ -1037,9 +1083,48 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
                 HandleRelayForward(buffer, remoteEndPoint);
                 break;
 
+            case UdpRelayMessageKind.EpochMismatchAdvisory:
+                HandleEpochMismatchAdvisory(buffer, remoteEndPoint);
+                break;
+
             default:
                 break;
         }
+    }
+
+    private void HandleEpochMismatchAdvisory(byte[] buffer, IPEndPoint remoteEndPoint)
+    {
+        if (!_relayEndPoints.ContainsKey(remoteEndPoint)
+            || !UdpRelayProtocol.TryDecodeEpochMismatchAdvisory(buffer, out var advisory))
+        {
+            return;
+        }
+
+        // Reject self-contradictory advisories where the relay claims the exact same (NetworkId, NetworkEpoch)
+        // or where ReasonCode contradicts the matching domain coordinate!
+        if (advisory.RelayNetworkId == NetworkId && advisory.RelayNetworkEpoch == NetworkEpoch)
+        {
+            return;
+        }
+
+        if (advisory.ReasonCode == UdpRelayProtocol.ReasonNetworkIdMismatch
+            && advisory.RelayNetworkId == NetworkId)
+        {
+            return;
+        }
+
+        if (advisory.ReasonCode == UdpRelayProtocol.ReasonNetworkEpochMismatch
+            && advisory.RelayNetworkEpoch == NetworkEpoch)
+        {
+            return;
+        }
+
+        lock (_advisoryLock)
+        {
+            _lastEpochMismatchAdvisory = advisory;
+        }
+
+        Interlocked.Increment(ref _epochMismatchAdvisoriesReceived);
     }
 
     private void HandleEndpointReport(byte[] buffer, IPEndPoint remoteEndPoint)
@@ -1047,6 +1132,12 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
         if (!_relayEndPoints.ContainsKey(remoteEndPoint)
             || !UdpRelayProtocol.TryDecodeEndpointReport(buffer, out var report))
         {
+            return;
+        }
+
+        if (report.NetworkId != NetworkId || report.NetworkEpoch != NetworkEpoch)
+        {
+            Interlocked.Increment(ref _crossEpochDatagramsDropped);
             return;
         }
 
@@ -1072,6 +1163,12 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
             || !UdpRelayProtocol.TryDecodePunchInstruction(buffer, out var inst)
             || !_endpoints.ContainsKey(inst.RecipientHwAddr))
         {
+            return;
+        }
+
+        if (inst.NetworkId != NetworkId || inst.NetworkEpoch != NetworkEpoch)
+        {
+            Interlocked.Increment(ref _crossEpochDatagramsDropped);
             return;
         }
 
@@ -1109,7 +1206,9 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
             inst.RecipientHwAddr,
             inst.PeerHwAddr,
             inst.PunchNonce,
-            isAck: false);
+            isAck: false,
+            NetworkId,
+            NetworkEpoch);
         _ = TrySendDatagram(probe, candidateEp);
         if (TryGetLifecycleToken(out var token))
         {
@@ -1123,6 +1222,12 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
             || !_endpoints.ContainsKey(probe.DstHwAddr)
             || IsSelfEndPoint(remoteEndPoint))
         {
+            return;
+        }
+
+        if (probe.NetworkId != NetworkId || probe.NetworkEpoch != NetworkEpoch)
+        {
+            Interlocked.Increment(ref _crossEpochDatagramsDropped);
             return;
         }
 
@@ -1147,14 +1252,14 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
             }
 
             // Echo direct ACK proving reachability from remoteEndPoint!
-            var ack = UdpRelayProtocol.EncodeHolePunchProbe(probe.DstHwAddr, probe.SrcHwAddr, probe.PunchNonce, isAck: true);
+            var ack = UdpRelayProtocol.EncodeHolePunchProbe(probe.DstHwAddr, probe.SrcHwAddr, probe.PunchNonce, isAck: true, NetworkId, NetworkEpoch);
             _ = TrySendDatagram(ack, remoteEndPoint);
 
             // During simultaneous punch, if our own direct path to peer isn't confirmed yet, also send a direct probe back
             // to the exact observed remoteEndPoint so peer echoes ACK to confirm bidirectional reachability!
             if (nonceMatchesPending && !pending.IsRoamChallenge && !_peers.ContainsKey(probe.SrcHwAddr))
             {
-                var reciprocal = UdpRelayProtocol.EncodeHolePunchProbe(probe.DstHwAddr, probe.SrcHwAddr, probe.PunchNonce, isAck: false);
+                var reciprocal = UdpRelayProtocol.EncodeHolePunchProbe(probe.DstHwAddr, probe.SrcHwAddr, probe.PunchNonce, isAck: false, NetworkId, NetworkEpoch);
                 _ = TrySendDatagram(reciprocal, remoteEndPoint);
             }
 
@@ -1220,6 +1325,12 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
         if (!_relayEndPoints.ContainsKey(remoteEndPoint)
             || !UdpRelayProtocol.TryDecodeRelayForward(buffer, out var env))
         {
+            return;
+        }
+
+        if (env.NetworkId != NetworkId || env.NetworkEpoch != NetworkEpoch)
+        {
+            Interlocked.Increment(ref _crossEpochDatagramsDropped);
             return;
         }
 
@@ -1323,7 +1434,7 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
 
         var nonce = GenerateNonZeroNonce();
         _pendingLivenessProbes[peerHwAddr] = new PendingLivenessProbeState(nonce, existingEndPoint, nowTicks);
-        var probePkt = UdpRelayProtocol.EncodeHolePunchProbe(localHw, peerHwAddr, nonce, isAck: false);
+        var probePkt = UdpRelayProtocol.EncodeHolePunchProbe(localHw, peerHwAddr, nonce, isAck: false, NetworkId, NetworkEpoch);
         _ = TrySendDatagram(probePkt, existingEndPoint);
     }
 
@@ -1355,7 +1466,7 @@ public sealed class UdpEncapBackend : INicLinkBackend, IDisposable
 
         var nonce = GenerateNonZeroNonce();
         _pendingPunches[peerHwAddr] = new PendingPunchState(nonce, 0UL, candidateEndPoint, nowTicks, IsRoamChallenge: true);
-        var challenge = UdpRelayProtocol.EncodeHolePunchProbe(localHw, peerHwAddr, nonce, isAck: false);
+        var challenge = UdpRelayProtocol.EncodeHolePunchProbe(localHw, peerHwAddr, nonce, isAck: false, NetworkId, NetworkEpoch);
         _ = TrySendDatagram(challenge, candidateEndPoint);
     }
 

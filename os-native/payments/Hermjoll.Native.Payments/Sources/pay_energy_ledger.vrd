@@ -1,5 +1,6 @@
 // HermjollOS Native Micro-Joule EnergyCredit Ledger & BudgetCap Enforcement (pay/energy_ledger)
-// Normative Spec: SPEC-HERMJOLLOS-MICROPAYMENTS (R4-01), SPEC-UX-CAPABILITY-IDENTITY Section 4, ADR-002 (R7-06)
+// Normative Spec: SPEC-HERMJOLLOS-MICROPAYMENTS (R4-01), SPEC-UX-CAPABILITY-IDENTITY Section 4,
+//                 ADR-002 (R7-06), SPEC-GOV-STORAGE-ECONOMICS (R9-01 / R9-04)
 // 100% pure native Verdandi (AllowExternLasm = false) — zero C# payment logic, zero floating-point math.
 //
 // Enforces:
@@ -7,7 +8,8 @@
 //   - Strict double-entry conservation invariant across peer transfers & channel escrow locking/settlement.
 //   - Attenuated PaymentCap BudgetCap ceilings, currency isolation, expiry, revocation, and confirmation thresholds.
 //   - Zero-fee Domain peering exemption (FreeWithinDomain => 0 uJ relay fee).
-//   - System-set reciprocal compute & storage credits gated by verified, replay-proof StorageReceipt/ExecutionReceipt epochs.
+//   - Option A1 unified diminishing-return storage & compute curve (R_cap = B_half = 800 J/day, 72 kJ reserve cap,
+//     Domain-aggregated daily epochs, 25% per-counterparty diversity cap, zero self-mining, untrusted rejection).
 
 // Standardized CurrencyId constants (SPEC-HERMJOLLOS-MICROPAYMENTS Section 1).
 func CurrencyEnergyCredit yields u32 ret 1u32 end
@@ -30,7 +32,14 @@ func BaselineComputeRateUjPerMillionSteps yields u64 ret 5_000u64 end
 func BaselineWanBandwidthUjPer64Kib yields u64 ret 250_000u64 end
 func BaselineLanBandwidthUjPer64Kib yields u64 ret 10_000u64 end
 
-// Standardized PaymentError codes (SPEC-HERMJOLLOS-MICROPAYMENTS Section 4, 0x8300..0x833F).
+// Normative Option A1 unified diminishing-return storage + compute curve parameters (SPEC-GOV-STORAGE-ECONOMICS, R9-04).
+func ReciprocalEpochCapUj yields u64 ret 800_000_000u64 end         // 800 J/day (~24 kJ / 30-day month)
+func ReciprocalHalfSatUj yields u64 ret 800_000_000u64 end          // B_half == R_cap => exact 100% initial slope
+func MaxReciprocalReserveUj yields u64 ret 72_000_000_000u64 end    // 72 kJ (3 * 24 kJ/month) soft-cap on system-minted reserve
+func MaxSingleCounterpartyCapUj yields u64 ret 200_000_000u64 end   // 25% of R_cap per distinct counterparty per epoch day
+func LegacySyntheticCounterpartyDomainId yields u32 ret 0xFFFF_FFFFu32 end // Dedicated synthetic counterparty slot for unattributed legacy calls
+
+// Standardized PaymentError codes (SPEC-HERMJOLLOS-MICROPAYMENTS Section 4 & SPEC-GOV-STORAGE-ECONOMICS Section 5).
 func PayOk yields u16 ret 0u16 end
 func ErrBudgetExhausted yields u16 ret 0x8300u16 end
 func ErrInsufficientChannelFunds yields u16 ret 0x8301u16 end
@@ -47,6 +56,204 @@ func ErrPayReceiptReplay yields u16 ret 0x8312u16 end
 func ErrPayUnknownAccount yields u16 ret 0x8313u16 end
 func ErrPayTableFull yields u16 ret 0x8314u16 end
 func ErrPayOverflow yields u16 ret 0x8315u16 end
+func ErrStorageUntrustedCounterparty yields u16 ret 0x8320u16 end
+func ErrStorageSelfReceiptRejected yields u16 ret 0x8321u16 end
+func ErrStorageEpochCapReached yields u16 ret 0x8322u16 end
+
+// Exact, overflow-safe O(1) pure-u64 floor(a * b / denom) via 32-bit half-splitting (exact 128-bit product)
+// and normalized base-2^32 long division (Knuth Algorithm D / Hacker's Delight divlu2).
+// Returns 0u64 if denom == 0u64; saturates to u64.MaxValue if exact quotient >= 2^64.
+// Zero floating-point operations; safe for all u64 inputs up to 0xFFFF_FFFF_FFFF_FFFFu64.
+func MulDivU64
+    a : u64
+    b : u64
+    denom : u64
+yields u64
+    if (denom == 0u64) or ((a == 0u64) or (b == 0u64)) then
+        ret 0u64
+    end
+
+    // 1. Exact 128-bit product (hi * 2^64 + lo) = a * b using 32-bit halves (zero overflow!).
+    let mask32 = 0xFFFF_FFFFu64
+    let a_lo = a.BitAnd(other = mask32)
+    let a_hi = a.Shr(bits = 32u32)
+    let b_lo = b.BitAnd(other = mask32)
+    let b_hi = b.Shr(bits = 32u32)
+
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+
+    let p0_lo = p0.BitAnd(other = mask32)
+    let p0_hi = p0.Shr(bits = 32u32)
+    let p1_lo = p1.BitAnd(other = mask32)
+    let p1_hi = p1.Shr(bits = 32u32)
+    let p2_lo = p2.BitAnd(other = mask32)
+    let p2_hi = p2.Shr(bits = 32u32)
+
+    // mid <= 3 * (2^32 - 1) < 2^34; hi <= 2^64 - 2 for all u64 a, b (never overflows u64!).
+    let mid = (p0_hi + p1_lo) + p2_lo
+    let lo = p0_lo.BitOr(other = mid.BitAnd(other = mask32).Shl(bits = 32u32))
+    let hi = ((p3 + p1_hi) + p2_hi) + mid.Shr(bits = 32u32)
+
+    // 2. Fast paths: 64-bit product or quotient >= 2^64 saturation.
+    if hi == 0u64 then
+        ret lo / denom
+    end
+    if hi >= denom then
+        ret 0xFFFF_FFFF_FFFF_FFFFu64
+    end
+
+    // 3. Exact 2-step path when denom < 2^32 (hi < denom < 2^32 guarantees both quotients < 2^32).
+    if denom <= mask32 then
+        let lo_hi = lo.Shr(bits = 32u32)
+        let lo_lo = lo.BitAnd(other = mask32)
+        let num1 = hi.Shl(bits = 32u32).BitOr(other = lo_hi)
+        let q1_s = num1 / denom
+        let r1_s = num1 % denom
+        let num0 = r1_s.Shl(bits = 32u32).BitOr(other = lo_lo)
+        let q0_s = num0 / denom
+        ret q1_s.Shl(bits = 32u32).BitOr(other = q0_s)
+    end
+
+    // 4. General normalized 2-digit base-2^32 long division (denom >= 2^32, hi < denom).
+    let shift = denom.Clz()
+    var vn : u64 = denom
+    var un32 : u64 = hi
+    var un10 : u64 = lo
+    if shift > 0u32 then
+        vn = denom.Shl(bits = shift)
+        let rshift = 64u32 - shift
+        un32 = hi.Shl(bits = shift).BitOr(other = lo.Shr(bits = rshift))
+        un10 = lo.Shl(bits = shift)
+    end
+
+    let base32 = 0x1_0000_0000u64
+    let vn1 = vn.Shr(bits = 32u32)
+    let vn0 = vn.BitAnd(other = mask32)
+    let un1 = un10.Shr(bits = 32u32)
+    let un0 = un10.BitAnd(other = mask32)
+
+    // High quotient digit q1 (Knuth Theorem B: at most 2 correction steps; nested ifs guard eager eval).
+    var q1 : u64 = un32 / vn1
+    var rhat1 : u64 = un32 - (q1 * vn1)
+    var done1 : bool = false
+    while not done1 do
+        if q1 >= base32 then
+            q1 = q1 - 1u64
+            rhat1 = rhat1 + vn1
+            if rhat1 >= base32 then
+                done1 = true
+            end
+        elsif rhat1 >= base32 then
+            done1 = true
+        else
+            let lhs1 = q1 * vn0
+            let rhs1 = rhat1.Shl(bits = 32u32).BitOr(other = un1)
+            if lhs1 > rhs1 then
+                q1 = q1 - 1u64
+                rhat1 = rhat1 + vn1
+                if rhat1 >= base32 then
+                    done1 = true
+                end
+            else
+                done1 = true
+            end
+        end
+    end
+
+    // Exact partial remainder un21 = (un32 * 2^32 + un1) - q1 * vn in [0, vn - 1] < 2^64.
+    let un21 = un32.Shl(bits = 32u32).AddWrap(other = un1).SubWrap(other = q1.MulWrap(other = vn))
+
+    // Low quotient digit q0 (Knuth Theorem B: at most 2 correction steps; nested ifs guard eager eval).
+    var q0 : u64 = un21 / vn1
+    var rhat0 : u64 = un21 - (q0 * vn1)
+    var done0 : bool = false
+    while not done0 do
+        if q0 >= base32 then
+            q0 = q0 - 1u64
+            rhat0 = rhat0 + vn1
+            if rhat0 >= base32 then
+                done0 = true
+            end
+        elsif rhat0 >= base32 then
+            done0 = true
+        else
+            let lhs0 = q0 * vn0
+            let rhs0 = rhat0.Shl(bits = 32u32).BitOr(other = un0)
+            if lhs0 > rhs0 then
+                q0 = q0 - 1u64
+                rhat0 = rhat0 + vn1
+                if rhat0 >= base32 then
+                    done0 = true
+                end
+            else
+                done0 = true
+            end
+        end
+    end
+
+    ret q1.Shl(bits = 32u32).BitOr(other = q0)
+end
+
+// Option A1 unified storage + compute saturating rational hyperbolic curve:
+//   R_epoch(B) = floor(R_cap * B / (B + B_half)), with R_cap == B_half == 800_000_000 uJ/day.
+// Exact for ALL u64 inputs without wrap (when B > u64.MaxValue - B_half, R_cap^2 / (B + R_cap) < 1
+// so the exact mathematical floor is R_cap - 1 = 799_999_999 uJ).
+func EvaluateReciprocalCurve
+    base_uj : u64
+yields u64
+    if base_uj == 0u64 then
+        ret 0u64
+    end
+    let r_cap = ReciprocalEpochCapUj()
+    let b_half = ReciprocalHalfSatUj()
+    let max_addable = 0xFFFF_FFFF_FFFF_FFFFu64 - b_half
+    if base_uj > max_addable then
+        ret r_cap - 1u64
+    end
+    let denom = base_uj + b_half
+    ret MulDivU64(a = r_cap, b = base_uj, denom = denom)
+end
+
+// Exact path-independent telescoping marginal delta:
+//   delta_r = EvaluateReciprocalCurve(AddSat(prev_base_uj, delta_base_uj)) - EvaluateReciprocalCurve(prev_base_uj).
+func EvaluateReciprocalDelta
+    prev_base_uj : u64
+    delta_base_uj : u64
+yields u64
+    if delta_base_uj == 0u64 then
+        ret 0u64
+    end
+    let next_base = prev_base_uj.AddSat(other = delta_base_uj)
+    let r_prev = EvaluateReciprocalCurve(base_uj = prev_base_uj)
+    let r_next = EvaluateReciprocalCurve(base_uj = next_base)
+    ret r_next.SubSat(other = r_prev)
+end
+
+// Applies MaxReciprocalReserveUj (72 kJ) soft-cap to a pre-reserve Option A1 marginal credit delta
+// given the owning Domain's aggregate (available + escrowed) EnergyCredit balance.
+func ClampToReciprocalReserve
+    pre_reserve_uj : u64
+    domain_balance_uj : i64
+    domain_balance_overflow_pos : bool
+yields u64
+    if pre_reserve_uj == 0u64 then
+        ret 0u64
+    end
+    let max_res_i64 = 72_000_000_000i64
+    if domain_balance_overflow_pos or (domain_balance_uj >= max_res_i64) then
+        ret 0u64
+    end
+    if domain_balance_uj >= 0i64 then
+        let reserve_rem = MaxReciprocalReserveUj() - domain_balance_uj.ToU64()
+        if reserve_rem < pre_reserve_uj then
+            ret reserve_rem
+        end
+    end
+    ret pre_reserve_uj
+end
 
 // Classifies an unsigned micro-Joule magnitude into SI display unit index:
 //   0 = uJ, 1 = mJ, 2 = J, 3 = kJ, 4 = MJ, 5 = GJ.
@@ -126,11 +333,28 @@ struct EnergyLedger
 has
     // Persona accounts
     acc_active : Array[16, u8]
+    acc_domain_id : Array[16, u32]
+    acc_domain_bound : Array[16, u8]
     acc_balance_uj : Array[16, i64]
     acc_escrowed_uj : Array[16, u64]
     acc_last_storage_seq : Array[16, u64]
     acc_last_compute_seq : Array[16, u64]
     acc_count : u32
+
+    // Domain-aggregated daily Option A1 storage + compute epoch accumulators (16 bounded Domain slots).
+    dom_active : Array[16, u8]
+    dom_id : Array[16, u32]
+    dom_epoch_day : Array[16, u64]
+    dom_epoch_base_uj : Array[16, u64]
+    dom_epoch_minted_uj : Array[16, u64]
+    dom_epoch_forfeited_uj : Array[16, u64]
+
+    // Bounded per-counterparty daily tallies (32 shared slots keyed by (host_dom, peer_dom),
+    // deterministically cleared for a host Domain whenever its epoch_day advances).
+    cp_host_dom : Array[32, u32]
+    cp_peer_dom : Array[32, u32]
+    cp_base_uj : Array[32, u64]
+    cp_minted_uj : Array[32, u64]
 
     // Global conservation tracking:
     //   sum(acc_balance_uj) + sum(acc_escrowed_uj) == total_initial_uj + total_reciprocal_minted_uj
@@ -171,6 +395,8 @@ has
             end
         end
         acc_active[idx] = 1u8
+        acc_domain_id[idx] = persona_id
+        acc_domain_bound[idx] = 0u8
         acc_balance_uj[idx] = initial_balance_uj
         acc_escrowed_uj[idx] = 0u64
         acc_last_storage_seq[idx] = 0u64
@@ -178,6 +404,306 @@ has
         acc_count = acc_count + 1u32
         total_initial_uj = total_initial_uj + initial_balance_uj
         ret PayOk()
+    end
+
+    // Associates a Persona account with an owning Domain once at initialization so all Personas
+    // in the same Domain share ONE unified daily Option A1 accumulator & 72 kJ reserve ceiling.
+    // Fails closed with ErrPayRevoked if the Persona is already bound to a different Domain, has
+    // earned reciprocal credit, or its current Domain already has an active epoch slot (blocks
+    // mid-day Domain-hopping cap bypasses!).
+    mut func SetAccountDomain
+        persona_id : u32
+        domain_id : u32
+    yields u16
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret ErrPayUnknownAccount()
+        end
+        let idx = persona_id.ToI32()
+        if acc_active[idx] == 0u8 then
+            ret ErrPayUnknownAccount()
+        end
+        if domain_id == 0u32 then
+            ret ErrPayInvalidAmount()
+        end
+        let cur_dom = acc_domain_id[idx]
+        if domain_id == cur_dom then
+            acc_domain_bound[idx] = 1u8
+            ret PayOk()
+        end
+        if acc_domain_bound[idx] == 1u8 then
+            ret ErrPayRevoked()
+        end
+        if (acc_last_storage_seq[idx] > 0u64) or (acc_last_compute_seq[idx] > 0u64) then
+            ret ErrPayRevoked()
+        end
+        var d : i32 = 0
+        while d < 16 do
+            if (dom_active[d] == 1u8) and (dom_id[d] == cur_dom) then
+                ret ErrPayRevoked()
+            end
+            d = d + 1
+        end
+        acc_domain_id[idx] = domain_id
+        acc_domain_bound[idx] = 1u8
+        ret PayOk()
+    end
+
+    func GetAccountDomain
+        persona_id : u32
+    yields u32
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret 0u32
+        end
+        ret acc_domain_id[persona_id.ToI32()]
+    end
+
+    func GetDomainEpochDay
+        domain_id : u32
+    yields u64
+        var d : i32 = 0
+        while d < 16 do
+            if (dom_active[d] == 1u8) and (dom_id[d] == domain_id) then
+                ret dom_epoch_day[d]
+            end
+            d = d + 1
+        end
+        ret 0u64
+    end
+
+    func GetDomainEpochBaseUj
+        domain_id : u32
+    yields u64
+        var d : i32 = 0
+        while d < 16 do
+            if (dom_active[d] == 1u8) and (dom_id[d] == domain_id) then
+                ret dom_epoch_base_uj[d]
+            end
+            d = d + 1
+        end
+        ret 0u64
+    end
+
+    func GetDomainEpochMintedUj
+        domain_id : u32
+    yields u64
+        var d : i32 = 0
+        while d < 16 do
+            if (dom_active[d] == 1u8) and (dom_id[d] == domain_id) then
+                ret dom_epoch_minted_uj[d]
+            end
+            d = d + 1
+        end
+        ret 0u64
+    end
+
+    func GetCounterpartyEpochMintedUj
+        domain_id : u32
+        counterparty_domain_id : u32
+    yields u64
+        var k : i32 = 0
+        while k < 32 do
+            if (cp_host_dom[k] == domain_id) and (cp_peer_dom[k] == counterparty_domain_id) then
+                ret cp_minted_uj[k]
+            end
+            k = k + 1
+        end
+        ret 0u64
+    end
+
+    // Read-only helper returning aggregate signed EnergyCredit balance (available + escrowed!)
+    // across all active Personas in `domain_id` and whether positive overflow occurred.
+    // Including acc_escrowed_uj closes the EscrowLock -> mint -> EscrowSettle(0) reserve-cap bypass!
+    func ComputeDomainAggregateBalance
+        domain_id : u32
+    yields (i64, bool)
+        var sum_bal : i64 = 0i64
+        var overflow_pos : bool = false
+        var i : i32 = 1
+        while i < 16 do
+            if (acc_active[i] == 1u8) and (acc_domain_id[i] == domain_id) then
+                let b = acc_balance_uj[i]
+                let (ok_add, next_sum) = CheckedAddI64I64(a = sum_bal, b = b)
+                if ok_add then
+                    sum_bal = next_sum
+                elsif b > 0i64 then
+                    overflow_pos = true
+                end
+                let esc = acc_escrowed_uj[i]
+                if esc > 0u64 then
+                    let (ok_esc, next_esc) = CheckedAddI64U64(base = sum_bal, delta = esc)
+                    if ok_esc then
+                        sum_bal = next_esc
+                    else
+                        overflow_pos = true
+                    end
+                end
+            end
+            i = i + 1
+        end
+        ret (sum_bal, overflow_pos)
+    end
+
+    // Evaluates the exact order-independent & split-independent Option A1 diversified state function:
+    //   F*(B) = min_{c in {0,1,2,3}} ( EvaluateReciprocalCurve(S_c) + c * MaxSingleCounterpartyCapUj() )
+    // over all active counterparty slots of `domain_id` on the current epoch day, substituting
+    // `(cand_slot, cand_new_base)` read-only BEFORE any state mutation (or `cand_slot = -1` for current state).
+    // Computes S_0..S_3 by finding the top-3 indices (top0, top1, top2) and summing remaining slots directly
+    // with AddSat (never subtracting from a saturated total!).
+    func EvaluateDomainDiversifiedCurveWithCandidate
+        domain_id : u32
+        cand_slot : i32
+        cand_new_base : u64
+        clear_domain_cp : bool
+    yields u64
+        let cap = MaxSingleCounterpartyCapUj()
+        if clear_domain_cp then
+            if cand_slot < 0 then
+                ret 0u64
+            end
+            let f_single = EvaluateReciprocalCurve(base_uj = cand_new_base)
+            if f_single > cap then
+                ret cap
+            end
+            ret f_single
+        end
+
+        // Pass 1: find top-3 largest counterparty base_uj indices for `domain_id` (O(1) bounded 32-slot scan).
+        var top0 : i32 = -1
+        var top1 : i32 = -1
+        var top2 : i32 = -1
+        var max0 : u64 = 0u64
+        var max1 : u64 = 0u64
+        var max2 : u64 = 0u64
+        var k : i32 = 0
+        while k < 32 do
+            var val : u64 = 0u64
+            var active : bool = false
+            if k == cand_slot then
+                val = cand_new_base
+                active = true
+            elsif cp_host_dom[k] == domain_id then
+                val = cp_base_uj[k]
+                active = true
+            end
+            if active then
+                if (top0 < 0) or (val >= max0) then
+                    top2 = top1
+                    max2 = max1
+                    top1 = top0
+                    max1 = max0
+                    top0 = k
+                    max0 = val
+                elsif (top1 < 0) or (val >= max1) then
+                    top2 = top1
+                    max2 = max1
+                    top1 = k
+                    max1 = val
+                elsif (top2 < 0) or (val >= max2) then
+                    top2 = k
+                    max2 = val
+                end
+            end
+            k = k + 1
+        end
+
+        // Pass 2: directly accumulate S_0, S_1, S_2, S_3 with AddSat excluding top0..top2!
+        var s0 : u64 = 0u64
+        var s1 : u64 = 0u64
+        var s2 : u64 = 0u64
+        var s3 : u64 = 0u64
+        var j : i32 = 0
+        while j < 32 do
+            var val : u64 = 0u64
+            var active : bool = false
+            if j == cand_slot then
+                val = cand_new_base
+                active = true
+            elsif cp_host_dom[j] == domain_id then
+                val = cp_base_uj[j]
+                active = true
+            end
+            if active then
+                s0 = s0.AddSat(other = val)
+                if j != top0 then
+                    s1 = s1.AddSat(other = val)
+                    if j != top1 then
+                        s2 = s2.AddSat(other = val)
+                        if j != top2 then
+                            s3 = s3.AddSat(other = val)
+                        end
+                    end
+                end
+            end
+            j = j + 1
+        end
+
+        let f0 = EvaluateReciprocalCurve(base_uj = s0)
+        let f1 = EvaluateReciprocalCurve(base_uj = s1) + cap
+        let f2 = EvaluateReciprocalCurve(base_uj = s2) + (cap * 2u64)
+        let f3 = EvaluateReciprocalCurve(base_uj = s3) + (cap * 3u64)
+
+        var best : u64 = f0
+        if f1 < best then
+            best = f1
+        end
+        if f2 < best then
+            best = f2
+        end
+        if f3 < best then
+            best = f3
+        end
+        ret best
+    end
+
+    func EvaluateDomainDiversifiedCurve
+        domain_id : u32
+    yields u64
+        ret self.EvaluateDomainDiversifiedCurveWithCandidate(
+            domain_id = domain_id,
+            cand_slot = -1,
+            cand_new_base = 0u64,
+            clear_domain_cp = false)
+    end
+
+    // Read-only pre-commit conservation verifier: guarantees CheckConservation() == true
+    // after updating acc_balance_uj[target_idx] = new_acc_bal and total_reciprocal_minted_uj = new_total_minted
+    // (catches total_initial_uj + new_total_minted and all i64 partial-sum overflows before mutation!).
+    func CanCommitConservationDelta
+        target_idx : i32
+        new_acc_bal : i64
+        new_total_minted : i64
+    yields bool
+        let (ok_rhs, rhs) = CheckedAddI64I64(a = total_initial_uj, b = new_total_minted)
+        if not ok_rhs then
+            ret false
+        end
+        var sum_bal : i64 = 0i64
+        var sum_esc : i64 = 0i64
+        var i : i32 = 1
+        while i < 16 do
+            if acc_active[i] == 1u8 then
+                var bal_i : i64 = acc_balance_uj[i]
+                if i == target_idx then
+                    bal_i = new_acc_bal
+                end
+                let (ok_b, nb) = CheckedAddI64I64(a = sum_bal, b = bal_i)
+                if not ok_b then
+                    ret false
+                end
+                sum_bal = nb
+                let (ok_e, ne) = CheckedAddI64U64(base = sum_esc, delta = acc_escrowed_uj[i])
+                if not ok_e then
+                    ret false
+                end
+                sum_esc = ne
+            end
+            i = i + 1
+        end
+        let (ok_lhs, lhs) = CheckedAddI64I64(a = sum_bal, b = sum_esc)
+        if not ok_lhs then
+            ret false
+        end
+        ret lhs == rhs
     end
 
     func GetBalanceUj
@@ -454,8 +980,390 @@ has
         ret PayOk()
     end
 
-    // Reciprocal system-set storage hosting credit (SPEC-HERMJOLLOS-MICROPAYMENTS Section 1: 4 uJ / KiB-hour).
-    // Strictly requires verified StorageReceipt signature & monotonically increasing replay-proof receipt_seq!
+    // Domain-scoped Option A1 reciprocal storage hosting credit (SPEC-GOV-STORAGE-ECONOMICS, R9-04):
+    //   - Rejects same-Domain / zero / reserved-synthetic counterparty with ErrStorageSelfReceiptRejected (0x8321).
+    //   - Rejects untrusted counterparties with ErrStorageUntrustedCounterparty (0x8320).
+    //   - Enforces verified receipt, monotonic receipt_seq, non-regressing epoch_day, and delta_base > 0.
+    //   - Evaluates exact order-independent & split-independent diversified state function F*(B) read-only
+    //     BEFORE any mutation, clamping against Domain aggregate (available + escrowed) 72 kJ reserve ceiling
+    //     and verifying exact CheckConservation() overflow safety atomically before commit!
+    mut func CreditStorageHostingForDomain
+        persona_id : u32
+        counterparty_domain_id : u32
+        counterparty_trusted : bool
+        epoch_day : u64
+        kib_hours : u64
+        receipt_seq : u64
+        receipt_hash : u64
+        receipt_verified : bool
+    yields (u16, u64)
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret (ErrPayUnknownAccount(), 0u64)
+        end
+        let idx = persona_id.ToI32()
+        if acc_active[idx] == 0u8 then
+            ret (ErrPayUnknownAccount(), 0u64)
+        end
+        let host_dom = acc_domain_id[idx]
+        if ((counterparty_domain_id == 0u32) or (counterparty_domain_id == host_dom)) or (counterparty_domain_id == LegacySyntheticCounterpartyDomainId()) then
+            ret (ErrStorageSelfReceiptRejected(), 0u64)
+        end
+        if not counterparty_trusted then
+            ret (ErrStorageUntrustedCounterparty(), 0u64)
+        end
+        if (not receipt_verified) or (receipt_hash == 0u64) then
+            ret (ErrInvalidVoucherSig(), 0u64)
+        end
+        if receipt_seq <= acc_last_storage_seq[idx] then
+            ret (ErrPayReceiptReplay(), 0u64)
+        end
+        if kib_hours == 0u64 then
+            ret (ErrPayInvalidAmount(), 0u64)
+        end
+        let delta_base_uj = kib_hours.MulSat(other = BaselineStorageRateUjPerKibHour())
+
+        // Phase 1 (Pure Read-Only): locate Domain slot, detect rollover, locate counterparty slot,
+        // evaluate F*(B') and check ALL error/overflow guards before mutating ANY state!
+        var dom_idx : i32 = -1
+        var dom_free : i32 = -1
+        var d : i32 = 0
+        while (d < 16) and (dom_idx < 0) do
+            if (dom_active[d] == 1u8) and (dom_id[d] == host_dom) then
+                dom_idx = d
+            elsif (dom_active[d] == 0u8) and (dom_free < 0) then
+                dom_free = d
+            end
+            d = d + 1
+        end
+        var is_new_dom : bool = false
+        var is_rollover : bool = false
+        var prev_dom_used : u64 = 0u64
+        var prev_dom_base : u64 = 0u64
+        if dom_idx >= 0 then
+            if epoch_day < dom_epoch_day[dom_idx] then
+                ret (ErrPayReceiptReplay(), 0u64)
+            end
+            if epoch_day > dom_epoch_day[dom_idx] then
+                is_rollover = true
+            else
+                prev_dom_used = dom_epoch_minted_uj[dom_idx].AddSat(other = dom_epoch_forfeited_uj[dom_idx])
+                prev_dom_base = dom_epoch_base_uj[dom_idx]
+            end
+        else
+            if dom_free < 0 then
+                ret (ErrPayTableFull(), 0u64)
+            end
+            dom_idx = dom_free
+            is_new_dom = true
+        end
+
+        // Locate counterparty slot read-only (on rollover, slots belonging to host_dom will be freed!).
+        var cp_slot : i32 = -1
+        var cp_free : i32 = -1
+        var prev_cp_base : u64 = 0u64
+        if is_rollover then
+            var kr : i32 = 0
+            while (kr < 32) and (cp_free < 0) do
+                if (cp_host_dom[kr] == 0u32) or (cp_host_dom[kr] == host_dom) then
+                    cp_free = kr
+                end
+                kr = kr + 1
+            end
+            if cp_free < 0 then
+                ret (ErrPayTableFull(), 0u64)
+            end
+            cp_slot = cp_free
+        else
+            var k : i32 = 0
+            while (k < 32) and (cp_slot < 0) do
+                if (cp_host_dom[k] == host_dom) and (cp_peer_dom[k] == counterparty_domain_id) then
+                    cp_slot = k
+                elsif (cp_host_dom[k] == 0u32) and (cp_free < 0) then
+                    cp_free = k
+                end
+                k = k + 1
+            end
+            if cp_slot >= 0 then
+                prev_cp_base = cp_base_uj[cp_slot]
+            else
+                if cp_free < 0 then
+                    ret (ErrPayTableFull(), 0u64)
+                end
+                cp_slot = cp_free
+            end
+        end
+
+        let (dom_bal, dom_bal_ovf) = self.ComputeDomainAggregateBalance(domain_id = host_dom)
+        if dom_bal_ovf or (dom_bal >= 72_000_000_000i64) then
+            acc_domain_bound[idx] = 1u8
+            acc_last_storage_seq[idx] = receipt_seq
+            ret (ErrStorageEpochCapReached(), 0u64)
+        end
+
+        let new_cp_base = prev_cp_base.AddSat(other = delta_base_uj)
+        let new_dom_base = prev_dom_base.AddSat(other = delta_base_uj)
+        let new_f = self.EvaluateDomainDiversifiedCurveWithCandidate(
+            domain_id = host_dom,
+            cand_slot = cp_slot,
+            cand_new_base = new_cp_base,
+            clear_domain_cp = is_rollover)
+        let pre_reserve = new_f.SubSat(other = prev_dom_used)
+        let credit_uj = ClampToReciprocalReserve(
+            pre_reserve_uj = pre_reserve,
+            domain_balance_uj = dom_bal,
+            domain_balance_overflow_pos = dom_bal_ovf)
+
+        var new_bal : i64 = acc_balance_uj[idx]
+        var new_tot : i64 = total_reciprocal_minted_uj
+        if credit_uj > 0u64 then
+            let (ok_bal, cand_bal) = CheckedAddI64U64(base = acc_balance_uj[idx], delta = credit_uj)
+            let (ok_tot, cand_tot) = CheckedAddI64U64(base = total_reciprocal_minted_uj, delta = credit_uj)
+            if (not ok_bal) or (not ok_tot) then
+                ret (ErrPayOverflow(), 0u64)
+            end
+            if not self.CanCommitConservationDelta(target_idx = idx, new_acc_bal = cand_bal, new_total_minted = cand_tot) then
+                ret (ErrPayOverflow(), 0u64)
+            end
+            new_bal = cand_bal
+            new_tot = cand_tot
+        end
+
+        // Phase 2 (Atomic Commit — all error/overflow/table-full checks already passed!):
+        if is_new_dom then
+            dom_active[dom_idx] = 1u8
+            dom_id[dom_idx] = host_dom
+            dom_epoch_day[dom_idx] = epoch_day
+            dom_epoch_base_uj[dom_idx] = 0u64
+            dom_epoch_minted_uj[dom_idx] = 0u64
+            dom_epoch_forfeited_uj[dom_idx] = 0u64
+        elsif is_rollover then
+            dom_epoch_day[dom_idx] = epoch_day
+            dom_epoch_base_uj[dom_idx] = 0u64
+            dom_epoch_minted_uj[dom_idx] = 0u64
+            dom_epoch_forfeited_uj[dom_idx] = 0u64
+            var clr : i32 = 0
+            while clr < 32 do
+                if cp_host_dom[clr] == host_dom then
+                    cp_host_dom[clr] = 0u32
+                    cp_peer_dom[clr] = 0u32
+                    cp_base_uj[clr] = 0u64
+                    cp_minted_uj[clr] = 0u64
+                end
+                clr = clr + 1
+            end
+        end
+
+        dom_epoch_base_uj[dom_idx] = new_dom_base
+        cp_host_dom[cp_slot] = host_dom
+        cp_peer_dom[cp_slot] = counterparty_domain_id
+        cp_base_uj[cp_slot] = new_cp_base
+        acc_domain_bound[idx] = 1u8
+        acc_last_storage_seq[idx] = receipt_seq
+
+        if credit_uj == 0u64 then
+            ret (ErrStorageEpochCapReached(), 0u64)
+        end
+
+        let forfeited = pre_reserve.SubSat(other = credit_uj)
+        dom_epoch_minted_uj[dom_idx] = dom_epoch_minted_uj[dom_idx].AddSat(other = credit_uj)
+        dom_epoch_forfeited_uj[dom_idx] = dom_epoch_forfeited_uj[dom_idx].AddSat(other = forfeited)
+        cp_minted_uj[cp_slot] = cp_minted_uj[cp_slot].AddSat(other = credit_uj)
+        acc_balance_uj[idx] = new_bal
+        total_reciprocal_minted_uj = new_tot
+        ret (PayOk(), credit_uj)
+    end
+
+    // Domain-scoped Option A1 reciprocal compute hosting credit (SPEC-GOV-STORAGE-ECONOMICS, R9-04):
+    // Shares the EXACT SAME order-independent F*(B) Domain state function, 25% counterparty diversity cap,
+    // and 72 kJ (available + escrowed) reserve ceiling with CreditStorageHostingForDomain.
+    mut func CreditComputeWorkForDomain
+        persona_id : u32
+        counterparty_domain_id : u32
+        counterparty_trusted : bool
+        epoch_day : u64
+        rewrite_steps : u64
+        receipt_seq : u64
+        receipt_hash : u64
+        receipt_verified : bool
+    yields (u16, u64)
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret (ErrPayUnknownAccount(), 0u64)
+        end
+        let idx = persona_id.ToI32()
+        if acc_active[idx] == 0u8 then
+            ret (ErrPayUnknownAccount(), 0u64)
+        end
+        let host_dom = acc_domain_id[idx]
+        if ((counterparty_domain_id == 0u32) or (counterparty_domain_id == host_dom)) or (counterparty_domain_id == LegacySyntheticCounterpartyDomainId()) then
+            ret (ErrStorageSelfReceiptRejected(), 0u64)
+        end
+        if not counterparty_trusted then
+            ret (ErrStorageUntrustedCounterparty(), 0u64)
+        end
+        if (not receipt_verified) or (receipt_hash == 0u64) then
+            ret (ErrInvalidVoucherSig(), 0u64)
+        end
+        if receipt_seq <= acc_last_compute_seq[idx] then
+            ret (ErrPayReceiptReplay(), 0u64)
+        end
+        let delta_base_uj = rewrite_steps / 200u64
+        if delta_base_uj == 0u64 then
+            ret (ErrPayInvalidAmount(), 0u64)
+        end
+
+        // Phase 1 (Pure Read-Only): locate Domain slot, detect rollover, locate counterparty slot,
+        // evaluate F*(B') and check ALL error/overflow guards before mutating ANY state!
+        var dom_idx : i32 = -1
+        var dom_free : i32 = -1
+        var d : i32 = 0
+        while (d < 16) and (dom_idx < 0) do
+            if (dom_active[d] == 1u8) and (dom_id[d] == host_dom) then
+                dom_idx = d
+            elsif (dom_active[d] == 0u8) and (dom_free < 0) then
+                dom_free = d
+            end
+            d = d + 1
+        end
+        var is_new_dom : bool = false
+        var is_rollover : bool = false
+        var prev_dom_used : u64 = 0u64
+        var prev_dom_base : u64 = 0u64
+        if dom_idx >= 0 then
+            if epoch_day < dom_epoch_day[dom_idx] then
+                ret (ErrPayReceiptReplay(), 0u64)
+            end
+            if epoch_day > dom_epoch_day[dom_idx] then
+                is_rollover = true
+            else
+                prev_dom_used = dom_epoch_minted_uj[dom_idx].AddSat(other = dom_epoch_forfeited_uj[dom_idx])
+                prev_dom_base = dom_epoch_base_uj[dom_idx]
+            end
+        else
+            if dom_free < 0 then
+                ret (ErrPayTableFull(), 0u64)
+            end
+            dom_idx = dom_free
+            is_new_dom = true
+        end
+
+        var cp_slot : i32 = -1
+        var cp_free : i32 = -1
+        var prev_cp_base : u64 = 0u64
+        if is_rollover then
+            var kr : i32 = 0
+            while (kr < 32) and (cp_free < 0) do
+                if (cp_host_dom[kr] == 0u32) or (cp_host_dom[kr] == host_dom) then
+                    cp_free = kr
+                end
+                kr = kr + 1
+            end
+            if cp_free < 0 then
+                ret (ErrPayTableFull(), 0u64)
+            end
+            cp_slot = cp_free
+        else
+            var k : i32 = 0
+            while (k < 32) and (cp_slot < 0) do
+                if (cp_host_dom[k] == host_dom) and (cp_peer_dom[k] == counterparty_domain_id) then
+                    cp_slot = k
+                elsif (cp_host_dom[k] == 0u32) and (cp_free < 0) then
+                    cp_free = k
+                end
+                k = k + 1
+            end
+            if cp_slot >= 0 then
+                prev_cp_base = cp_base_uj[cp_slot]
+            else
+                if cp_free < 0 then
+                    ret (ErrPayTableFull(), 0u64)
+                end
+                cp_slot = cp_free
+            end
+        end
+
+        let (dom_bal, dom_bal_ovf) = self.ComputeDomainAggregateBalance(domain_id = host_dom)
+        if dom_bal_ovf or (dom_bal >= 72_000_000_000i64) then
+            acc_domain_bound[idx] = 1u8
+            acc_last_compute_seq[idx] = receipt_seq
+            ret (ErrStorageEpochCapReached(), 0u64)
+        end
+
+        let new_cp_base = prev_cp_base.AddSat(other = delta_base_uj)
+        let new_dom_base = prev_dom_base.AddSat(other = delta_base_uj)
+        let new_f = self.EvaluateDomainDiversifiedCurveWithCandidate(
+            domain_id = host_dom,
+            cand_slot = cp_slot,
+            cand_new_base = new_cp_base,
+            clear_domain_cp = is_rollover)
+        let pre_reserve = new_f.SubSat(other = prev_dom_used)
+        let credit_uj = ClampToReciprocalReserve(
+            pre_reserve_uj = pre_reserve,
+            domain_balance_uj = dom_bal,
+            domain_balance_overflow_pos = dom_bal_ovf)
+
+        var new_bal : i64 = acc_balance_uj[idx]
+        var new_tot : i64 = total_reciprocal_minted_uj
+        if credit_uj > 0u64 then
+            let (ok_bal, cand_bal) = CheckedAddI64U64(base = acc_balance_uj[idx], delta = credit_uj)
+            let (ok_tot, cand_tot) = CheckedAddI64U64(base = total_reciprocal_minted_uj, delta = credit_uj)
+            if (not ok_bal) or (not ok_tot) then
+                ret (ErrPayOverflow(), 0u64)
+            end
+            if not self.CanCommitConservationDelta(target_idx = idx, new_acc_bal = cand_bal, new_total_minted = cand_tot) then
+                ret (ErrPayOverflow(), 0u64)
+            end
+            new_bal = cand_bal
+            new_tot = cand_tot
+        end
+
+        // Phase 2 (Atomic Commit — all error/overflow/table-full checks already passed!):
+        if is_new_dom then
+            dom_active[dom_idx] = 1u8
+            dom_id[dom_idx] = host_dom
+            dom_epoch_day[dom_idx] = epoch_day
+            dom_epoch_base_uj[dom_idx] = 0u64
+            dom_epoch_minted_uj[dom_idx] = 0u64
+            dom_epoch_forfeited_uj[dom_idx] = 0u64
+        elsif is_rollover then
+            dom_epoch_day[dom_idx] = epoch_day
+            dom_epoch_base_uj[dom_idx] = 0u64
+            dom_epoch_minted_uj[dom_idx] = 0u64
+            dom_epoch_forfeited_uj[dom_idx] = 0u64
+            var clr : i32 = 0
+            while clr < 32 do
+                if cp_host_dom[clr] == host_dom then
+                    cp_host_dom[clr] = 0u32
+                    cp_peer_dom[clr] = 0u32
+                    cp_base_uj[clr] = 0u64
+                    cp_minted_uj[clr] = 0u64
+                end
+                clr = clr + 1
+            end
+        end
+
+        dom_epoch_base_uj[dom_idx] = new_dom_base
+        cp_host_dom[cp_slot] = host_dom
+        cp_peer_dom[cp_slot] = counterparty_domain_id
+        cp_base_uj[cp_slot] = new_cp_base
+        acc_domain_bound[idx] = 1u8
+        acc_last_compute_seq[idx] = receipt_seq
+
+        if credit_uj == 0u64 then
+            ret (ErrStorageEpochCapReached(), 0u64)
+        end
+
+        let forfeited = pre_reserve.SubSat(other = credit_uj)
+        dom_epoch_minted_uj[dom_idx] = dom_epoch_minted_uj[dom_idx].AddSat(other = credit_uj)
+        dom_epoch_forfeited_uj[dom_idx] = dom_epoch_forfeited_uj[dom_idx].AddSat(other = forfeited)
+        cp_minted_uj[cp_slot] = cp_minted_uj[cp_slot].AddSat(other = credit_uj)
+        acc_balance_uj[idx] = new_bal
+        total_reciprocal_minted_uj = new_tot
+        ret (PayOk(), credit_uj)
+    end
+
+    // Legacy-signature reciprocal storage hosting credit routed through the exact F*(B) Option A1
+    // diversified state function under dedicated synthetic counterparty ID 0xFFFF_FFFF (strictly capped
+    // at <= 200_000_000 uJ / 25% R_cap and rejecting any mixing with ForDomain epoch_day > 0!).
     mut func CreditStorageHosting
         persona_id : u32
         kib_hours : u64
@@ -463,37 +1371,144 @@ has
         receipt_hash : u64
         receipt_verified : bool
     yields (u16, u64)
-        if ((persona_id == 0u32) or (persona_id >= 16u32)) or (acc_active[persona_id.ToI32()] == 0u8) then
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret (ErrPayUnknownAccount(), 0u64)
+        end
+        let idx = persona_id.ToI32()
+        if acc_active[idx] == 0u8 then
             ret (ErrPayUnknownAccount(), 0u64)
         end
         if (not receipt_verified) or (receipt_hash == 0u64) then
             ret (ErrInvalidVoucherSig(), 0u64)
         end
-        let idx = persona_id.ToI32()
         if receipt_seq <= acc_last_storage_seq[idx] then
             ret (ErrPayReceiptReplay(), 0u64)
         end
         if kib_hours == 0u64 then
             ret (ErrPayInvalidAmount(), 0u64)
         end
-        let max_kib = 9_223_372_036_854_775_807u64 / BaselineStorageRateUjPerKibHour()
-        if kib_hours > max_kib then
-            ret (ErrPayOverflow(), 0u64)
+        let delta_base_uj = kib_hours.MulSat(other = BaselineStorageRateUjPerKibHour())
+        let host_dom = acc_domain_id[idx]
+        let synth_cp = LegacySyntheticCounterpartyDomainId()
+
+        // Phase 1 (Pure Read-Only): reject mixing with ForDomain epoch_day > 0 and check all guards first!
+        var dom_idx : i32 = -1
+        var dom_free : i32 = -1
+        var d : i32 = 0
+        while (d < 16) and (dom_idx < 0) do
+            if (dom_active[d] == 1u8) and (dom_id[d] == host_dom) then
+                dom_idx = d
+            elsif (dom_active[d] == 0u8) and (dom_free < 0) then
+                dom_free = d
+            end
+            d = d + 1
         end
-        let credit_uj = kib_hours * BaselineStorageRateUjPerKibHour()
-        let (ok_bal, new_bal) = CheckedAddI64U64(base = acc_balance_uj[idx], delta = credit_uj)
-        let (ok_tot, new_tot) = CheckedAddI64U64(base = total_reciprocal_minted_uj, delta = credit_uj)
-        if (not ok_bal) or (not ok_tot) then
-            ret (ErrPayOverflow(), 0u64)
+        var is_new_dom : bool = false
+        var prev_dom_used : u64 = 0u64
+        var prev_dom_base : u64 = 0u64
+        if dom_idx >= 0 then
+            if dom_epoch_day[dom_idx] > 0u64 then
+                ret (ErrPayReceiptReplay(), 0u64)
+            end
+            prev_dom_used = dom_epoch_minted_uj[dom_idx].AddSat(other = dom_epoch_forfeited_uj[dom_idx])
+            prev_dom_base = dom_epoch_base_uj[dom_idx]
+        else
+            if dom_free < 0 then
+                ret (ErrPayTableFull(), 0u64)
+            end
+            dom_idx = dom_free
+            is_new_dom = true
         end
+
+        var cp_slot : i32 = -1
+        var cp_free : i32 = -1
+        var k : i32 = 0
+        while (k < 32) and (cp_slot < 0) do
+            if (cp_host_dom[k] == host_dom) and (cp_peer_dom[k] == synth_cp) then
+                cp_slot = k
+            elsif (cp_host_dom[k] == 0u32) and (cp_free < 0) then
+                cp_free = k
+            end
+            k = k + 1
+        end
+        var prev_cp_base : u64 = 0u64
+        if cp_slot >= 0 then
+            prev_cp_base = cp_base_uj[cp_slot]
+        else
+            if cp_free < 0 then
+                ret (ErrPayTableFull(), 0u64)
+            end
+            cp_slot = cp_free
+        end
+
+        let (dom_bal, dom_bal_ovf) = self.ComputeDomainAggregateBalance(domain_id = host_dom)
+        if dom_bal_ovf or (dom_bal >= 72_000_000_000i64) then
+            acc_domain_bound[idx] = 1u8
+            acc_last_storage_seq[idx] = receipt_seq
+            ret (ErrStorageEpochCapReached(), 0u64)
+        end
+
+        let new_cp_base = prev_cp_base.AddSat(other = delta_base_uj)
+        let new_dom_base = prev_dom_base.AddSat(other = delta_base_uj)
+        let new_f = self.EvaluateDomainDiversifiedCurveWithCandidate(
+            domain_id = host_dom,
+            cand_slot = cp_slot,
+            cand_new_base = new_cp_base,
+            clear_domain_cp = false)
+        let pre_reserve = new_f.SubSat(other = prev_dom_used)
+        let credit_uj = ClampToReciprocalReserve(
+            pre_reserve_uj = pre_reserve,
+            domain_balance_uj = dom_bal,
+            domain_balance_overflow_pos = dom_bal_ovf)
+
+        var new_bal : i64 = acc_balance_uj[idx]
+        var new_tot : i64 = total_reciprocal_minted_uj
+        if credit_uj > 0u64 then
+            let (ok_bal, cand_bal) = CheckedAddI64U64(base = acc_balance_uj[idx], delta = credit_uj)
+            let (ok_tot, cand_tot) = CheckedAddI64U64(base = total_reciprocal_minted_uj, delta = credit_uj)
+            if (not ok_bal) or (not ok_tot) then
+                ret (ErrPayOverflow(), 0u64)
+            end
+            if not self.CanCommitConservationDelta(target_idx = idx, new_acc_bal = cand_bal, new_total_minted = cand_tot) then
+                ret (ErrPayOverflow(), 0u64)
+            end
+            new_bal = cand_bal
+            new_tot = cand_tot
+        end
+
+        // Phase 2 (Atomic Commit):
+        if is_new_dom then
+            dom_active[dom_idx] = 1u8
+            dom_id[dom_idx] = host_dom
+            dom_epoch_day[dom_idx] = 0u64
+            dom_epoch_base_uj[dom_idx] = 0u64
+            dom_epoch_minted_uj[dom_idx] = 0u64
+            dom_epoch_forfeited_uj[dom_idx] = 0u64
+        end
+
+        dom_epoch_base_uj[dom_idx] = new_dom_base
+        cp_host_dom[cp_slot] = host_dom
+        cp_peer_dom[cp_slot] = synth_cp
+        cp_base_uj[cp_slot] = new_cp_base
+        acc_domain_bound[idx] = 1u8
         acc_last_storage_seq[idx] = receipt_seq
+
+        if credit_uj == 0u64 then
+            ret (ErrStorageEpochCapReached(), 0u64)
+        end
+
+        let forfeited = pre_reserve.SubSat(other = credit_uj)
+        dom_epoch_minted_uj[dom_idx] = dom_epoch_minted_uj[dom_idx].AddSat(other = credit_uj)
+        dom_epoch_forfeited_uj[dom_idx] = dom_epoch_forfeited_uj[dom_idx].AddSat(other = forfeited)
+        cp_minted_uj[cp_slot] = cp_minted_uj[cp_slot].AddSat(other = credit_uj)
         acc_balance_uj[idx] = new_bal
         total_reciprocal_minted_uj = new_tot
         ret (PayOk(), credit_uj)
     end
 
-    // Reciprocal system-set compute work credit (SPEC-HERMJOLLOS-MICROPAYMENTS Section 1: 5 mJ = 5_000 uJ per 1M steps).
-    // Strictly requires verified ExecutionReceipt & replay-proof monotonic receipt_seq!
+    // Legacy-signature reciprocal compute work credit routed through the exact F*(B) Option A1
+    // diversified state function under dedicated synthetic counterparty ID 0xFFFF_FFFF (strictly capped
+    // at <= 200_000_000 uJ / 25% R_cap and rejecting any mixing with ForDomain epoch_day > 0!).
     mut func CreditComputeWork
         persona_id : u32
         rewrite_steps : u64
@@ -501,27 +1516,137 @@ has
         receipt_hash : u64
         receipt_verified : bool
     yields (u16, u64)
-        if ((persona_id == 0u32) or (persona_id >= 16u32)) or (acc_active[persona_id.ToI32()] == 0u8) then
+        if (persona_id == 0u32) or (persona_id >= 16u32) then
+            ret (ErrPayUnknownAccount(), 0u64)
+        end
+        let idx = persona_id.ToI32()
+        if acc_active[idx] == 0u8 then
             ret (ErrPayUnknownAccount(), 0u64)
         end
         if (not receipt_verified) or (receipt_hash == 0u64) then
             ret (ErrInvalidVoucherSig(), 0u64)
         end
-        let idx = persona_id.ToI32()
         if receipt_seq <= acc_last_compute_seq[idx] then
             ret (ErrPayReceiptReplay(), 0u64)
         end
         // Integer micro-Joule rate: 5_000 uJ / 1_000_000 steps = 1 uJ per 200 rewrite steps.
-        let credit_uj = rewrite_steps / 200u64
-        if credit_uj == 0u64 then
+        let delta_base_uj = rewrite_steps / 200u64
+        if delta_base_uj == 0u64 then
             ret (ErrPayInvalidAmount(), 0u64)
         end
-        let (ok_bal, new_bal) = CheckedAddI64U64(base = acc_balance_uj[idx], delta = credit_uj)
-        let (ok_tot, new_tot) = CheckedAddI64U64(base = total_reciprocal_minted_uj, delta = credit_uj)
-        if (not ok_bal) or (not ok_tot) then
-            ret (ErrPayOverflow(), 0u64)
+        let host_dom = acc_domain_id[idx]
+        let synth_cp = LegacySyntheticCounterpartyDomainId()
+
+        // Phase 1 (Pure Read-Only):
+        var dom_idx : i32 = -1
+        var dom_free : i32 = -1
+        var d : i32 = 0
+        while (d < 16) and (dom_idx < 0) do
+            if (dom_active[d] == 1u8) and (dom_id[d] == host_dom) then
+                dom_idx = d
+            elsif (dom_active[d] == 0u8) and (dom_free < 0) then
+                dom_free = d
+            end
+            d = d + 1
         end
+        var is_new_dom : bool = false
+        var prev_dom_used : u64 = 0u64
+        var prev_dom_base : u64 = 0u64
+        if dom_idx >= 0 then
+            if dom_epoch_day[dom_idx] > 0u64 then
+                ret (ErrPayReceiptReplay(), 0u64)
+            end
+            prev_dom_used = dom_epoch_minted_uj[dom_idx].AddSat(other = dom_epoch_forfeited_uj[dom_idx])
+            prev_dom_base = dom_epoch_base_uj[dom_idx]
+        else
+            if dom_free < 0 then
+                ret (ErrPayTableFull(), 0u64)
+            end
+            dom_idx = dom_free
+            is_new_dom = true
+        end
+
+        var cp_slot : i32 = -1
+        var cp_free : i32 = -1
+        var k : i32 = 0
+        while (k < 32) and (cp_slot < 0) do
+            if (cp_host_dom[k] == host_dom) and (cp_peer_dom[k] == synth_cp) then
+                cp_slot = k
+            elsif (cp_host_dom[k] == 0u32) and (cp_free < 0) then
+                cp_free = k
+            end
+            k = k + 1
+        end
+        var prev_cp_base : u64 = 0u64
+        if cp_slot >= 0 then
+            prev_cp_base = cp_base_uj[cp_slot]
+        else
+            if cp_free < 0 then
+                ret (ErrPayTableFull(), 0u64)
+            end
+            cp_slot = cp_free
+        end
+
+        let (dom_bal, dom_bal_ovf) = self.ComputeDomainAggregateBalance(domain_id = host_dom)
+        if dom_bal_ovf or (dom_bal >= 72_000_000_000i64) then
+            acc_domain_bound[idx] = 1u8
+            acc_last_compute_seq[idx] = receipt_seq
+            ret (ErrStorageEpochCapReached(), 0u64)
+        end
+
+        let new_cp_base = prev_cp_base.AddSat(other = delta_base_uj)
+        let new_dom_base = prev_dom_base.AddSat(other = delta_base_uj)
+        let new_f = self.EvaluateDomainDiversifiedCurveWithCandidate(
+            domain_id = host_dom,
+            cand_slot = cp_slot,
+            cand_new_base = new_cp_base,
+            clear_domain_cp = false)
+        let pre_reserve = new_f.SubSat(other = prev_dom_used)
+        let credit_uj = ClampToReciprocalReserve(
+            pre_reserve_uj = pre_reserve,
+            domain_balance_uj = dom_bal,
+            domain_balance_overflow_pos = dom_bal_ovf)
+
+        var new_bal : i64 = acc_balance_uj[idx]
+        var new_tot : i64 = total_reciprocal_minted_uj
+        if credit_uj > 0u64 then
+            let (ok_bal, cand_bal) = CheckedAddI64U64(base = acc_balance_uj[idx], delta = credit_uj)
+            let (ok_tot, cand_tot) = CheckedAddI64U64(base = total_reciprocal_minted_uj, delta = credit_uj)
+            if (not ok_bal) or (not ok_tot) then
+                ret (ErrPayOverflow(), 0u64)
+            end
+            if not self.CanCommitConservationDelta(target_idx = idx, new_acc_bal = cand_bal, new_total_minted = cand_tot) then
+                ret (ErrPayOverflow(), 0u64)
+            end
+            new_bal = cand_bal
+            new_tot = cand_tot
+        end
+
+        // Phase 2 (Atomic Commit):
+        if is_new_dom then
+            dom_active[dom_idx] = 1u8
+            dom_id[dom_idx] = host_dom
+            dom_epoch_day[dom_idx] = 0u64
+            dom_epoch_base_uj[dom_idx] = 0u64
+            dom_epoch_minted_uj[dom_idx] = 0u64
+            dom_epoch_forfeited_uj[dom_idx] = 0u64
+        end
+
+        dom_epoch_base_uj[dom_idx] = new_dom_base
+        cp_host_dom[cp_slot] = host_dom
+        cp_peer_dom[cp_slot] = synth_cp
+        cp_base_uj[cp_slot] = new_cp_base
+        acc_domain_bound[idx] = 1u8
         acc_last_compute_seq[idx] = receipt_seq
+
+        if credit_uj == 0u64 then
+            ret (ErrStorageEpochCapReached(), 0u64)
+        end
+
+        let forfeited = pre_reserve.SubSat(other = credit_uj)
+        dom_epoch_minted_uj[dom_idx] = dom_epoch_minted_uj[dom_idx].AddSat(other = credit_uj)
+        dom_epoch_forfeited_uj[dom_idx] = dom_epoch_forfeited_uj[dom_idx].AddSat(other = forfeited)
+        cp_minted_uj[cp_slot] = cp_minted_uj[cp_slot].AddSat(other = credit_uj)
         acc_balance_uj[idx] = new_bal
         total_reciprocal_minted_uj = new_tot
         ret (PayOk(), credit_uj)
@@ -560,11 +1685,23 @@ end
 func NewEnergyLedger yields mut EnergyLedger
     ret mut EnergyLedger with
         acc_active = mut [0u8; 16]
+        acc_domain_id = mut [0u32; 16]
+        acc_domain_bound = mut [0u8; 16]
         acc_balance_uj = mut [0i64; 16]
         acc_escrowed_uj = mut [0u64; 16]
         acc_last_storage_seq = mut [0u64; 16]
         acc_last_compute_seq = mut [0u64; 16]
         acc_count = 0u32
+        dom_active = mut [0u8; 16]
+        dom_id = mut [0u32; 16]
+        dom_epoch_day = mut [0u64; 16]
+        dom_epoch_base_uj = mut [0u64; 16]
+        dom_epoch_minted_uj = mut [0u64; 16]
+        dom_epoch_forfeited_uj = mut [0u64; 16]
+        cp_host_dom = mut [0u32; 32]
+        cp_peer_dom = mut [0u32; 32]
+        cp_base_uj = mut [0u64; 32]
+        cp_minted_uj = mut [0u64; 32]
         total_initial_uj = 0i64
         total_reciprocal_minted_uj = 0i64
         total_transfers = 0u64

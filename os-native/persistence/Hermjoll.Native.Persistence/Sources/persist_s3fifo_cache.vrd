@@ -176,6 +176,97 @@ has
         ret 0u16
     end
 
+    // Unconditional zero-penalty local UnpinAndEvict (SPEC-GOV-STORAGE-ECONOMICS Section 4.3):
+    // immediately removes `key` from PinSet and evicts it from Small/Main and T0..T3 counters,
+    // reclaiming its slot and bytes without pushing it to the Ghost ring.
+    // Returns (status, freed_bytes).
+    mut func UnpinAndEvict
+        key : u64
+    yields (u16, u32)
+        let idx = self.FindSlot(key = key)
+        if idx < 0 then
+            ret (0x82C7u16, 0u32)
+        end
+        let sz = sizes[idx]
+        let old_q = queues[idx]
+        let old_t = tiers[idx]
+        if pinned[idx] == 1u8 then
+            if pinned_bytes >= sz then
+                pinned_bytes = pinned_bytes - sz
+            else
+                pinned_bytes = 0u32
+            end
+        end
+        if (old_t == 0u8) and (t0_bytes >= sz) then
+            t0_bytes = t0_bytes - sz
+        elsif (old_t == 1u8) and (t1_bytes >= sz) then
+            t1_bytes = t1_bytes - sz
+        elsif (old_t == 2u8) and (t2_bytes >= sz) then
+            t2_bytes = t2_bytes - sz
+        elsif (old_t == 3u8) and (t3_bytes >= sz) then
+            t3_bytes = t3_bytes - sz
+        end
+        if total_bytes >= sz then
+            total_bytes = total_bytes - sz
+        else
+            total_bytes = 0u32
+        end
+        if old_q == 1u8 then
+            if small_bytes >= sz then
+                small_bytes = small_bytes - sz
+            else
+                small_bytes = 0u32
+            end
+            let orig_s = small_len
+            var s_step : i32 = 0
+            while s_step < orig_s do
+                let sh = small_head
+                let cur = small_ring[sh]
+                small_head = (sh + 1) % 16
+                small_len = small_len - 1
+                if cur != idx then
+                    let st = small_tail
+                    small_ring[st] = cur
+                    small_tail = (st + 1) % 16
+                    small_len = small_len + 1
+                end
+                s_step = s_step + 1
+            end
+        elsif old_q == 2u8 then
+            if main_bytes >= sz then
+                main_bytes = main_bytes - sz
+            else
+                main_bytes = 0u32
+            end
+            let orig_m = main_len
+            var m_step : i32 = 0
+            while m_step < orig_m do
+                let mh = main_head
+                let cur = main_ring[mh]
+                main_head = (mh + 1) % 16
+                main_len = main_len - 1
+                if cur != idx then
+                    let mt = main_tail
+                    main_ring[mt] = cur
+                    main_tail = (mt + 1) % 16
+                    main_len = main_len + 1
+                end
+                m_step = m_step + 1
+            end
+        end
+        occupied[idx] = 0u8
+        keys[idx] = 0u64
+        sizes[idx] = 0u32
+        kinds[idx] = 0u8
+        queues[idx] = 0u8
+        freqs[idx] = 0u8
+        pinned[idx] = 0u8
+        dirty[idx] = 0u8
+        tiers[idx] = 0u8
+        evictions = evictions.AddWrap(other = 1u64)
+        ret (0u16, sz)
+    end
+
     // Promotes or demotes a cached block across storage tiers T0..T3.
     // Prevents demoting a dirty pinned T1 block without flushing to T2 first!
     mut func TransitionTier

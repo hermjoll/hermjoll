@@ -37,7 +37,9 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
     public const int MaxBroadcastOpaquePayloadBytes = 1200;
     public const double MaxInitialPeerBurstBytes = 32_768.0;
     public const int MaxConcurrentMetricsClients = 16;
+    public const int MaxAdvisoryRateLimitEntries = 4096;
     public static readonly TimeSpan MetricsClientTimeout = TimeSpan.FromSeconds(2);
+    public static readonly TimeSpan DefaultEpochAdvisoryCooldown = TimeSpan.FromSeconds(1);
 
     private enum TouchResult
     {
@@ -173,12 +175,16 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
 
     private readonly ConcurrentDictionary<ulong, PeerEntry> _peers = new();
     private readonly Lock _peerCapLock = new();
+    private readonly Dictionary<IPEndPoint, long> _advisoryLastSentTicks = new();
+    private readonly Lock _advisoryLock = new();
+    private long _advisoryEarliestActiveTicks = long.MaxValue;
     private readonly SemaphoreSlim _metricsClientSlots = new(MaxConcurrentMetricsClients, MaxConcurrentMetricsClients);
     private int _activePeerCount;
     private readonly double _peerBytesPerSecond;
     private readonly double _peerBurstBytes;
     private readonly double _initialPeerBurstBytes;
     private readonly long _peerTtlStopwatchTicks;
+    private long _epochAdvisoryCooldownTicks = (long)(DefaultEpochAdvisoryCooldown.TotalSeconds * Stopwatch.Frequency);
     private readonly CancellationTokenSource _cts = new();
 
     private UdpClient? _primaryUdp;
@@ -205,6 +211,16 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
     public FlipRelayOptions Options { get; }
 
     public FlipRelayMetrics Metrics { get; }
+
+    public TimeSpan EpochAdvisoryCooldown
+    {
+        get => TimeSpan.FromSeconds((double)Volatile.Read(ref _epochAdvisoryCooldownTicks) / Stopwatch.Frequency);
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(value, TimeSpan.Zero);
+            Volatile.Write(ref _epochAdvisoryCooldownTicks, Math.Max(1L, (long)(value.TotalSeconds * Stopwatch.Frequency)));
+        }
+    }
 
     public int ActivePeerCount => Volatile.Read(ref _activePeerCount);
 
@@ -314,7 +330,7 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
         switch (kind)
         {
             case UdpRelayMessageKind.Keepalive:
-                HandleKeepalive(span, normalizedRemote, socketSlot, now);
+                HandleKeepalive(span, normalizedRemote, socketSlot, sendCallback, now);
                 break;
 
             case UdpRelayMessageKind.EndpointObserve:
@@ -371,11 +387,137 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
         return ValueTask.CompletedTask;
     }
 
-    private void HandleKeepalive(ReadOnlySpan<byte> span, IPEndPoint remoteEndPoint, int socketSlot, long nowTicks)
+    private bool CheckNetworkDomainOrAdvise(
+        uint packetNetworkId,
+        uint packetNetworkEpoch,
+        IPEndPoint remoteEndPoint,
+        int socketSlot,
+        Action<byte[], IPEndPoint, int> sendCallback,
+        long nowTicks)
+    {
+        if (packetNetworkId == Options.NetworkId && packetNetworkEpoch == Options.NetworkEpoch)
+        {
+            return true;
+        }
+
+        Metrics.RecordEpochMismatchDrop();
+
+        var reason = packetNetworkId != Options.NetworkId
+            ? UdpRelayProtocol.ReasonNetworkIdMismatch
+            : UdpRelayProtocol.ReasonNetworkEpochMismatch;
+        var flags = Options.HasSunsetNotice
+            ? UdpRelayProtocol.AdvisoryFlagHasSunsetNotice
+            : (ushort)0;
+
+        var shouldAdvise = false;
+        var cooldownTicks = Volatile.Read(ref _epochAdvisoryCooldownTicks);
+        lock (_advisoryLock)
+        {
+            if (_advisoryLastSentTicks.TryGetValue(remoteEndPoint, out var lastTicks))
+            {
+                if (nowTicks >= lastTicks && nowTicks - lastTicks >= cooldownTicks)
+                {
+                    _advisoryLastSentTicks[remoteEndPoint] = nowTicks;
+                    if (_advisoryLastSentTicks.Count == 1)
+                    {
+                        _advisoryEarliestActiveTicks = nowTicks;
+                    }
+
+                    shouldAdvise = true;
+                }
+            }
+            else
+            {
+                if (_advisoryLastSentTicks.Count >= MaxAdvisoryRateLimitEntries)
+                {
+                    // O(1) fail-closed fast-path under spoofed-source saturation when no entry has expired yet!
+                    // NEVER evicts unexpired entries; only prunes expired ones once cooldownTicks has elapsed.
+                    if (nowTicks < _advisoryEarliestActiveTicks
+                        || nowTicks - _advisoryEarliestActiveTicks < cooldownTicks)
+                    {
+                        shouldAdvise = false;
+                    }
+                    else
+                    {
+                        PruneExpiredAdvisoryTrackersLocked(nowTicks, cooldownTicks);
+                        if (_advisoryLastSentTicks.Count < MaxAdvisoryRateLimitEntries)
+                        {
+                            _advisoryLastSentTicks[remoteEndPoint] = nowTicks;
+                            if (nowTicks < _advisoryEarliestActiveTicks)
+                            {
+                                _advisoryEarliestActiveTicks = nowTicks;
+                            }
+
+                            shouldAdvise = true;
+                        }
+                    }
+                }
+                else
+                {
+                    _advisoryLastSentTicks[remoteEndPoint] = nowTicks;
+                    if (nowTicks < _advisoryEarliestActiveTicks)
+                    {
+                        _advisoryEarliestActiveTicks = nowTicks;
+                    }
+
+                    shouldAdvise = true;
+                }
+            }
+        }
+
+        if (shouldAdvise)
+        {
+            var advisory = FlipRelayProtocol.EncodeEpochMismatchAdvisory(Options.NetworkId, Options.NetworkEpoch, reason, flags);
+            Metrics.RecordEpochAdvisorySent();
+            sendCallback(advisory, remoteEndPoint, socketSlot);
+        }
+
+        return false;
+    }
+
+    private void PruneExpiredAdvisoryTrackersLocked(long nowTicks, long cooldownTicks)
+    {
+        List<IPEndPoint>? expired = null;
+        var minRemainingTicks = long.MaxValue;
+        foreach (var pair in _advisoryLastSentTicks)
+        {
+            if (nowTicks >= pair.Value && nowTicks - pair.Value >= cooldownTicks)
+            {
+                expired ??= [];
+                expired.Add(pair.Key);
+            }
+            else if (pair.Value < minRemainingTicks)
+            {
+                minRemainingTicks = pair.Value;
+            }
+        }
+
+        if (expired is not null)
+        {
+            foreach (var ep in expired)
+            {
+                _advisoryLastSentTicks.Remove(ep);
+            }
+        }
+
+        _advisoryEarliestActiveTicks = minRemainingTicks;
+    }
+
+    private void HandleKeepalive(
+        ReadOnlySpan<byte> span,
+        IPEndPoint remoteEndPoint,
+        int socketSlot,
+        Action<byte[], IPEndPoint, int> sendCallback,
+        long nowTicks)
     {
         if (!FlipRelayProtocol.TryDecodeKeepalive(span, out var ka))
         {
             Metrics.RecordMalformedDrop();
+            return;
+        }
+
+        if (!CheckNetworkDomainOrAdvise(ka.NetworkId, ka.NetworkEpoch, remoteEndPoint, socketSlot, sendCallback, nowTicks))
+        {
             return;
         }
 
@@ -407,6 +549,11 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
             return;
         }
 
+        if (!CheckNetworkDomainOrAdvise(obs.NetworkId, obs.NetworkEpoch, remoteEndPoint, socketSlot, sendCallback, nowTicks))
+        {
+            return;
+        }
+
         var srcPeer = TryRegisterOrTouchPeer(obs.SrcHwAddr, remoteEndPoint, socketSlot, nowTicks, out var srcSnap);
         if (srcPeer is null)
         {
@@ -420,7 +567,12 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
         }
 
         Metrics.RecordEndpointObserve();
-        var reply = FlipRelayProtocol.EncodeEndpointReport(obs.Nonce, srcSnap.EndPoint, (uint)Math.Max(0, ActivePeerCount));
+        var reply = FlipRelayProtocol.EncodeEndpointReport(
+            obs.Nonce,
+            srcSnap.EndPoint,
+            (uint)Math.Max(0, ActivePeerCount),
+            Options.NetworkId,
+            Options.NetworkEpoch);
         sendCallback(reply, srcSnap.EndPoint, srcSnap.SocketSlot);
     }
 
@@ -434,6 +586,11 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
         if (!FlipRelayProtocol.TryDecodePunchRequest(span, out var req))
         {
             Metrics.RecordMalformedDrop();
+            return;
+        }
+
+        if (!CheckNetworkDomainOrAdvise(req.NetworkId, req.NetworkEpoch, remoteEndPoint, socketSlot, sendCallback, nowTicks))
+        {
             return;
         }
 
@@ -463,8 +620,8 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
         }
 
         var punchNonce = req.PunchNonce != 0 ? req.PunchNonce : GenerateNonZeroNonce();
-        var instToSrc = FlipRelayProtocol.EncodePunchInstruction(dstPeer.HwAddr, srcPeer.HwAddr, punchNonce, dstSnap.EndPoint);
-        var instToDst = FlipRelayProtocol.EncodePunchInstruction(srcPeer.HwAddr, dstPeer.HwAddr, punchNonce, srcSnap.EndPoint);
+        var instToSrc = FlipRelayProtocol.EncodePunchInstruction(dstPeer.HwAddr, srcPeer.HwAddr, punchNonce, dstSnap.EndPoint, Options.NetworkId, Options.NetworkEpoch);
+        var instToDst = FlipRelayProtocol.EncodePunchInstruction(srcPeer.HwAddr, dstPeer.HwAddr, punchNonce, srcSnap.EndPoint, Options.NetworkId, Options.NetworkEpoch);
 
         Metrics.RecordPunchCoordinate();
         sendCallback(instToSrc, srcSnap.EndPoint, srcSnap.SocketSlot);
@@ -481,6 +638,11 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
         if (!FlipRelayProtocol.TryDecodeRelayForward(datagram, out var env))
         {
             Metrics.RecordMalformedDrop();
+            return;
+        }
+
+        if (!CheckNetworkDomainOrAdvise(env.NetworkId, env.NetworkEpoch, remoteEndPoint, socketSlot, sendCallback, nowTicks))
+        {
             return;
         }
 
@@ -570,7 +732,7 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
             var broadcastOpaque = OpaquePayloadTransform is { } bTransform
                 ? bTransform(env.SrcHwAddr, env.DstHwAddr, env.OpaquePayload)
                 : env.OpaquePayload;
-            var broadcastDatagram = FlipRelayProtocol.EncodeRelayForward(nextHop, env.SrcHwAddr, env.DstHwAddr, broadcastOpaque.Span);
+            var broadcastDatagram = FlipRelayProtocol.EncodeRelayForward(nextHop, env.SrcHwAddr, env.DstHwAddr, broadcastOpaque.Span, Options.NetworkId, Options.NetworkEpoch);
 
             foreach (var target in targets)
             {
@@ -599,7 +761,7 @@ public sealed class FlipRelayServer : IDisposable, IAsyncDisposable
         var forwardedOpaque = OpaquePayloadTransform is { } transform
             ? transform(env.SrcHwAddr, env.DstHwAddr, env.OpaquePayload)
             : env.OpaquePayload;
-        var outDatagram = FlipRelayProtocol.EncodeRelayForward(nextHop, env.SrcHwAddr, env.DstHwAddr, forwardedOpaque.Span);
+        var outDatagram = FlipRelayProtocol.EncodeRelayForward(nextHop, env.SrcHwAddr, env.DstHwAddr, forwardedOpaque.Span, Options.NetworkId, Options.NetworkEpoch);
 
         sendCallback(outDatagram, dstSnap.EndPoint, dstSnap.SocketSlot);
         FrameForwarded?.Invoke(this, new FlipRelayForwardedEventArgs(env.SrcHwAddr, env.DstHwAddr, forwardedOpaque));

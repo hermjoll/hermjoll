@@ -23,12 +23,14 @@ public static class NativeIdentityCatalog
     public const string HierarchyNamespace = "id/hierarchy";
     public const string VaultGateNamespace = "id/vault_gate";
     public const string IntroductionsNamespace = "id/introductions";
+    public const string ComplianceEpochNamespace = "id/compliance_epoch";
     public const string DmaBridgeModuleName = "id_dma_bridge";
 
     private static readonly Lazy<string> LazyHwBridge = new(() => LoadEmbedded("Hermjoll.Native.Identity.Sources.id_hw_bridge.vrd"));
     private static readonly Lazy<string> LazyHierarchy = new(() => LoadEmbedded("Hermjoll.Native.Identity.Sources.id_hierarchy.vrd"));
     private static readonly Lazy<string> LazyVaultGate = new(() => LoadEmbedded("Hermjoll.Native.Identity.Sources.id_vault_gate.vrd"));
     private static readonly Lazy<string> LazyIntroductions = new(() => LoadEmbedded("Hermjoll.Native.Identity.Sources.id_introductions.vrd"));
+    private static readonly Lazy<string> LazyComplianceEpoch = new(() => LoadEmbedded("Hermjoll.Native.Identity.Sources.id_compliance_epoch.vrd"));
     private static readonly Lazy<string> LazyDmaBridgeLasm = new(() => LoadEmbedded("Hermjoll.Native.Identity.Sources.id_dma_bridge.lasm"));
     private static readonly Lazy<LbcModuleInput> LazyDmaBridgeBundle = new(BuildDmaBridgeBundle);
 
@@ -40,6 +42,8 @@ public static class NativeIdentityCatalog
 
     public static string IntroductionsSource => LazyIntroductions.Value;
 
+    public static string ComplianceEpochSource => LazyComplianceEpoch.Value;
+
     public static string DmaBridgeLasmSource => LazyDmaBridgeLasm.Value;
 
     public static LbcModuleInput DmaBridgeBundle => LazyDmaBridgeBundle.Value;
@@ -50,6 +54,7 @@ public static class NativeIdentityCatalog
         new VerdandiSourceModule(HierarchyNamespace, HierarchySource, "id_hierarchy.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(VaultGateNamespace, VaultGateSource, "id_vault_gate.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(IntroductionsNamespace, IntroductionsSource, "id_introductions.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
+        new VerdandiSourceModule(ComplianceEpochNamespace, ComplianceEpochSource, "id_compliance_epoch.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
     ];
 
     public static IReadOnlyList<VerdandiSourceModule> IdentityAndStdlibModules =>

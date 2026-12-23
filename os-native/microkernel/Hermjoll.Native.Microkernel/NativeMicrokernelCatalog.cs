@@ -36,12 +36,14 @@ public static class NativeMicrokernelCatalog
     public const string CompartmentNamespace = "kernel/compartment";
     public const string SupervisorNamespace = "kernel/supervisor";
     public const string BootServiceNamespace = "kernel/boot";
+    public const string LegalCapNamespace = "kernel/legal_cap";
 
     private static readonly Lazy<string> LazyCapTable = new(() => LoadEmbedded("Hermjoll.Native.Microkernel.Sources.kernel_cap_table.vrd"));
     private static readonly Lazy<string> LazyScheduler = new(() => LoadEmbedded("Hermjoll.Native.Microkernel.Sources.kernel_scheduler.vrd"));
     private static readonly Lazy<string> LazyCompartment = new(() => LoadEmbedded("Hermjoll.Native.Microkernel.Sources.kernel_compartment.vrd"));
     private static readonly Lazy<string> LazySupervisor = new(() => LoadEmbedded("Hermjoll.Native.Microkernel.Sources.kernel_supervisor.vrd"));
     private static readonly Lazy<string> LazyBootService = new(() => LoadEmbedded("Hermjoll.Native.Microkernel.Sources.kernel_boot_service.vrd"));
+    private static readonly Lazy<string> LazyLegalCap = new(() => LoadEmbedded("Hermjoll.Native.Microkernel.Sources.kernel_legal_cap.vrd"));
 
     public static string CapTableSource => LazyCapTable.Value;
 
@@ -53,6 +55,8 @@ public static class NativeMicrokernelCatalog
 
     public static string BootServiceSource => LazyBootService.Value;
 
+    public static string LegalCapSource => LazyLegalCap.Value;
+
     public static IReadOnlyList<VerdandiSourceModule> KernelModules =>
     [
         new VerdandiSourceModule(CapTableNamespace, CapTableSource, "kernel_cap_table.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
@@ -60,6 +64,7 @@ public static class NativeMicrokernelCatalog
         new VerdandiSourceModule(CompartmentNamespace, CompartmentSource, "kernel_compartment.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(SupervisorNamespace, SupervisorSource, "kernel_supervisor.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(BootServiceNamespace, BootServiceSource, "kernel_boot_service.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
+        new VerdandiSourceModule(LegalCapNamespace, LegalCapSource, "kernel_legal_cap.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
     ];
 
     public static IReadOnlyList<VerdandiSourceModule> KernelAndStdlibModules =>

@@ -422,8 +422,9 @@ public sealed class FlipRelayTests
             server.ProcessDatagram(UdpRelayProtocol.EncodeEndpointObserve(PeerC, (ulong)(i + 1)), epC, 0, Sink, t0);
         }
 
-        Assert.Equal(51, sent.Count); // floor(2048 / 40) == 51
-        Assert.Equal(29, server.GetMetricsSnapshot().RateLimitedDropped);
+        var expectedAllowed = 2048 / UdpRelayProtocol.EndpointReportSize; // floor(2048 / 48) == 42
+        Assert.Equal(expectedAllowed, sent.Count);
+        Assert.Equal(80 - expectedAllowed, server.GetMetricsSnapshot().RateLimitedDropped);
 
         // 5. Broadcast fanout strictly capped at FlipRelayServer.MaxBroadcastFanout (16) even with 24 active peers!
         using var fanoutServer = new FlipRelayServer(new FlipRelayOptions
@@ -519,6 +520,211 @@ public sealed class FlipRelayTests
         sw.Stop();
         Assert.Equal(0, bytesRead); // Clean server-initiated EOF!
         Assert.InRange(sw.Elapsed.TotalSeconds, 1.5, 3.8);
+    }
+
+    [Fact]
+    public async Task R906_EpochAndNetworkIsolation_DropsStalePeersWithZeroForwardedBytes_EmitsAntiAmplificationAdvisory_And_RelaysMatchingEpoch()
+    {
+        // 1. CLI parsing for --network-id and --network-epoch (default HMJ1 / Epoch 1; epoch 0 & net_id 0 rejected!).
+        var defaults = FlipRelayOptions.Parse([]);
+        Assert.Equal(UdpRelayProtocol.DefaultNetworkId, defaults.NetworkId);
+        Assert.Equal(1u, defaults.NetworkEpoch);
+
+        var epoch2Opts = FlipRelayOptions.Parse(["--network-id", "HMJ1", "--network-epoch", "2"]);
+        Assert.Equal(0x484D_4A31u, epoch2Opts.NetworkId);
+        Assert.Equal(2u, epoch2Opts.NetworkEpoch);
+
+        var testnetOpts = FlipRelayOptions.Parse(["--network-id", "HMJT", "--network-epoch", "7"]);
+        Assert.Equal(0x484D_4A54u, testnetOpts.NetworkId);
+        Assert.Equal(7u, testnetOpts.NetworkEpoch);
+
+        var localHexOpts = FlipRelayOptions.Parse(["--network-id", "0x484D4A4C", "--network-epoch", "3"]);
+        Assert.Equal(0x484D_4A4Cu, localHexOpts.NetworkId);
+        Assert.Equal(3u, localHexOpts.NetworkEpoch);
+
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-epoch", "0"]));
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-epoch", "-1"]));
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-id", "0x0"]));
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-id", "BADID"]));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FlipRelayOptions { NetworkEpoch = 0 }.Validate());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FlipRelayOptions { NetworkId = 0 }.Validate());
+
+        // 2. Deterministic enforcement on Epoch 2 relay: Epoch 1 & Testnet peers get ZERO forwarded bytes + rate-limited 20B advisory!
+        using var detServer = new FlipRelayServer(new FlipRelayOptions
+        {
+            BindAddress = IPAddress.Loopback,
+            ListenUdpPort = 0,
+            NetworkId = UdpRelayProtocol.DefaultNetworkId,
+            NetworkEpoch = 2u,
+            HasSunsetNotice = true,
+            MetricsEndPoint = null,
+        });
+
+        var sent = new List<(byte[] Bytes, IPEndPoint Target, int Slot)>();
+        void Sink(byte[] b, IPEndPoint ep, int slot) => sent.Add((b, ep, slot));
+
+        var epEpoch2A = new IPEndPoint(IPAddress.Parse("198.51.100.101"), 50001);
+        var epEpoch2B = new IPEndPoint(IPAddress.Parse("198.51.100.102"), 50002);
+        var epEpoch1 = new IPEndPoint(IPAddress.Parse("198.51.100.103"), 50003);
+        var epTestnet = new IPEndPoint(IPAddress.Parse("198.51.100.104"), 50004);
+        var t0 = Stopwatch.GetTimestamp();
+
+        // Register legitimate Epoch 2 peers A & B.
+        detServer.ProcessDatagram(UdpRelayProtocol.EncodeKeepalive(PeerA, UdpRelayProtocol.DefaultNetworkId, 2u), epEpoch2A, 0, Sink, t0);
+        detServer.ProcessDatagram(UdpRelayProtocol.EncodeKeepalive(PeerB, UdpRelayProtocol.DefaultNetworkId, 2u), epEpoch2B, 0, Sink, t0);
+        Assert.Equal(2, detServer.ActivePeerCount);
+        Assert.Empty(sent);
+
+        // Stale Epoch 1 peer sends Keepalive, EndpointObserve, PunchCoordinate, and RelayForward (unicast & broadcast)!
+        var staleOpaque = MakeOpaqueNicFrame(PeerB, PeerC, "STALE-EPOCH-1-PAYLOAD");
+        var staleKa = UdpRelayProtocol.EncodeKeepalive(PeerC, UdpRelayProtocol.DefaultNetworkId, 1u);
+        var staleObs = UdpRelayProtocol.EncodeEndpointObserve(PeerC, 0x1111UL, UdpRelayProtocol.DefaultNetworkId, 1u);
+        var stalePunch = UdpRelayProtocol.EncodePunchRequest(PeerC, PeerB, 0x2222UL, UdpRelayProtocol.DefaultNetworkId, 1u);
+        var staleFwd = UdpRelayProtocol.EncodeRelayForward(1, PeerC, PeerB, staleOpaque, UdpRelayProtocol.DefaultNetworkId, 1u);
+        var staleBcast = UdpRelayProtocol.EncodeRelayForward(1, PeerC, NicConstants.BroadcastAddress, staleOpaque, UdpRelayProtocol.DefaultNetworkId, 1u);
+
+        detServer.ProcessDatagram(staleKa, epEpoch1, 0, Sink, t0);
+        detServer.ProcessDatagram(staleObs, epEpoch1, 0, Sink, t0);
+        detServer.ProcessDatagram(stalePunch, epEpoch1, 0, Sink, t0);
+        detServer.ProcessDatagram(staleFwd, epEpoch1, 0, Sink, t0);
+        detServer.ProcessDatagram(staleBcast, epEpoch1, 0, Sink, t0);
+
+        // ZERO cross-epoch bytes forwarded to PeerA or PeerB; PeerC NEVER registered; strictly 1 rate-limited 20B advisory!
+        Assert.Equal(2, detServer.ActivePeerCount);
+        Assert.Single(sent);
+        Assert.Equal(epEpoch1, sent[0].Target);
+        Assert.Equal(UdpRelayProtocol.EpochMismatchAdvisorySize, sent[0].Bytes.Length);
+        Assert.True(sent[0].Bytes.Length < staleKa.Length, "EpochMismatchAdvisory must be strictly smaller than smallest inbound request (< 1x anti-amplification).");
+        Assert.True(FlipRelayProtocol.TryDecodeEpochMismatchAdvisory(sent[0].Bytes, out var epAdv));
+        Assert.Equal(UdpRelayProtocol.DefaultNetworkId, epAdv.RelayNetworkId);
+        Assert.Equal(2u, epAdv.RelayNetworkEpoch);
+        Assert.Equal(UdpRelayProtocol.ReasonNetworkEpochMismatch, epAdv.ReasonCode);
+        Assert.Equal(UdpRelayProtocol.AdvisoryFlagHasSunsetNotice, epAdv.Flags);
+
+        // After advisory cooldown elapses (t0 + 2s), a Testnet (HMJT) peer receives ReasonNetworkIdMismatch (0x8541).
+        var tLater = t0 + (long)(2.0 * Stopwatch.Frequency);
+        sent.Clear();
+        detServer.ProcessDatagram(UdpRelayProtocol.EncodeEndpointObserve(PeerC, 0x3333UL, UdpRelayProtocol.TestnetNetworkId, 2u), epTestnet, 0, Sink, tLater);
+        Assert.Single(sent);
+        Assert.True(FlipRelayProtocol.TryDecodeEpochMismatchAdvisory(sent[0].Bytes, out var netAdv));
+        Assert.Equal(UdpRelayProtocol.ReasonNetworkIdMismatch, netAdv.ReasonCode);
+
+        var detSnap = detServer.GetMetricsSnapshot();
+        Assert.Equal(6L, detSnap.EpochMismatchDropped);
+        Assert.Equal(2L, detSnap.EpochAdvisoriesSent);
+        Assert.Equal(0L, detSnap.RelayedBytesForwarded);
+
+        // 3. Live UDP + HTTP /metrics integration with Epoch 2 relay: Epoch 2 peers relay cleanly, Epoch 1 receives advisory!
+        using var liveRelay = new FlipRelayServer(new FlipRelayOptions
+        {
+            BindAddress = IPAddress.Loopback,
+            ListenUdpPort = 0,
+            NetworkId = UdpRelayProtocol.DefaultNetworkId,
+            NetworkEpoch = 2u,
+            MetricsEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+        });
+        liveRelay.Start();
+
+        using var sockEpoch2A = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var sockEpoch2B = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var sockEpoch1 = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var rxCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        // Epoch 2 peers observe and relay cleanly.
+        var obs2A = UdpRelayProtocol.EncodeEndpointObserve(PeerA, 0xE201UL, UdpRelayProtocol.DefaultNetworkId, 2u);
+        var obs2B = UdpRelayProtocol.EncodeEndpointObserve(PeerB, 0xE202UL, UdpRelayProtocol.DefaultNetworkId, 2u);
+        await sockEpoch2A.SendAsync(obs2A, obs2A.Length, liveRelay.LocalPrimaryEndPoint!).ConfigureAwait(true);
+        await sockEpoch2B.SendAsync(obs2B, obs2B.Length, liveRelay.LocalPrimaryEndPoint!).ConfigureAwait(true);
+
+        var rep2A = await sockEpoch2A.ReceiveAsync(rxCts.Token).ConfigureAwait(true);
+        var rep2B = await sockEpoch2B.ReceiveAsync(rxCts.Token).ConfigureAwait(true);
+        Assert.True(UdpRelayProtocol.TryDecodeEndpointReport(rep2A.Buffer, out var decRep2A));
+        Assert.True(UdpRelayProtocol.TryDecodeEndpointReport(rep2B.Buffer, out var decRep2B));
+        Assert.Equal(2u, decRep2A.NetworkEpoch);
+        Assert.Equal(2u, decRep2B.NetworkEpoch);
+
+        // Epoch 1 peer sends RelayForward -> gets 20B EpochMismatchAdvisory, ZERO bytes delivered to sockEpoch2B!
+        var e1Fwd = UdpRelayProtocol.EncodeRelayForward(1, PeerC, PeerB, staleOpaque, UdpRelayProtocol.DefaultNetworkId, 1u);
+        await sockEpoch1.SendAsync(e1Fwd, e1Fwd.Length, liveRelay.LocalPrimaryEndPoint!).ConfigureAwait(true);
+        var e1Rx = await sockEpoch1.ReceiveAsync(rxCts.Token).ConfigureAwait(true);
+        Assert.True(UdpRelayProtocol.TryDecodeEpochMismatchAdvisory(e1Rx.Buffer, out var liveAdv));
+        Assert.Equal(2u, liveAdv.RelayNetworkEpoch);
+        Assert.Equal(UdpRelayProtocol.ReasonNetworkEpochMismatch, liveAdv.ReasonCode);
+
+        // Epoch 2 PeerA forwards to Epoch 2 PeerB -> succeeds cleanly!
+        var e2Opaque = MakeOpaqueNicFrame(PeerB, PeerA, "EPOCH-2-VERIFIED-PAYLOAD");
+        var e2Fwd = UdpRelayProtocol.EncodeRelayForward(1, PeerA, PeerB, e2Opaque, UdpRelayProtocol.DefaultNetworkId, 2u);
+        await sockEpoch2A.SendAsync(e2Fwd, e2Fwd.Length, liveRelay.LocalPrimaryEndPoint!).ConfigureAwait(true);
+        var e2Rx = await sockEpoch2B.ReceiveAsync(rxCts.Token).ConfigureAwait(true);
+        Assert.True(UdpRelayProtocol.TryDecodeRelayForward(e2Rx.Buffer, out var decE2Fwd));
+        Assert.Equal(2u, decE2Fwd.NetworkEpoch);
+        Assert.Equal(e2Opaque, decE2Fwd.OpaquePayload.ToArray());
+
+        var metricsText = await HttpGetRawAsync(liveRelay.LocalMetricsEndPoint!, "/metrics").ConfigureAwait(true);
+        Assert.Contains("hermjoll_relay_epoch_mismatch_dropped_total 1", metricsText, StringComparison.Ordinal);
+        Assert.Contains("hermjoll_relay_epoch_advisories_sent_total 1", metricsText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void R906_SecurityAudit_Pass1_SpoofedSourceSaturation_NonEvictingRateLimiter_And_StrictCliParsing()
+    {
+        // Finding 8: Strict CLI parsing rejects whitespace-padded hex ("0x 1234"), empty hex ("0x"), and signed integers ("+2", "+1")!
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-id", "0x 1234"]));
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-id", "0x"]));
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-id", "+1"]));
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-epoch", "+2"]));
+        Assert.Throws<ArgumentException>(() => FlipRelayOptions.Parse(["--network-epoch", " 2 3"]));
+
+        // Finding 2: > MaxAdvisoryRateLimitEntries (4096) spoofed ports within cooldown MUST fail closed in O(1),
+        // NEVER evict unexpired entries, keep source #0 suppressed, and recover cleanly after cooldown elapses!
+        using var server = new FlipRelayServer(new FlipRelayOptions
+        {
+            BindAddress = IPAddress.Loopback,
+            ListenUdpPort = 0,
+            NetworkId = UdpRelayProtocol.DefaultNetworkId,
+            NetworkEpoch = 2u,
+            MetricsEndPoint = null,
+        });
+
+        var sentCount = 0;
+        void Sink(byte[] _, IPEndPoint __, int ___) => sentCount++;
+
+        var staleKa = UdpRelayProtocol.EncodeKeepalive(PeerC, UdpRelayProtocol.DefaultNetworkId, 1u);
+        var t0 = Stopwatch.GetTimestamp();
+        const int cap = FlipRelayServer.MaxAdvisoryRateLimitEntries;
+
+        // Fill all 4096 advisory slots with distinct spoofed source ports at t0.
+        for (var i = 0; i < cap; i++)
+        {
+            var ep = new IPEndPoint(IPAddress.Parse("198.51.100.200"), 10_000 + i);
+            server.ProcessDatagram(staleKa, ep, 0, Sink, t0);
+        }
+
+        Assert.Equal(cap, sentCount);
+
+        // Send 500 MORE spoofed sources while table is full and unexpired -> MUST fail closed (0 advisories emitted)!
+        for (var i = 0; i < 500; i++)
+        {
+            var ep = new IPEndPoint(IPAddress.Parse("198.51.100.201"), 10_000 + i);
+            server.ProcessDatagram(staleKa, ep, 0, Sink, t0);
+        }
+
+        Assert.Equal(cap, sentCount);
+
+        // Replaying original source #0 within cooldown MUST STILL be suppressed (proving zero eviction of active entries)!
+        var ep0 = new IPEndPoint(IPAddress.Parse("198.51.100.200"), 10_000);
+        server.ProcessDatagram(staleKa, ep0, 0, Sink, t0);
+        Assert.Equal(cap, sentCount);
+
+        var snapBeforeExpiry = server.GetMetricsSnapshot();
+        Assert.Equal(cap + 501, snapBeforeExpiry.EpochMismatchDropped);
+        Assert.Equal(cap, snapBeforeExpiry.EpochAdvisoriesSent);
+
+        // After cooldown elapses, expired entries prune cleanly and a new spoofed/legit endpoint receives an advisory!
+        var tAfterCooldown = t0 + (long)(2.0 * Stopwatch.Frequency);
+        var epFresh = new IPEndPoint(IPAddress.Parse("198.51.100.202"), 20_000);
+        server.ProcessDatagram(staleKa, epFresh, 0, Sink, tAfterCooldown);
+        Assert.Equal(cap + 1, sentCount);
     }
 
     private static async Task<string> HttpGetRawAsync(IPEndPoint ep, string path)

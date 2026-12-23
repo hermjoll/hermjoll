@@ -22,6 +22,7 @@ internal static class Program
             new NativeIdentityDomainIntroScalingBenchmark(),
             new NativeVaultSealUnsealDmaScalingBenchmark(),
             new NativePaymentsVoucherBspScalingBenchmark(),
+            new NativeR904StorageEconBspScalingBenchmark(),
         ];
 
         var results = ScalingBenchmarkRunner.RunAll(benchmarks);
@@ -464,6 +465,136 @@ internal static class Program
                 if (tileVal.Kind != SimValueKind.U64 || tileVal.AsU64() != (ulong)size)
                 {
                     throw new InvalidOperationException($"os-native-payments-voucher-bsp tile {tileId} mismatch: expected {size}, got {tileVal}.");
+                }
+
+                checksum += (long)tileVal.AsU64();
+            }
+
+            return checksum;
+        }
+    }
+
+    /// <summary>
+    /// 4. <c>os-native-r904-storage-econ-bsp</c>:
+    /// Scales native Verdandi <c>R9-04</c> Option A1 unified diminishing storage + compute hosting
+    /// (<c>MulDivU64</c>, <c>EvaluateReciprocalCurve</c>, Domain-aggregated daily epoch accounting,
+    /// rotating 4-counterparty <c>25%</c> diversity caps, periodic epoch-day rollovers, and exact
+    /// conservation) concurrently across 4 tiles in the <c>8x8</c> <c>DesktopNative</c> Identity &amp; Payments zone!
+    /// </summary>
+    private sealed class NativeR904StorageEconBspScalingBenchmark : IScalingBenchmark
+    {
+        private sealed record R904BenchState(ChipSimulator Sim, uint TemplateIdx, ushort StartTile, ushort TileCount);
+
+        private static readonly Lazy<LaeradrContainer> CompiledContainer = new(() =>
+        {
+            const string driver = """
+                import pay/energy_ledger as led
+
+                func BenchR904StorageEcon
+                    rounds : i32
+                yields u64
+                    let book = led.NewEnergyLedger()
+                    let _ = book.OpenAccount(persona_id = 1u32, initial_balance_uj = 0i64)
+                    let _ = book.OpenAccount(persona_id = 2u32, initial_balance_uj = 0i64)
+                    let _ = book.SetAccountDomain(persona_id = 1u32, domain_id = 10u32)
+                    let _ = book.SetAccountDomain(persona_id = 2u32, domain_id = 10u32)
+
+                    var ok_count : u64 = 0u64
+                    var i : i32 = 0
+                    while i < rounds do
+                        let seq = (i + 1).ToU64()
+                        // Roll epoch_day every 8 rounds across 4 rotating distinct trusted counterparties (21..24).
+                        let epoch_day = 2461000u64 + (i / 8).ToU64()
+                        let cp_dom = 21u32 + (i % 4).ToU32()
+
+                        let (st_s, c_s) = book.CreditStorageHostingForDomain(
+                            persona_id = 1u32,
+                            counterparty_domain_id = cp_dom,
+                            counterparty_trusted = true,
+                            epoch_day = epoch_day,
+                            kib_hours = 2_457_600u64,
+                            receipt_seq = seq,
+                            receipt_hash = seq,
+                            receipt_verified = true)
+
+                        let (st_c, c_c) = book.CreditComputeWorkForDomain(
+                            persona_id = 2u32,
+                            counterparty_domain_id = cp_dom,
+                            counterparty_trusted = true,
+                            epoch_day = epoch_day,
+                            rewrite_steps = 2_000_000_000u64,
+                            receipt_seq = seq,
+                            receipt_hash = seq.AddWrap(other = 10_000u64),
+                            receipt_verified = true)
+
+                        if (((st_s == led.PayOk()) and (c_s > 0u64)) and ((st_c == led.PayOk()) and (c_c > 0u64))) then
+                            ok_count = ok_count + 1u64
+                        end
+                        i = i + 1
+                    end
+
+                    if not book.CheckConservation() then
+                        ret 0u64
+                    end
+                    ret ok_count
+                end
+
+                func Main yields u64
+                    ret BenchR904StorageEcon(rounds = 1)
+                end
+                """;
+            var linked = NativePaymentsCatalog.CompileAndLinkWithIdPay(
+                driver,
+                driverNamespace: "r904_bench",
+                extraRootTemplates: ["Main", "BenchR904StorageEcon"]);
+            return linked.Container!;
+        });
+
+        public ScalingBenchmarkSpec Spec { get; } = new(
+            Name: "os-native-r904-storage-econ-bsp",
+            BaseSize: 4,
+            WarmupIterations: 6,
+            MeasuredIterations: 11);
+
+        public object Prepare(int size)
+        {
+            var container = CompiledContainer.Value;
+            var tplIdx = FindTemplate(container, "BenchR904StorageEcon");
+            var cfg = SimulatorConfig.FromProfile(
+                ChipProfileKind.DesktopNative,
+                maxSteps: 50_000_000,
+                enableSpilling: false,
+                validateContainer: false);
+            var sim = new ChipSimulator(container, cfg);
+            return new R904BenchState(sim, tplIdx, StartTile: 12, TileCount: 4);
+        }
+
+        public long Run(int size, object? state)
+        {
+            var s = (R904BenchState)state!;
+            for (ushort offset = 0; offset < s.TileCount; offset++)
+            {
+                var tileId = (ushort)(s.StartTile + offset);
+                var tile = s.Sim.GetTile(tileId);
+                tile.ResetTileGraph();
+                var argSlot = tile.AllocateImmU32Node((uint)size);
+                tile.LoadTemplateWithRoots(s.TemplateIdx, [PortValue.FromSlot(argSlot, PortSlot.Principal), PortValue.FromRoot(0)]);
+            }
+
+            var res = s.Sim.RunParallel(maxSteps: 50_000_000, epochBatchSize: 256);
+            if (!res.ReachedNormalForm)
+            {
+                throw new InvalidOperationException("os-native-r904-storage-econ-bsp did not reach normal form.");
+            }
+
+            long checksum = (long)res.TotalInteractions;
+            for (ushort offset = 0; offset < s.TileCount; offset++)
+            {
+                var tileId = (ushort)(s.StartTile + offset);
+                var tileVal = s.Sim.ReadRootValue(0, tileId: tileId);
+                if (tileVal.Kind != SimValueKind.U64 || tileVal.AsU64() != (ulong)size)
+                {
+                    throw new InvalidOperationException($"os-native-r904-storage-econ-bsp tile {tileId} mismatch: expected {size}, got {tileVal}.");
                 }
 
                 checksum += (long)tileVal.AsU64();

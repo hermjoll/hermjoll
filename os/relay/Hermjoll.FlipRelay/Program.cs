@@ -48,6 +48,8 @@ internal static class Program
             Console.Out.WriteLine(
                 $"Hermjoll.FlipRelay listening: udp={server.LocalPrimaryEndPoint}, " +
                 $"alt={(server.LocalAltEndPoint?.ToString() ?? "disabled")}, " +
+                $"network_id={FlipRelayOptions.FormatNetworkId(options.NetworkId)}, " +
+                $"network_epoch={options.NetworkEpoch.ToString(CultureInfo.InvariantCulture)}, " +
                 $"hop_limit={options.HopLimit.ToString(CultureInfo.InvariantCulture)}, " +
                 $"max_peers={options.MaxPeers.ToString(CultureInfo.InvariantCulture)}, " +
                 $"max_peer_kbps={options.MaxPeerKbps.ToString(CultureInfo.InvariantCulture)}, " +

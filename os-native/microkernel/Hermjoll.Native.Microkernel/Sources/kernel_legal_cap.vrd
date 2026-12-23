@@ -1,0 +1,762 @@
+// HermjollOS Native "HLGC" v1 LegalReadCap Codec, Threshold Verifier & Warrant Audit Log (kernel/legal_cap)
+// Normative Spec: SPEC-GOV-LEGAL-PROCESS (R9-02, Accepted — Option A) & R9-05
+// 100% pure native Verdandi (AllowExternLasm = false) over hardware BufferCap DMA — ZERO private keys!
+//
+// Wire Format ("HLGC" v1, SPEC-GOV-LEGAL-PROCESS Section 4.3):
+//   [0..4)    magic                  : u32 = "HLGC" (0x4347_4C48 LE)
+//   [4..5)    version                : u8  = 1
+//   [5..6)    scope_kind             : u8  in {1 = SinglePersona, 2 = SingleDomain} (0 / wildcard FORBIDDEN!)
+//   [6..8)    flags                  : u16 = 0x0003 (READ_ONLY | NON_DELEGATABLE; any other bit FORBIDDEN!)
+//   [8..12)   network_id             : u32
+//   [12..16)  network_epoch          : u32
+//   [16..48)  anchor_id              : [32 B]
+//   [48..80)  target_principal_id    : [32 B] (all-zero FORBIDDEN!)
+//   [80..88)  not_before_jd_ticks    : u64
+//   [88..96)  not_after_jd_ticks     : u64 (not_after > not_before, not_after - not_before <= 90 days)
+//   [96..128) warrant_log_commitment : [32 B] (all-zero FORBIDDEN!)
+//   [128..129) sig_count             : u8  (>= threshold_m >= 3, <= total_n <= 16)
+//   [129..132) reserved              : [3 B] == 0
+//   [132..)   custodian_sigs[]       : each 69 B = (custodian_index: u8, sig_alg: u16 == 1, sig_len: u16 == 64, sig[64])
+//                                      with strictly ascending unique custodian_index < total_n!
+//
+// Signing preimage (145 B): "HERMJOLL-HLGC-V1\0" (17 B) || header[0..128] -> SHA-256 -> Ed25519Verify per custodian!
+
+import std/io as io
+
+// Standardized LegalError codes (SPEC-GOV-LEGAL-PROCESS Section 5, 0x8500..0x853F).
+func LegalCapOk yields u16 ret 0u16 end
+func ErrLegalWildcardForbidden yields u16 ret 0x8501u16 end
+func ErrLegalWriteOrDelegateForbidden yields u16 ret 0x8502u16 end
+func ErrLegalThresholdNotMet yields u16 ret 0x8503u16 end
+func ErrLegalWindowInvalidOrExpired yields u16 ret 0x8504u16 end
+func ErrLegalMissingTransparencyLog yields u16 ret 0x8505u16 end
+func ErrLegalAnchorMismatch yields u16 ret 0x8506u16 end
+func ErrLegalPersonalDomainForbidden yields u16 ret 0x8507u16 end
+func ErrLegalMalformedWire yields u16 ret 0x8508u16 end
+func ErrLegalAuditLogFull yields u16 ret 0x8509u16 end
+
+// Domain kinds (Option A: ONLY DomainKindOrgHosted accepts LegalReadCap; Personal ALWAYS fails closed).
+func DomainKindPersonal yields u8 ret 1u8 end
+func DomainKindOrgHosted yields u8 ret 2u8 end
+
+// "HLGC" v1 wire constants.
+func HlgcMagic yields u32 ret 0x4347_4C48u32 end
+func HlgcVersion1 yields u8 ret 1u8 end
+func HlgcHeaderBytes yields u32 ret 132u32 end
+func HlgcSigEntryBytes yields u32 ret 69u32 end
+func HlgcSigningPreimageBytes yields u32 ret 145u32 end
+func HlgcEd25519VerifyInputBytes yields u32 ret 128u32 end
+
+// Scope, flags, signature algorithm, and threshold constants.
+func ScopeSinglePersona yields u8 ret 1u8 end
+func ScopeSingleDomain yields u8 ret 2u8 end
+func FlagReadOnly yields u16 ret 1u16 end
+func FlagNonDelegatable yields u16 ret 2u16 end
+func RequiredLegalFlags yields u16 ret 3u16 end
+func SigAlgEd25519 yields u16 ret 1u16 end
+func Ed25519SigBytes yields u16 ret 64u16 end
+func MinCustodianThresholdM yields u8 ret 3u8 end
+func MinCustodianTotalN yields u8 ret 5u8 end
+func MaxCustodianTotalN yields u8 ret 16u8 end
+
+// Time constants (1 tick = 1 ms -> 86,400,000 ticks/day; max legal window = 90 days = 7,776,000,000 ticks).
+func TicksPerDay yields u64 ret 86_400_000u64 end
+func MaxLegalWindowDays yields u64 ret 90u64 end
+func MaxLegalWindowTicks yields u64 ret 7_776_000_000u64 end
+
+// Overflow-safe BufferCap range check helper.
+func BufRangeOk
+    buf_len : u32
+    offset : u32
+    width : u32
+yields bool
+    if width > buf_len then
+        ret false
+    end
+    ret offset <= (buf_len - width)
+end
+
+// Little-endian u16 load/store helpers over io.BufferCap.
+func LoadBufU16Le
+    buf : borrow! io.BufferCap
+    offset : u32
+yields u16
+    let b0 = buf.LoadU8(offset = offset).ToU16()
+    let b1 = buf.LoadU8(offset = offset + 1u32).ToU16().Shl(bits = 8u32)
+    ret b0.BitOr(other = b1)
+end
+
+func StoreBufU16Le
+    buf : borrow! io.BufferCap
+    offset : u32
+    value : u16
+yields u64
+    let s0 = buf.StoreU8(offset = offset, value = value.ToU8())
+    let s1 = buf.StoreU8(offset = offset + 1u32, value = value.Shr(bits = 8u32).ToU8())
+    ret s0.BitOr(other = s1)
+end
+
+// Parsed 132-byte "HLGC" v1 LegalReadCap header.
+struct LegalReadCapHeader
+has
+    version : u8
+    scope_kind : u8
+    flags : u16
+    network_id : u32
+    network_epoch : u32
+    anchor_w0 : u64
+    anchor_w1 : u64
+    anchor_w2 : u64
+    anchor_w3 : u64
+    target_w0 : u64
+    target_w1 : u64
+    target_w2 : u64
+    target_w3 : u64
+    not_before_jd_ticks : u64
+    not_after_jd_ticks : u64
+    warrant_log_w0 : u64
+    warrant_log_w1 : u64
+    warrant_log_w2 : u64
+    warrant_log_w3 : u64
+    sig_count : u8
+    reserved0 : u8
+    reserved1 : u8
+    reserved2 : u8
+end
+
+func EmptyLegalReadCapHeader yields LegalReadCapHeader
+    ret LegalReadCapHeader with
+        version = 0u8
+        scope_kind = 0u8
+        flags = 0u16
+        network_id = 0u32
+        network_epoch = 0u32
+        anchor_w0 = 0u64
+        anchor_w1 = 0u64
+        anchor_w2 = 0u64
+        anchor_w3 = 0u64
+        target_w0 = 0u64
+        target_w1 = 0u64
+        target_w2 = 0u64
+        target_w3 = 0u64
+        not_before_jd_ticks = 0u64
+        not_after_jd_ticks = 0u64
+        warrant_log_w0 = 0u64
+        warrant_log_w1 = 0u64
+        warrant_log_w2 = 0u64
+        warrant_log_w3 = 0u64
+        sig_count = 0u8
+        reserved0 = 0u8
+        reserved1 = 0u8
+        reserved2 = 0u8
+    end
+end
+
+// Encodes the exact 132-byte "HLGC" v1 header into `buf[offset..offset+132]`.
+func EncodeLegalReadCapHeaderToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    hdr : LegalReadCapHeader
+yields u16
+    if not BufRangeOk(buf_len = buf.byte_length, offset = offset, width = HlgcHeaderBytes()) then
+        ret ErrLegalMalformedWire()
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 0u32, value = HlgcMagic()))
+    let v_s_f = hdr.version.ToU32().BitOr(other = hdr.scope_kind.ToU32().Shl(bits = 8u32)).BitOr(other = hdr.flags.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = v_s_f))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 8u32, value = hdr.network_id))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 12u32, value = hdr.network_epoch))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 16u32, value = hdr.anchor_w0))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 24u32, value = hdr.anchor_w1))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 32u32, value = hdr.anchor_w2))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 40u32, value = hdr.anchor_w3))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 48u32, value = hdr.target_w0))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 56u32, value = hdr.target_w1))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 64u32, value = hdr.target_w2))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 72u32, value = hdr.target_w3))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 80u32, value = hdr.not_before_jd_ticks))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 88u32, value = hdr.not_after_jd_ticks))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 96u32, value = hdr.warrant_log_w0))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 104u32, value = hdr.warrant_log_w1))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 112u32, value = hdr.warrant_log_w2))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 120u32, value = hdr.warrant_log_w3))
+    let tail_u32 = hdr.sig_count.ToU32().BitOr(other = hdr.reserved0.ToU32().Shl(bits = 8u32)).BitOr(other = hdr.reserved1.ToU32().Shl(bits = 16u32)).BitOr(other = hdr.reserved2.ToU32().Shl(bits = 24u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 128u32, value = tail_u32))
+    if w != 0u64 then
+        ret ErrLegalMalformedWire()
+    end
+    ret LegalCapOk()
+end
+
+// Encodes one 69-byte custodian Ed25519 signature entry at `hlgc_offset + 132 + entry_index * 69`.
+func EncodeCustodianSigEntryToBuffer
+    buf : borrow! io.BufferCap
+    hlgc_offset : u32
+    entry_index : u8
+    custodian_index : u8
+    sig_alg : u16
+    sig_len : u16
+    sig_buf : borrow! io.BufferCap
+    sig_offset : u32
+yields u16
+    if (entry_index >= MaxCustodianTotalN()) or (not BufRangeOk(buf_len = buf.byte_length, offset = hlgc_offset, width = HlgcHeaderBytes() + ((entry_index.ToU32() + 1u32) * HlgcSigEntryBytes()))) then
+        ret ErrLegalMalformedWire()
+    end
+    let entry_off = (hlgc_offset + HlgcHeaderBytes()) + (entry_index.ToU32() * HlgcSigEntryBytes())
+    if not BufRangeOk(buf_len = sig_buf.byte_length, offset = sig_offset, width = 64u32) then
+        ret ErrLegalMalformedWire()
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU8(offset = entry_off + 0u32, value = custodian_index))
+    w = w.BitOr(other = StoreBufU16Le(buf = borrow! buf, offset = entry_off + 1u32, value = sig_alg))
+    w = w.BitOr(other = StoreBufU16Le(buf = borrow! buf, offset = entry_off + 3u32, value = sig_len))
+    var k : u32 = 0u32
+    while k < 8u32 do
+        let sw = sig_buf.LoadU64(offset = sig_offset + (k * 8u32))
+        w = w.BitOr(other = buf.StoreU64(offset = (entry_off + 5u32) + (k * 8u32), value = sw))
+        k = k + 1u32
+    end
+    if w != 0u64 then
+        ret ErrLegalMalformedWire()
+    end
+    ret LegalCapOk()
+end
+
+// Decodes the 132-byte "HLGC" v1 header from `buf[offset..offset+length]`.
+func DecodeLegalReadCapHeaderFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    length : u32
+yields (u16, LegalReadCapHeader)
+    if (length < HlgcHeaderBytes()) or (not BufRangeOk(buf_len = buf.byte_length, offset = offset, width = length)) then
+        ret (ErrLegalMalformedWire(), EmptyLegalReadCapHeader())
+    end
+    let magic = buf.LoadU32(offset = offset + 0u32)
+    if magic != HlgcMagic() then
+        ret (ErrLegalMalformedWire(), EmptyLegalReadCapHeader())
+    end
+    let v_s_f = buf.LoadU32(offset = offset + 4u32)
+    let ver = v_s_f.BitAnd(other = 0xFFu32).ToU8()
+    let skind = v_s_f.Shr(bits = 8u32).BitAnd(other = 0xFFu32).ToU8()
+    let flg = v_s_f.Shr(bits = 16u32).ToU16()
+    let net_id = buf.LoadU32(offset = offset + 8u32)
+    let net_ep = buf.LoadU32(offset = offset + 12u32)
+    let a0 = buf.LoadU64(offset = offset + 16u32)
+    let a1 = buf.LoadU64(offset = offset + 24u32)
+    let a2 = buf.LoadU64(offset = offset + 32u32)
+    let a3 = buf.LoadU64(offset = offset + 40u32)
+    let t0 = buf.LoadU64(offset = offset + 48u32)
+    let t1 = buf.LoadU64(offset = offset + 56u32)
+    let t2 = buf.LoadU64(offset = offset + 64u32)
+    let t3 = buf.LoadU64(offset = offset + 72u32)
+    let nb = buf.LoadU64(offset = offset + 80u32)
+    let na = buf.LoadU64(offset = offset + 88u32)
+    let l0 = buf.LoadU64(offset = offset + 96u32)
+    let l1 = buf.LoadU64(offset = offset + 104u32)
+    let l2 = buf.LoadU64(offset = offset + 112u32)
+    let l3 = buf.LoadU64(offset = offset + 120u32)
+    let tail_u32 = buf.LoadU32(offset = offset + 128u32)
+    let sc = tail_u32.BitAnd(other = 0xFFu32).ToU8()
+    let r0 = tail_u32.Shr(bits = 8u32).BitAnd(other = 0xFFu32).ToU8()
+    let r1 = tail_u32.Shr(bits = 16u32).BitAnd(other = 0xFFu32).ToU8()
+    let r2 = tail_u32.Shr(bits = 24u32).BitAnd(other = 0xFFu32).ToU8()
+
+    let hdr = LegalReadCapHeader with
+        version = ver
+        scope_kind = skind
+        flags = flg
+        network_id = net_id
+        network_epoch = net_ep
+        anchor_w0 = a0
+        anchor_w1 = a1
+        anchor_w2 = a2
+        anchor_w3 = a3
+        target_w0 = t0
+        target_w1 = t1
+        target_w2 = t2
+        target_w3 = t3
+        not_before_jd_ticks = nb
+        not_after_jd_ticks = na
+        warrant_log_w0 = l0
+        warrant_log_w1 = l1
+        warrant_log_w2 = l2
+        warrant_log_w3 = l3
+        sig_count = sc
+        reserved0 = r0
+        reserved1 = r1
+        reserved2 = r2
+    end
+    ret (LegalCapOk(), hdr)
+end
+
+// Fail-closed structural, policy, time-window, anchor, network, and distinct-custodian table validator
+// over an encoded "HLGC" v1 token in `buf[offset..offset+length]`.
+// Returns `(LegalCapOk(), sig_count)` on structural pass, or exact `LegalError` (`0x8501..0x8508`) fail-closed!
+func ValidateLegalReadCapStructure
+    buf : borrow! io.BufferCap
+    offset : u32
+    length : u32
+    expected_net_id : u32
+    expected_epoch : u32
+    target_domain_kind : u8
+    expected_anchor_buf : borrow! io.BufferCap
+    expected_anchor_off : u32
+    threshold_m : u8
+    total_n : u8
+    now_ticks : u64
+yields (u16, u8)
+    // 1. CRITICAL Option A invariant: Personal Domains NEVER accept any LegalReadCap!
+    if target_domain_kind == DomainKindPersonal() then
+        ret (ErrLegalPersonalDomainForbidden(), 0u8)
+    end
+    if target_domain_kind != DomainKindOrgHosted() then
+        ret (ErrLegalPersonalDomainForbidden(), 0u8)
+    end
+
+    // 2. Decode wire header & verify magic/version/reserved.
+    let (dec_st, hdr) = DecodeLegalReadCapHeaderFromBuffer(buf = borrow! buf, offset = offset, length = length)
+    if dec_st != LegalCapOk() then
+        ret (dec_st, 0u8)
+    end
+    if (hdr.version != HlgcVersion1()) or (((hdr.reserved0 != 0u8) or (hdr.reserved1 != 0u8)) or (hdr.reserved2 != 0u8)) then
+        ret (ErrLegalMalformedWire(), 0u8)
+    end
+
+    // 3. Reject wildcard scope_kind or all-zero target_principal_id (0x8501).
+    let scope_ok = (hdr.scope_kind == ScopeSinglePersona()) or (hdr.scope_kind == ScopeSingleDomain())
+    let target_zero = hdr.target_w0.BitOr(other = hdr.target_w1).BitOr(other = hdr.target_w2).BitOr(other = hdr.target_w3) == 0u64
+    if (not scope_ok) or target_zero then
+        ret (ErrLegalWildcardForbidden(), 0u8)
+    end
+
+    // 4. Strictly require flags == READ_ONLY | NON_DELEGATABLE (0x0003) — zero write/admin/delegatable bits! (0x8502)
+    if hdr.flags != RequiredLegalFlags() then
+        ret (ErrLegalWriteOrDelegateForbidden(), 0u8)
+    end
+
+    // 5. Enforce valid time window (not_after > not_before, duration <= 90 days) and active clock window (0x8504).
+    if hdr.not_after_jd_ticks <= hdr.not_before_jd_ticks then
+        ret (ErrLegalWindowInvalidOrExpired(), 0u8)
+    end
+    let span = hdr.not_after_jd_ticks - hdr.not_before_jd_ticks
+    if span > MaxLegalWindowTicks() then
+        ret (ErrLegalWindowInvalidOrExpired(), 0u8)
+    end
+    if (now_ticks < hdr.not_before_jd_ticks) or (now_ticks > hdr.not_after_jd_ticks) then
+        ret (ErrLegalWindowInvalidOrExpired(), 0u8)
+    end
+
+    // 6. Enforce mandatory non-zero Warrant Transparency Log commitment (0x8505).
+    let tlog_zero = hdr.warrant_log_w0.BitOr(other = hdr.warrant_log_w1).BitOr(other = hdr.warrant_log_w2).BitOr(other = hdr.warrant_log_w3) == 0u64
+    if tlog_zero then
+        ret (ErrLegalMissingTransparencyLog(), 0u8)
+    end
+
+    // 7. Enforce exact network_id, network_epoch, and full 256-bit ComplianceAnchor match (0x8506).
+    if not BufRangeOk(buf_len = expected_anchor_buf.byte_length, offset = expected_anchor_off, width = 32u32) then
+        ret (ErrLegalAnchorMismatch(), 0u8)
+    end
+    let ea0 = expected_anchor_buf.LoadU64(offset = expected_anchor_off + 0u32)
+    let ea1 = expected_anchor_buf.LoadU64(offset = expected_anchor_off + 8u32)
+    let ea2 = expected_anchor_buf.LoadU64(offset = expected_anchor_off + 16u32)
+    let ea3 = expected_anchor_buf.LoadU64(offset = expected_anchor_off + 24u32)
+    if ea0.BitOr(other = ea1).BitOr(other = ea2).BitOr(other = ea3) == 0u64 then
+        ret (ErrLegalAnchorMismatch(), 0u8)
+    end
+    if ((hdr.network_id == 0u32) or (hdr.network_epoch == 0u32)) or ((expected_net_id == 0u32) or (expected_epoch == 0u32)) then
+        ret (ErrLegalAnchorMismatch(), 0u8)
+    end
+    if (hdr.network_id != expected_net_id) or (hdr.network_epoch != expected_epoch) then
+        ret (ErrLegalAnchorMismatch(), 0u8)
+    end
+    let anchor_match = ((hdr.anchor_w0 == ea0) and (hdr.anchor_w1 == ea1)) and ((hdr.anchor_w2 == ea2) and (hdr.anchor_w3 == ea3))
+    if not anchor_match then
+        ret (ErrLegalAnchorMismatch(), 0u8)
+    end
+
+    // 8. Enforce >= 3-of-5 threshold and exact custodian signature array structure (0x8503).
+    if ((threshold_m < MinCustodianThresholdM()) or (total_n < MinCustodianTotalN())) or ((threshold_m > total_n) or (total_n > MaxCustodianTotalN())) then
+        ret (ErrLegalThresholdNotMet(), 0u8)
+    end
+    if (hdr.sig_count < threshold_m) or (hdr.sig_count > total_n) then
+        ret (ErrLegalThresholdNotMet(), 0u8)
+    end
+    let expected_wire_len = HlgcHeaderBytes() + (hdr.sig_count.ToU32() * HlgcSigEntryBytes())
+    if length != expected_wire_len then
+        ret (ErrLegalMalformedWire(), 0u8)
+    end
+
+    // 9. Verify every signature entry uses Ed25519 (alg=1, len=64) and strictly ascending unique custodian_index < total_n!
+    var i : u32 = 0u32
+    var prev_idx : u8 = 0u8
+    let sc32 = hdr.sig_count.ToU32()
+    while i < sc32 do
+        let entry_off = (offset + HlgcHeaderBytes()) + (i * HlgcSigEntryBytes())
+        let c_idx = buf.LoadU8(offset = entry_off + 0u32)
+        let s_alg = LoadBufU16Le(buf = borrow! buf, offset = entry_off + 1u32)
+        let s_len = LoadBufU16Le(buf = borrow! buf, offset = entry_off + 3u32)
+        if ((s_alg != SigAlgEd25519()) or (s_len != Ed25519SigBytes())) or (c_idx >= total_n) then
+            ret (ErrLegalThresholdNotMet(), 0u8)
+        end
+        if (i > 0u32) and (c_idx <= prev_idx) then
+            ret (ErrLegalThresholdNotMet(), 0u8)
+        end
+        prev_idx = c_idx
+        i = i + 1u32
+    end
+    ret (LegalCapOk(), hdr.sig_count)
+end
+
+// Stages the exact 145-byte canonical SHA-256 signing preimage into `out_buf[out_off..out_off+145]`:
+//   "HERMJOLL-HLGC-V1\0" (17 B) || header[0..128] (128 B).
+// Ready for direct hardware CryptoEdgeActor.Sha256 DMA hashing!
+func StageHlgcSigningPreimage
+    hlgc_buf : borrow! io.BufferCap
+    hlgc_off : u32
+    out_buf : borrow! io.BufferCap
+    out_off : u32
+yields (u16, u32)
+    if (not BufRangeOk(buf_len = hlgc_buf.byte_length, offset = hlgc_off, width = 128u32)) or (not BufRangeOk(buf_len = out_buf.byte_length, offset = out_off, width = HlgcSigningPreimageBytes())) then
+        ret (ErrLegalMalformedWire(), 0u32)
+    end
+    var w : u64 = 0u64
+    // "HERMJOLL" (bytes 0..7)
+    w = w.BitOr(other = out_buf.StoreU64(offset = out_off + 0u32, value = 0x4C4C_4F4A_4D52_4548u64))
+    // "-HLGC-V1" (bytes 8..15)
+    w = w.BitOr(other = out_buf.StoreU64(offset = out_off + 8u32, value = 0x3156_2D43_474C_482Du64))
+    // "\0" (byte 16)
+    w = w.BitOr(other = out_buf.StoreU8(offset = out_off + 16u32, value = 0x00u8))
+    // Copy exact header[0..128] (16 x u64)
+    var k : u32 = 0u32
+    while k < 16u32 do
+        let hw = hlgc_buf.LoadU64(offset = hlgc_off + (k * 8u32))
+        w = w.BitOr(other = out_buf.StoreU64(offset = (out_off + 17u32) + (k * 8u32), value = hw))
+        k = k + 1u32
+    end
+    if w != 0u64 then
+        ret (ErrLegalMalformedWire(), 0u32)
+    end
+    ret (LegalCapOk(), HlgcSigningPreimageBytes())
+end
+
+// Stages the exact 128-byte CryptoEdgeActor.Ed25519Verify DMA input for custodian signature entry `entry_index`:
+//   custodian_pubkey[32] || signature[64] || sha256_digest[32].
+// Returns `(LegalCapOk(), 128u32, custodian_index)` or fail-closed error!
+func StageHlgcCustodianVerifyInput
+    hlgc_buf : borrow! io.BufferCap
+    hlgc_off : u32
+    entry_index : u8
+    custodian_pubkeys_buf : borrow! io.BufferCap
+    pubkeys_off : u32
+    total_n : u8
+    digest_buf : borrow! io.BufferCap
+    digest_off : u32
+    out_buf : borrow! io.BufferCap
+    out_off : u32
+yields (u16, u32, u8)
+    if (total_n < MinCustodianTotalN()) or (total_n > MaxCustodianTotalN()) then
+        ret (ErrLegalThresholdNotMet(), 0u32, 0u8)
+    end
+    if not BufRangeOk(buf_len = hlgc_buf.byte_length, offset = hlgc_off, width = HlgcHeaderBytes()) then
+        ret (ErrLegalMalformedWire(), 0u32, 0u8)
+    end
+    let sc = hlgc_buf.LoadU8(offset = hlgc_off + 128u32)
+    if (sc > total_n) or (entry_index >= sc) then
+        ret (ErrLegalThresholdNotMet(), 0u32, 0u8)
+    end
+    let req_hlgc = HlgcHeaderBytes() + ((entry_index.ToU32() + 1u32) * HlgcSigEntryBytes())
+    if not BufRangeOk(buf_len = hlgc_buf.byte_length, offset = hlgc_off, width = req_hlgc) then
+        ret (ErrLegalMalformedWire(), 0u32, 0u8)
+    end
+    let entry_off = (hlgc_off + HlgcHeaderBytes()) + (entry_index.ToU32() * HlgcSigEntryBytes())
+    let c_idx = hlgc_buf.LoadU8(offset = entry_off + 0u32)
+    let s_alg = LoadBufU16Le(buf = borrow! hlgc_buf, offset = entry_off + 1u32)
+    let s_len = LoadBufU16Le(buf = borrow! hlgc_buf, offset = entry_off + 3u32)
+    if ((c_idx >= total_n) or (s_alg != SigAlgEd25519())) or (s_len != Ed25519SigBytes()) then
+        ret (ErrLegalThresholdNotMet(), 0u32, 0u8)
+    end
+    if not BufRangeOk(buf_len = custodian_pubkeys_buf.byte_length, offset = pubkeys_off, width = total_n.ToU32() * 32u32) then
+        ret (ErrLegalMalformedWire(), 0u32, 0u8)
+    end
+    let pk_off = pubkeys_off + (c_idx.ToU32() * 32u32)
+    let r_dig = BufRangeOk(buf_len = digest_buf.byte_length, offset = digest_off, width = 32u32)
+    let r_out = BufRangeOk(buf_len = out_buf.byte_length, offset = out_off, width = HlgcEd25519VerifyInputBytes())
+    if not (r_dig and r_out) then
+        ret (ErrLegalMalformedWire(), 0u32, 0u8)
+    end
+
+    // Copy 32-byte custodian Ed25519 public key and strictly validate ALL `total_n` custodian keys:
+    // reject ANY all-zero custodian slot and ANY duplicate custodian key pair (defense-in-depth at kernel boundary!).
+    let p0 = custodian_pubkeys_buf.LoadU64(offset = pk_off + 0u32)
+    let p1 = custodian_pubkeys_buf.LoadU64(offset = pk_off + 8u32)
+    let p2 = custodian_pubkeys_buf.LoadU64(offset = pk_off + 16u32)
+    let p3 = custodian_pubkeys_buf.LoadU64(offset = pk_off + 24u32)
+    if p0.BitOr(other = p1).BitOr(other = p2).BitOr(other = p3) == 0u64 then
+        ret (ErrLegalThresholdNotMet(), 0u32, 0u8)
+    end
+    var j : u32 = 0u32
+    let n32 = total_n.ToU32()
+    while j < n32 do
+        let j_off = pubkeys_off + (j * 32u32)
+        let q0 = custodian_pubkeys_buf.LoadU64(offset = j_off + 0u32)
+        let q1 = custodian_pubkeys_buf.LoadU64(offset = j_off + 8u32)
+        let q2 = custodian_pubkeys_buf.LoadU64(offset = j_off + 16u32)
+        let q3 = custodian_pubkeys_buf.LoadU64(offset = j_off + 24u32)
+        if q0.BitOr(other = q1).BitOr(other = q2).BitOr(other = q3) == 0u64 then
+            ret (ErrLegalThresholdNotMet(), 0u32, 0u8)
+        end
+        var k : u32 = 0u32
+        while k < j do
+            let k_off = pubkeys_off + (k * 32u32)
+            let r0 = custodian_pubkeys_buf.LoadU64(offset = k_off + 0u32)
+            let r1 = custodian_pubkeys_buf.LoadU64(offset = k_off + 8u32)
+            let r2 = custodian_pubkeys_buf.LoadU64(offset = k_off + 16u32)
+            let r3 = custodian_pubkeys_buf.LoadU64(offset = k_off + 24u32)
+            if ((q0 == r0) and (q1 == r1)) and ((q2 == r2) and (q3 == r3)) then
+                ret (ErrLegalThresholdNotMet(), 0u32, 0u8)
+            end
+            k = k + 1u32
+        end
+        j = j + 1u32
+    end
+
+    var w : u64 = 0u64
+    w = w.BitOr(other = out_buf.StoreU64(offset = out_off + 0u32, value = p0))
+    w = w.BitOr(other = out_buf.StoreU64(offset = out_off + 8u32, value = p1))
+    w = w.BitOr(other = out_buf.StoreU64(offset = out_off + 16u32, value = p2))
+    w = w.BitOr(other = out_buf.StoreU64(offset = out_off + 24u32, value = p3))
+
+    // Copy 64-byte Ed25519 signature.
+    var s : u32 = 0u32
+    while s < 8u32 do
+        let sw = hlgc_buf.LoadU64(offset = (entry_off + 5u32) + (s * 8u32))
+        w = w.BitOr(other = out_buf.StoreU64(offset = (out_off + 32u32) + (s * 8u32), value = sw))
+        s = s + 1u32
+    end
+
+    // Copy 32-byte SHA-256 preimage digest.
+    var d : u32 = 0u32
+    while d < 4u32 do
+        let dw = digest_buf.LoadU64(offset = digest_off + (d * 8u32))
+        w = w.BitOr(other = out_buf.StoreU64(offset = (out_off + 96u32) + (d * 8u32), value = dw))
+        d = d + 1u32
+    end
+    if w != 0u64 then
+        ret (ErrLegalMalformedWire(), 0u32, 0u8)
+    end
+    ret (LegalCapOk(), HlgcEd25519VerifyInputBytes(), c_idx)
+end
+
+// Final fail-closed LegalReadCap on-chip verifier combining full structural/policy checks with
+// hardware CryptoEdgeActor.Ed25519Verify DMA result slots (4-byte stride at `hw_verify_results_buf[results_off..]`).
+// EVERY included custodian signature MUST equal `1u8` AND verified distinct custodian count MUST be `>= threshold_m` (>= 3)!
+func VerifyLegalReadCapOnChip
+    hlgc_buf : borrow! io.BufferCap
+    hlgc_off : u32
+    hlgc_len : u32
+    expected_net_id : u32
+    expected_epoch : u32
+    target_domain_kind : u8
+    expected_anchor_buf : borrow! io.BufferCap
+    expected_anchor_off : u32
+    threshold_m : u8
+    total_n : u8
+    now_ticks : u64
+    hw_verify_results_buf : borrow! io.BufferCap
+    results_off : u32
+yields (u16, u8)
+    let (struct_st, sig_count) = ValidateLegalReadCapStructure(
+        buf = borrow! hlgc_buf,
+        offset = hlgc_off,
+        length = hlgc_len,
+        expected_net_id = expected_net_id,
+        expected_epoch = expected_epoch,
+        target_domain_kind = target_domain_kind,
+        expected_anchor_buf = borrow! expected_anchor_buf,
+        expected_anchor_off = expected_anchor_off,
+        threshold_m = threshold_m,
+        total_n = total_n,
+        now_ticks = now_ticks)
+    if struct_st != LegalCapOk() then
+        ret (struct_st, 0u8)
+    end
+
+    let req_res_bytes = sig_count.ToU32() * 4u32
+    if not BufRangeOk(buf_len = hw_verify_results_buf.byte_length, offset = results_off, width = req_res_bytes) then
+        ret (ErrLegalThresholdNotMet(), 0u8)
+    end
+
+    var verified : u8 = 0u8
+    var i : u32 = 0u32
+    let sc32 = sig_count.ToU32()
+    while i < sc32 do
+        let ok_byte = hw_verify_results_buf.LoadU8(offset = results_off + (i * 4u32))
+        if ok_byte != 1u8 then
+            ret (ErrLegalThresholdNotMet(), 0u8)
+        end
+        verified = verified + 1u8
+        i = i + 1u32
+    end
+
+    if (verified < threshold_m) or (verified < MinCustodianThresholdM()) then
+        ret (ErrLegalThresholdNotMet(), 0u8)
+    end
+    ret (LegalCapOk(), verified)
+end
+
+// ============================================================================
+// Bounded Warrant Transparency Audit Log (<= 90-day max statutory sealing delay)
+// ============================================================================
+
+struct WarrantAuditLog
+has
+    active : Array[8, u8]
+    commit_w0 : Array[8, u64]
+    commit_w1 : Array[8, u64]
+    commit_w2 : Array[8, u64]
+    commit_w3 : Array[8, u64]
+    target_principal_lo : Array[8, u64]
+    not_after_ticks : Array[8, u64]
+    sealed_until_ticks : Array[8, u64]
+    rotated_after_expiry : Array[8, u8]
+    entry_count : u32
+
+    func EntryCount yields u32
+        ret entry_count
+    end
+
+    // Records a processed LegalReadCap issuance into the Warrant Transparency Log,
+    // clamping `sealed_until_ticks <= not_after_ticks + MaxLegalWindowTicks()` (<= 90 days max statutory seal)!
+    mut func RecordWarrantIssuance
+        c0 : u64
+        c1 : u64
+        c2 : u64
+        c3 : u64
+        target_lo : u64
+        not_after : u64
+        requested_sealed_until : u64
+    yields (u16, u32)
+        if c0.BitOr(other = c1).BitOr(other = c2).BitOr(other = c3) == 0u64 then
+            ret (ErrLegalMissingTransparencyLog(), 0u32)
+        end
+        if target_lo == 0u64 then
+            ret (ErrLegalWildcardForbidden(), 0u32)
+        end
+        if not_after == 0u64 then
+            ret (ErrLegalWindowInvalidOrExpired(), 0u32)
+        end
+        let max_seal = not_after.AddSat(other = MaxLegalWindowTicks())
+        var eff_seal : u64 = requested_sealed_until
+        if eff_seal > max_seal then
+            eff_seal = max_seal
+        end
+
+        var i : i32 = 0
+        while i < 8 do
+            if active[i] == 0u8 then
+                active[i] = 1u8
+                commit_w0[i] = c0
+                commit_w1[i] = c1
+                commit_w2[i] = c2
+                commit_w3[i] = c3
+                target_principal_lo[i] = target_lo
+                not_after_ticks[i] = not_after
+                sealed_until_ticks[i] = eff_seal
+                rotated_after_expiry[i] = 0u8
+                entry_count = entry_count + 1u32
+                ret (LegalCapOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (ErrLegalAuditLogFull(), 0u32)
+    end
+
+    // Records that the live node completed automatic post-expiry StorageEpochKey rotation!
+    mut func MarkPostExpiryRotated
+        slot_idx : u32
+        now_ticks : u64
+    yields u16
+        if slot_idx >= 8u32 then
+            ret ErrLegalMalformedWire()
+        end
+        let idx = slot_idx.ToI32()
+        if active[idx] == 0u8 then
+            ret ErrLegalMalformedWire()
+        end
+        if now_ticks <= not_after_ticks[idx] then
+            ret ErrLegalWindowInvalidOrExpired()
+        end
+        rotated_after_expiry[idx] = 1u8
+        ret LegalCapOk()
+    end
+
+    func GetSealedUntilTicks
+        slot_idx : u32
+    yields u64
+        if slot_idx >= 8u32 then
+            ret 0u64
+        end
+        let idx = slot_idx.ToI32()
+        if active[idx] == 0u8 then
+            ret 0u64
+        end
+        ret sealed_until_ticks[idx]
+    end
+
+    func IsEntryDisclosed
+        slot_idx : u32
+        now_ticks : u64
+    yields bool
+        if slot_idx >= 8u32 then
+            ret false
+        end
+        let idx = slot_idx.ToI32()
+        ret (active[idx] == 1u8) and (now_ticks >= sealed_until_ticks[idx])
+    end
+
+    func DisclosedCount
+        now_ticks : u64
+    yields u32
+        var cnt : u32 = 0u32
+        var i : i32 = 0
+        while i < 8 do
+            if (active[i] == 1u8) and (now_ticks >= sealed_until_ticks[i]) then
+                cnt = cnt + 1u32
+            end
+            i = i + 1
+        end
+        ret cnt
+    end
+
+    // Returns `(disclosed, commit_w0, target_principal_lo, not_after_ticks, rotated_after_expiry)`.
+    // Strictly hides entry fields (returns false + zeros) while `now_ticks < sealed_until_ticks`!
+    func InspectDisclosedEntry
+        slot_idx : u32
+        now_ticks : u64
+    yields (bool, u64, u64, u64, bool)
+        if slot_idx >= 8u32 then
+            ret (false, 0u64, 0u64, 0u64, false)
+        end
+        let idx = slot_idx.ToI32()
+        if (active[idx] == 0u8) or (now_ticks < sealed_until_ticks[idx]) then
+            ret (false, 0u64, 0u64, 0u64, false)
+        end
+        ret (true, commit_w0[idx], target_principal_lo[idx], not_after_ticks[idx], rotated_after_expiry[idx] == 1u8)
+    end
+end
+
+func NewWarrantAuditLog yields mut WarrantAuditLog
+    ret mut WarrantAuditLog with
+        active = mut [0u8; 8]
+        commit_w0 = mut [0u64; 8]
+        commit_w1 = mut [0u64; 8]
+        commit_w2 = mut [0u64; 8]
+        commit_w3 = mut [0u64; 8]
+        target_principal_lo = mut [0u64; 8]
+        not_after_ticks = mut [0u64; 8]
+        sealed_until_ticks = mut [0u64; 8]
+        rotated_after_expiry = mut [0u8; 8]
+        entry_count = 0u32
+    end
+end

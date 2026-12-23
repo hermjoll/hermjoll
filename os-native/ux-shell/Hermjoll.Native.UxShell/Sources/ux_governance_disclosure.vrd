@@ -1,0 +1,606 @@
+// HermjollOS Native Unspoofable Governance Disclosure & Warrant Transparency UX (ux/governance_disclosure)
+// Normative Spec: SPEC-GOV-LEGAL-PROCESS Section 4.4 (R9-02, Accepted — Option A) & R9-05
+// 100% pure native Verdandi (AllowExternLasm = false) — ZERO C# UI logic, ZERO private keys!
+//
+// Enforces:
+//   - Unspoofable distinction between BadgeKindPersonalPrivateE2E (0) and BadgeKindOrgComplianceAnchored (1).
+//   - Fail-closed pre-join explicit consent gate (`CompleteDomainJoin()` returns false unless user explicitly confirmed
+//     the exact `(pending_domain_id, pending_anchor_hint)`!).
+//   - Warrant Transparency Log inspection rows (bounded 8 entries, clamping sealing delay <= 90 days and hiding
+//     sealed rows until `now_ticks >= sealed_until_ticks`, never emitting sealed rows into H3DC!).
+//   - Post-expiry StorageEpochKey rotation notification banner.
+//   - Pure Verdandi H3DC command emission helpers (`EmitComplianceBadge`, `EmitPreJoinConsentCard`, `EmitTransparencyLogPanel`).
+
+import ux/h3dc_compositor as comp
+
+// Unspoofable compliance badge discriminators.
+func BadgeKindPersonalPrivateE2E yields u8 ret 0u8 end
+func BadgeKindOrgComplianceAnchored yields u8 ret 1u8 end
+
+// Domain kinds matching Option A.
+func GovDomainKindPersonal yields u8 ret 1u8 end
+func GovDomainKindOrgHosted yields u8 ret 2u8 end
+
+// Status codes for UX disclosure state transitions.
+func GovUxOk yields u16 ret 0u16 end
+func ErrGovConsentRequired yields u16 ret 0x8520u16 end
+func ErrGovInvalidPolicy yields u16 ret 0x8521u16 end
+func ErrGovLogFull yields u16 ret 0x8522u16 end
+func ErrGovNoPendingJoin yields u16 ret 0x8523u16 end
+
+// Statutory max sealing delay (90 days in ms ticks = 7,776,000,000).
+func MaxStatutorySealDelayTicks yields u64 ret 7_776_000_000u64 end
+
+// Pure helper packing up to 8 ASCII bytes into a little-endian u64 word for comp.EmitText*.
+func PackAscii8
+    c0 : u8
+    c1 : u8
+    c2 : u8
+    c3 : u8
+    c4 : u8
+    c5 : u8
+    c6 : u8
+    c7 : u8
+yields u64
+    let lo = c0.ToU64().BitOr(other = c1.ToU64().Shl(bits = 8u32)).BitOr(other = c2.ToU64().Shl(bits = 16u32)).BitOr(other = c3.ToU64().Shl(bits = 24u32))
+    let hi = c4.ToU64().Shl(bits = 32u32).BitOr(other = c5.ToU64().Shl(bits = 40u32)).BitOr(other = c6.ToU64().Shl(bits = 48u32)).BitOr(other = c7.ToU64().Shl(bits = 56u32))
+    ret lo.BitOr(other = hi)
+end
+
+// Unspoofable Option A policy validator (Personal Domains NEVER carry a compliance anchor; Org anchors require >= 3-of-5).
+func ValidateGovAnchorPolicy
+    domain_kind : u8
+    has_anchor : bool
+    threshold_m : u8
+    total_n : u8
+    anchor_hint : u64
+yields u16
+    if domain_kind == GovDomainKindPersonal() then
+        if has_anchor then
+            ret ErrGovInvalidPolicy()
+        end
+        if ((threshold_m != 0u8) or (total_n != 0u8)) or (anchor_hint != 0u64) then
+            ret ErrGovInvalidPolicy()
+        end
+        ret GovUxOk()
+    end
+    if domain_kind != GovDomainKindOrgHosted() then
+        ret ErrGovInvalidPolicy()
+    end
+    if not has_anchor then
+        if ((threshold_m != 0u8) or (total_n != 0u8)) or (anchor_hint != 0u64) then
+            ret ErrGovInvalidPolicy()
+        end
+        ret GovUxOk()
+    end
+    if ((threshold_m < 3u8) or (total_n < 5u8)) or ((threshold_m > total_n) or (total_n > 16u8)) then
+        ret ErrGovInvalidPolicy()
+    end
+    if anchor_hint == 0u64 then
+        ret ErrGovInvalidPolicy()
+    end
+    ret GovUxOk()
+end
+
+// Derives unspoofable badge kind from domain_kind + compliance anchor parameters.
+func ResolveComplianceBadgeKind
+    domain_kind : u8
+    has_anchor : bool
+    threshold_m : u8
+    total_n : u8
+yields u8
+    if (domain_kind == GovDomainKindOrgHosted()) and has_anchor then
+        if ((threshold_m >= 3u8) and (total_n >= 5u8)) and ((threshold_m <= total_n) and (total_n <= 16u8)) then
+            ret BadgeKindOrgComplianceAnchored()
+        end
+    end
+    ret BadgeKindPersonalPrivateE2E()
+end
+
+// Native UX Governance Disclosure, Pre-Join Consent Modal, Warrant Transparency Log & Rotation Notice state.
+struct GovernanceDisclosureState
+has
+    // Active domain badge state.
+    active_domain_id : u32
+    active_domain_kind : u8
+    active_badge_kind : u8
+    active_threshold_m : u8
+    active_total_n : u8
+    active_anchor_hint : u64
+
+    // Pre-join explicit consent modal state.
+    pending_join_active : bool
+    pending_domain_id : u32
+    pending_domain_kind : u8
+    pending_has_anchor : bool
+    pending_threshold_m : u8
+    pending_total_n : u8
+    pending_anchor_hint : u64
+    user_explicitly_confirmed : bool
+    joined_domain_count : u32
+    last_joined_domain_id : u32
+
+    // Bounded Warrant Transparency Log inspection rows (8 entries).
+    log_active : Array[8, u8]
+    log_commit_hint : Array[8, u64]
+    log_target_hint : Array[8, u64]
+    log_not_after_ticks : Array[8, u64]
+    log_sealed_until_ticks : Array[8, u64]
+    log_rotated : Array[8, u8]
+    log_count : u32
+
+    // Post-expiry StorageEpochKey rotation notification banner state.
+    rotation_notice_active : bool
+    rotated_epoch_id : u64
+    rotated_key_gen : u32
+
+    func ActiveBadgeKind yields u8
+        ret active_badge_kind
+    end
+
+    func IsPendingJoinActive yields bool
+        ret pending_join_active
+    end
+
+    func IsUserConfirmed yields bool
+        ret user_explicitly_confirmed
+    end
+
+    func JoinedDomainCount yields u32
+        ret joined_domain_count
+    end
+
+    func LastJoinedDomainId yields u32
+        ret last_joined_domain_id
+    end
+
+    func TotalLogEntries yields u32
+        ret log_count
+    end
+
+    func IsRotationNoticeActive yields bool
+        ret rotation_notice_active
+    end
+
+    // Updates the active domain badge directly (rejecting illegal Personal anchor or < 3-of-5 threshold).
+    mut func SetActiveDomainPolicy
+        domain_id : u32
+        domain_kind : u8
+        has_anchor : bool
+        threshold_m : u8
+        total_n : u8
+        anchor_hint : u64
+    yields u16
+        if domain_id == 0u32 then
+            ret ErrGovInvalidPolicy()
+        end
+        let v_st = ValidateGovAnchorPolicy(
+            domain_kind = domain_kind,
+            has_anchor = has_anchor,
+            threshold_m = threshold_m,
+            total_n = total_n,
+            anchor_hint = anchor_hint)
+        if v_st != GovUxOk() then
+            ret v_st
+        end
+        active_domain_id = domain_id
+        active_domain_kind = domain_kind
+        active_badge_kind = ResolveComplianceBadgeKind(
+            domain_kind = domain_kind,
+            has_anchor = has_anchor,
+            threshold_m = threshold_m,
+            total_n = total_n)
+        if active_badge_kind == BadgeKindOrgComplianceAnchored() then
+            active_threshold_m = threshold_m
+            active_total_n = total_n
+            active_anchor_hint = anchor_hint
+        else
+            active_threshold_m = 0u8
+            active_total_n = 0u8
+            active_anchor_hint = 0u64
+        end
+        ret GovUxOk()
+    end
+
+    // Opens the pre-join consent modal for a candidate Domain. ALWAYS resets `user_explicitly_confirmed = false`!
+    mut func BeginDomainJoinConsent
+        domain_id : u32
+        domain_kind : u8
+        has_anchor : bool
+        threshold_m : u8
+        total_n : u8
+        anchor_hint : u64
+    yields u16
+        if domain_id == 0u32 then
+            ret ErrGovInvalidPolicy()
+        end
+        let v_st = ValidateGovAnchorPolicy(
+            domain_kind = domain_kind,
+            has_anchor = has_anchor,
+            threshold_m = threshold_m,
+            total_n = total_n,
+            anchor_hint = anchor_hint)
+        if v_st != GovUxOk() then
+            ret v_st
+        end
+        pending_join_active = true
+        pending_domain_id = domain_id
+        pending_domain_kind = domain_kind
+        pending_has_anchor = has_anchor
+        pending_threshold_m = threshold_m
+        pending_total_n = total_n
+        pending_anchor_hint = anchor_hint
+        user_explicitly_confirmed = false
+        ret GovUxOk()
+    end
+
+    // Records explicit user confirmation bound strictly to `(expected_domain_id, expected_anchor_hint)` (prevents bait-and-switch!).
+    mut func ConfirmPendingDomainJoin
+        expected_domain_id : u32
+        expected_anchor_hint : u64
+    yields u16
+        if not pending_join_active then
+            ret ErrGovNoPendingJoin()
+        end
+        if (pending_domain_id != expected_domain_id) or (pending_anchor_hint != expected_anchor_hint) then
+            user_explicitly_confirmed = false
+            ret ErrGovInvalidPolicy()
+        end
+        user_explicitly_confirmed = true
+        ret GovUxOk()
+    end
+
+    // Cleanly cancels any pending domain join modal without modifying active domain state.
+    mut func CancelPendingDomainJoin yields None
+        pending_join_active = false
+        pending_domain_id = 0u32
+        pending_domain_kind = 0u8
+        pending_has_anchor = false
+        pending_threshold_m = 0u8
+        pending_total_n = 0u8
+        pending_anchor_hint = 0u64
+        user_explicitly_confirmed = false
+        ret
+    end
+
+    // Completes the pending domain join ONLY IF `pending_join_active and user_explicitly_confirmed` (FAILS CLOSED!).
+    mut func CompleteDomainJoin yields bool
+        if (not pending_join_active) or (not user_explicitly_confirmed) then
+            ret false
+        end
+        active_domain_id = pending_domain_id
+        active_domain_kind = pending_domain_kind
+        active_badge_kind = ResolveComplianceBadgeKind(
+            domain_kind = pending_domain_kind,
+            has_anchor = pending_has_anchor,
+            threshold_m = pending_threshold_m,
+            total_n = pending_total_n)
+        if active_badge_kind == BadgeKindOrgComplianceAnchored() then
+            active_threshold_m = pending_threshold_m
+            active_total_n = pending_total_n
+            active_anchor_hint = pending_anchor_hint
+        else
+            active_threshold_m = 0u8
+            active_total_n = 0u8
+            active_anchor_hint = 0u64
+        end
+        last_joined_domain_id = pending_domain_id
+        joined_domain_count = joined_domain_count.AddSat(other = 1u32)
+
+        pending_join_active = false
+        pending_domain_id = 0u32
+        pending_domain_kind = 0u8
+        pending_has_anchor = false
+        pending_threshold_m = 0u8
+        pending_total_n = 0u8
+        pending_anchor_hint = 0u64
+        user_explicitly_confirmed = false
+        ret true
+    end
+
+    // Adds a Warrant Transparency Log row, clamping sealing delay to <= 90 days past `not_after_ticks`.
+    mut func RecordTransparencyLogRow
+        commit_hint : u64
+        target_hint : u64
+        not_after_ticks : u64
+        requested_sealed_until_ticks : u64
+        rotated : bool
+    yields (u16, u32)
+        if ((commit_hint == 0u64) or (target_hint == 0u64)) or (not_after_ticks == 0u64) then
+            ret (ErrGovInvalidPolicy(), 0u32)
+        end
+        let max_seal = not_after_ticks.AddSat(other = MaxStatutorySealDelayTicks())
+        var eff_seal : u64 = requested_sealed_until_ticks
+        if eff_seal > max_seal then
+            eff_seal = max_seal
+        end
+        var i : i32 = 0
+        while i < 8 do
+            if log_active[i] == 0u8 then
+                log_active[i] = 1u8
+                log_commit_hint[i] = commit_hint
+                log_target_hint[i] = target_hint
+                log_not_after_ticks[i] = not_after_ticks
+                log_sealed_until_ticks[i] = eff_seal
+                if rotated then
+                    log_rotated[i] = 1u8
+                else
+                    log_rotated[i] = 0u8
+                end
+                log_count = log_count + 1u32
+                ret (GovUxOk(), i.ToU32())
+            end
+            i = i + 1
+        end
+        ret (ErrGovLogFull(), 0u32)
+    end
+
+    // Counts only unsealed rows (`now_ticks >= sealed_until_ticks`). Sealed entries remain strictly hidden!
+    func DisclosedLogRowCount
+        now_ticks : u64
+    yields u32
+        var visible : u32 = 0u32
+        var i : i32 = 0
+        while i < 8 do
+            if (log_active[i] == 1u8) and (now_ticks >= log_sealed_until_ticks[i]) then
+                visible = visible + 1u32
+            end
+            i = i + 1
+        end
+        ret visible
+    end
+
+    // Returns `(visible, commit_hint, target_hint, not_after_ticks, rotated)`.
+    func InspectLogRow
+        slot_idx : u32
+        now_ticks : u64
+    yields (bool, u64, u64, u64, bool)
+        if slot_idx >= 8u32 then
+            ret (false, 0u64, 0u64, 0u64, false)
+        end
+        let idx = slot_idx.ToI32()
+        if (log_active[idx] == 0u8) or (now_ticks < log_sealed_until_ticks[idx]) then
+            ret (false, 0u64, 0u64, 0u64, false)
+        end
+        ret (true, log_commit_hint[idx], log_target_hint[idx], log_not_after_ticks[idx], log_rotated[idx] == 1u8)
+    end
+
+    mut func TriggerPostExpiryRotationNotice
+        epoch_id : u64
+        key_gen : u32
+    yields None
+        rotation_notice_active = true
+        rotated_epoch_id = epoch_id
+        rotated_key_gen = key_gen
+        ret
+    end
+
+    mut func DismissPostExpiryRotationNotice yields None
+        rotation_notice_active = false
+        ret
+    end
+end
+
+func NewGovernanceDisclosureState yields mut GovernanceDisclosureState
+    ret mut GovernanceDisclosureState with
+        active_domain_id = 0u32
+        active_domain_kind = GovDomainKindPersonal()
+        active_badge_kind = BadgeKindPersonalPrivateE2E()
+        active_threshold_m = 0u8
+        active_total_n = 0u8
+        active_anchor_hint = 0u64
+        pending_join_active = false
+        pending_domain_id = 0u32
+        pending_domain_kind = 0u8
+        pending_has_anchor = false
+        pending_threshold_m = 0u8
+        pending_total_n = 0u8
+        pending_anchor_hint = 0u64
+        user_explicitly_confirmed = false
+        joined_domain_count = 0u32
+        last_joined_domain_id = 0u32
+        log_active = mut [0u8; 8]
+        log_commit_hint = mut [0u64; 8]
+        log_target_hint = mut [0u64; 8]
+        log_not_after_ticks = mut [0u64; 8]
+        log_sealed_until_ticks = mut [0u64; 8]
+        log_rotated = mut [0u8; 8]
+        log_count = 0u32
+        rotation_notice_active = false
+        rotated_epoch_id = 0u64
+        rotated_key_gen = 0u32
+    end
+end
+
+// ============================================================================
+// Pure Native Verdandi H3DC Disclosure Emission Helpers (ZERO C# UI code!)
+// ============================================================================
+
+// Helper emitting a 1- or 2-digit decimal number (`0..99`) at `(x, y)` into H3DC.
+func EmitSmallDec2
+    w : borrow! comp.H3dcWriter
+    val : u8
+    x : i32
+    y : i32
+    rgba : u32
+yields i32
+    if val >= 10u8 then
+        let tens = (val / 10u8).AddWrap(other = 48u8)
+        let ones = (val % 10u8).AddWrap(other = 48u8)
+        comp.EmitMicroChar(w = borrow! w, ch = tens, x = x, y = y, gw = 6, gh = 10, rgba = rgba)
+        comp.EmitMicroChar(w = borrow! w, ch = ones, x = x + 8, y = y, gw = 6, gh = 10, rgba = rgba)
+        ret x + 16
+    end
+    let dig = val.AddWrap(other = 48u8)
+    comp.EmitMicroChar(w = borrow! w, ch = dig, x = x, y = y, gw = 6, gh = 10, rgba = rgba)
+    ret x + 8
+end
+
+// Emits an unmistakable, non-spoofable Domain Compliance Badge pill into the H3DC command list:
+//   - BadgeKindPersonalPrivateE2E (0): Emerald fill/border + "PRIVATE E2E" label.
+//   - BadgeKindOrgComplianceAnchored (1): Amber warning fill/border + "ORG M/N ANCHOR" label.
+// Returns the exact number of H3DC commands emitted!
+func EmitComplianceBadge
+    w : borrow! comp.H3dcWriter
+    badge_kind : u8
+    threshold_m : u8
+    total_n : u8
+    x : i32
+    y : i32
+    width : i32
+    height : i32
+    theme_kind : u8
+yields u32
+    let start_cmds = w.cmd_count
+    let pal = comp.PaletteForTheme(theme_kind = theme_kind, high_contrast_override = false)
+
+    var bg_col : u32 = comp.PackRgba(r = 18u32, g = 62u32, b = 46u32, a = 245u32)
+    var brd_col : u32 = comp.PackRgba(r = 56u32, g = 212u32, b = 152u32, a = 255u32)
+    var txt_col : u32 = pal.primary_text
+    if badge_kind == BadgeKindOrgComplianceAnchored() then
+        bg_col = comp.PackRgba(r = 92u32, g = 52u32, b = 14u32, a = 248u32)
+        brd_col = comp.PackRgba(r = 245u32, g = 182u32, b = 52u32, a = 255u32)
+    end
+
+    // Pill background + crisp border + status indicator dot.
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = width, a3 = height, rgba = bg_col, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = width, a3 = height, rgba = brd_col, f0 = 6.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x + 10, a1 = y + 9, a2 = 8, a3 = 8, rgba = brd_col, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+
+    if badge_kind == BadgeKindOrgComplianceAnchored() then
+        // "ORG " + M + "/" + N + " ANCHOR"
+        let w_org = PackAscii8(c0 = 79u8, c1 = 82u8, c2 = 71u8, c3 = 32u8, c4 = 0u8, c5 = 0u8, c6 = 0u8, c7 = 0u8)
+        let x1 = comp.EmitText1(w = borrow! w, w0 = w_org, x = x + 24, y = y + 8, gw = 6, gh = 10, step = 8, rgba = txt_col)
+        let x2 = EmitSmallDec2(w = borrow! w, val = threshold_m, x = x1, y = y + 8, rgba = brd_col)
+        comp.EmitMicroChar(w = borrow! w, ch = 47u8, x = x2, y = y + 8, gw = 6, gh = 10, rgba = txt_col)
+        let x3 = EmitSmallDec2(w = borrow! w, val = total_n, x = x2 + 8, y = y + 8, rgba = brd_col)
+        let w_anc = PackAscii8(c0 = 32u8, c1 = 65u8, c2 = 78u8, c3 = 67u8, c4 = 72u8, c5 = 79u8, c6 = 82u8, c7 = 0u8)
+        let _ = comp.EmitText1(w = borrow! w, w0 = w_anc, x = x3, y = y + 8, gw = 6, gh = 10, step = 8, rgba = txt_col)
+    else
+        // "PRIVATE E2E"
+        let w0 = PackAscii8(c0 = 80u8, c1 = 82u8, c2 = 73u8, c3 = 86u8, c4 = 65u8, c5 = 84u8, c6 = 69u8, c7 = 32u8)
+        let w1 = PackAscii8(c0 = 69u8, c1 = 50u8, c2 = 69u8, c3 = 0u8, c4 = 0u8, c5 = 0u8, c6 = 0u8, c7 = 0u8)
+        let _ = comp.EmitText2(w = borrow! w, w0 = w0, w1 = w1, x = x + 24, y = y + 8, gw = 6, gh = 10, step = 8, rgba = txt_col)
+    end
+    ret w.cmd_count - start_cmds
+end
+
+// Emits the Pre-Join Domain Compliance Consent modal card into H3DC when `st.pending_join_active == true`.
+// Returns exact H3DC command count emitted (`0` if no join is pending).
+func EmitPreJoinConsentCard
+    w : borrow! comp.H3dcWriter
+    st : borrow! GovernanceDisclosureState
+    x : i32
+    y : i32
+    width : i32
+    height : i32
+    theme_kind : u8
+yields u32
+    if not st.pending_join_active then
+        ret 0u32
+    end
+    let start_cmds = w.cmd_count
+    let pal = comp.PaletteForTheme(theme_kind = theme_kind, high_contrast_override = false)
+
+    // Elevation shadow + modal chrome card + border.
+    w.EmitRaw(opcode = comp.OpDrawDropShadowQuad(), flags = 0u16, a0 = x - 6, a1 = y + 6, a2 = width + 12, a3 = height + 12, rgba = pal.shadow, f0 = 14.0, f1 = 10.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = width, a3 = height, rgba = pal.chrome, f0 = 12.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = width, a3 = height, rgba = pal.border, f0 = 12.0, f1 = 1.5, f2 = 0.0, f3 = 0.0)
+
+    // Title: "DOMAIN CONSENT"
+    let t0 = PackAscii8(c0 = 68u8, c1 = 79u8, c2 = 77u8, c3 = 65u8, c4 = 73u8, c5 = 78u8, c6 = 32u8, c7 = 67u8)
+    let t1 = PackAscii8(c0 = 79u8, c1 = 78u8, c2 = 83u8, c3 = 69u8, c4 = 78u8, c5 = 84u8, c6 = 0u8, c7 = 0u8)
+    let _ = comp.EmitText2(w = borrow! w, w0 = t0, w1 = t1, x = x + 16, y = y + 14, gw = 6, gh = 10, step = 8, rgba = pal.primary_text)
+
+    // Unspoofable badge describing the target domain's compliance anchor policy.
+    let badge = ResolveComplianceBadgeKind(
+        domain_kind = st.pending_domain_kind,
+        has_anchor = st.pending_has_anchor,
+        threshold_m = st.pending_threshold_m,
+        total_n = st.pending_total_n)
+    let _ = EmitComplianceBadge(
+        w = borrow! w,
+        badge_kind = badge,
+        threshold_m = st.pending_threshold_m,
+        total_n = st.pending_total_n,
+        x = x + 16,
+        y = y + 36,
+        width = width - 32,
+        height = 28,
+        theme_kind = theme_kind)
+
+    // Cancel & Confirm action buttons.
+    let btn_y = (y + height) - 42
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x + 16, a1 = btn_y, a2 = 110, a3 = 28, rgba = pal.pill, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    let c_w = PackAscii8(c0 = 67u8, c1 = 65u8, c2 = 78u8, c3 = 67u8, c4 = 69u8, c5 = 76u8, c6 = 0u8, c7 = 0u8)
+    let _ = comp.EmitText1(w = borrow! w, w0 = c_w, x = x + 36, y = btn_y + 9, gw = 6, gh = 10, step = 8, rgba = pal.secondary_text)
+
+    var confirm_bg : u32 = pal.amber_btn
+    if st.user_explicitly_confirmed then
+        confirm_bg = comp.PackRgba(r = 38u32, g = 166u32, b = 104u32, a = 255u32)
+    end
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = (x + width) - 134, a1 = btn_y, a2 = 118, a3 = 28, rgba = confirm_bg, f0 = 6.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    let k_w = PackAscii8(c0 = 67u8, c1 = 79u8, c2 = 78u8, c3 = 70u8, c4 = 73u8, c5 = 82u8, c6 = 77u8, c7 = 0u8)
+    let _ = comp.EmitText1(w = borrow! w, w0 = k_w, x = (x + width) - 108, y = btn_y + 9, gw = 6, gh = 10, step = 8, rgba = pal.btn_text)
+
+    ret w.cmd_count - start_cmds
+end
+
+// Emits the Warrant Transparency Log panel (plus optional post-expiry rotation banner) into H3DC.
+// STRICTLY omits sealed rows (`now_ticks < sealed_until_ticks`) so sealed warrants never leak into H3DC!
+// Returns exact H3DC command count emitted.
+func EmitTransparencyLogPanel
+    w : borrow! comp.H3dcWriter
+    st : borrow! GovernanceDisclosureState
+    now_ticks : u64
+    x : i32
+    y : i32
+    width : i32
+    height : i32
+    theme_kind : u8
+yields u32
+    let start_cmds = w.cmd_count
+    let pal = comp.PaletteForTheme(theme_kind = theme_kind, high_contrast_override = false)
+
+    // Panel container + border.
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = width, a3 = height, rgba = pal.content_well, f0 = 10.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+    w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x, a1 = y, a2 = width, a3 = height, rgba = pal.border, f0 = 10.0, f1 = 1.0, f2 = 0.0, f3 = 0.0)
+
+    // Header: "WARRANT LOG"
+    let h0 = PackAscii8(c0 = 87u8, c1 = 65u8, c2 = 82u8, c3 = 82u8, c4 = 65u8, c5 = 78u8, c6 = 84u8, c7 = 32u8)
+    let h1 = PackAscii8(c0 = 76u8, c1 = 79u8, c2 = 71u8, c3 = 0u8, c4 = 0u8, c5 = 0u8, c6 = 0u8, c7 = 0u8)
+    let _ = comp.EmitText2(w = borrow! w, w0 = h0, w1 = h1, x = x + 14, y = y + 12, gw = 6, gh = 10, step = 8, rgba = pal.primary_text)
+
+    var row_y : i32 = y + 36
+    // Optional post-expiry epoch key rotation banner.
+    if st.rotation_notice_active then
+        let ban_bg = comp.PackRgba(r = 24u32, g = 74u32, b = 108u32, a = 245u32)
+        w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x + 12, a1 = row_y, a2 = width - 24, a3 = 24, rgba = ban_bg, f0 = 5.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+        let r0 = PackAscii8(c0 = 69u8, c1 = 80u8, c2 = 79u8, c3 = 67u8, c4 = 72u8, c5 = 32u8, c6 = 75u8, c7 = 69u8)
+        let r1 = PackAscii8(c0 = 89u8, c1 = 32u8, c2 = 82u8, c3 = 79u8, c4 = 84u8, c5 = 65u8, c6 = 84u8, c7 = 69u8)
+        let _ = comp.EmitText2(w = borrow! w, w0 = r0, w1 = r1, x = x + 22, y = row_y + 7, gw = 6, gh = 10, step = 8, rgba = pal.primary_text)
+        row_y = row_y + 30
+    end
+
+    // Emit ONLY disclosed rows (`now_ticks >= log_sealed_until_ticks[i]`), numbering sequentially with
+    // `visible_idx` (NEVER raw slot index `i`) so sealed earlier slots cannot leak existence via numbering gaps!
+    var i : i32 = 0
+    var visible_idx : u8 = 0u8
+    while i < 8 do
+        if (st.log_active[i] == 1u8) and (now_ticks >= st.log_sealed_until_ticks[i]) then
+            w.EmitRaw(opcode = comp.OpDrawRoundedRectQuad(), flags = 0u16, a0 = x + 12, a1 = row_y, a2 = width - 24, a3 = 22, rgba = pal.pill, f0 = 4.0, f1 = 0.0, f2 = 0.0, f3 = 0.0)
+            let lbl = PackAscii8(c0 = 87u8, c1 = 65u8, c2 = 82u8, c3 = 82u8, c4 = 65u8, c5 = 78u8, c6 = 84u8, c7 = 32u8)
+            let nx = comp.EmitText1(w = borrow! w, w0 = lbl, x = x + 20, y = row_y + 6, gw = 6, gh = 10, step = 8, rgba = pal.secondary_text)
+            let _ = EmitSmallDec2(w = borrow! w, val = visible_idx, x = nx, y = row_y + 6, rgba = pal.accent)
+            visible_idx = visible_idx + 1u8
+            row_y = row_y + 26
+        end
+        if w.cmd_count == 0u32 then
+            i = i + 1
+        else
+            i = i + 1
+        end
+    end
+
+    ret w.cmd_count - start_cmds
+end

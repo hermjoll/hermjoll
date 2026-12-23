@@ -1,12 +1,13 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using Laeradr.Peripherals.Nic;
 
 namespace Hermjoll.FlipRelay;
 
 /// <summary>
 /// Command-line configuration for the headless zero-trust <c>Hermjoll.FlipRelay</c> server
-/// (SPEC-NETWORK-IP-PROTOCOL Section 7, PLAN-HETZNER-FLIP-RELAYS Section 5.2).
+/// (SPEC-NETWORK-IP-PROTOCOL Section 7, SPEC-GOV-PROTOCOL-RESET Section 3.1/3.2.B, PLAN-HETZNER-FLIP-RELAYS Section 5.2).
 /// </summary>
 public sealed class FlipRelayOptions
 {
@@ -17,6 +18,8 @@ public sealed class FlipRelayOptions
     public const int DefaultMaxPeerKbps = 2048;
     public const string DefaultMetricsBind = "127.0.0.1:9108";
     public const int DefaultPeerTtlSeconds = 120;
+    public const uint DefaultNetworkId = UdpRelayProtocol.DefaultNetworkId;
+    public const uint DefaultNetworkEpoch = UdpRelayProtocol.DefaultNetworkEpoch;
 
     public IPAddress BindAddress { get; set; } = IPAddress.Any;
 
@@ -36,11 +39,18 @@ public sealed class FlipRelayOptions
 
     public int PeerTtlSeconds { get; set; } = DefaultPeerTtlSeconds;
 
+    public uint NetworkId { get; set; } = DefaultNetworkId;
+
+    public uint NetworkEpoch { get; set; } = DefaultNetworkEpoch;
+
+    public bool HasSunsetNotice { get; set; }
+
     public bool ShowHelp { get; set; }
 
     public static string UsageText =>
         "Usage: Hermjoll.FlipRelay [--listen-udp <port>] [--alt-udp <port>] [--hop-limit <1..8>] " +
         "[--max-peers <1..65536>] [--max-peer-kbps <1..1000000>] " +
+        "[--network-id <HMJ1|HMJT|HMJL|0x...>] [--network-epoch <u32>=1] " +
         "[--metrics-bind <host:port|none>] [--bind-address <ip>] [--peer-ttl-seconds <5..3600>]";
 
     public static FlipRelayOptions Parse(string[] args)
@@ -67,6 +77,12 @@ public sealed class FlipRelayOptions
                 case "--max-peer-kbps" when i + 1 < args.Length:
                     opts.MaxPeerKbps = ParseIntInRange(args[++i], 1, 1_000_000, "--max-peer-kbps");
                     break;
+                case "--network-id" when i + 1 < args.Length:
+                    opts.NetworkId = ParseNetworkId(args[++i]);
+                    break;
+                case "--network-epoch" when i + 1 < args.Length:
+                    opts.NetworkEpoch = ParseNetworkEpoch(args[++i]);
+                    break;
                 case "--metrics-bind" when i + 1 < args.Length:
                     opts.SetMetricsBind(args[++i]);
                     break;
@@ -88,6 +104,71 @@ public sealed class FlipRelayOptions
         opts.Validate();
         return opts;
     }
+
+    public static uint ParseNetworkId(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            throw new ArgumentException("Invalid --network-id value: value cannot be empty.");
+        }
+
+        var trimmed = raw.Trim();
+        if (string.Equals(trimmed, "HMJ1", StringComparison.OrdinalIgnoreCase))
+        {
+            return UdpRelayProtocol.DefaultNetworkId;
+        }
+
+        if (string.Equals(trimmed, "HMJT", StringComparison.OrdinalIgnoreCase))
+        {
+            return UdpRelayProtocol.TestnetNetworkId;
+        }
+
+        if (string.Equals(trimmed, "HMJL", StringComparison.OrdinalIgnoreCase))
+        {
+            return UdpRelayProtocol.LocalNetworkId;
+        }
+
+        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            var hex = trimmed[2..].Replace("_", string.Empty, StringComparison.Ordinal);
+            if (hex.Length > 0
+                && uint.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var parsedHex)
+                && parsedHex != 0)
+            {
+                return parsedHex;
+            }
+
+            throw new ArgumentException($"Invalid --network-id hex value '{raw}' (expected non-zero 32-bit unsigned hex).");
+        }
+
+        if (uint.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedDec)
+            && parsedDec != 0)
+        {
+            return parsedDec;
+        }
+
+        throw new ArgumentException($"Invalid --network-id value '{raw}' (expected HMJ1, HMJT, HMJL, or non-zero 0x... u32).");
+    }
+
+    public static uint ParseNetworkEpoch(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)
+            || !uint.TryParse(raw.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var epoch)
+            || epoch == 0)
+        {
+            throw new ArgumentException($"Invalid --network-epoch value '{raw}' (expected unsigned integer >= 1).");
+        }
+
+        return epoch;
+    }
+
+    public static string FormatNetworkId(uint networkId) => networkId switch
+    {
+        UdpRelayProtocol.DefaultNetworkId => "HMJ1",
+        UdpRelayProtocol.TestnetNetworkId => "HMJT",
+        UdpRelayProtocol.LocalNetworkId => "HMJL",
+        _ => $"0x{networkId:X8}",
+    };
 
     public void SetMetricsBind(string raw)
     {
@@ -157,6 +238,16 @@ public sealed class FlipRelayOptions
         if (PeerTtlSeconds is < 5 or > 3600)
         {
             throw new ArgumentOutOfRangeException(nameof(PeerTtlSeconds), PeerTtlSeconds, "PeerTtlSeconds must be in 5..3600.");
+        }
+
+        if (NetworkId == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(NetworkId), NetworkId, "NetworkId must be non-zero.");
+        }
+
+        if (NetworkEpoch == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(NetworkEpoch), NetworkEpoch, "NetworkEpoch must be >= 1.");
         }
 
         if (BindAddress is null || BindAddress.Equals(IPAddress.None)

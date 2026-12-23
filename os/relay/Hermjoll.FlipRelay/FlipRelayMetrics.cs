@@ -22,7 +22,9 @@ public readonly record struct FlipRelayMetricsSnapshot(
     long UnknownTargetDropped,
     long SelfLoopDropped,
     long OversizedDropped,
-    long EndpointMismatchDropped);
+    long EndpointMismatchDropped,
+    long EpochMismatchDropped = 0,
+    long EpochAdvisoriesSent = 0);
 
 /// <summary>
 /// Lock-free atomic metrics store and Prometheus text-format exporter for <see cref="FlipRelayServer"/>.
@@ -44,6 +46,8 @@ public sealed class FlipRelayMetrics
     private long _selfLoopDropped;
     private long _oversizedDropped;
     private long _endpointMismatchDropped;
+    private long _epochMismatchDropped;
+    private long _epochAdvisoriesSent;
 
     public void RecordDatagramReceived() => Interlocked.Increment(ref _datagramsReceived);
 
@@ -81,6 +85,10 @@ public sealed class FlipRelayMetrics
 
     public void RecordEndpointMismatchDrop() => Interlocked.Increment(ref _endpointMismatchDropped);
 
+    public void RecordEpochMismatchDrop() => Interlocked.Increment(ref _epochMismatchDropped);
+
+    public void RecordEpochAdvisorySent() => Interlocked.Increment(ref _epochAdvisoriesSent);
+
     public FlipRelayMetricsSnapshot Snapshot(int activePeers) =>
         new(
             ActivePeers: activePeers,
@@ -98,12 +106,14 @@ public sealed class FlipRelayMetrics
             UnknownTargetDropped: Volatile.Read(ref _unknownTargetDropped),
             SelfLoopDropped: Volatile.Read(ref _selfLoopDropped),
             OversizedDropped: Volatile.Read(ref _oversizedDropped),
-            EndpointMismatchDropped: Volatile.Read(ref _endpointMismatchDropped));
+            EndpointMismatchDropped: Volatile.Read(ref _endpointMismatchDropped),
+            EpochMismatchDropped: Volatile.Read(ref _epochMismatchDropped),
+            EpochAdvisoriesSent: Volatile.Read(ref _epochAdvisoriesSent));
 
     public string FormatPrometheusText(int activePeers)
     {
         var s = Snapshot(activePeers);
-        var sb = new StringBuilder(1024);
+        var sb = new StringBuilder(1280);
         AppendMetric(sb, "hermjoll_relay_active_peers", "gauge", s.ActivePeers);
         AppendMetric(sb, "hermjoll_relay_datagrams_received_total", "counter", s.DatagramsReceived);
         AppendMetric(sb, "hermjoll_relay_keepalives_total", "counter", s.KeepalivesHandled);
@@ -120,6 +130,8 @@ public sealed class FlipRelayMetrics
         AppendMetric(sb, "hermjoll_relay_self_loop_dropped_total", "counter", s.SelfLoopDropped);
         AppendMetric(sb, "hermjoll_relay_oversized_dropped_total", "counter", s.OversizedDropped);
         AppendMetric(sb, "hermjoll_relay_endpoint_mismatch_dropped_total", "counter", s.EndpointMismatchDropped);
+        AppendMetric(sb, "hermjoll_relay_epoch_mismatch_dropped_total", "counter", s.EpochMismatchDropped);
+        AppendMetric(sb, "hermjoll_relay_epoch_advisories_sent_total", "counter", s.EpochAdvisoriesSent);
         return sb.ToString();
     }
 

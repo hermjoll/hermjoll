@@ -24,6 +24,7 @@ public static class NativeUxShellCatalog
     public const string InputRouterNamespace = "ux/input_router";
     public const string HvgfTypographyNamespace = "ux/hvgf_typography";
     public const string H3dcCompositorNamespace = "ux/h3dc_compositor";
+    public const string GovernanceDisclosureNamespace = "ux/governance_disclosure";
     public const string IoBridgeModuleName = "ux_io_bridge";
 
     private static readonly Lazy<string> LazyHwBridge = new(() => LoadEmbedded("Hermjoll.Native.UxShell.Sources.ux_hw_bridge.vrd"));
@@ -31,6 +32,7 @@ public static class NativeUxShellCatalog
     private static readonly Lazy<string> LazyInputRouter = new(() => LoadEmbedded("Hermjoll.Native.UxShell.Sources.ux_input_router.vrd"));
     private static readonly Lazy<string> LazyHvgfTypography = new(() => LoadEmbedded("Hermjoll.Native.UxShell.Sources.ux_hvgf_typography.vrd"));
     private static readonly Lazy<string> LazyH3dcCompositor = new(() => LoadEmbedded("Hermjoll.Native.UxShell.Sources.ux_h3dc_compositor.vrd"));
+    private static readonly Lazy<string> LazyGovernanceDisclosure = new(() => LoadEmbedded("Hermjoll.Native.UxShell.Sources.ux_governance_disclosure.vrd"));
     private static readonly Lazy<string> LazyIoBridgeLasm = new(() => LoadEmbedded("Hermjoll.Native.UxShell.Sources.ux_io_bridge.lasm"));
     private static readonly Lazy<LbcModuleInput> LazyIoBridgeBundle = new(BuildIoBridgeBundle);
 
@@ -44,6 +46,8 @@ public static class NativeUxShellCatalog
 
     public static string H3dcCompositorSource => LazyH3dcCompositor.Value;
 
+    public static string GovernanceDisclosureSource => LazyGovernanceDisclosure.Value;
+
     public static string IoBridgeLasmSource => LazyIoBridgeLasm.Value;
 
     public static LbcModuleInput IoBridgeBundle => LazyIoBridgeBundle.Value;
@@ -55,6 +59,7 @@ public static class NativeUxShellCatalog
         new VerdandiSourceModule(InputRouterNamespace, InputRouterSource, "ux_input_router.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(HvgfTypographyNamespace, HvgfTypographySource, "ux_hvgf_typography.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(H3dcCompositorNamespace, H3dcCompositorSource, "ux_h3dc_compositor.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
+        new VerdandiSourceModule(GovernanceDisclosureNamespace, GovernanceDisclosureSource, "ux_governance_disclosure.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
     ];
 
     public static IReadOnlyList<VerdandiSourceModule> UxShellAndStdlibModules =>

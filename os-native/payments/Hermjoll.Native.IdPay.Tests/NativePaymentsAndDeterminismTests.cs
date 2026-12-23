@@ -162,14 +162,16 @@ public sealed class NativePaymentsAndDeterminismTests
                 //   relay(3) = 500_000 + 10_000 = 510_000 (0 fee on peered tx2!)
                 let ok_bals = ((book.GetBalanceUj(persona_id = 1u32) == 9_540_000i64) and (book.GetBalanceUj(persona_id = 2u32) == 450_000i64)) and (book.GetBalanceUj(persona_id = 3u32) == 510_000i64)
 
-                // 3. Reciprocal system-set storage & compute credits + replay-proof receipt sequence!
+                // 3. Reciprocal system-set storage & compute credits routed through Option A1 diminishing curve + replay-proof seq:
+                //    storage delta_base = 1024 * 4 = 4096 uJ -> floor(800_000_000 * 4096 / 800_004_096) = 4095 uJ;
+                //    compute delta_base = 2_000_000 / 200 = 10_000 uJ (cum B = 14_096) -> floor(8e8 * 14_096 / 800_014_096) - 4095 = 10_000 uJ.
                 let (st_ok, st_uj) = book.CreditStorageHosting(persona_id = 2u32, kib_hours = 1024u64, receipt_seq = 1u64, receipt_hash = 0xAA11u64, receipt_verified = true)
                 let (st_rep, _) = book.CreditStorageHosting(persona_id = 2u32, kib_hours = 1024u64, receipt_seq = 1u64, receipt_hash = 0xAA11u64, receipt_verified = true)
                 let (st_unver, _) = book.CreditStorageHosting(persona_id = 2u32, kib_hours = 1024u64, receipt_seq = 2u64, receipt_hash = 0xAA22u64, receipt_verified = false)
                 let (cp_ok, cp_uj) = book.CreditComputeWork(persona_id = 2u32, rewrite_steps = 2_000_000u64, receipt_seq = 1u64, receipt_hash = 0xBB11u64, receipt_verified = true)
                 let (cp_rep, _) = book.CreditComputeWork(persona_id = 2u32, rewrite_steps = 2_000_000u64, receipt_seq = 1u64, receipt_hash = 0xBB11u64, receipt_verified = true)
 
-                let ok_recip = ((((st_ok == 0u16) and (st_uj == 4096u64)) and ((st_rep == led.ErrPayReceiptReplay()) and (st_unver == led.ErrInvalidVoucherSig()))) and ((cp_ok == 0u16) and (cp_uj == 10_000u64))) and (cp_rep == led.ErrPayReceiptReplay())
+                let ok_recip = ((((st_ok == 0u16) and (st_uj == 4095u64)) and ((st_rep == led.ErrPayReceiptReplay()) and (st_unver == led.ErrInvalidVoucherSig()))) and ((cp_ok == 0u16) and (cp_uj == 10_000u64))) and (cp_rep == led.ErrPayReceiptReplay())
 
                 let ok_txs = ((((m_st == 0u16) and (tx1 == 0u16)) and ((tx2 == 0u16) and (tx_need_confirm == led.ErrConfirmationRequired()))) and (((tx_bad_curr == led.ErrQuoteExpiredOrInvalid()) and (tx_over_budget == led.ErrBudgetExhausted())) and ((tx_self == led.ErrPaySelfTransfer()) and (tx_zero == led.ErrPayInvalidAmount())))) and ((rev_st == 0u16) and (tx_revoked == led.ErrPayRevoked()))
 

@@ -1,0 +1,395 @@
+// HermjollOS Native Trust-Scoped PinAdmissionPolicy & Zero-Penalty Local UnpinAndEvict (persist/pin_policy)
+// Normative Specs: SPEC-GOV-STORAGE-ECONOMICS Section 4.1 & 4.3 (R9-01 / R9-04), SPEC-NETWORK-CACHING-SEMANTICS Section 5
+// 100% pure native Verdandi (AllowExternLasm = false) — zero C# pinning/quota policy logic.
+//
+// Enforces:
+//   - Normative default PinPolicyContactsAndDomainsOnly (1): blocks unintroduced strangers from pinning
+//     arbitrary ciphertext blobs on a user's machine; admits own Domain, introduced Contacts, and joined Domains.
+//   - PinPolicySelfDomainOnly (0): strictest mode admitting only devices enrolled in the user's own Domain.
+//   - PinPolicyOpenPublicCache (2): fail-closed opt-in requiring explicit MachineAdmin capability (has_machine_admin_cap == true).
+//   - Overflow-safe byte quota, lease expiry, duplicate manifest_id guard, and bounded 32-slot PinManifest table.
+//   - Unconditional zero-penalty local UnpinAndEvict preserving node operator sovereignty.
+
+// Normative PinAdmissionPolicy mode constants (SPEC-GOV-STORAGE-ECONOMICS Section 4.1).
+func PinPolicySelfDomainOnly yields u8 ret 0u8 end
+func PinPolicyContactsAndDomainsOnly yields u8 ret 1u8 end
+func PinPolicyOpenPublicCache yields u8 ret 2u8 end
+
+// Standardized PinAdmissionGate status & error codes (0x82D0..0x82DF).
+func PinOk yields u16 ret 0u16 end
+func ErrPinUntrustedPeer yields u16 ret 0x82D0u16 end
+func ErrPinAdminRequired yields u16 ret 0x82D1u16 end
+func ErrPinQuotaExceeded yields u16 ret 0x82D2u16 end
+func ErrPinInvalidManifest yields u16 ret 0x82D3u16 end
+func ErrPinDuplicateManifest yields u16 ret 0x82D4u16 end
+func ErrPinTableFull yields u16 ret 0x82D5u16 end
+func ErrPinNotFound yields u16 ret 0x82D6u16 end
+
+// Native trust-scoped PinManifest admission gate & active lease tracker:
+//   - 16 trusted introduced Contacts
+//   - 8 explicitly joined Domains / subscribed Directory publishers
+//   - 32 active remote PinManifest leases with overflow-safe byte quota accounting
+struct PinAdmissionGate
+has
+    self_domain_id : u32
+    policy : u8
+    max_pinned_bytes : u64
+    total_pinned_bytes : u64
+    active_lease_count : u32
+    evicted_count : u64
+
+    // Bounded introduced Contacts table (16 slots).
+    contact_active : Array[16, u8]
+    contact_domain_id : Array[16, u32]
+
+    // Bounded joined Domains / Directory publishers table (8 slots).
+    joined_active : Array[8, u8]
+    joined_domain_id : Array[8, u32]
+
+    // Bounded active remote PinManifest leases (32 slots).
+    lease_active : Array[32, u8]
+    lease_manifest_id : Array[32, u64]
+    lease_counterparty_domain_id : Array[32, u32]
+    lease_byte_size : Array[32, u64]
+    lease_object_count : Array[32, u32]
+    lease_expiry_ticks : Array[32, u64]
+
+    func GetPolicy yields u8
+        ret policy
+    end
+
+    func GetTotalPinnedBytes yields u64
+        ret total_pinned_bytes
+    end
+
+    func GetMaxPinnedBytes yields u64
+        ret max_pinned_bytes
+    end
+
+    func GetActiveLeaseCount yields u32
+        ret active_lease_count
+    end
+
+    func GetEvictedCount yields u64
+        ret evicted_count
+    end
+
+    // Returns true iff `domain_id` is the node's own Domain, an introduced Contact, or an explicitly joined Domain.
+    func IsCounterpartyTrusted
+        domain_id : u32
+    yields bool
+        if domain_id == 0u32 then
+            ret false
+        end
+        if (self_domain_id != 0u32) and (domain_id == self_domain_id) then
+            ret true
+        end
+        var i : i32 = 0
+        while i < 16 do
+            if (contact_active[i] == 1u8) and (contact_domain_id[i] == domain_id) then
+                ret true
+            end
+            i = i + 1
+        end
+        var j : i32 = 0
+        while j < 8 do
+            if (joined_active[j] == 1u8) and (joined_domain_id[j] == domain_id) then
+                ret true
+            end
+            j = j + 1
+        end
+        ret false
+    end
+
+    func HasActiveManifest
+        manifest_id : u64
+    yields bool
+        if manifest_id == 0u64 then
+            ret false
+        end
+        var i : i32 = 0
+        while i < 32 do
+            if (lease_active[i] == 1u8) and (lease_manifest_id[i] == manifest_id) then
+                ret true
+            end
+            i = i + 1
+        end
+        ret false
+    end
+
+    // Returns total pinned bytes currently hosted on behalf of `domain_id` (for System -> Machine inspection).
+    func GetPinnedBytesForDomain
+        domain_id : u32
+    yields u64
+        var sum : u64 = 0u64
+        var i : i32 = 0
+        while i < 32 do
+            if (lease_active[i] == 1u8) and (lease_counterparty_domain_id[i] == domain_id) then
+                sum = sum.AddSat(other = lease_byte_size[i])
+            end
+            i = i + 1
+        end
+        ret sum
+    end
+
+    // Updates PinAdmissionPolicy. Enabling PinPolicyOpenPublicCache WITHOUT has_machine_admin_cap == true
+    // MUST fail closed with ErrPinAdminRequired (0x82D1)!
+    mut func SetPolicy
+        new_policy : u8
+        has_machine_admin_cap : bool
+    yields u16
+        if new_policy > PinPolicyOpenPublicCache() then
+            ret ErrPinInvalidManifest()
+        end
+        if (new_policy == PinPolicyOpenPublicCache()) and (not has_machine_admin_cap) then
+            ret ErrPinAdminRequired()
+        end
+        policy = new_policy
+        ret PinOk()
+    end
+
+    // Registers an introduced Contact Domain (idempotent if already trusted).
+    mut func AddTrustedContact
+        domain_id : u32
+    yields u16
+        if domain_id == 0u32 then
+            ret ErrPinInvalidManifest()
+        end
+        var free_slot : i32 = -1
+        var i : i32 = 0
+        while i < 16 do
+            if (contact_active[i] == 1u8) and (contact_domain_id[i] == domain_id) then
+                ret PinOk()
+            end
+            if (contact_active[i] == 0u8) and (free_slot < 0) then
+                free_slot = i
+            end
+            i = i + 1
+        end
+        if free_slot < 0 then
+            ret ErrPinTableFull()
+        end
+        contact_active[free_slot] = 1u8
+        contact_domain_id[free_slot] = domain_id
+        ret PinOk()
+    end
+
+    // Removes an introduced Contact Domain from the trust table.
+    mut func RemoveTrustedContact
+        domain_id : u32
+    yields u16
+        if domain_id == 0u32 then
+            ret ErrPinNotFound()
+        end
+        var i : i32 = 0
+        while i < 16 do
+            if (contact_active[i] == 1u8) and (contact_domain_id[i] == domain_id) then
+                contact_active[i] = 0u8
+                contact_domain_id[i] = 0u32
+                ret PinOk()
+            end
+            i = i + 1
+        end
+        ret ErrPinNotFound()
+    end
+
+    // Registers an explicitly joined Domain / subscribed Directory publisher (idempotent).
+    mut func AddJoinedDomain
+        domain_id : u32
+    yields u16
+        if domain_id == 0u32 then
+            ret ErrPinInvalidManifest()
+        end
+        var free_slot : i32 = -1
+        var i : i32 = 0
+        while i < 8 do
+            if (joined_active[i] == 1u8) and (joined_domain_id[i] == domain_id) then
+                ret PinOk()
+            end
+            if (joined_active[i] == 0u8) and (free_slot < 0) then
+                free_slot = i
+            end
+            i = i + 1
+        end
+        if free_slot < 0 then
+            ret ErrPinTableFull()
+        end
+        joined_active[free_slot] = 1u8
+        joined_domain_id[free_slot] = domain_id
+        ret PinOk()
+    end
+
+    // Removes a joined Domain from the trust table.
+    mut func RemoveJoinedDomain
+        domain_id : u32
+    yields u16
+        if domain_id == 0u32 then
+            ret ErrPinNotFound()
+        end
+        var i : i32 = 0
+        while i < 8 do
+            if (joined_active[i] == 1u8) and (joined_domain_id[i] == domain_id) then
+                joined_active[i] = 0u8
+                joined_domain_id[i] = 0u32
+                ret PinOk()
+            end
+            i = i + 1
+        end
+        ret ErrPinNotFound()
+    end
+
+    // Evaluates trust policy, lease validity, uniqueness, and overflow-safe byte quota for an inbound
+    // remote PinManifest before allowing blocks to be pinned to local T2 DiskEdgeActor storage.
+    mut func AdmitRemotePinManifest
+        manifest_id : u64
+        counterparty_domain_id : u32
+        byte_size : u64
+        object_count : u32
+        expiry_ticks : u64
+        now_ticks : u64
+    yields u16
+        if (manifest_id == 0u64) or (counterparty_domain_id == 0u32) then
+            ret ErrPinInvalidManifest()
+        end
+        if (byte_size == 0u64) or (object_count == 0u32) then
+            ret ErrPinInvalidManifest()
+        end
+        if (expiry_ticks == 0u64) or (expiry_ticks <= now_ticks) then
+            ret ErrPinInvalidManifest()
+        end
+
+        // Enforce active PinAdmissionPolicy fail-closed!
+        if policy == PinPolicySelfDomainOnly() then
+            if (self_domain_id == 0u32) or (counterparty_domain_id != self_domain_id) then
+                ret ErrPinUntrustedPeer()
+            end
+        elsif policy == PinPolicyContactsAndDomainsOnly() then
+            if not self.IsCounterpartyTrusted(domain_id = counterparty_domain_id) then
+                ret ErrPinUntrustedPeer()
+            end
+        elsif policy != PinPolicyOpenPublicCache() then
+            ret ErrPinUntrustedPeer()
+        end
+
+        // Check for duplicate active manifest_id and locate first free lease slot.
+        var free_slot : i32 = -1
+        var i : i32 = 0
+        while i < 32 do
+            if lease_active[i] == 1u8 then
+                if lease_manifest_id[i] == manifest_id then
+                    ret ErrPinDuplicateManifest()
+                end
+            elsif free_slot < 0 then
+                free_slot = i
+            end
+            i = i + 1
+        end
+        if free_slot < 0 then
+            ret ErrPinTableFull()
+        end
+
+        // Subtraction-based overflow-safe byte quota enforcement (safe for byte_size == u64.MaxValue!).
+        if (byte_size > max_pinned_bytes) or (total_pinned_bytes > max_pinned_bytes) then
+            ret ErrPinQuotaExceeded()
+        end
+        if byte_size > (max_pinned_bytes - total_pinned_bytes) then
+            ret ErrPinQuotaExceeded()
+        end
+
+        lease_active[free_slot] = 1u8
+        lease_manifest_id[free_slot] = manifest_id
+        lease_counterparty_domain_id[free_slot] = counterparty_domain_id
+        lease_byte_size[free_slot] = byte_size
+        lease_object_count[free_slot] = object_count
+        lease_expiry_ticks[free_slot] = expiry_ticks
+        total_pinned_bytes = total_pinned_bytes + byte_size
+        active_lease_count = active_lease_count + 1u32
+        ret PinOk()
+    end
+
+    // Unconditional zero-penalty local eviction (SPEC-GOV-STORAGE-ECONOMICS Section 4.3):
+    // immediately removes `manifest_id` from PinSet and reclaims its leased byte quota.
+    // Returns (status, freed_bytes).
+    mut func UnpinAndEvict
+        manifest_id : u64
+    yields (u16, u64)
+        if manifest_id == 0u64 then
+            ret (ErrPinNotFound(), 0u64)
+        end
+        var i : i32 = 0
+        while i < 32 do
+            if (lease_active[i] == 1u8) and (lease_manifest_id[i] == manifest_id) then
+                let freed = lease_byte_size[i]
+                lease_active[i] = 0u8
+                lease_manifest_id[i] = 0u64
+                lease_counterparty_domain_id[i] = 0u32
+                lease_byte_size[i] = 0u64
+                lease_object_count[i] = 0u32
+                lease_expiry_ticks[i] = 0u64
+                total_pinned_bytes = total_pinned_bytes.SubSat(other = freed)
+                if active_lease_count > 0u32 then
+                    active_lease_count = active_lease_count - 1u32
+                end
+                evicted_count = evicted_count.AddWrap(other = 1u64)
+                ret (PinOk(), freed)
+            end
+            i = i + 1
+        end
+        ret (ErrPinNotFound(), 0u64)
+    end
+
+    // Reclaims all active PinManifest leases whose expiry_ticks <= now_ticks.
+    // Returns (evicted_lease_count, freed_bytes).
+    mut func EvictExpiredLeases
+        now_ticks : u64
+    yields (u32, u64)
+        var removed : u32 = 0u32
+        var freed_total : u64 = 0u64
+        var i : i32 = 0
+        while i < 32 do
+            if (lease_active[i] == 1u8) and (lease_expiry_ticks[i] <= now_ticks) then
+                let freed = lease_byte_size[i]
+                lease_active[i] = 0u8
+                lease_manifest_id[i] = 0u64
+                lease_counterparty_domain_id[i] = 0u32
+                lease_byte_size[i] = 0u64
+                lease_object_count[i] = 0u32
+                lease_expiry_ticks[i] = 0u64
+                total_pinned_bytes = total_pinned_bytes.SubSat(other = freed)
+                if active_lease_count > 0u32 then
+                    active_lease_count = active_lease_count - 1u32
+                end
+                evicted_count = evicted_count.AddWrap(other = 1u64)
+                removed = removed + 1u32
+                freed_total = freed_total.AddSat(other = freed)
+            end
+            i = i + 1
+        end
+        ret (removed, freed_total)
+    end
+end
+
+// Creates a new PinAdmissionGate defaulting strictly to PinPolicyContactsAndDomainsOnly (1).
+func NewPinAdmissionGate
+    self_domain_id : u32
+    max_pinned_bytes : u64
+yields mut PinAdmissionGate
+    ret mut PinAdmissionGate with
+        self_domain_id = self_domain_id
+        policy = PinPolicyContactsAndDomainsOnly()
+        max_pinned_bytes = max_pinned_bytes
+        total_pinned_bytes = 0u64
+        active_lease_count = 0u32
+        evicted_count = 0u64
+        contact_active = mut [0u8; 16]
+        contact_domain_id = mut [0u32; 16]
+        joined_active = mut [0u8; 8]
+        joined_domain_id = mut [0u32; 8]
+        lease_active = mut [0u8; 32]
+        lease_manifest_id = mut [0u64; 32]
+        lease_counterparty_domain_id = mut [0u32; 32]
+        lease_byte_size = mut [0u64; 32]
+        lease_object_count = mut [0u32; 32]
+        lease_expiry_ticks = mut [0u64; 32]
+    end
+end

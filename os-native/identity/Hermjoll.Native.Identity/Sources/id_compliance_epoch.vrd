@@ -1,0 +1,814 @@
+// HermjollOS Native Option A Domain Compliance Anchor & Independent Epoch-Sliced Storage Keys (id/compliance_epoch)
+// Normative Spec: SPEC-GOV-LEGAL-PROCESS (R9-02, Accepted — Option A) & R9-05
+// 100% pure native Verdandi (AllowExternLasm = false) — ZERO private keys in code, ZERO C# policy.
+//
+// Security invariants:
+//   - Option A ONLY: Personal Domains (DomainKindPersonal = 1) strictly FORBIDDEN from registering any
+//     DomainComplianceAnchor (ErrLegalPersonalDomainForbidden = 0x8507) — zero global Personal backdoor!
+//   - Mandatory >= 3-of-5 independent custodian threshold (threshold_m >= 3, total_n >= 5, threshold_m <= total_n <= 16);
+//     1-of-1 and 2-of-N fail closed with ErrLegalThresholdNotMet (0x8503).
+//   - Mandatory non-zero transparency_log_id (ErrLegalMissingTransparencyLog = 0x8505), non-zero anchor_id,
+//     and strictly distinct non-zero 32-byte custodian Ed25519 public keys (NEVER private keys!).
+//   - Independent 7-day (configurable 1..7 day) StorageEpochKey(e) drawn from live EntropyEdgeActor CSPRNG,
+//     AEAD-sealed via hardware CryptoEdgeActor ChaCha20-Poly1305 with 50-byte domain-separated AAD:
+//       "HERMJOLL-EPOCH-OBJ-V1\0" (22B) || principal_id_lo (8B) || domain_id_lo (8B) || epoch_id (8B) || key_gen (4B)
+//     so an epoch key from epoch `e` mathematically CANNOT decrypt objects from epoch `e - 1` or `e + 1`!
+//   - ForcePostExpiryEpochRotation wipes old key bytes, increments key_gen, and rotates fresh CSPRNG entropy
+//     immediately after a LegalReadCap expires so post-expiry writes are cryptographically isolated.
+
+import id/hw_bridge as hw
+
+// Status & LegalError codes (SPEC-GOV-LEGAL-PROCESS Section 5, 0x8500..0x853F).
+func LegalOk yields u16 ret 0u16 end
+func ErrLegalWildcardForbidden yields u16 ret 0x8501u16 end
+func ErrLegalWriteOrDelegateForbidden yields u16 ret 0x8502u16 end
+func ErrLegalThresholdNotMet yields u16 ret 0x8503u16 end
+func ErrLegalWindowInvalidOrExpired yields u16 ret 0x8504u16 end
+func ErrLegalMissingTransparencyLog yields u16 ret 0x8505u16 end
+func ErrLegalAnchorMismatch yields u16 ret 0x8506u16 end
+func ErrLegalPersonalDomainForbidden yields u16 ret 0x8507u16 end
+func ErrLegalTableFull yields u16 ret 0x850Au16 end
+func ErrLegalCryptoFailed yields u16 ret 0x850Bu16 end
+func ErrLegalInvalidArgument yields u16 ret 0x850Cu16 end
+
+// Domain kinds (Option A: ONLY DomainKindOrgHosted may opt into a DomainComplianceAnchor).
+func DomainKindPersonal yields u8 ret 1u8 end
+func DomainKindOrgHosted yields u8 ret 2u8 end
+
+// Mandatory Option A threshold & epoch bounds.
+func MinLegalThresholdM yields u8 ret 3u8 end
+func MinLegalTotalN yields u8 ret 5u8 end
+func MaxLegalTotalN yields u8 ret 16u8 end
+func DefaultEpochLenDays yields u32 ret 7u32 end
+func MinEpochLenDays yields u32 ret 1u32 end
+func MaxEpochLenDays yields u32 ret 7u32 end
+
+// Epoch object AEAD AAD & envelope sizes:
+//   AAD = "HERMJOLL-EPOCH-OBJ-V1\0" (22B) || principal_id_lo (8B) || domain_id_lo (8B) || epoch_id (8B) || key_gen (4B) = 50B.
+//   Envelope = 12B nonce || ct (pt_len B) || 16B Poly1305 tag = 28B + pt_len.
+func EpochAadBytes yields u32 ret 50u32 end
+func EpochEnvelopeOverhead yields u32 ret 28u32 end
+func EpochScratchBytes yields u32 ret 1536u32 end
+func MaxEpochPlaintextBytes yields u32 ret 1024u32 end
+
+// Bounds-check helper for hw.DmaBuf (overflow-safe).
+func DmaRangeFits
+    buf_len : u32
+    offset : u32
+    width : u32
+yields bool
+    if width > buf_len then
+        ret false
+    end
+    ret offset <= (buf_len - width)
+end
+
+// Checks whether two byte ranges [a, a+a_len) and [b, b+b_len) are disjoint.
+func RangesDisjoint
+    a : u32
+    a_len : u32
+    b : u32
+    b_len : u32
+yields bool
+    let a_end = a.ToU64() + a_len.ToU64()
+    let b_end = b.ToU64() + b_len.ToU64()
+    ret (a_end <= b.ToU64()) or (b_end <= a.ToU64())
+end
+
+// Checks whether 32 bytes at `buf[offset..offset+32]` are all zero.
+func IsDma32AllZero
+    buf : hw.DmaBuf
+    offset : u32
+yields bool
+    let w0 = buf.LoadU64(offset = offset + 0u32)
+    let w1 = buf.LoadU64(offset = offset + 8u32)
+    let w2 = buf.LoadU64(offset = offset + 16u32)
+    let w3 = buf.LoadU64(offset = offset + 24u32)
+    ret w0.BitOr(other = w1).BitOr(other = w2).BitOr(other = w3) == 0u64
+end
+
+// Checks whether 12 bytes at `buf[offset..offset+12]` are all zero.
+func IsDma12AllZero
+    buf : hw.DmaBuf
+    offset : u32
+yields bool
+    let w0 = buf.LoadU64(offset = offset + 0u32)
+    let w1 = buf.LoadU32(offset = offset + 8u32).ToU64()
+    ret w0.BitOr(other = w1) == 0u64
+end
+
+// Checks whether two 32-byte regions in `buf` are byte-for-byte equal.
+func AreDma32Equal
+    buf : hw.DmaBuf
+    off_a : u32
+    off_b : u32
+yields bool
+    let a0 = buf.LoadU64(offset = off_a + 0u32)
+    let a1 = buf.LoadU64(offset = off_a + 8u32)
+    let a2 = buf.LoadU64(offset = off_a + 16u32)
+    let a3 = buf.LoadU64(offset = off_a + 24u32)
+    let b0 = buf.LoadU64(offset = off_b + 0u32)
+    let b1 = buf.LoadU64(offset = off_b + 8u32)
+    let b2 = buf.LoadU64(offset = off_b + 16u32)
+    let b3 = buf.LoadU64(offset = off_b + 24u32)
+    ret ((a0 == b0) and (a1 == b1)) and ((a2 == b2) and (a3 == b3))
+end
+
+// Validates all `total_n` 32-byte custodian Ed25519 public keys at `anchor_dma[pubkeys_off..]`:
+// rejects any all-zero key and any duplicate pair (i != j). ZERO private keys ever stored or touched!
+func ValidateCustodianPubkeysDma
+    anchor_dma : hw.DmaBuf
+    pubkeys_off : u32
+    total_n : u8
+yields u16
+    let total_bytes = total_n.ToU32() * 32u32
+    if not DmaRangeFits(buf_len = anchor_dma.byte_length, offset = pubkeys_off, width = total_bytes) then
+        ret ErrLegalInvalidArgument()
+    end
+    var i : u32 = 0u32
+    let n32 = total_n.ToU32()
+    while i < n32 do
+        let off_i = pubkeys_off + (i * 32u32)
+        if IsDma32AllZero(buf = anchor_dma, offset = off_i) then
+            ret ErrLegalThresholdNotMet()
+        end
+        var j : u32 = 0u32
+        while j < i do
+            let off_j = pubkeys_off + (j * 32u32)
+            if AreDma32Equal(buf = anchor_dma, off_a = off_i, off_b = off_j) then
+                ret ErrLegalThresholdNotMet()
+            end
+            j = j + 1u32
+        end
+        i = i + 1u32
+    end
+    ret LegalOk()
+end
+
+// Pure top-level lookup helper (avoids sibling self-method calls inside structs).
+func FindAnchorSlotByDomain
+    dom_active : Array[8, u8]
+    dom_id : Array[8, u32]
+    domain_id : u32
+yields i32
+    if domain_id == 0u32 then
+        ret -1
+    end
+    var i : i32 = 0
+    while i < 8 do
+        if (dom_active[i] == 1u8) and (dom_id[i] == domain_id) then
+            ret i
+        end
+        i = i + 1
+    end
+    ret -1
+end
+
+// Option A DomainComplianceAnchor Registry (bounded 8 organizational domains, <= 16 custodian pubkeys each).
+// Personal Domains are strictly rejected (ErrLegalPersonalDomainForbidden) — zero global Personal backdoor!
+struct ComplianceAnchorRegistry
+has
+    dom_active : Array[8, u8]
+    dom_id : Array[8, u32]
+    dom_threshold_m : Array[8, u8]
+    dom_total_n : Array[8, u8]
+    dom_anchor_w0 : Array[8, u64]
+    dom_anchor_w1 : Array[8, u64]
+    dom_anchor_w2 : Array[8, u64]
+    dom_anchor_w3 : Array[8, u64]
+    dom_tlog_w0 : Array[8, u64]
+    dom_tlog_w1 : Array[8, u64]
+    dom_tlog_w2 : Array[8, u64]
+    dom_tlog_w3 : Array[8, u64]
+    dom_pubkey_dma_off : Array[8, u32]
+    anchor_count : u32
+
+    func AnchorCount yields u32
+        ret anchor_count
+    end
+
+    func HasComplianceAnchor
+        domain_id : u32
+    yields bool
+        let idx = FindAnchorSlotByDomain(dom_active = dom_active, dom_id = dom_id, domain_id = domain_id)
+        ret idx >= 0
+    end
+
+    // Returns (found, threshold_m, total_n, anchor_w0, tlog_w0).
+    func GetAnchorSummary
+        domain_id : u32
+    yields (bool, u8, u8, u64, u64)
+        let idx = FindAnchorSlotByDomain(dom_active = dom_active, dom_id = dom_id, domain_id = domain_id)
+        if idx < 0 then
+            ret (false, 0u8, 0u8, 0u64, 0u64)
+        end
+        ret (true, dom_threshold_m[idx], dom_total_n[idx], dom_anchor_w0[idx], dom_tlog_w0[idx])
+    end
+
+    // Returns (found, pubkeys_dma_off, threshold_m, total_n).
+    func GetAnchorPubkeysInfo
+        domain_id : u32
+    yields (bool, u32, u8, u8)
+        let idx = FindAnchorSlotByDomain(dom_active = dom_active, dom_id = dom_id, domain_id = domain_id)
+        if idx < 0 then
+            ret (false, 0u32, 0u8, 0u8)
+        end
+        ret (true, dom_pubkey_dma_off[idx], dom_threshold_m[idx], dom_total_n[idx])
+    end
+
+    // Verifies full 256-bit anchor_id match against registered DomainComplianceAnchor.
+    func MatchesAnchorId
+        domain_id : u32
+        a0 : u64
+        a1 : u64
+        a2 : u64
+        a3 : u64
+    yields bool
+        let idx = FindAnchorSlotByDomain(dom_active = dom_active, dom_id = dom_id, domain_id = domain_id)
+        if idx < 0 then
+            ret false
+        end
+        ret ((dom_anchor_w0[idx] == a0) and (dom_anchor_w1[idx] == a1)) and ((dom_anchor_w2[idx] == a2) and (dom_anchor_w3[idx] == a3))
+    end
+
+    // Registers an opt-in DomainComplianceAnchor for an organizational/hosted Domain ONLY.
+    // Rejects Personal Domains (0x8507), < 3-of-5 thresholds (0x8503), all-zero transparency_log_id (0x8505),
+    // all-zero anchor_id (0x8506), and duplicate or all-zero custodian public keys (0x8503).
+    mut func RegisterDomainComplianceAnchor
+        domain_id : u32
+        domain_kind : u8
+        threshold_m : u8
+        total_n : u8
+        anchor_dma : hw.DmaBuf
+        anchor_id_off : u32
+        tlog_id_off : u32
+        pubkeys_off : u32
+    yields u16
+        // Force strict interaction-net sequencing on incoming registry state before reading DMA!
+        let cur_cnt = anchor_count
+        if cur_cnt == 255u32 then
+            ret ErrLegalTableFull()
+        end
+
+        // 1. CRITICAL Option A invariant: Personal Domains NEVER accept a compliance anchor!
+        if domain_kind == DomainKindPersonal() then
+            ret ErrLegalPersonalDomainForbidden()
+        end
+        if domain_kind != DomainKindOrgHosted() then
+            ret ErrLegalPersonalDomainForbidden()
+        end
+        if domain_id == 0u32 then
+            ret ErrLegalWildcardForbidden()
+        end
+
+        // 2. Mandatory >= 3-of-5 threshold (forbids 1-of-1, 2-of-3, 2-of-5, 3-of-4, m > n, n > 16).
+        if ((threshold_m < MinLegalThresholdM()) or (total_n < MinLegalTotalN())) or ((threshold_m > total_n) or (total_n > MaxLegalTotalN())) then
+            ret ErrLegalThresholdNotMet()
+        end
+
+        // 3. Validate DMA bounds for anchor_id (32B), transparency_log_id (32B), and custodian pubkeys (total_n * 32B).
+        if (not DmaRangeFits(buf_len = anchor_dma.byte_length, offset = anchor_id_off, width = 32u32)) or (not DmaRangeFits(buf_len = anchor_dma.byte_length, offset = tlog_id_off, width = 32u32)) then
+            ret ErrLegalInvalidArgument()
+        end
+
+        // 4. Reject all-zero transparency_log_id (0x8505) and all-zero anchor_id (0x8506).
+        let t0 = anchor_dma.LoadU64(offset = tlog_id_off + 0u32)
+        let t1 = anchor_dma.LoadU64(offset = tlog_id_off + 8u32)
+        let t2 = anchor_dma.LoadU64(offset = tlog_id_off + 16u32)
+        let t3 = anchor_dma.LoadU64(offset = tlog_id_off + 24u32)
+        if t0.BitOr(other = t1).BitOr(other = t2).BitOr(other = t3) == 0u64 then
+            ret ErrLegalMissingTransparencyLog()
+        end
+
+        let a0 = anchor_dma.LoadU64(offset = anchor_id_off + 0u32)
+        let a1 = anchor_dma.LoadU64(offset = anchor_id_off + 8u32)
+        let a2 = anchor_dma.LoadU64(offset = anchor_id_off + 16u32)
+        let a3 = anchor_dma.LoadU64(offset = anchor_id_off + 24u32)
+        if a0.BitOr(other = a1).BitOr(other = a2).BitOr(other = a3) == 0u64 then
+            ret ErrLegalAnchorMismatch()
+        end
+
+        // 5. Reject duplicate or all-zero custodian Ed25519 public keys.
+        let pk_st = ValidateCustodianPubkeysDma(anchor_dma = anchor_dma, pubkeys_off = pubkeys_off, total_n = total_n)
+        if pk_st != LegalOk() then
+            ret pk_st
+        end
+
+        // 6. Reject silent overwrite of an already-registered Domain anchor.
+        let existing = FindAnchorSlotByDomain(dom_active = dom_active, dom_id = dom_id, domain_id = domain_id)
+        if existing >= 0 then
+            ret ErrLegalAnchorMismatch()
+        end
+
+        var slot : i32 = 0
+        while slot < 8 do
+            if dom_active[slot] == 0u8 then
+                dom_active[slot] = 1u8
+                dom_id[slot] = domain_id
+                dom_threshold_m[slot] = threshold_m
+                dom_total_n[slot] = total_n
+                dom_anchor_w0[slot] = a0
+                dom_anchor_w1[slot] = a1
+                dom_anchor_w2[slot] = a2
+                dom_anchor_w3[slot] = a3
+                dom_tlog_w0[slot] = t0
+                dom_tlog_w1[slot] = t1
+                dom_tlog_w2[slot] = t2
+                dom_tlog_w3[slot] = t3
+                dom_pubkey_dma_off[slot] = pubkeys_off
+                anchor_count = anchor_count + 1u32
+                ret LegalOk()
+            end
+            slot = slot + 1
+        end
+        ret ErrLegalTableFull()
+    end
+end
+
+func NewComplianceAnchorRegistry yields mut ComplianceAnchorRegistry
+    ret mut ComplianceAnchorRegistry with
+        dom_active = mut [0u8; 8]
+        dom_id = mut [0u32; 8]
+        dom_threshold_m = mut [0u8; 8]
+        dom_total_n = mut [0u8; 8]
+        dom_anchor_w0 = mut [0u64; 8]
+        dom_anchor_w1 = mut [0u64; 8]
+        dom_anchor_w2 = mut [0u64; 8]
+        dom_anchor_w3 = mut [0u64; 8]
+        dom_tlog_w0 = mut [0u64; 8]
+        dom_tlog_w1 = mut [0u64; 8]
+        dom_tlog_w2 = mut [0u64; 8]
+        dom_tlog_w3 = mut [0u64; 8]
+        dom_pubkey_dma_off = mut [0u32; 8]
+        anchor_count = 0u32
+    end
+end
+
+// ============================================================================
+// Independent Epoch-Sliced StorageEpochKey(e) Rotation & ChaCha20-Poly1305 AEAD
+// ============================================================================
+
+func IsValidEpochLenDays
+    epoch_len_days : u32
+yields bool
+    ret (epoch_len_days >= MinEpochLenDays()) and (epoch_len_days <= MaxEpochLenDays())
+end
+
+// Computes StorageEpochId = julian_day / epoch_len_days (defaults to 7 days if out of 1..7 bounds).
+func ComputeStorageEpochId
+    julian_day : u64
+    epoch_len_days : u32
+yields u64
+    if not IsValidEpochLenDays(epoch_len_days = epoch_len_days) then
+        ret julian_day / DefaultEpochLenDays().ToU64()
+    end
+    ret julian_day / epoch_len_days.ToU64()
+end
+
+// Strict variant failing closed with ErrLegalInvalidArgument if epoch_len_days is outside 1..7.
+func ComputeStorageEpochIdStrict
+    julian_day : u64
+    epoch_len_days : u32
+yields (u16, u64)
+    if not IsValidEpochLenDays(epoch_len_days = epoch_len_days) then
+        ret (ErrLegalInvalidArgument(), 0u64)
+    end
+    ret (LegalOk(), julian_day / epoch_len_days.ToU64())
+end
+
+// Writes exact 50-byte domain-separated Epoch Object AEAD AAD at `dma[aad_off..aad_off+50]`:
+//   "HERMJOLL-EPOCH-OBJ-V1\0" (22B) || principal_id_lo (8B) || domain_id_lo (8B) || epoch_id (8B) || key_gen (4B).
+func WriteEpochObjectAadDma
+    dma : hw.DmaBuf
+    aad_off : u32
+    principal_id_lo : u64
+    domain_id_lo : u64
+    epoch_id : u64
+    key_gen : u32
+yields u64
+    // "HERMJOLL" (bytes 0..7)
+    let s0 = dma.StoreU64(offset = aad_off + 0u32, value = 0x4C4C_4F4A_4D52_4548u64)
+    // "-EPOCH-O" (bytes 8..15)
+    let s1 = dma.StoreU64(offset = aad_off + 8u32, value = 0x4F2D_4843_4F50_452Du64)
+    // "BJ-V" (bytes 16..19)
+    let s2 = dma.StoreU32(offset = aad_off + 16u32, value = 0x562D_4A42u32)
+    // "1\0" (bytes 20..21)
+    let s3 = dma.StoreU8(offset = aad_off + 20u32, value = 0x31u8)
+    let s4 = dma.StoreU8(offset = aad_off + 21u32, value = 0x00u8)
+    // Bound metadata: principal_id_lo || domain_id_lo || epoch_id || key_gen
+    let s5 = dma.StoreU64(offset = aad_off + 22u32, value = principal_id_lo)
+    let s6 = dma.StoreU64(offset = aad_off + 30u32, value = domain_id_lo)
+    let s7 = dma.StoreU64(offset = aad_off + 38u32, value = epoch_id)
+    let s8 = dma.StoreU32(offset = aad_off + 46u32, value = key_gen)
+    ret (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + s8
+end
+
+// Draws a fresh independent 256-bit StorageEpochKey(e) from real hardware EntropyEdgeActor into `key_dma[key_off..+32]`,
+// wiping prior key bytes first and failing closed if hardware entropy returns an error or all-zero output.
+func DrawIndependentEpochKeyDma
+    entropy_cap : u64
+    key_dma : hw.DmaBuf
+    key_off : u32
+yields u16
+    if not DmaRangeFits(buf_len = key_dma.byte_length, offset = key_off, width = 32u32) then
+        ret ErrLegalInvalidArgument()
+    end
+    let z = key_dma.FillZero(offset = key_off, length = 32u32)
+    if z != 0u64 then
+        ret ErrLegalCryptoFailed()
+    end
+    let (ent_st, _) = hw.EntropyFillDma(
+        entropy_cap = entropy_cap,
+        dst_buf = key_dma,
+        dst_offset = key_off,
+        byte_count = 32u32)
+    if ent_st != 0u32 then
+        let zf = key_dma.FillZero(offset = key_off, length = 32u32)
+        if zf == 0u64 then
+            ret ErrLegalCryptoFailed()
+        end
+        ret ErrLegalCryptoFailed()
+    end
+    if IsDma32AllZero(buf = key_dma, offset = key_off) then
+        ret ErrLegalCryptoFailed()
+    end
+    ret LegalOk()
+end
+
+// Seals plaintext at `dma[pt_off..pt_off+pt_len]` using the 256-bit epoch key at `dma[key_off..key_off+32]`
+// via real hardware EntropyEdgeActor (12B nonce) + CryptoEdgeActor ChaCha20-Poly1305 AEAD,
+// binding exact (principal_id_lo, domain_id_lo, epoch_id, key_gen) in AAD!
+// Output at `dma[out_off..out_off+28+pt_len]` = 12B nonce || ciphertext || 16B Poly1305 tag.
+// Wipes `scratch_off` (1536 B) unconditionally before returning!
+func SealEpochObject
+    crypto_cap : u64
+    entropy_cap : u64
+    dma : hw.DmaBuf
+    key_off : u32
+    pt_off : u32
+    pt_len : u32
+    out_off : u32
+    scratch_off : u32
+    principal_id_lo : u64
+    domain_id_lo : u64
+    epoch_id : u64
+    key_gen : u32
+yields (u16, u32)
+    if ((pt_len == 0u32) or (pt_len > MaxEpochPlaintextBytes())) or ((principal_id_lo == 0u64) or (domain_id_lo == 0u64)) then
+        ret (ErrLegalInvalidArgument(), 0u32)
+    end
+    if key_gen == 0u32 then
+        ret (ErrLegalInvalidArgument(), 0u32)
+    end
+    let sealed_len = EpochEnvelopeOverhead() + pt_len
+    let b_key = DmaRangeFits(buf_len = dma.byte_length, offset = key_off, width = 32u32)
+    let b_pt = DmaRangeFits(buf_len = dma.byte_length, offset = pt_off, width = pt_len)
+    let b_out = DmaRangeFits(buf_len = dma.byte_length, offset = out_off, width = sealed_len)
+    let b_scr = DmaRangeFits(buf_len = dma.byte_length, offset = scratch_off, width = EpochScratchBytes())
+    if not ((b_key and b_pt) and (b_out and b_scr)) then
+        ret (ErrLegalInvalidArgument(), 0u32)
+    end
+    let d_key = RangesDisjoint(a = scratch_off, a_len = EpochScratchBytes(), b = key_off, b_len = 32u32)
+    let d_pt = RangesDisjoint(a = scratch_off, a_len = EpochScratchBytes(), b = pt_off, b_len = pt_len)
+    let d_out = RangesDisjoint(a = scratch_off, a_len = EpochScratchBytes(), b = out_off, b_len = sealed_len)
+    let d_out_pt = RangesDisjoint(a = out_off, a_len = sealed_len, b = pt_off, b_len = pt_len)
+    let d_out_key = RangesDisjoint(a = out_off, a_len = sealed_len, b = key_off, b_len = 32u32)
+    if not (((d_key and d_pt) and d_out) and (d_out_pt and d_out_key)) then
+        ret (ErrLegalInvalidArgument(), 0u32)
+    end
+    if IsDma32AllZero(buf = dma, offset = key_off) then
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+
+    // 1. Draw fresh 12-byte random AEAD nonce from hardware EntropyEdgeActor into out_off[0..12].
+    //    Strict SWI barrier on `ent_st` guarantees EntropyFillDma finishes BEFORE reading/copying nonce!
+    let (ent_st, _) = hw.EntropyFillDma(
+        entropy_cap = entropy_cap,
+        dst_buf = dma,
+        dst_offset = out_off,
+        byte_count = 12u32)
+    if ent_st != 0u32 then
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+    if IsDma12AllZero(buf = dma, offset = out_off) then
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+
+    // 2. Stage ChaCha20-Poly1305 Seal request at scratch_off:
+    //    key[32] || nonce[12] || aad_len(50) || pt_len || aad[50] || plaintext[pt_len].
+    let c0 = dma.CopyRange(dst_offset = scratch_off + 0u32, src_offset = key_off, length = 32u32)
+    let c1 = dma.CopyRange(dst_offset = scratch_off + 32u32, src_offset = out_off, length = 12u32)
+    let c2 = dma.StoreU32(offset = scratch_off + 44u32, value = EpochAadBytes())
+    let c3 = dma.StoreU32(offset = scratch_off + 48u32, value = pt_len)
+    let c4 = WriteEpochObjectAadDma(
+        dma = dma,
+        aad_off = scratch_off + 52u32,
+        principal_id_lo = principal_id_lo,
+        domain_id_lo = domain_id_lo,
+        epoch_id = epoch_id,
+        key_gen = key_gen)
+    let c5 = dma.CopyRange(dst_offset = scratch_off + 102u32, src_offset = pt_off, length = pt_len)
+    if (((c0 + c1) + (c2 + c3)) + (c4 + c5)) != 0u64 then
+        let zw = dma.FillZero(offset = scratch_off, length = EpochScratchBytes())
+        if zw == 0u64 then
+            ret (ErrLegalCryptoFailed(), 0u32)
+        end
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+
+    let in_len = 102u32 + pt_len
+    let out_cap = pt_len + 16u32
+    let (seal_st, _) = hw.CryptoChaChaSealDma(
+        crypto_cap = crypto_cap,
+        buf = dma,
+        in_offset = scratch_off,
+        in_length = in_len,
+        out_offset = out_off + 12u32,
+        out_capacity = out_cap)
+
+    // Strict SWI barrier on `seal_st` guarantees CryptoChaChaSealDma finishes BEFORE wiping scratch!
+    if seal_st != 0u32 then
+        let z_fail = dma.FillZero(offset = scratch_off, length = EpochScratchBytes())
+        if z_fail == 0u64 then
+            ret (ErrLegalCryptoFailed(), 0u32)
+        end
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+    let z_end = dma.FillZero(offset = scratch_off, length = EpochScratchBytes())
+    if z_end != 0u64 then
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+    ret (LegalOk(), sealed_len)
+end
+
+// Opens a sealed epoch object at `dma[sealed_off..sealed_off+sealed_len]` using candidate 256-bit key at `key_off`,
+// strictly verifying exact (principal_id_lo, domain_id_lo, epoch_id, key_gen) AAD and Poly1305 tag via hardware CryptoEdgeActor!
+// Any wrong epoch key, wrong epoch_id, wrong key_gen, wrong principal/domain, or tampered byte fails closed
+// and wipes output plaintext buffer + scratch!
+func OpenEpochObject
+    crypto_cap : u64
+    dma : hw.DmaBuf
+    key_off : u32
+    sealed_off : u32
+    sealed_len : u32
+    pt_out_off : u32
+    scratch_off : u32
+    expected_principal_id_lo : u64
+    expected_domain_id_lo : u64
+    expected_epoch_id : u64
+    expected_key_gen : u32
+yields (u16, u32)
+    if (sealed_len <= EpochEnvelopeOverhead()) or ((expected_principal_id_lo == 0u64) or (expected_domain_id_lo == 0u64)) then
+        ret (ErrLegalInvalidArgument(), 0u32)
+    end
+    let ct_len = sealed_len - EpochEnvelopeOverhead()
+    if (ct_len > MaxEpochPlaintextBytes()) or (expected_key_gen == 0u32) then
+        ret (ErrLegalInvalidArgument(), 0u32)
+    end
+    let b_key = DmaRangeFits(buf_len = dma.byte_length, offset = key_off, width = 32u32)
+    let b_seal = DmaRangeFits(buf_len = dma.byte_length, offset = sealed_off, width = sealed_len)
+    let b_pt = DmaRangeFits(buf_len = dma.byte_length, offset = pt_out_off, width = ct_len)
+    let b_scr = DmaRangeFits(buf_len = dma.byte_length, offset = scratch_off, width = EpochScratchBytes())
+    if not ((b_key and b_seal) and (b_pt and b_scr)) then
+        ret (ErrLegalInvalidArgument(), 0u32)
+    end
+    let d_key = RangesDisjoint(a = scratch_off, a_len = EpochScratchBytes(), b = key_off, b_len = 32u32)
+    let d_seal = RangesDisjoint(a = scratch_off, a_len = EpochScratchBytes(), b = sealed_off, b_len = sealed_len)
+    let d_pt = RangesDisjoint(a = scratch_off, a_len = EpochScratchBytes(), b = pt_out_off, b_len = ct_len)
+    let d_pt_key = RangesDisjoint(a = pt_out_off, a_len = ct_len, b = key_off, b_len = 32u32)
+    let d_pt_seal = RangesDisjoint(a = pt_out_off, a_len = ct_len, b = sealed_off, b_len = sealed_len)
+    if not (((d_key and d_seal) and d_pt) and (d_pt_key and d_pt_seal)) then
+        ret (ErrLegalInvalidArgument(), 0u32)
+    end
+    if IsDma32AllZero(buf = dma, offset = key_off) then
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+
+    // Stage ChaCha20-Poly1305 Open request + zero plaintext destination BEFORE invoking CryptoEdgeActor!
+    let c0 = dma.CopyRange(dst_offset = scratch_off + 0u32, src_offset = key_off, length = 32u32)
+    let c1 = dma.CopyRange(dst_offset = scratch_off + 32u32, src_offset = sealed_off, length = 12u32)
+    let c2 = dma.StoreU32(offset = scratch_off + 44u32, value = EpochAadBytes())
+    let c3 = dma.StoreU32(offset = scratch_off + 48u32, value = ct_len)
+    let c4 = WriteEpochObjectAadDma(
+        dma = dma,
+        aad_off = scratch_off + 52u32,
+        principal_id_lo = expected_principal_id_lo,
+        domain_id_lo = expected_domain_id_lo,
+        epoch_id = expected_epoch_id,
+        key_gen = expected_key_gen)
+    let c5 = dma.CopyRange(dst_offset = scratch_off + 102u32, src_offset = sealed_off + 12u32, length = ct_len + 16u32)
+    let c6 = dma.FillZero(offset = pt_out_off, length = ct_len)
+    if ((((c0 + c1) + (c2 + c3)) + ((c4 + c5) + c6)) != 0u64) then
+        let zw = dma.FillZero(offset = scratch_off, length = EpochScratchBytes())
+        if zw == 0u64 then
+            ret (ErrLegalCryptoFailed(), 0u32)
+        end
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+
+    let in_len = 118u32 + ct_len
+    let (open_st, _) = hw.CryptoChaChaOpenDma(
+        crypto_cap = crypto_cap,
+        buf = dma,
+        in_offset = scratch_off,
+        in_length = in_len,
+        out_offset = pt_out_off,
+        out_capacity = ct_len)
+
+    // Strict SWI barrier on `open_st` guarantees CryptoChaChaOpenDma finishes BEFORE wiping scratch/plaintext!
+    if open_st != 0u32 then
+        let z_s = dma.FillZero(offset = scratch_off, length = EpochScratchBytes())
+        let z_p = dma.FillZero(offset = pt_out_off, length = ct_len)
+        if (z_s + z_p) == 0u64 then
+            ret (ErrLegalCryptoFailed(), 0u32)
+        end
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+    let z_scr = dma.FillZero(offset = scratch_off, length = EpochScratchBytes())
+    if z_scr != 0u64 then
+        let z_p2 = dma.FillZero(offset = pt_out_off, length = ct_len)
+        if z_p2 == 0u64 then
+            ret (ErrLegalCryptoFailed(), 0u32)
+        end
+        ret (ErrLegalCryptoFailed(), 0u32)
+    end
+    ret (LegalOk(), ct_len)
+end
+
+// Tracks active independent StorageEpochKey(e) epoch_id & generation on a live node.
+struct StorageEpochKeyState
+has
+    principal_id_lo : u64
+    domain_id_lo : u64
+    epoch_len_days : u32
+    active_epoch_id : u64
+    active_key_gen : u32
+    key_loaded : bool
+    rotation_count : u32
+    last_rotated_ticks : u64
+
+    func ActiveEpochId yields u64
+        ret active_epoch_id
+    end
+
+    func ActiveKeyGen yields u32
+        ret active_key_gen
+    end
+
+    func RotationCount yields u32
+        ret rotation_count
+    end
+
+    func IsKeyLoaded yields bool
+        ret key_loaded
+    end
+
+    // Rotates to a fresh cryptographically independent StorageEpochKey(e) from hardware EntropyEdgeActor!
+    // Enforces monotonic progress (no silent rollback to an earlier epoch/generation).
+    mut func RotateStorageEpochKey
+        entropy_cap : u64
+        key_dma : hw.DmaBuf
+        key_off : u32
+        epoch_id : u64
+        generation : u32
+    yields u16
+        let cur_loaded = key_loaded
+        if (generation == 0u32) or (not IsValidEpochLenDays(epoch_len_days = epoch_len_days)) then
+            ret ErrLegalInvalidArgument()
+        end
+        if cur_loaded then
+            if epoch_id < active_epoch_id then
+                ret ErrLegalWindowInvalidOrExpired()
+            end
+            if (epoch_id == active_epoch_id) and (generation <= active_key_gen) then
+                ret ErrLegalWindowInvalidOrExpired()
+            end
+        end
+        let st = DrawIndependentEpochKeyDma(entropy_cap = entropy_cap, key_dma = key_dma, key_off = key_off)
+        if st != LegalOk() then
+            if st == ErrLegalCryptoFailed() then
+                key_loaded = false
+            end
+            ret st
+        end
+        active_epoch_id = epoch_id
+        active_key_gen = generation
+        key_loaded = true
+        rotation_count = rotation_count.AddSat(other = 1u32)
+        ret LegalOk()
+    end
+
+    // Mandatory post-expiry rotation after a LegalReadCap expires (`now_ticks > warrant_not_after_ticks`):
+    // wipes prior epoch key bytes, draws fresh CSPRNG entropy, and strictly increments active_key_gen
+    // so the expired epoch key mathematically CANNOT decrypt any post-expiry writes!
+    mut func ForcePostExpiryEpochRotation
+        entropy_cap : u64
+        key_dma : hw.DmaBuf
+        key_off : u32
+        warrant_not_after_ticks : u64
+        now_ticks : u64
+        new_epoch_id : u64
+    yields u16
+        let cur_loaded = key_loaded
+        if (not cur_loaded) or (now_ticks <= warrant_not_after_ticks) then
+            ret ErrLegalWindowInvalidOrExpired()
+        end
+        if new_epoch_id < active_epoch_id then
+            ret ErrLegalWindowInvalidOrExpired()
+        end
+        if active_key_gen == 0xFFFF_FFFFu32 then
+            ret ErrLegalWindowInvalidOrExpired()
+        end
+        let next_gen = active_key_gen + 1u32
+        let st = DrawIndependentEpochKeyDma(entropy_cap = entropy_cap, key_dma = key_dma, key_off = key_off)
+        if st != LegalOk() then
+            if st == ErrLegalCryptoFailed() then
+                key_loaded = false
+            end
+            ret st
+        end
+        active_epoch_id = new_epoch_id
+        active_key_gen = next_gen
+        key_loaded = true
+        rotation_count = rotation_count.AddSat(other = 1u32)
+        last_rotated_ticks = now_ticks
+        ret LegalOk()
+    end
+
+    // Convenience: seals plaintext under the currently active (active_epoch_id, active_key_gen).
+    func SealActiveEpochObject
+        crypto_cap : u64
+        entropy_cap : u64
+        dma : hw.DmaBuf
+        key_off : u32
+        pt_off : u32
+        pt_len : u32
+        out_off : u32
+        scratch_off : u32
+    yields (u16, u32)
+        if not key_loaded then
+            ret (ErrLegalCryptoFailed(), 0u32)
+        end
+        ret SealEpochObject(
+            crypto_cap = crypto_cap,
+            entropy_cap = entropy_cap,
+            dma = dma,
+            key_off = key_off,
+            pt_off = pt_off,
+            pt_len = pt_len,
+            out_off = out_off,
+            scratch_off = scratch_off,
+            principal_id_lo = principal_id_lo,
+            domain_id_lo = domain_id_lo,
+            epoch_id = active_epoch_id,
+            key_gen = active_key_gen)
+    end
+
+    // Convenience: opens ciphertext under the currently active (active_epoch_id, active_key_gen).
+    func OpenActiveEpochObject
+        crypto_cap : u64
+        dma : hw.DmaBuf
+        key_off : u32
+        sealed_off : u32
+        sealed_len : u32
+        pt_out_off : u32
+        scratch_off : u32
+    yields (u16, u32)
+        if not key_loaded then
+            ret (ErrLegalCryptoFailed(), 0u32)
+        end
+        ret OpenEpochObject(
+            crypto_cap = crypto_cap,
+            dma = dma,
+            key_off = key_off,
+            sealed_off = sealed_off,
+            sealed_len = sealed_len,
+            pt_out_off = pt_out_off,
+            scratch_off = scratch_off,
+            expected_principal_id_lo = principal_id_lo,
+            expected_domain_id_lo = domain_id_lo,
+            expected_epoch_id = active_epoch_id,
+            expected_key_gen = active_key_gen)
+    end
+end
+
+func NewStorageEpochKeyState
+    principal_id_lo : u64
+    domain_id_lo : u64
+    epoch_len_days : u32
+yields mut StorageEpochKeyState
+    var eff_len : u32 = epoch_len_days
+    if not IsValidEpochLenDays(epoch_len_days = eff_len) then
+        eff_len = DefaultEpochLenDays()
+    end
+    ret mut StorageEpochKeyState with
+        principal_id_lo = principal_id_lo
+        domain_id_lo = domain_id_lo
+        epoch_len_days = eff_len
+        active_epoch_id = 0u64
+        active_key_gen = 0u32
+        key_loaded = false
+        rotation_count = 0u32
+        last_rotated_ticks = 0u64
+    end
+end

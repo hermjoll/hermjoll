@@ -8,8 +8,8 @@ using Verdandi.Stdlib;
 namespace Hermjoll.Native.Persistence;
 
 /// <summary>
-/// Thin build/packaging catalog exposing the 3 pure native Verdandi (<c>.vrd</c>) persistence modules
-/// (<c>persist/hjob_store</c>, <c>persist/s3fifo_cache</c>, <c>persist/checkpoint</c>),
+/// Thin build/packaging catalog exposing the 4 pure native Verdandi (<c>.vrd</c>) persistence modules
+/// (<c>persist/hjob_store</c>, <c>persist/s3fifo_cache</c>, <c>persist/checkpoint</c>, <c>persist/pin_policy</c>),
 /// compiling them unprivileged (<c>AllowExternLasm = false</c>) alongside <see cref="VerdandiStdlibCatalog"/>
 /// and linking them with Tier-0 <see cref="NativeTcbCatalog.CoreBundle"/> via <see cref="LbcLinker"/>.
 /// Contains ZERO C# persistence or caching logic.
@@ -19,10 +19,12 @@ public static class NativePersistenceCatalog
     public const string HjobStoreNamespace = "persist/hjob_store";
     public const string S3FifoCacheNamespace = "persist/s3fifo_cache";
     public const string CheckpointNamespace = "persist/checkpoint";
+    public const string PinPolicyNamespace = "persist/pin_policy";
 
     private static readonly Lazy<string> LazyHjobStore = new(() => LoadEmbedded("Hermjoll.Native.Persistence.Sources.persist_hjob_store.vrd"));
     private static readonly Lazy<string> LazyS3FifoCache = new(() => LoadEmbedded("Hermjoll.Native.Persistence.Sources.persist_s3fifo_cache.vrd"));
     private static readonly Lazy<string> LazyCheckpoint = new(() => LoadEmbedded("Hermjoll.Native.Persistence.Sources.persist_checkpoint.vrd"));
+    private static readonly Lazy<string> LazyPinPolicy = new(() => LoadEmbedded("Hermjoll.Native.Persistence.Sources.persist_pin_policy.vrd"));
 
     public static string HjobStoreSource => LazyHjobStore.Value;
 
@@ -30,11 +32,14 @@ public static class NativePersistenceCatalog
 
     public static string CheckpointSource => LazyCheckpoint.Value;
 
+    public static string PinPolicySource => LazyPinPolicy.Value;
+
     public static IReadOnlyList<VerdandiSourceModule> PersistenceModules =>
     [
         new VerdandiSourceModule(HjobStoreNamespace, HjobStoreSource, "persist_hjob_store.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(S3FifoCacheNamespace, S3FifoCacheSource, "persist_s3fifo_cache.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(CheckpointNamespace, CheckpointSource, "persist_checkpoint.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
+        new VerdandiSourceModule(PinPolicyNamespace, PinPolicySource, "persist_pin_policy.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
     ];
 
     public static IReadOnlyList<VerdandiSourceModule> PersistenceAndStdlibModules =>

@@ -18,10 +18,23 @@ func NicProtoLinkDiscovery yields u16 ret 0x88F1u16 end
 // Wire magic & version constants.
 func FlipMagic yields u16 ret 0x4648u16 end        // ASCII "HF" LE
 func FlipVersion yields u8 ret 1u8 end
-func Hdp2Magic yields u32 ret 0x3250_4448u32 end   // ASCII "HDP2" LE
+func MinSupportedFlipVersion yields u16 ret 1u16 end
+func MaxSupportedFlipVersion yields u16 ret 2u16 end
+func Hdp2Magic yields u32 ret 0x3250_4448u32 end   // ASCII "HDP2" LE (kept until R9-07 migrates os_runtime.vrd)
 func Hdp2Version yields u16 ret 2u16 end
 
-// FlipWireHeader PacketKind values (SPEC-NETWORK-IP-PROTOCOL Section 2).
+// Normative R9-06 NetworkId, NetworkEpoch, and "HDP3" discovery constants (SPEC-GOV-PROTOCOL-RESET).
+func NetworkIdMainnet yields u32 ret 0x484D_4A31u32 end // "HMJ1"
+func NetworkIdTestnet yields u32 ret 0x484D_4A54u32 end // "HMJT"
+func NetworkIdLocal yields u32 ret 0x484D_4A4Cu32 end   // "HMJL"
+func DefaultNetworkEpoch yields u32 ret 1u32 end
+func Hdp3Magic yields u32 ret 0x3350_4448u32 end        // ASCII "HDP3" LE
+func Hdp3ByteSize yields u32 ret 72u32 end
+func Hdp3FlagHasSunsetNotice yields u16 ret 1u16 end
+func VersionAdvisoryPayloadSize yields u32 ret 56u32 end
+func EpochHandshakeTranscriptSize yields u32 ret 108u32 end
+
+// FlipWireHeader PacketKind values (SPEC-NETWORK-IP-PROTOCOL Section 2 + SPEC-GOV-PROTOCOL-RESET Section 3.2.B).
 func PktHandshakeInit yields u8 ret 1u8 end
 func PktHandshakeResp yields u8 ret 2u8 end
 func PktHandshakeCookie yields u8 ret 3u8 end
@@ -29,6 +42,7 @@ func PktSessionData yields u8 ret 4u8 end
 func PktLocate yields u8 ret 5u8 end
 func PktHereIs yields u8 ret 6u8 end
 func PktSessionClose yields u8 ret 7u8 end
+func PktVersionAdvisory yields u8 ret 8u8 end
 
 // FlipWireHeader flags bitmask (unknown bits > 15 fail closed!).
 func FlagEncrypted yields u16 ret 1u16 end
@@ -63,6 +77,13 @@ func ErrCodecInvalidMagic yields u16 ret 0x8304u16 end
 func ErrCodecHopLimitZero yields u16 ret 0x8305u16 end
 func ErrCodecInvalidFlags yields u16 ret 0x830Cu16 end
 func ErrCodecCrcMismatch yields u16 ret 0x830Du16 end
+
+// ProtocolGovError codes (SPEC-GOV-PROTOCOL-RESET Section 5, 0x8540..0x857F).
+func ErrNetworkIdMismatch yields u16 ret 0x8541u16 end
+func ErrNetworkEpochMismatch yields u16 ret 0x8542u16 end
+func ErrProtocolVersionUnsupported yields u16 ret 0x8543u16 end
+func ErrVersionDowngradeDetected yields u16 ret 0x8544u16 end
+func ErrInvalidSunsetNotice yields u16 ret 0x8545u16 end
 
 // "HDP2" Peer Discovery Beacon (64 bytes including trailing CRC32 at offset 60).
 struct Hdp2Beacon
@@ -178,7 +199,7 @@ end
 func ValidateFlipWireHeader
     hdr : FlipWireHeader
 yields u16
-    if (hdr.packet_kind < 1u8) or (hdr.packet_kind > 7u8) then
+    if (hdr.packet_kind < 1u8) or (hdr.packet_kind > 8u8) then
         ret 0x8304u16
     end
     if hdr.flags.BitAnd(other = 0xFFF0u16) != 0u16 then
@@ -887,4 +908,442 @@ yields (u16, FlipWireHeader, u32)
         ret (0x8304u16, EmptyFlipWireHeader(), 0u32)
     end
     ret (0u16, hdr, 52u32 + wire_len)
+end
+
+// ============================================================================
+// Normative R9-06 "HDP3" Discovery Beacon, Anti-Downgrade Version Negotiation,
+// Epoch-Separated Handshake Transcript, and PktVersionAdvisory (0x08) Codec
+// (SPEC-GOV-PROTOCOL-RESET Sections 3.1, 3.2, 5).
+// ============================================================================
+
+// 72-byte "HDP3" Peer Discovery Beacon (SPEC-GOV-PROTOCOL-RESET Section 3.2.A):
+//   0..3   magic ("HDP3" = 0x3350_4448 LE)
+//   4..5   min_proto_ver (u16 LE, >= 1)
+//   6..7   max_proto_ver (u16 LE, >= min_proto_ver)
+//   8..11  network_id (u32 LE, != 0)
+//   12..15 network_epoch (u32 LE, >= 1)
+//   16..47 node_id (32B Hash256)
+//   48..55 boot_count (u64 LE)
+//   56..57 udp_port (u16 LE)
+//   58..59 flags (u16 LE; bit 0 = Hdp3FlagHasSunsetNotice; unknown bits fail closed!)
+//   60..67 hw_addr (u64 LE)
+//   68..71 crc32 (IEEE CRC-32 over bytes 0..67)
+struct Hdp3Beacon
+has
+    min_proto_ver : u16
+    max_proto_ver : u16
+    network_id : u32
+    network_epoch : u32
+    node_id : hjob.Hash256
+    boot_count : u64
+    udp_port : u16
+    flags : u16
+    hw_addr : u64
+end
+
+func EmptyHdp3Beacon yields Hdp3Beacon
+    ret Hdp3Beacon with
+        min_proto_ver = 0u16
+        max_proto_ver = 0u16
+        network_id = 0u32
+        network_epoch = 0u32
+        node_id = hjob.ZeroHash256()
+        boot_count = 0u64
+        udp_port = 0u16
+        flags = 0u16
+        hw_addr = 0u64
+    end
+end
+
+func ValidateHdp3Beacon
+    beacon : Hdp3Beacon
+yields u16
+    if beacon.flags.BitAnd(other = 0xFFFEu16) != 0u16 then
+        ret 0x830Cu16
+    end
+    if beacon.network_id == 0u32 then
+        ret 0x8541u16
+    end
+    if beacon.network_epoch == 0u32 then
+        ret 0x8542u16
+    end
+    if (beacon.min_proto_ver == 0u16) or (beacon.min_proto_ver > beacon.max_proto_ver) then
+        ret 0x8543u16
+    end
+    ret 0u16
+end
+
+func EncodeHdp3BeaconToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    beacon : Hdp3Beacon
+yields u32
+    let st = ValidateHdp3Beacon(beacon = beacon)
+    if st != 0u16 then
+        ret 0u32
+    end
+    if offset > buf.byte_length then
+        ret 0u32
+    end
+    if (buf.byte_length - offset) < 72u32 then
+        ret 0u32
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset, value = 0x3350_4448u32)) // "HDP3"
+    let ver_range = beacon.min_proto_ver.ToU32().BitOr(other = beacon.max_proto_ver.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = ver_range))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 8u32, value = beacon.network_id))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 12u32, value = beacon.network_epoch))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 16u32, h = beacon.node_id))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 48u32, value = beacon.boot_count))
+    let port_flags = beacon.udp_port.ToU32().BitOr(other = beacon.flags.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 56u32, value = port_flags))
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 60u32, value = beacon.hw_addr))
+    if w != 0u64 then
+        ret 0u32
+    end
+    let crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = 68u32)
+    let w_crc = buf.StoreU32(offset = offset + 68u32, value = crc)
+    if w_crc != 0u64 then
+        ret 0u32
+    end
+    ret 72u32
+end
+
+func DecodeHdp3BeaconFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, Hdp3Beacon)
+    if offset > buf.byte_length then
+        ret (0x8304u16, EmptyHdp3Beacon())
+    end
+    if (buf.byte_length - offset) < 72u32 then
+        ret (0x8304u16, EmptyHdp3Beacon())
+    end
+    let magic = buf.LoadU32(offset = offset)
+    if magic != 0x3350_4448u32 then
+        ret (0x8304u16, EmptyHdp3Beacon())
+    end
+    let stored_crc = buf.LoadU32(offset = offset + 68u32)
+    let calc_crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = 68u32)
+    if stored_crc != calc_crc then
+        ret (0x830Du16, EmptyHdp3Beacon())
+    end
+    let ver_range = buf.LoadU32(offset = offset + 4u32)
+    let min_ver = ver_range.BitAnd(other = 0xFFFFu32).ToU16()
+    let max_ver = ver_range.Shr(bits = 16u32).ToU16()
+    let net_id = buf.LoadU32(offset = offset + 8u32)
+    let net_epoch = buf.LoadU32(offset = offset + 12u32)
+    let port_flags = buf.LoadU32(offset = offset + 56u32)
+    let port = port_flags.BitAnd(other = 0xFFFFu32).ToU16()
+    let flags = port_flags.Shr(bits = 16u32).ToU16()
+    let b = Hdp3Beacon with
+        min_proto_ver = min_ver
+        max_proto_ver = max_ver
+        network_id = net_id
+        network_epoch = net_epoch
+        node_id = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 16u32)
+        boot_count = buf.LoadU64(offset = offset + 48u32)
+        udp_port = port
+        flags = flags
+        hw_addr = buf.LoadU64(offset = offset + 60u32)
+    end
+    let st = ValidateHdp3Beacon(beacon = b)
+    if st != 0u16 then
+        ret (st, EmptyHdp3Beacon())
+    end
+    ret (0u16, b)
+end
+
+// Fail-closed anti-downgrade protocol version negotiation (SPEC-GOV-PROTOCOL-RESET Section 3.2.B):
+// Rejects network_id mismatch (0x8541), network_epoch mismatch (0x8542), invalid/disjoint ranges (0x8543),
+// and selects the highest mutually supported version chosen_ver = min(init_max, local_max).
+func NegotiateProtocolVersion
+    init_net_id : u32
+    init_epoch : u32
+    init_min : u16
+    init_max : u16
+    local_net_id : u32
+    local_epoch : u32
+    local_min : u16
+    local_max : u16
+yields (u16, u8)
+    if ((init_net_id == 0u32) or (local_net_id == 0u32)) or (init_net_id != local_net_id) then
+        ret (0x8541u16, 0u8)
+    end
+    if ((init_epoch == 0u32) or (local_epoch == 0u32)) or (init_epoch != local_epoch) then
+        ret (0x8542u16, 0u8)
+    end
+    if ((init_min == 0u16) or (init_min > init_max)) or ((local_min == 0u16) or (local_min > local_max)) then
+        ret (0x8543u16, 0u8)
+    end
+    var low : u16 = init_min
+    if local_min > low then
+        low = local_min
+    end
+    var high : u16 = init_max
+    if local_max < high then
+        high = local_max
+    end
+    if (high < low) or (high > 255u16) then
+        ret (0x8543u16, 0u8)
+    end
+    ret (0u16, high.ToU8())
+end
+
+// Stages canonical 108-byte epoch- and version-bound PQ-FLIP handshake transcript into a DMA BufferCap:
+//   "HERMJOLL-FLIP-HSHAKE-V" || chosen_ver || "\0" ||
+//   network_id_le(4) || network_epoch_le(4) ||
+//   init_min_le(2) || init_max_le(2) || local_min_le(2) || local_max_le(2) ||
+//   offered_suites_mask_le(4) || init_node_id(32) || resp_node_id(32)
+// Any MITM mutation to init/local [min..max], offered_suites_mask, network_id, or network_epoch
+// changes the authenticated transcript digest and fails closed with ErrVersionDowngradeDetected (0x8544)!
+func StageEpochHandshakeTranscript
+    buf : borrow! io.BufferCap
+    offset : u32
+    chosen_ver : u8
+    network_id : u32
+    network_epoch : u32
+    init_min : u16
+    init_max : u16
+    local_min : u16
+    local_max : u16
+    offered_suites_mask : u32
+    init_node_id : hjob.Hash256
+    resp_node_id : hjob.Hash256
+yields (u16, u32)
+    if (chosen_ver == 0u8) or (offered_suites_mask == 0u32) then
+        ret (0x8304u16, 0u32)
+    end
+    let (neg_st, negotiated_ver) = NegotiateProtocolVersion(
+        init_net_id = network_id,
+        init_epoch = network_epoch,
+        init_min = init_min,
+        init_max = init_max,
+        local_net_id = network_id,
+        local_epoch = network_epoch,
+        local_min = local_min,
+        local_max = local_max)
+    if neg_st != 0u16 then
+        ret (neg_st, 0u32)
+    end
+    if chosen_ver != negotiated_ver then
+        ret (0x8544u16, 0u32)
+    end
+    if init_node_id.IsZero() or resp_node_id.IsZero() then
+        ret (0x8304u16, 0u32)
+    end
+    if offset > buf.byte_length then
+        ret (0x8304u16, 0u32)
+    end
+    if (buf.byte_length - offset) < 108u32 then
+        ret (0x8304u16, 0u32)
+    end
+    var w : u64 = 0u64
+    // "HERMJOLL" (bytes 0..7)
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 0u32, value = 0x4C4C_4F4A_4D52_4548u64))
+    // "-FLIP-HS" (bytes 8..15)
+    w = w.BitOr(other = buf.StoreU64(offset = offset + 8u32, value = 0x5348_2D50_494C_462Du64))
+    // "HAKE" (bytes 16..19)
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 16u32, value = 0x454B_4148u32))
+    // "-V" || chosen_ver || "\0" (bytes 20..23)
+    let ver_tail = 0x0000_562Du32.BitOr(other = chosen_ver.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 20u32, value = ver_tail))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 24u32, value = network_id))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 28u32, value = network_epoch))
+    let init_range = init_min.ToU32().BitOr(other = init_max.ToU32().Shl(bits = 16u32))
+    let local_range = local_min.ToU32().BitOr(other = local_max.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 32u32, value = init_range))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 36u32, value = local_range))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 40u32, value = offered_suites_mask))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 44u32, h = init_node_id))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 76u32, h = resp_node_id))
+    if w != 0u64 then
+        ret (0x8304u16, 0u32)
+    end
+    ret (0u16, 108u32)
+end
+
+// Compares a CryptoEdgeActor SHA-256 handshake transcript digest against expected_digest,
+// returning ErrVersionDowngradeDetected (0x8544) on any 1-bit mismatch (e.g., MITM max_proto_ver tampering).
+func VerifyEpochHandshakeTranscriptDigest
+    expected_digest : hjob.Hash256
+    actual_digest_buf : borrow! io.BufferCap
+    digest_offset : u32
+yields u16
+    if expected_digest.IsZero() then
+        ret 0x8544u16
+    end
+    if digest_offset > actual_digest_buf.byte_length then
+        ret 0x8544u16
+    end
+    if (actual_digest_buf.byte_length - digest_offset) < 32u32 then
+        ret 0x8544u16
+    end
+    let actual = hjob.ReadHash256FromBuffer(buf = borrow! actual_digest_buf, offset = digest_offset)
+    if not actual.Equals(other = expected_digest) then
+        ret 0x8544u16
+    end
+    ret 0u16
+end
+
+// 56-byte PktVersionAdvisory (0x08) payload — strictly smaller than 96-byte PqHandshakeFrame
+// (88B wire frame < 128B HandshakeInit) so anti-amplification (<= 1x) always holds!
+//   0..3   responder_network_id (u32 LE)
+//   4..7   responder_network_epoch (u32 LE)
+//   8..9   responder_min_ver (u16 LE)
+//   10..11 responder_max_ver (u16 LE)
+//   12..13 reason_code (u16 LE: 0x8541..0x8544)
+//   14..15 flags (u16 LE: bit 0 = Hdp3FlagHasSunsetNotice)
+//   16..47 sunset_notice_hash (32B Hash256)
+//   48..51 reserved (u32 = 0)
+//   52..55 crc32 (IEEE CRC-32 over payload bytes 0..51)
+struct VersionAdvisoryPacket
+has
+    responder_network_id : u32
+    responder_network_epoch : u32
+    responder_min_ver : u16
+    responder_max_ver : u16
+    reason_code : u16
+    flags : u16
+    sunset_notice_hash : hjob.Hash256
+end
+
+func EmptyVersionAdvisoryPacket yields VersionAdvisoryPacket
+    ret VersionAdvisoryPacket with
+        responder_network_id = 0u32
+        responder_network_epoch = 0u32
+        responder_min_ver = 0u16
+        responder_max_ver = 0u16
+        reason_code = 0u16
+        flags = 0u16
+        sunset_notice_hash = hjob.ZeroHash256()
+    end
+end
+
+func ValidateVersionAdvisory
+    adv : VersionAdvisoryPacket
+yields u16
+    if adv.flags.BitAnd(other = 0xFFFEu16) != 0u16 then
+        ret 0x830Cu16
+    end
+    if adv.responder_network_id == 0u32 then
+        ret 0x8541u16
+    end
+    if adv.responder_network_epoch == 0u32 then
+        ret 0x8542u16
+    end
+    if (adv.responder_min_ver == 0u16) or (adv.responder_min_ver > adv.responder_max_ver) then
+        ret 0x8543u16
+    end
+    if (adv.reason_code < 0x8541u16) or (adv.reason_code > 0x8544u16) then
+        ret 0x8304u16
+    end
+    if (adv.flags.BitAnd(other = 1u16) != 0u16) and adv.sunset_notice_hash.IsZero() then
+        ret 0x8545u16
+    end
+    ret 0u16
+end
+
+func EncodeVersionAdvisoryToBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+    adv : VersionAdvisoryPacket
+yields u32
+    let st = ValidateVersionAdvisory(adv = adv)
+    if st != 0u16 then
+        ret 0u32
+    end
+    if offset > buf.byte_length then
+        ret 0u32
+    end
+    if (buf.byte_length - offset) < 56u32 then
+        ret 0u32
+    end
+    var w : u64 = 0u64
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 0u32, value = adv.responder_network_id))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 4u32, value = adv.responder_network_epoch))
+    let ver_pair = adv.responder_min_ver.ToU32().BitOr(other = adv.responder_max_ver.ToU32().Shl(bits = 16u32))
+    let reason_flags = adv.reason_code.ToU32().BitOr(other = adv.flags.ToU32().Shl(bits = 16u32))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 8u32, value = ver_pair))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 12u32, value = reason_flags))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! buf, offset = offset + 16u32, h = adv.sunset_notice_hash))
+    w = w.BitOr(other = buf.StoreU32(offset = offset + 48u32, value = 0u32))
+    if w != 0u64 then
+        ret 0u32
+    end
+    let crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = 52u32)
+    let w_crc = buf.StoreU32(offset = offset + 52u32, value = crc)
+    if w_crc != 0u64 then
+        ret 0u32
+    end
+    ret 56u32
+end
+
+func DecodeVersionAdvisoryFromBuffer
+    buf : borrow! io.BufferCap
+    offset : u32
+yields (u16, VersionAdvisoryPacket)
+    if offset > buf.byte_length then
+        ret (0x8304u16, EmptyVersionAdvisoryPacket())
+    end
+    if (buf.byte_length - offset) < 56u32 then
+        ret (0x8304u16, EmptyVersionAdvisoryPacket())
+    end
+    let stored_crc = buf.LoadU32(offset = offset + 52u32)
+    let calc_crc = hjob.ComputeBufferCrc32(buf = borrow! buf, offset = offset, length = 52u32)
+    if stored_crc != calc_crc then
+        ret (0x830Du16, EmptyVersionAdvisoryPacket())
+    end
+    let resv = buf.LoadU32(offset = offset + 48u32)
+    if resv != 0u32 then
+        ret (0x8304u16, EmptyVersionAdvisoryPacket())
+    end
+    let ver_pair = buf.LoadU32(offset = offset + 8u32)
+    let reason_flags = buf.LoadU32(offset = offset + 12u32)
+    let adv = VersionAdvisoryPacket with
+        responder_network_id = buf.LoadU32(offset = offset + 0u32)
+        responder_network_epoch = buf.LoadU32(offset = offset + 4u32)
+        responder_min_ver = ver_pair.BitAnd(other = 0xFFFFu32).ToU16()
+        responder_max_ver = ver_pair.Shr(bits = 16u32).ToU16()
+        reason_code = reason_flags.BitAnd(other = 0xFFFFu32).ToU16()
+        flags = reason_flags.Shr(bits = 16u32).ToU16()
+        sunset_notice_hash = hjob.ReadHash256FromBuffer(buf = borrow! buf, offset = offset + 16u32)
+    end
+    let st = ValidateVersionAdvisory(adv = adv)
+    if st != 0u16 then
+        ret (st, EmptyVersionAdvisoryPacket())
+    end
+    ret (0u16, adv)
+end
+
+// Encodes a full 88-byte wire PktVersionAdvisory frame (32B FlipWireHeader + 56B VersionAdvisoryPacket).
+func EncodeVersionAdvisoryWireFrameToBuffer
+    buf : borrow! io.BufferCap
+    adv : VersionAdvisoryPacket
+    src_hint_lo : u32
+    src_hint_hi : u16
+yields (u16, u32)
+    if buf.byte_length < 88u32 then
+        ret (0x8304u16, 0u32)
+    end
+    let hdr = FlipWireHeader with
+        packet_kind = 8u8 // PktVersionAdvisory
+        flags = 8u16      // UNDERLAY_L2
+        hop_limit = 8u8
+        session_id = 0u64
+        packet_seq = 0u64
+        payload_len = 56u16
+        src_hint_lo = src_hint_lo
+        src_hint_hi = src_hint_hi
+    end
+    let st_h = EncodeFlipHeaderToBuffer(buf = borrow! buf, offset = 0u32, hdr = hdr)
+    if st_h != 0u16 then
+        ret (st_h, 0u32)
+    end
+    let plen = EncodeVersionAdvisoryToBuffer(buf = borrow! buf, offset = 32u32, adv = adv)
+    if plen != 56u32 then
+        ret (0x8304u16, 0u32)
+    end
+    ret (0u16, 88u32)
 end

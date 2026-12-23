@@ -9,9 +9,9 @@ using Verdandi.Stdlib;
 namespace Hermjoll.Native.Network;
 
 /// <summary>
-/// Thin build/packaging catalog exposing the 2 pure native Verdandi (<c>.vrd</c>) FLIP networking modules
-/// (<c>net/flip_codec</c>, <c>net/flip_router</c>), compiling them unprivileged (<c>AllowExternLasm = false</c>)
-/// alongside <see cref="NativePersistenceCatalog"/> and <see cref="VerdandiStdlibCatalog"/>,
+/// Thin build/packaging catalog exposing the 3 pure native Verdandi (<c>.vrd</c>) FLIP networking &amp; governance modules
+/// (<c>net/flip_codec</c>, <c>net/flip_router</c>, <c>net/governance_epoch</c>), compiling them unprivileged
+/// (<c>AllowExternLasm = false</c>) alongside <see cref="NativePersistenceCatalog"/> and <see cref="VerdandiStdlibCatalog"/>,
 /// and linking them with Tier-0 <see cref="NativeTcbCatalog.CoreBundle"/> via <see cref="LbcLinker"/>.
 /// Contains ZERO C# networking or protocol logic.
 /// </summary>
@@ -19,18 +19,23 @@ public static class NativeNetworkCatalog
 {
     public const string FlipCodecNamespace = "net/flip_codec";
     public const string FlipRouterNamespace = "net/flip_router";
+    public const string GovernanceEpochNamespace = "net/governance_epoch";
 
     private static readonly Lazy<string> LazyFlipCodec = new(() => LoadEmbedded("Hermjoll.Native.Network.Sources.net_flip_codec.vrd"));
     private static readonly Lazy<string> LazyFlipRouter = new(() => LoadEmbedded("Hermjoll.Native.Network.Sources.net_flip_router.vrd"));
+    private static readonly Lazy<string> LazyGovernanceEpoch = new(() => LoadEmbedded("Hermjoll.Native.Network.Sources.net_governance_epoch.vrd"));
 
     public static string FlipCodecSource => LazyFlipCodec.Value;
 
     public static string FlipRouterSource => LazyFlipRouter.Value;
 
+    public static string GovernanceEpochSource => LazyGovernanceEpoch.Value;
+
     public static IReadOnlyList<VerdandiSourceModule> NetworkModules =>
     [
         new VerdandiSourceModule(FlipCodecNamespace, FlipCodecSource, "net_flip_codec.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
         new VerdandiSourceModule(FlipRouterNamespace, FlipRouterSource, "net_flip_router.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
+        new VerdandiSourceModule(GovernanceEpochNamespace, GovernanceEpochSource, "net_governance_epoch.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
     ];
 
     public static IReadOnlyList<VerdandiSourceModule> NetworkPersistenceAndStdlibModules =>

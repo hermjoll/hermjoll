@@ -75,6 +75,21 @@ has
     relay_peer_idx : Array[16, i32]
     pending_punch_nonce : Array[16, u64]
 
+    // R9-06 NetworkId / NetworkEpoch domain separation, version negotiation & per-peer advisory rate limiter.
+    local_network_id : u32
+    local_network_epoch : u32
+    min_proto_ver : u16
+    max_proto_ver : u16
+    peer_negotiated_ver : Array[16, u8]
+    adv_peer_hw : Array[16, u64]
+    adv_last_ticks : Array[16, u64]
+    adv_min_interval_ticks : u64
+    network_id_mismatch_drops : u64
+    epoch_mismatch_drops : u64
+    version_unsupported_drops : u64
+    advisories_emitted : u64
+    advisories_suppressed : u64
+
     peer_count : u32
     reboot_resets : u32
     replay_rejects : u64
@@ -179,6 +194,202 @@ has
         ret boot_counts[peer_idx]
     end
 
+    func GetLocalNetworkId yields u32
+        ret local_network_id
+    end
+
+    func GetLocalNetworkEpoch yields u32
+        ret local_network_epoch
+    end
+
+    func GetNegotiatedVersion
+        peer_idx : i32
+    yields u8
+        if (peer_idx < 0) or (peer_idx >= 16) then
+            ret 0u8
+        end
+        if occupied[peer_idx] == 0u8 then
+            ret 0u8
+        end
+        ret peer_negotiated_ver[peer_idx]
+    end
+
+    func GetNetworkIdMismatchDrops yields u64
+        ret network_id_mismatch_drops
+    end
+
+    func GetEpochMismatchDrops yields u64
+        ret epoch_mismatch_drops
+    end
+
+    func GetVersionUnsupportedDrops yields u64
+        ret version_unsupported_drops
+    end
+
+    func GetAdvisoriesEmitted yields u64
+        ret advisories_emitted
+    end
+
+    func GetAdvisoriesSuppressed yields u64
+        ret advisories_suppressed
+    end
+
+    // Configures this node's (network_id, network_epoch, min_proto_ver, max_proto_ver) domain coordinates.
+    mut func ConfigureNetworkDomain
+        network_id : u32
+        network_epoch : u32
+        min_ver : u16
+        max_ver : u16
+    yields u16
+        if network_id == 0u32 then
+            ret 0x8541u16
+        end
+        if network_epoch == 0u32 then
+            ret 0x8542u16
+        end
+        if ((min_ver == 0u16) or (min_ver > max_ver)) or (max_ver > 255u16) then
+            ret 0x8543u16
+        end
+        local_network_id = network_id
+        local_network_epoch = network_epoch
+        min_proto_ver = min_ver
+        max_proto_ver = max_ver
+        ret 0u16
+    end
+
+    mut func SetAdvisoryMinIntervalTicks
+        min_interval_ticks : u64
+    yields u16
+        if min_interval_ticks == 0u64 then
+            ret 0x8304u16
+        end
+        adv_min_interval_ticks = min_interval_ticks
+        ret 0u16
+    end
+
+    // Per-peer PktVersionAdvisory rate limiter preventing amplification or advisory flood DoS!
+    // Fails closed on peer_hw == 0, clock regression (now_ticks < last_ticks), or table saturation
+    // (NEVER evicts unexpired peer slots under spoofed-source rotation!).
+    mut func CanEmitVersionAdvisory
+        peer_hw : u64
+        now_ticks : u64
+    yields bool
+        if peer_hw == 0u64 then
+            advisories_suppressed = advisories_suppressed.AddWrap(other = 1u64)
+            ret false
+        end
+        var reclaim_slot : i32 = -1
+        var i : i32 = 0
+        while i < 16 do
+            let cur_hw = adv_peer_hw[i]
+            if cur_hw == peer_hw then
+                let last = adv_last_ticks[i]
+                if now_ticks < last then
+                    advisories_suppressed = advisories_suppressed.AddWrap(other = 1u64)
+                    ret false
+                end
+                if (now_ticks - last) < adv_min_interval_ticks then
+                    advisories_suppressed = advisories_suppressed.AddWrap(other = 1u64)
+                    ret false
+                end
+                adv_last_ticks[i] = now_ticks
+                advisories_emitted = advisories_emitted.AddWrap(other = 1u64)
+                ret true
+            end
+            if reclaim_slot < 0 then
+                if cur_hw == 0u64 then
+                    reclaim_slot = i
+                else
+                    let last_i = adv_last_ticks[i]
+                    if now_ticks >= last_i then
+                        if (now_ticks - last_i) >= adv_min_interval_ticks then
+                            reclaim_slot = i
+                        end
+                    end
+                end
+            end
+            i = i + 1
+        end
+        if reclaim_slot < 0 then
+            advisories_suppressed = advisories_suppressed.AddWrap(other = 1u64)
+            ret false
+        end
+        adv_peer_hw[reclaim_slot] = peer_hw
+        adv_last_ticks[reclaim_slot] = now_ticks
+        advisories_emitted = advisories_emitted.AddWrap(other = 1u64)
+        ret true
+    end
+
+    // Evaluates peer's (network_id, network_epoch, min_proto_ver..max_proto_ver) against local domain,
+    // strictly rejecting cross-network (0x8541), cross-epoch (0x8542), and disjoint version ranges (0x8543).
+    mut func EvaluatePeerEpochAndVersion
+        peer_net_id : u32
+        peer_epoch : u32
+        peer_min_ver : u16
+        peer_max_ver : u16
+    yields (u16, u8)
+        let (st, chosen_ver) = codec.NegotiateProtocolVersion(
+            init_net_id = peer_net_id,
+            init_epoch = peer_epoch,
+            init_min = peer_min_ver,
+            init_max = peer_max_ver,
+            local_net_id = local_network_id,
+            local_epoch = local_network_epoch,
+            local_min = min_proto_ver,
+            local_max = max_proto_ver)
+        if st == 0x8541u16 then
+            network_id_mismatch_drops = network_id_mismatch_drops.AddWrap(other = 1u64)
+        elsif st == 0x8542u16 then
+            epoch_mismatch_drops = epoch_mismatch_drops.AddWrap(other = 1u64)
+        elsif st == 0x8543u16 then
+            version_unsupported_drops = version_unsupported_drops.AddWrap(other = 1u64)
+        end
+        ret (st, chosen_ver)
+    end
+
+    // Ingests a decoded 72-byte "HDP3" discovery beacon with strict NetworkId/NetworkEpoch quarantine
+    // and anti-downgrade version negotiation! Incompatible peers are NEVER inserted into the peer table.
+    // Returns (status, peer_idx, reboot_detected, chosen_proto_ver).
+    mut func IngestHdp3Beacon
+        beacon : codec.Hdp3Beacon
+    yields (u16, i32, bool, u8)
+        let v_st = codec.ValidateHdp3Beacon(beacon = beacon)
+        if v_st != 0u16 then
+            ret (v_st, -1, false, 0u8)
+        end
+        let (ev_st, chosen_ver) = self.EvaluatePeerEpochAndVersion(
+            peer_net_id = beacon.network_id,
+            peer_epoch = beacon.network_epoch,
+            peer_min_ver = beacon.min_proto_ver,
+            peer_max_ver = beacon.max_proto_ver)
+        if ev_st != 0u16 then
+            ret (ev_st, -1, false, 0u8)
+        end
+        let compat_hdp2 = codec.Hdp2Beacon with
+            node_id = beacon.node_id
+            boot_count = beacon.boot_count
+            udp_port = beacon.udp_port
+            capabilities = beacon.flags.ToU32()
+            hw_addr = beacon.hw_addr
+        end
+        let (ing_st, slot, rebooted) = self.IngestHdp2Beacon(beacon = compat_hdp2)
+        if ing_st != 0u16 then
+            ret (ing_st, slot, rebooted, 0u8)
+        end
+        // NEVER overwrite peer_negotiated_ver on an active Established session from an unsigned HDP3 beacon!
+        var effective_ver : u8 = chosen_ver
+        if (slot >= 0) and (slot < 16) then
+            if states[slot] != 2u8 then
+                peer_negotiated_ver[slot] = chosen_ver
+            else
+                if peer_negotiated_ver[slot] != 0u8 then
+                    effective_ver = peer_negotiated_ver[slot]
+                end
+            end
+        end
+        ret (0u16, slot, rebooted, effective_ver)
+    end
+
     // Ingests a decoded "HDP2" discovery beacon:
     // - Adds unknown peer in StateUnauthenticated.
     // - When peer is already Established with same boot_count, REFUSES to overwrite hw_addr/udp_port/capabilities
@@ -225,6 +436,7 @@ has
                 rx_key_w2[existing] = 0u64
                 rx_key_w3[existing] = 0u64
                 pending_punch_nonce[existing] = 0u64
+                peer_negotiated_ver[existing] = 0u8
                 reboot_resets = reboot_resets + 1u32
                 ret (0u16, existing, true)
             end
@@ -272,6 +484,7 @@ has
                 rx_key_w1[slot] = 0u64
                 rx_key_w2[slot] = 0u64
                 rx_key_w3[slot] = 0u64
+                peer_negotiated_ver[slot] = 0u8
                 peer_count = peer_count + 1u32
                 ret (0u16, slot, false)
             end
@@ -427,6 +640,7 @@ has
         rx_key_w2[peer_idx] = 0u64
         rx_key_w3[peer_idx] = 0u64
         pending_punch_nonce[peer_idx] = 0u64
+        peer_negotiated_ver[peer_idx] = 0u8
         ret 0u16
     end
 
@@ -863,6 +1077,19 @@ func NewFlipPeerTable yields mut FlipPeerTable
         direct_reachable = mut [0u8; 16]
         relay_peer_idx = mut [-1; 16]
         pending_punch_nonce = mut [0u64; 16]
+        local_network_id = codec.NetworkIdMainnet()
+        local_network_epoch = codec.DefaultNetworkEpoch()
+        min_proto_ver = codec.MinSupportedFlipVersion()
+        max_proto_ver = codec.MaxSupportedFlipVersion()
+        peer_negotiated_ver = mut [0u8; 16]
+        adv_peer_hw = mut [0u64; 16]
+        adv_last_ticks = mut [0u64; 16]
+        adv_min_interval_ticks = 1_000_000_000u64
+        network_id_mismatch_drops = 0u64
+        epoch_mismatch_drops = 0u64
+        version_unsupported_drops = 0u64
+        advisories_emitted = 0u64
+        advisories_suppressed = 0u64
         peer_count = 0u32
         reboot_resets = 0u32
         replay_rejects = 0u64
