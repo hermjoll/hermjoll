@@ -14,7 +14,7 @@ tags:
 
 # Hermjoll FLIP-Inspired Transport, Peer Discovery, Framing, and Security Protocol
 
-Related: [[Specs/Network/README|Network Spec Index]] · [[Specs/Network/content-addressing|Content Addressing & Merkle DAG]] · [[Specs/Hardware/network-interface|Protocol-Agnostic NIC Contract]] · [[Specs/Laeradr/action-nodes-and-rules|Laeradr Universal Actor Messaging]] · [[Specs/Decisions/bootstrapping-stack|ADR-001]] · [[plan_dag]]
+Related: [[Specs/Network/README|Network Spec Index]] · [[Specs/Network/content-addressing|Content Addressing & Merkle DAG]] · [[Specs/Hardware/network-interface|Protocol-Agnostic NIC Contract]] · [[Specs/Laeradr/action-nodes-and-rules|Laeradr Universal Actor Messaging]] · [[Specs/Decisions/bootstrapping-stack|ADR-001]] · [[Specs/Governance/protocol-versioning-and-reset|R9-03 Versioning & Epoch Reset]] · [[plan_dag]]
 
 ## Goals & Non-Goals
 
@@ -76,7 +76,7 @@ One identical `FlipPacket` (`32-byte header || payload [|| 16-byte AEAD tag if E
 |---|---|---|---|
 | `0` | `2` | `magic : [u8; 2]` | ASCII `"HF"` (`0x48, 0x46`). |
 | `2` | `1` | `version : u8` | Protocol version (`0x01`). |
-| `3` | `1` | `packet_kind : u8` | `0x01 = HandshakeInit`, `0x02 = HandshakeResp`, `0x03 = HandshakeCookie`, `0x04 = SessionData`, `0x05 = Locate`, `0x06 = HereIs`, `0x07 = SessionClose`. |
+| `3` | `1` | `packet_kind : u8` | `0x01 = HandshakeInit`, `0x02 = HandshakeResp`, `0x03 = HandshakeCookie`, `0x04 = SessionData`, `0x05 = Locate`, `0x06 = HereIs`, `0x07 = SessionClose`, `0x08 = VersionAdvisory` (`R9-03`). |
 | `4` | `2` | `flags : u16` | Bit `0`: `ENCRYPTED` (mandatory for `SessionData` & `SessionClose`); Bit `1`: `FRAGMENTED`; Bit `2`: `HAS_SACK`; Bit `3`: `UNDERLAY_L2`. |
 | `6` | `1` | `hop_limit : u8` | Decremented on every relay/forward (`0` dropped immediately to prevent loops; default `1` on direct L2, `8` on relayed/WAN). |
 | `7` | `1` | `reserved : u8` | Must be `0`. |
@@ -173,6 +173,13 @@ Because real-world Internet paths frequently place peers behind consumer IPv4 NA
 4. **Future Bare-Metal Hardware IP/UDP Shim (FPGA / ASIC Milestone):**
    - In the C# simulator (`ADR-001`), the host OS supplies Ethernet ARP/NDP, DHCP/SLAAC, and IPv4/IPv6/UDP beneath `System.Net.Sockets`.
    - When HermjollOS runs natively on bare-metal FPGA/ASIC Ethernet connected to standard Internet routers, the user-space `FlipRouter` compartment wraps `FlipPacket` inside a minimal stateless IP/UDP shim (**ARP / IPv6 NDP + DHCPv4 / SLAAC + IPv4/IPv6/UDP header wrap/unwrap** — requiring **zero TCP stack, zero HTTP, and zero DNS** in the core OS, unless an optional TLS-443 relay fallback plugin is enabled).
+
+### 8. Protocol Version Negotiation, `NetworkEpoch` Isolation & Emergency Reset (`R9-03`)
+
+Per [[Specs/Governance/protocol-versioning-and-reset]] (`R9-03`, Accepted):
+- **Discovery (`"HDP3"`):** The 72-byte `"HDP3"` beacon cleanly replaces `"HDP2"` on `0x88F1`, advertising `(min_proto_ver, max_proto_ver, network_id, network_epoch, HAS_SUNSET_NOTICE)`.
+- **Cryptographic Domain Separation & Anti-Downgrade Negotiation:** `(network_id: u32, network_epoch: u32, min_proto_ver: u8, max_proto_ver: u8, offered_suites_mask: u32)` are carried in `HandshakeInit` and bound into the PQ-FLIP handshake transcript (and into `SignedRoot`, `CapToken`, `PaymentVoucher`, `StorageReceipt`, and `LegalReadCap` signing domains). Incompatible versions or epochs abort fail-closed and emit at most a rate-limited, anti-amplification **`PktVersionAdvisory (0x08)`**.
+- **Coordinated Flag-Day Epoch Reset (Option A — Zero Remote Brick):** `3-of-5` (`Hybrid Ed25519 + ML-DSA-65`) Governance Steward keys may sign an `"HESN"` `EpochSunsetNotice` gossiped via `HAS_SUNSET_NOTICE` / `PktVersionAdvisory` to warn users in UX, while Relays (`Hermjoll.FlipRelay --network-epoch E+1`) and signed `"HNBI"` releases execute the clean epoch cutover without ever remotely wiping or bricking offline local disks.
 
 ## Invariants & Verification Criteria
 

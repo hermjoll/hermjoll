@@ -15,7 +15,7 @@ tags:
 
 # HermjollOS Micropayment Protocol, Resource Metering, and Settlement Architecture
 
-Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/HermjollOS/capability-model|Object-Capability Model]] · [[Specs/HermjollOS/identity|Identity Model]] · [[Specs/Network/caching-semantics|Cache StorageReceipt & IStorageQuotaPolicy]] · [[Specs/Network/ip-protocol|FLIP Transport]] · [[plan_dag]]
+Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/HermjollOS/capability-model|Object-Capability Model]] · [[Specs/HermjollOS/identity|Identity Model]] · [[Specs/Network/caching-semantics|Cache StorageReceipt & IStorageQuotaPolicy]] · [[Specs/Network/ip-protocol|FLIP Transport]] · [[Specs/Governance/anti-abuse-storage-economics|R9-01 Diminishing Reciprocal Economics]] · [[plan_dag]]
 
 ## Goals & Non-Goals
 
@@ -45,10 +45,12 @@ Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/HermjollOS
     - Gallery UI elements (Persona Picker, message thread Persona identifiers, `PriceQuote` previews, Notification Drawer approvals) auto-scale using standard SI prefixes: **`μJ`**, **`mJ`**, **`J`**, **`kJ`**, **`MJ`**, **`GJ`** (e.g., `Personal — Gordon · +42.8 kJ`, `Quote: 250 mJ / 64 KiB`), with signed `+`/`-` indicators for reciprocal mutual-credit / `DomainCredit` balances.
   - **Notional Reciprocal Baseline Rates (`1 kWh = 3.6 MJ`):**
     - **Notional Content Viewing (`ContentViewing`, automatic after `5 s` grace period):** `100 μJ / second` (`360 mJ / hour`) while the compartment is focused, debiting the reader's Persona and crediting the creator's Persona without approval prompts; stops automatically and grays out the compartment after `3 min` unfocused ([[Specs/UX/capability-and-identity-ux|Capability & Identity UX]] §4). Creators may publish a signed `"HQUO"` fee/rate **above** this system baseline, which requires explicit Notification Drawer approval.
-    - **Provable Storage Credit & Rate (`StoragePinEpoch`):** `4 μJ / KiB-hour` (`~4.2 J / GiB-hour`, `~3.0 kJ / GiB-month`).
+    - **Provable Storage Credit & Rate (`StoragePinEpoch`):** Initial baseline slope `4 μJ / KiB-hour` (`~4.2 J / GiB-hour`, `~3.0 kJ / GiB-month`), subject to the **`R9-01` unified diminishing-return hyperbolic curve** below.
     - **WAN Bandwidth / Relay (`BandwidthBlock`):** `250 mJ` (`250,000 μJ`) per `64 KiB` block (`~4.1 kJ / GiB`; `10 mJ` LAN; `0 J` inside `FreeWithinDomain`).
-    - **Provable Compute Credit & Rate (`ComputeSteps`):** `5 mJ` (`5,000 μJ`) per `1,000,000` Laeradr rewrite steps.
-    - **System-Set Reciprocal Credit:** Nodes providing provable storage (`StorageReceipt` leases) or provable compute (`ExecutionReceipt`s) to the network automatically earn notional `EnergyCredit` at these system-set `1:1` reciprocal rates (adjustable via signed `PriceQuote` for battery vs. mains power), naturally offsetting everyday reading, remote backups, and WAN fetches.
+    - **Provable Compute Credit & Rate (`ComputeSteps`):** Initial baseline slope `5 mJ` (`5,000 μJ`) per `1,000,000` Laeradr rewrite steps (`1 μJ / 200 steps`), sharing the **`R9-01` unified diminishing-return hyperbolic curve** below.
+    - **System-Set Diminishing Reciprocal Credit (`R9-01` — [[Specs/Governance/anti-abuse-storage-economics]]):** Nodes providing provable storage (`StorageReceipt` leases) or provable compute (`ExecutionReceipt`s) for distinct introduced non-self counterparties convert verified work into unified baseline units (`delta_base_uj = storage_kibh * 4` or `rewrite_steps / 200`) feeding a single `Domain`-aggregated daily saturating hyperbolic curve:
+      $$R_{\text{epoch}}(B) = \left\lfloor \frac{R_{\text{cap}} \cdot B}{B + B_{\text{half}}} \right\rfloor,\quad R_{\text{cap}} = B_{\text{half}} = 800{,}000{,}000\,\mu\text{J/day}\;(\approx 24\text{ kJ/month})$$
+      with path-independent telescoping payout $\Delta R = R_{\text{epoch}}(B_{\text{prev}} + \Delta B) - R_{\text{epoch}}(B_{\text{prev}})$, a `25%` per-counterparty diversity cap, and a shared **`MaxReciprocalReserve = 72 kJ`** ceiling on system-minted reciprocal balances (human-to-human creator royalties via `PeerTransfer` remain uncapped). This keeps small/household hosting near `100%` baseline while eliminating perverse incentives to operate bulk media or compute farms.
 - **`ISettlementAdapter` (pluggable settlement backend):**
   - `OpenChannel(payer_principal, payee_principal, currency_id, deposit_microunits, expiry_ticks) -> ChannelId`
   - `TopUpChannel(channel_id, additional_microunits) -> new_deposit_microunits`

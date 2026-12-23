@@ -125,6 +125,7 @@ Given two valid, signature-verified `SignedRoot` objects $A$ and $B$ for the sam
      - `AdmitFetch(peer_node_id, content_hash, byte_size, payment_token?) -> Allow | Reject(RateLimited | PaymentRequired)`
    - In **`R3-04`**, the default implementation enforces simple per-peer byte quotas, allowlists, and token-bucket rate limits.
    - In **`R4-04`**, HermjollOS swaps in a micropayment-backed `IStorageQuotaPolicy` that validates signed micropayment vouchers/channels on `PushBlock`/`GetBlock` without altering any `R3-02` wire frame or cache-engine invariant!
+   - **Trust-Scoped Default Pinning & Operator Sovereignty (`R9-01` — [[Specs/Governance/anti-abuse-storage-economics]]):** By default, `IStorageQuotaPolicy` enforces **`PinAdmissionPolicy.ContactsAndDomainsOnly`** — admitting inbound `PushBlock` / `PinManifest` storage strictly from the user's own `Domain`s, explicitly introduced `Contacts`, and explicitly joined `Domain`s / subscribed Directory publishers. Anonymous stranger bulk storage (`OpenPublicCache`) is **blocked by default** unless a `MachineAdmin` explicitly opts in. Every node operator retains an unconditional, zero-penalty right to `UnpinAndEvict` any remote `PinManifest` at any time.
 
 ### 6. Verdandi Surface Types Sketch
 

@@ -15,7 +15,7 @@ tags:
 
 # HermjollOS Cryptographic Identity, Key Management, and Trust Delegation
 
-Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/HermjollOS/capability-model|Object-Capability Model]] · [[Specs/Network/content-addressing|Content Addressing & PQ SignedRoot]] · [[Specs/Network/ip-protocol|FLIP Transport & NodeId]] · [[plan_dag]]
+Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/HermjollOS/capability-model|Object-Capability Model]] · [[Specs/Network/content-addressing|Content Addressing & PQ SignedRoot]] · [[Specs/Network/ip-protocol|FLIP Transport & NodeId]] · [[Specs/Governance/legal-process-capabilities|R9-02 Domain Compliance Anchors]] · [[plan_dag]]
 
 ## Goals & Non-Goals
 
@@ -56,6 +56,7 @@ A `Domain` is a cryptographic administrative namespace whose authoritative state
 - **Root `Domain`:** `parent_domain_id == 0x00..00` (e.g., a human's Personal `Domain`, a Household `Domain`, or a Company root `Domain`).
 - **Sub-`Domain` (Division):** `parent_domain_id != 0x00..00`, authorized by a signed `SubDomainCert` from the parent `Domain`. Sub-`Domain`s inherit optional policy defaults (such as intra-company `AutoIntroPolicy`) and form an acyclic tree (`max_depth = 16`, verified fail-closed to prevent cycles).
 - **Capabilities & workspaces are orthogonal to `Domain`:** Per `R4-01 / cap-model`, a Workspace (`R5-01`) or object can grant read/write capabilities to any combination of `Persona`s and `Domain`s without forcing data into a rigid per-org silo.
+- **Optional `DomainComplianceAnchor` (`R9-02` — [[Specs/Governance/legal-process-capabilities]]):** Organizational, institutional, and hosted `Domain`s MAY declare an explicit, user-visible **`DomainComplianceAnchor`** (`>= 3-of-5` independent cold-storage custodians; `1-of-1` strictly forbidden) in their `DomainManifest` paired with independent `7-day` (configurable down to `1-day`) **`StorageEpochKey(e)`** rotation and a mandatory Warrant Transparency Log. **Personal `Domain`s strictly forbid any compliance escrow anchor (zero global backdoor)**, and UX MUST prominently display any `DomainComplianceAnchor` and obtain explicit consent before a user joins or migrates a `Persona` into that `Domain`.
 
 #### 1.3 Single-Owner `Persona`s, Multi-`Domain` Associations & Ownership Transfer
 

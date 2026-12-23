@@ -16,7 +16,7 @@ tags:
 
 # Native Self-Hosted HermjollOS Boot, Scaled Laeradr Mesh Profile, and Thin Host Wrapper Contract
 
-Related: [[Specs/Decisions/native-self-hosted-os|ADR-002: Native Self-Hosted OS]] · [[Specs/Decisions/bootstrapping-stack|ADR-001: Bootstrapping Stack]] · [[Specs/HermjollOS/microkernel-abi|Microkernel ABI]] · [[Specs/HermjollOS/capability-model|Capability Model]] · [[Specs/HermjollOS/orthogonal-persistence|Orthogonal Persistence]] · [[Specs/Laeradr/tile-and-interconnect|Tile & Interconnect]] · [[Specs/Hardware/display-interface|Display Interface]] · [[plan_dag]]
+Related: [[Specs/Decisions/native-self-hosted-os|ADR-002: Native Self-Hosted OS]] · [[Specs/Decisions/bootstrapping-stack|ADR-001: Bootstrapping Stack]] · [[Specs/HermjollOS/microkernel-abi|Microkernel ABI]] · [[Specs/HermjollOS/capability-model|Capability Model]] · [[Specs/HermjollOS/orthogonal-persistence|Orthogonal Persistence]] · [[Specs/Laeradr/tile-and-interconnect|Tile & Interconnect]] · [[Specs/Hardware/display-interface|Display Interface]] · [[Specs/Governance/protocol-versioning-and-reset|R9-03 NetworkEpoch & Steward Trust Anchor]] · [[plan_dag]]
 
 > **Status: Accepted (`R7-01` — Sealed `Done:`; defaults updated in `R8-03`)** — Approved normative companion specification to [[Specs/Decisions/native-self-hosted-os|ADR-002]] defining (1) scaled `16x16` default / `8x8` & `4x4` optional Laeradr mesh profiles and required deterministic BSP parallel tile execution (`R7-02`, `R8-04`), (2) native bare-metal `.lasm` TCB boot and `"HNBI"` signed boot image layout (`R7-04` / `R7-08`), and (3) the strict hardware-only Avalonia wrapper contract (`1920x1080` default viewport, full mixed-case HID forwarding, zero-config localhost UDP underlay discovery) for `Hermjoll.NativeDesktop` (`R7-08`, `R8-04`).
 
@@ -97,6 +97,7 @@ The offline build pipeline (`os-native/boot-image/`) compiles all native OS modu
 | `...` | `payload_blobs` | `byte[]` | 64-byte-aligned `.lbc` bundles + `"HBMF"` `SignedRoot` + `HVGF` asset blobs |
 
 - **Integrity invariant:** Every `BundleEntry` and `AssetEntry` MUST match its SHA-256 `content_hash` AND be enumerated in the PQ-signed `"HBMF"` `BootManifest`. Any mismatch, unknown flag, or invalid signature halts boot with `ERR(BootVerificationFailed)` before any OS service spawns.
+- **Network Epoch & Governance Steward Anchor (`R9-03` — [[Specs/Governance/protocol-versioning-and-reset]]):** `"HBMF"` carries the immutable `(network_id: u32, network_epoch: u32)` coordinates for this boot image, and `BootTrustAnchorCap` carries an optional `3-of-5` (`Hybrid Ed25519 + ML-DSA-65`) **`StewardTrustAnchor`** strictly for verifying in-band `"HESN"` `EpochSunsetNotice` advisories (strictly separate from any `R9-02` `DomainComplianceAnchor`, with zero remote device-bricking or disk-wipe authority). Upgrading across an epoch cutover bumps `NativeBootTrustAnchor.min_epoch` and supports **Selective Local Archive Import** of verified local user documents/notes/code into a fresh `Epoch E + 1` Persona/vault.
 
 ### 2.2 Cold-Boot Flow on Simulated Silicon (Zero C# OS Participation)
 

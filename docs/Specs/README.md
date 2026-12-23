@@ -30,6 +30,7 @@ This directory (`docs/Specs/`) is the **authoritative design and specification s
 | `docs/Specs/Network/` | IP networking protocol & content-addressed caching (`R3-02`) | **Yes** (once `Accepted`) |
 | `docs/Specs/HermjollOS.md` & `docs/Specs/HermjollOS/` | [[Specs/HermjollOS\|HermjollOS]] capability microkernel, orthogonal persistence, identity & micropayments (`R4-01`) | **Yes** (once `Accepted`) |
 | `docs/Specs/UX/` | HermjollOS 3D spatial workspaces & interaction UX (`R5-01`) | **Yes** (once `Accepted`) |
+| `docs/Specs/Governance/` | [[Specs/Governance/README\|Legal, Ethical & Governance]] anti-abuse storage economics, legal-process capabilities & protocol versioning/reset (`R9-01`–`R9-03`) | **Yes** (once `Accepted`) |
 
 ## Document Status Lifecycle
 

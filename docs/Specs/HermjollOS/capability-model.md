@@ -13,7 +13,7 @@ tags:
 
 # HermjollOS Object-Capability Model, Attenuation, Delegation, and Revocation
 
-Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/Laeradr/action-nodes-and-rules|Laeradr Action Nodes & Universal Messaging]] · [[Specs/Hardware/io-capability-model|Edge-Tile I/O Capability Model]] · [[Specs/Network/content-addressing|Content Addressing & ReadCap]] · [[Specs/Network/ip-protocol|FLIP Transport & FlipAddr]] · [[Specs/Verdandi/effects-and-concurrency|Verdandi Linearity & Compartments]] · [[plan_dag]]
+Related: [[Specs/HermjollOS/README|HermjollOS Spec Index]] · [[Specs/Laeradr/action-nodes-and-rules|Laeradr Action Nodes & Universal Messaging]] · [[Specs/Hardware/io-capability-model|Edge-Tile I/O Capability Model]] · [[Specs/Network/content-addressing|Content Addressing & ReadCap]] · [[Specs/Network/ip-protocol|FLIP Transport & FlipAddr]] · [[Specs/Verdandi/effects-and-concurrency|Verdandi Linearity & Compartments]] · [[Specs/Governance/legal-process-capabilities|R9-02 Domain-Scoped LegalReadCap]] · [[plan_dag]]
 
 ## Goals & Non-Goals
 
@@ -117,6 +117,10 @@ All caveats use fixed-header little-endian encoding `(kind: u16, length: u16, bo
    - Every cross-machine `CapToken` carries a mandatory bounded `not_after_ticks` lease and an issuer `revocation_epoch`.
    - For fine-grained remote revocation, the issuer delegates through a server-side caretaker `FlipAddr` (whose `RevokeHandle` revokes just that collaborator in `O(1)`).
    - For bulk emergency revocation (e.g., lost device or revoked compartment key), bumping `revocation_epoch` on the issuer's `SignedRoot` immediately invalidates all tokens with `token.revocation_epoch < current_revocation_epoch` as soon as peers refresh (`QuorumFresh` / `StaleWhileRevalidate`).
+
+### 4.1 `Domain`-Scoped Legal-Process Capability (`LegalReadCap` `"HLGC"`, `R9-02`)
+
+Per [[Specs/Governance/legal-process-capabilities]] (`R9-02`, Option A Accepted), **Personal `Domain`s NEVER carry any global backdoor or escrowed read capability**. Strictly for **organizational/institutional/hosted `Domain`s** that explicitly declare a `3-of-5` `DomainComplianceAnchor` in their `DomainManifest` (disclosed transparently in UX before joining), those `Domain` custodians may mint a time-bounded (`<= 90 days`), single-`PrincipalId`, `READ_ONLY`, `NON_DELEGATABLE` **`"HLGC"` `LegalReadCap`** bound to `(network_id, network_epoch, anchor_id, warrant_log_commitment)`. Wildcard targets, write/delegatable bits, `< 3` distinct custodian signatures, or cross-`Domain` anchor mismatches MUST fail closed (`LegalError` `0x8500..0x853F`).
 
 ### 5. Human-Legible Introspection (`CapDescriptor`) & Standardized `CapError` Codes
 

@@ -19,6 +19,7 @@ The goal of the Hermjoll Project is to develop a novel computing system, from si
 - [[plan_dag|Live Implementation & Design Plan DAG]] (`make-no-mistakes`)
 - [[Planning/Hetzner Cloud FLIP Relay Setup|Hetzner Cloud Headless FLIP Relay Setup]] *(Multi-region NAT-traversal relay fleet blueprint for `R8-13`)*
 - [[Specs/README|Specification Conventions & Index]]
+- [[Specs/Governance/README|Legal, Ethical & Governance Foundations]] *(Ring `R9` proposed specs: anti-abuse storage economics, legal-process capabilities, and protocol versioning & epoch reset)*
 - [[Specs/Decisions/bootstrapping-stack|ADR-001: Bootstrapping Implementation Stack]] (Cross-platform C# 15 / .NET 11 + Avalonia UI simulator -> early self-hosting -> FPGA -> custom ASIC)
 - [[Ideas/Some Ideas from Claude|Early Inspiration Notes]] *(non-normative brainstorming)*
 
