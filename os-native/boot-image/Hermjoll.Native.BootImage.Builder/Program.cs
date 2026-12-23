@@ -5,6 +5,9 @@ var outPath = "hermjoll-os.hnbi";
 var trustOutPath = "hermjoll-os.trust";
 ulong epoch = 1;
 string? assetsDir = null;
+var networkId = NativeOsBootImageBuilder.DefaultNetworkId;
+var networkEpoch = NativeOsBootImageBuilder.DefaultNetworkEpoch;
+string? stewardPubkeysPath = null;
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -45,9 +48,41 @@ for (var i = 0; i < args.Length; i++)
             }
 
             break;
+        case "--network-id" when i + 1 < args.Length:
+            try
+            {
+                networkId = NativeOsBootImageBuilder.ParseNetworkId(args[++i]);
+            }
+            catch (ArgumentException ex)
+            {
+                Console.Error.WriteLine($"Error: {ex.Message}");
+                return 2;
+            }
+
+            break;
+        case "--network-epoch" when i + 1 < args.Length:
+            if (!uint.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out networkEpoch) || networkEpoch == 0)
+            {
+                Console.Error.WriteLine("Error: --network-epoch must be a positive unsigned 32-bit integer.");
+                return 2;
+            }
+
+            break;
+        case "--steward-pubkeys" when i + 1 < args.Length:
+            stewardPubkeysPath = args[++i];
+            if (string.IsNullOrWhiteSpace(stewardPubkeysPath))
+            {
+                Console.Error.WriteLine("Error: --steward-pubkeys must not be empty.");
+                return 2;
+            }
+
+            break;
         case "--help":
         case "-h":
-            Console.Out.WriteLine("Usage: Hermjoll.Native.BootImage.Builder --out <path.hnbi> --trust-out <path.trust> [--epoch <n>] [--assets-dir <dir>]");
+            Console.Out.WriteLine(
+                "Usage: Hermjoll.Native.BootImage.Builder --out <path.hnbi> --trust-out <path.trust> " +
+                "[--epoch <n>] [--assets-dir <dir>] [--network-id <HMJ1|HMJT|HMJL|0x...>] " +
+                "[--network-epoch <u32>] [--steward-pubkeys <path-to-160B-public-keys-file>]");
             return 0;
         default:
             Console.Error.WriteLine($"Unknown or incomplete argument: {args[i]}");
@@ -57,15 +92,27 @@ for (var i = 0; i < args.Length; i++)
 
 try
 {
+    IReadOnlyList<ReadOnlyMemory<byte>>? stewardPubkeys = null;
+    if (stewardPubkeysPath is not null)
+    {
+        var rawPubkeys = File.ReadAllBytes(stewardPubkeysPath);
+        stewardPubkeys = NativeOsBootImageBuilder.ParseStewardPublicKeys(rawPubkeys);
+    }
+
     var built = NativeOsBootImageBuilder.BuildSignedImage(
         signingKey: null,
         bootRollbackEpoch: epoch,
-        assetsDirectory: assetsDir);
+        assetsDirectory: assetsDir,
+        networkId: networkId,
+        networkEpoch: networkEpoch,
+        stewardEd25519PublicKeys: stewardPubkeys);
     NativeOsBootImageBuilder.WriteImageAndTrustAnchor(built, outPath, trustOutPath);
 
     Console.Out.WriteLine(
         $"Built signed HNBI v1 boot image: {Path.GetFullPath(outPath)} ({built.SignedHnbiBytes.Length:N0} bytes, " +
-        $"epoch={built.Manifest.BootRollbackEpoch}, bundles={built.Bundles.Length}, assets={built.Assets.Length}, " +
+        $"epoch={built.Manifest.BootRollbackEpoch}, networkId=0x{networkId:X8}, networkEpoch={networkEpoch}, " +
+        $"stewardPubkeys={(stewardPubkeys is not null ? "5x32B" : "unprovisioned")}, " +
+        $"bundles={built.Bundles.Length}, assets={built.Assets.Length}, " +
         $"runtimeHash={built.RuntimeBundleHash})");
     Console.Out.WriteLine($"Wrote PQ trust anchor: {Path.GetFullPath(trustOutPath)}");
     return 0;

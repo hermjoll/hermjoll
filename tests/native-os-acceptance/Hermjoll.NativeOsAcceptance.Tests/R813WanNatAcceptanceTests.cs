@@ -897,9 +897,11 @@ public sealed class R813WanNatAcceptanceTests
         var bobRxKey = new byte[32];
         hostB.ReadRamBytes(slotOffB + 136, bobRxKey);
 
-        // 1. Negative Control: Direct spoofed unsigned HDP2 beacon from a rogue MAC claiming Alice's NodeId
-        //    MUST NOT flip Bob's Established peer direct_reachable from 0 -> 1!
+        // 1a. Negative Control: Direct spoofed legacy unsigned HDP2 beacon from a rogue MAC claiming Alice's NodeId
+        //     MUST be dropped fail-closed as legacy HDP2 (RamGovAnchorOff + 324 incremented) AND MUST NOT flip direct_reachable!
         const ulong rogueHw = 0x02DE_AD00_0000_0099UL;
+        const int ramGovAnchorOff = 5632;
+        var hdp2DropsBefore = ReadRamU32(hostB, ramGovAnchorOff + 324);
         var spoofHdp2 = BuildHdp2BeaconBytes(aliceNodeId, aliceBootCount, udpPort: 4318, capabilities: 1, hwAddr: rogueHw);
         var spoofNicDatagram = new byte[NicFrameHeader.ByteSize + spoofHdp2.Length];
         new NicFrameHeader(hostB.EffectiveNicHwAddr, rogueHw, NicProtocolTags.LinkDiscovery, (ushort)spoofHdp2.Length, NicFrameAttributes.None).WriteTo(spoofNicDatagram);
@@ -912,8 +914,35 @@ public sealed class R813WanNatAcceptanceTests
 
         await Task.Delay(40).ConfigureAwait(true);
         _ = hostB.StepFrameTick();
+        Assert.True(ReadRamU32(hostB, ramGovAnchorOff + 324) > hdp2DropsBefore, "Legacy HDP2 beacon must be counted and dropped fail-closed.");
         Assert.Equal(0u, ReadRamU32(hostB, slotOffB + 280));                    // direct_reachable NOT flipped to 1!
         Assert.Equal(hostA.EffectiveNicHwAddr, ReadRamU64(hostB, slotOffB + 8)); // hw_addr NOT overwritten!
+
+        // 1b. Negative Control (R9-07 non-vacuous against HDP3): Direct spoofed unsigned HDP3 beacon (same network_id/epoch)
+        //     from a rogue MAC claiming Alice's NodeId MUST ALSO NOT flip Bob's Established peer direct_reachable from 0 -> 1!
+        var spoofHdp3 = BuildHdp3BeaconBytes(
+            aliceNodeId,
+            aliceBootCount,
+            networkId: 0x484D_4A31u,
+            networkEpoch: 1u,
+            minVer: 1,
+            maxVer: 2,
+            udpPort: 4318,
+            flags: 0,
+            hwAddr: rogueHw);
+        var spoofHdp3Datagram = new byte[NicFrameHeader.ByteSize + spoofHdp3.Length];
+        new NicFrameHeader(hostB.EffectiveNicHwAddr, rogueHw, NicProtocolTags.LinkDiscovery, (ushort)spoofHdp3.Length, NicFrameAttributes.None).WriteTo(spoofHdp3Datagram);
+        spoofHdp3.CopyTo(spoofHdp3Datagram.AsSpan(NicFrameHeader.ByteSize));
+
+        using (var rogueSock2 = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+        {
+            await rogueSock2.SendAsync(spoofHdp3Datagram, spoofHdp3Datagram.Length, hostB.UdpBackend.LocalEndPoint).ConfigureAwait(true);
+        }
+
+        await Task.Delay(40).ConfigureAwait(true);
+        _ = hostB.StepFrameTick();
+        Assert.Equal(0u, ReadRamU32(hostB, slotOffB + 280));                    // direct_reachable STILL NOT flipped to 1!
+        Assert.Equal(hostA.EffectiveNicHwAddr, ReadRamU64(hostB, slotOffB + 8)); // hw_addr STILL NOT overwritten!
 
         // 2. Negative Control: Authenticated InnerEndpointObserve with candidate_port == 0 MUST be rejected
         //    (RamNatTelemetryOff + 4/+8/+32 MUST remain untouched)!
@@ -1016,6 +1045,32 @@ public sealed class R813WanNatAcceptanceTests
         BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(48, 4), capabilities);
         BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(52, 8), hwAddr);
         BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(60, 4), ComputeIeeeCrc32(buf.AsSpan(0, 60)));
+        return buf;
+    }
+
+    private static byte[] BuildHdp3BeaconBytes(
+        ReadOnlySpan<byte> nodeId,
+        ulong bootCount,
+        uint networkId,
+        uint networkEpoch,
+        ushort minVer,
+        ushort maxVer,
+        ushort udpPort,
+        ushort flags,
+        ulong hwAddr)
+    {
+        var buf = new byte[72];
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0, 4), 0x3350_4448u); // "HDP3"
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(4, 2), minVer);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(6, 2), maxVer);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(8, 4), networkId);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12, 4), networkEpoch);
+        nodeId.CopyTo(buf.AsSpan(16, 32));
+        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(48, 8), bootCount);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(56, 2), udpPort);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(58, 2), flags);
+        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(60, 8), hwAddr);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(68, 4), ComputeIeeeCrc32(buf.AsSpan(0, 68)));
         return buf;
     }
 

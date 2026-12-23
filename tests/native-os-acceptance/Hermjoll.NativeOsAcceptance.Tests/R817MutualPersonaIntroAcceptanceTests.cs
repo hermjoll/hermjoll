@@ -1365,7 +1365,12 @@ public sealed class R817MutualPersonaIntroAcceptanceTests
                 BinaryPrimitives.WriteUInt64LittleEndian(pkt.AsSpan(48, 8), bootEpoch);
                 BinaryPrimitives.WriteUInt64LittleEndian(pkt.AsSpan(56, 8), tsTicks);
                 signerPid.CopyTo(pkt.AsSpan(64, 32));
-                signerPid.CopyTo(pkt.AsSpan(96, 32));
+                var tagPreimage = new byte[62];
+                Encoding.ASCII.GetBytes("HERMJOLL-FLIP-INIT-V1\0").CopyTo(tagPreimage.AsSpan(0, 22));
+                BinaryPrimitives.WriteUInt32LittleEndian(tagPreimage.AsSpan(22, 4), 0x484D_4A31u);
+                BinaryPrimitives.WriteUInt32LittleEndian(tagPreimage.AsSpan(26, 4), 1u);
+                signerPid.CopyTo(tagPreimage.AsSpan(30, 32));
+                SHA256.HashData(tagPreimage).CopyTo(pkt.AsSpan(96, 32));
                 // Non-zero synthetic X25519 pubkey at [128..160]
                 for (var i = 0; i < 32; i++)
                 {

@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Reflection;
 using Hermjoll.Native.Apps;
 using Hermjoll.Native.Identity;
@@ -47,6 +49,22 @@ public static class NativeOsBootImageBuilder
     public const string NotoSansMonoAssetId = "NotoSansMono-Hermjoll.hvgf";
     public const string NotoSansSdfAtlasAssetId = "NotoSans-SdfAtlas.hsdf";
     public const string NotoSansMonoSdfAtlasAssetId = "NotoSansMono-SdfAtlas.hsdf";
+    public const string GovernanceAnchorAssetId = "GovernanceAnchor-R9.hgov";
+
+    public const uint HgovMagic = 0x564F_4748u; // ASCII "HGOV" LE
+    public const ushort HgovVersion1 = 1;
+    public const ushort HgovFlagHasStewardPubkeys = 0x0001;
+    public const int HgovByteSize = 200;
+    public const uint DefaultNetworkId = 0x484D_4A31u; // "HMJ1"
+    public const uint TestnetNetworkId = 0x484D_4A54u; // "HMJT"
+    public const uint LocalNetworkId = 0x484D_4A4Cu;   // "HMJL"
+    public const uint DefaultNetworkEpoch = 1u;
+    public const byte DefaultMinProtoVer = 1;
+    public const byte DefaultMaxProtoVer = 2;
+    public const byte StewardThresholdM = 3;
+    public const byte StewardTotalN = 5;
+    public const int StewardPubkeyBytes = 32;
+    public const int StewardPubkeysTotalBytes = StewardTotalN * StewardPubkeyBytes; // 160 B (PUBLIC keys only!)
 
     private static readonly Lazy<string> LazyBootHwBridge = new(() => LoadEmbedded("Hermjoll.Native.BootImage.Sources.os_hw_bridge.vrd"));
     private static readonly Lazy<string> LazyOsRuntime = new(() => LoadEmbedded("Hermjoll.Native.BootImage.Sources.os_runtime.vrd"));
@@ -69,11 +87,193 @@ public static class NativeOsBootImageBuilder
         new VerdandiSourceModule(OsRuntimeNamespace, OsRuntimeSource, "os_runtime.vrd", AllowExternLasm: false, LbcBundleKind.VerdandiService),
     ];
 
+    /// <summary>
+    /// Encodes the canonical 200-byte <c>"HGOV"</c> v1 governance anchor asset (<c>GovernanceAnchor-R9.hgov</c>)
+    /// embedded inside the PQ-signed <c>"HNBI"</c> boot image (SPEC-GOV-PROTOCOL-RESET Section 3.1/3.3).
+    /// Strictly accepts Ed25519 <b>public keys</b> only (<c>5 x 32 B = 160 B</c>); zero private key material!
+    /// When <paramref name="stewardEd25519PublicKeys"/> is <see langword="null"/>, leaves the 160-byte table
+    /// all-zero with <c>flags = 0</c> so on-chip <c>"HESN"</c> verification fails closed until provisioned.
+    /// </summary>
+    public static byte[] EncodeGovernanceAnchorAsset(
+        uint networkId = DefaultNetworkId,
+        uint networkEpoch = DefaultNetworkEpoch,
+        IReadOnlyList<ReadOnlyMemory<byte>>? stewardEd25519PublicKeys = null,
+        byte minProtoVer = DefaultMinProtoVer,
+        byte maxProtoVer = DefaultMaxProtoVer)
+    {
+        if (networkId == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(networkId), "NetworkId must be non-zero.");
+        }
+
+        if (networkEpoch == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(networkEpoch), "NetworkEpoch must be >= 1.");
+        }
+
+        if (minProtoVer == 0 || minProtoVer > maxProtoVer)
+        {
+            throw new ArgumentOutOfRangeException(nameof(minProtoVer), "Protocol version range must satisfy 1 <= minProtoVer <= maxProtoVer.");
+        }
+
+        var buf = new byte[HgovByteSize];
+        ushort flags = 0;
+
+        if (stewardEd25519PublicKeys is not null)
+        {
+            if (stewardEd25519PublicKeys.Count != StewardTotalN)
+            {
+                throw new ArgumentException(
+                    $"StewardTrustAnchor requires exactly {StewardTotalN} Ed25519 public keys, got {stewardEd25519PublicKeys.Count}.",
+                    nameof(stewardEd25519PublicKeys));
+            }
+
+            for (var i = 0; i < StewardTotalN; i++)
+            {
+                var pk = stewardEd25519PublicKeys[i].Span;
+                if (pk.Length != StewardPubkeyBytes)
+                {
+                    throw new ArgumentException(
+                        $"Steward public key #{i} must be exactly {StewardPubkeyBytes} bytes, got {pk.Length}.",
+                        nameof(stewardEd25519PublicKeys));
+                }
+
+                if (IsAllZero(pk))
+                {
+                    throw new ArgumentException(
+                        $"Steward public key #{i} must not be all-zero.",
+                        nameof(stewardEd25519PublicKeys));
+                }
+
+                for (var j = 0; j < i; j++)
+                {
+                    if (pk.SequenceEqual(stewardEd25519PublicKeys[j].Span))
+                    {
+                        throw new ArgumentException(
+                            $"Steward public keys #{j} and #{i} must be pairwise distinct.",
+                            nameof(stewardEd25519PublicKeys));
+                    }
+                }
+
+                pk.CopyTo(buf.AsSpan(24 + (i * StewardPubkeyBytes), StewardPubkeyBytes));
+            }
+
+            flags = HgovFlagHasStewardPubkeys;
+        }
+
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0, 4), HgovMagic);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(4, 2), HgovVersion1);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(6, 2), flags);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(8, 4), networkId);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12, 4), networkEpoch);
+        buf[16] = minProtoVer;
+        buf[17] = maxProtoVer;
+        buf[18] = StewardThresholdM;
+        buf[19] = StewardTotalN;
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(20, 4), 0u);
+        // Bytes 184..195 reserved_tail remain zero.
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(196, 4), ComputeIeeeCrc32(buf.AsSpan(0, 196)));
+        return buf;
+    }
+
+    /// <summary>
+    /// Parses and validates a raw 160-byte Steward public-key table (<c>5 x 32 B</c> non-zero pairwise-distinct
+    /// Ed25519 public keys). Strictly public keys only!
+    /// </summary>
+    public static ImmutableArray<ReadOnlyMemory<byte>> ParseStewardPublicKeys(ReadOnlySpan<byte> rawBytes)
+    {
+        if (rawBytes.Length != StewardPubkeysTotalBytes)
+        {
+            throw new ArgumentException(
+                $"Steward public keys file must be exactly {StewardPubkeysTotalBytes} bytes (5 x 32 B Ed25519 public keys), got {rawBytes.Length}.",
+                nameof(rawBytes));
+        }
+
+        var keys = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>(StewardTotalN);
+        for (var i = 0; i < StewardTotalN; i++)
+        {
+            var slice = rawBytes.Slice(i * StewardPubkeyBytes, StewardPubkeyBytes);
+            if (IsAllZero(slice))
+            {
+                throw new ArgumentException($"Steward public key #{i} must not be all-zero.", nameof(rawBytes));
+            }
+
+            for (var j = 0; j < i; j++)
+            {
+                if (slice.SequenceEqual(keys[j].Span))
+                {
+                    throw new ArgumentException($"Steward public keys #{j} and #{i} must be pairwise distinct.", nameof(rawBytes));
+                }
+            }
+
+            keys.Add(slice.ToArray());
+        }
+
+        return keys.MoveToImmutable();
+    }
+
+    /// <summary>
+    /// Parses a CLI <c>--network-id</c> token (<c>HMJ1</c>, <c>HMJT</c>, <c>HMJL</c>, non-zero <c>0x...</c> hex, or non-zero decimal u32).
+    /// </summary>
+    public static uint ParseNetworkId(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            throw new ArgumentException("Invalid --network-id value: value cannot be empty.", nameof(raw));
+        }
+
+        var trimmed = raw.Trim();
+        if (string.Equals(trimmed, "HMJ1", StringComparison.OrdinalIgnoreCase))
+        {
+            return DefaultNetworkId;
+        }
+
+        if (string.Equals(trimmed, "HMJT", StringComparison.OrdinalIgnoreCase))
+        {
+            return TestnetNetworkId;
+        }
+
+        if (string.Equals(trimmed, "HMJL", StringComparison.OrdinalIgnoreCase))
+        {
+            return LocalNetworkId;
+        }
+
+        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            var hex = trimmed[2..].Replace("_", string.Empty, StringComparison.Ordinal);
+            if (hex.Length > 0
+                && uint.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var parsedHex)
+                && parsedHex != 0)
+            {
+                return parsedHex;
+            }
+
+            throw new ArgumentException($"Invalid --network-id hex value '{raw}' (expected non-zero 32-bit unsigned hex).", nameof(raw));
+        }
+
+        if (uint.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedDec)
+            && parsedDec != 0)
+        {
+            return parsedDec;
+        }
+
+        throw new ArgumentException($"Invalid --network-id value '{raw}' (expected HMJ1, HMJT, HMJL, or non-zero 0x... u32).", nameof(raw));
+    }
+
     public static BuiltNativeBootImage BuildSignedImage(
         NativeBootSigningKeyPair? signingKey = null,
         ulong bootRollbackEpoch = 1,
-        string? assetsDirectory = null)
+        string? assetsDirectory = null,
+        uint networkId = DefaultNetworkId,
+        uint networkEpoch = DefaultNetworkEpoch,
+        IReadOnlyList<ReadOnlyMemory<byte>>? stewardEd25519PublicKeys = null)
     {
+        // Validate & encode "HGOV" governance anchor upfront so invalid network/epoch/key args fail immediately!
+        var hgovBytes = EncodeGovernanceAnchorAsset(
+            networkId: networkId,
+            networkEpoch: networkEpoch,
+            stewardEd25519PublicKeys: stewardEd25519PublicKeys);
+
         var keyPair = signingKey ?? NativeBootSigningKeyPair.Generate();
 
         // 1. Compile ALL native Verdandi OS modules in topological order.
@@ -163,6 +363,13 @@ public static class NativeOsBootImageBuilder
         var uxMod = compiled.Modules[NativeUxShellCatalog.H3dcCompositorNamespace];
         var compilerMod = compiled.Modules[NativeAppsCatalog.VerdandiMiniCompilerNamespace];
 
+        // Confirm all Ring R9 governance Verdandi modules compiled & passed unprivileged IsaValidator cleanly.
+        _ = compiled.Modules[NativeNetworkCatalog.GovernanceEpochNamespace];
+        _ = compiled.Modules[NativeIdentityCatalog.ComplianceEpochNamespace];
+        _ = compiled.Modules[NativeMicrokernelCatalog.LegalCapNamespace];
+        _ = compiled.Modules[NativePersistenceCatalog.PinPolicyNamespace];
+        _ = compiled.Modules[NativeUxShellCatalog.GovernanceDisclosureNamespace];
+
         var bundles = ImmutableArray.Create(
             new HnbiBundlePayload(HnbiBundleKind.TcbLasm, tcb.LbcBytes, tcb.ContentHash),
             new HnbiBundlePayload(HnbiBundleKind.VerdandiService, linked.LbcBytes, runtimeHash),
@@ -173,8 +380,9 @@ public static class NativeOsBootImageBuilder
             new HnbiBundlePayload(HnbiBundleKind.VerdandiService, uxMod.LbcBytes, uxMod.ContainerHash),
             new HnbiBundlePayload(HnbiBundleKind.App, compilerMod.LbcBytes, compilerMod.ContainerHash));
 
-        // 5. Embed immutable Noto HVGF font assets directly into the signed HNBI asset directory.
-        var assets = LoadFontAssets(assetsDirectory);
+        // 5. Embed immutable Noto HVGF/HSDF font assets + signed "HGOV" R9 governance anchor directly into HNBI asset directory.
+        var assets = LoadFontAssets(assetsDirectory).Add(
+            new HnbiAssetPayload(GovernanceAnchorAssetId, hgovBytes, ContentHash.ComputeSha256(hgovBytes)));
 
         // 6. Build canonical "HBMF" manifest & PQ-sign "HNBI" v1 boot image.
         var rootBudget = new HbmfBudgetSlice(
@@ -294,6 +502,34 @@ public static class NativeOsBootImageBuilder
         }
 
         return builder.MoveToImmutable();
+    }
+
+    private static bool IsAllZero(ReadOnlySpan<byte> data)
+    {
+        for (var i = 0; i < data.Length; i++)
+        {
+            if (data[i] != 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static uint ComputeIeeeCrc32(ReadOnlySpan<byte> data)
+    {
+        var crc = 0xFFFF_FFFFu;
+        for (var i = 0; i < data.Length; i++)
+        {
+            crc ^= data[i];
+            for (var bit = 0; bit < 8; bit++)
+            {
+                crc = (crc & 1u) != 0 ? (crc >> 1) ^ 0xEDB8_8320u : crc >> 1;
+            }
+        }
+
+        return crc ^ 0xFFFF_FFFFu;
     }
 
     private static void EnsureParentDirectory(string filePath)

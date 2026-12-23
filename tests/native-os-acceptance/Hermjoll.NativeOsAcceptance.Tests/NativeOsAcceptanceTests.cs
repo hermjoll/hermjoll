@@ -410,11 +410,12 @@ public sealed class NativeOsAcceptanceTests
         Assert.NotNull(parsed.Image);
         Assert.Equal(HnbiBundleKind.TcbLasm, parsed.Image!.Bundles[0].Kind);
         Assert.Contains(parsed.Image.Manifest.Services, static s => s.ServiceName == NativeOsBootImageBuilder.RuntimeServiceName);
-        Assert.Equal(4, parsed.Image.Assets.Length);
+        Assert.Equal(5, parsed.Image.Assets.Length);
         Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansAssetId && a.Data.Length > 100_000);
         Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansMonoAssetId && a.Data.Length > 100_000);
         Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansSdfAtlasAssetId && a.Data.Length == (int)HsdfAtlasBaker.TotalBytes);
         Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansMonoSdfAtlasAssetId && a.Data.Length == (int)HsdfAtlasBaker.TotalBytes);
+        Assert.Contains(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.GovernanceAnchorAssetId && a.Data.Length == NativeOsBootImageBuilder.HgovByteSize);
 
         // 2. Negative control (a): 1-bit flip inside the .lbc runtime bundle MUST fail closed!
         var bundleDirOff = NativeBootImageCodec.HnbiHeaderSize + NativeBootImageCodec.BundleDirEntrySize;
@@ -2083,10 +2084,10 @@ public sealed class NativeOsAcceptanceTests
     {
         var built = SharedImage;
 
-        // 1. Verify all 4 immutable assets (2 HVGF + 2 baked 32x32 HSDF atlases) are embedded & SHA-256 verified in "HNBI".
+        // 1. Verify all 5 immutable assets (2 HVGF + 2 baked 32x32 HSDF atlases + R9 HGOV anchor) are embedded & SHA-256 verified in "HNBI".
         var parsed = NativeBootImageCodec.VerifyAndParse(built.SignedHnbiBytes.Span, built.TrustAnchor);
         Assert.True(parsed.Succeeded, parsed.ErrorReason);
-        Assert.Equal(4, parsed.Image!.Assets.Length);
+        Assert.Equal(5, parsed.Image!.Assets.Length);
         var sansHsdf = Assert.Single(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansSdfAtlasAssetId);
         var monoHsdf = Assert.Single(parsed.Image.Assets, static a => a.AssetId == NativeOsBootImageBuilder.NotoSansMonoSdfAtlasAssetId);
         Assert.Equal((int)HsdfAtlasBaker.TotalBytes, sansHsdf.Data.Length);
