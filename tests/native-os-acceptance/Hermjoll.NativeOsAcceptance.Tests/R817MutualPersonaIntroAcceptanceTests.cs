@@ -1166,4 +1166,302 @@ public sealed class R817MutualPersonaIntroAcceptanceTests
         Assert.True(hostB.StepFrameTick() > 0UL);
         Assert.Equal(1u, ReadRamU32(hostB, RamMutualIntroOff + 320)); // Bob accepts fresh salted HIRQ cleanly!
     }
+
+    private static (uint State, ulong LocalSid, ulong RemoteSid, byte[] TxKey, byte[] RxKey) ReadPeerSession(NativeMachineHost host, byte[] peerNodeId)
+    {
+        var slot = FindPeerSlotByNodeId(host, peerNodeId);
+        Assert.True(slot >= 0, "Peer not found in FlipPeerTable.");
+        var off = RamFlipPeersOff + (slot * FlipPeerStride);
+        return (
+            ReadRamU32(host, off + 4),
+            ReadRamU64(host, off + 24),
+            ReadRamU64(host, off + 32),
+            ReadRamSlice(host, off + 104, 32),
+            ReadRamSlice(host, off + 136, 32));
+    }
+
+    private static bool IsNodeIdLess(byte[] a, byte[] b)
+    {
+        for (var q = 0; q < 4; q++)
+        {
+            var av = BinaryPrimitives.ReadUInt64LittleEndian(a.AsSpan(q * 8, 8));
+            var bv = BinaryPrimitives.ReadUInt64LittleEndian(b.AsSpan(q * 8, 8));
+            if (av != bv)
+            {
+                return av < bv;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AssertPeerPairSessionSynchronized(NativeMachineHost a, byte[] aPid, NativeMachineHost b, byte[] bPid)
+    {
+        var sa = ReadPeerSession(a, bPid);
+        var sb = ReadPeerSession(b, aPid);
+        Assert.Equal(2u, sa.State);
+        Assert.Equal(2u, sb.State);
+        Assert.NotEqual(0UL, sa.LocalSid);
+        Assert.NotEqual(0UL, sb.LocalSid);
+        Assert.Equal(sa.LocalSid, sb.RemoteSid);
+        Assert.Equal(sb.LocalSid, sa.RemoteSid);
+        Assert.Equal(sa.TxKey, sb.RxKey);
+        Assert.Equal(sb.TxKey, sa.RxKey);
+    }
+
+    /// <summary>
+    /// <b>Regression — Live 3-Machine Staggered Boot &amp; Duplicate HDP2 / Simultaneous ClientHello Race:</b>
+    /// Reproduces the exact live failure where <c>Gordon1</c> &amp; <c>Gordon2</c> are already connected and running,
+    /// then <c>Gordon3</c> (lower <c>NodeId</c>) joins and receives back-to-back <c>HDP2</c> beacons (periodic broadcast
+    /// + immediate unicast reply) before <c>ServerHello #1</c> arrives — plus simultaneous <c>ClientHello</c> collision,
+    /// mismatched <c>ServerHello</c> transcript rejection without wiping <c>lprv</c>, and delayed/reordered <c>ClientHello</c>
+    /// rejection against an established session. Proves <c>Gordon2 &lt;-&gt; Gordon3</c> <c>+ Invite</c> completes cleanly
+    /// without hanging on <c>"Verifying with peer..."</c>!
+    /// </summary>
+    [Fact]
+    public void R8_17_Regression_BackToBackHdp2_And_SimultaneousClientHello_NeverDesyncs_Gordon2_Gordon3_Invite_OnChip()
+    {
+        var image = NativeOsAcceptanceTests.SharedImage;
+        const int vpW = 1920;
+        const int vpH = 1080;
+        var dirRect = ProjectOptionCSlot(-1, 1, 1, vpW, vpH);
+        var contactsRect = ProjectOptionCSlot(1, 0, 2, vpW, vpH);
+
+        // --- Part 1: Back-to-back HDP2 beacons (periodic broadcast + unicast reply) on staggered 3rd-node join ---
+        // Previously: lower-NodeId peer sent ClientHello #1 then IMMEDIATELY sent ClientHello #2 overwriting lprv & local_sid,
+        // paired ServerHello #1 with Priv #2 -> BOTH peers reached StateEstablished with mismatched SIDs & garbage keys,
+        // BOTH appeared in Directory via HPA1, and + Invite hung forever on "Verifying with peer..." in EITHER direction!
+        {
+            var sw = new VirtualSwitchBackend();
+            const ulong hw1 = 0x0248_4A00_0088_0001UL;
+            const ulong hw2 = 0x0248_4A00_0088_0002UL;
+            const ulong hw3 = 0x0248_4A00_0088_0003UL;
+
+            using var host1 = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.CompactTest, NicBackend: sw, NicHwAddr: hw1,
+                DeterministicEntropySeed: 0x0817_DEAD_1111_0001UL, UtcClockSource: FixedClockSource, InitialWidth: vpW, InitialHeight: vpH));
+            using var host2 = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.CompactTest, NicBackend: sw, NicHwAddr: hw2,
+                DeterministicEntropySeed: 0x0817_DEAD_2222_0002UL, UtcClockSource: FixedClockSource, InitialWidth: vpW, InitialHeight: vpH));
+            using var host3 = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.CompactTest, NicBackend: sw, NicHwAddr: hw3,
+                DeterministicEntropySeed: 0x0817_DEAD_3333_0003UL, UtcClockSource: FixedClockSource, InitialWidth: vpW, InitialHeight: vpH));
+
+            Assert.True(host1.BootFromSignedImage(image.SignedHnbiBytes.Span, image.TrustAnchor).Succeeded);
+            Assert.True(host2.BootFromSignedImage(image.SignedHnbiBytes.Span, image.TrustAnchor).Succeeded);
+            Assert.True(host3.BootFromSignedImage(image.SignedHnbiBytes.Span, image.TrustAnchor).Succeeded);
+
+            // Gordon1 & Gordon2 unlock first and connect via + Invite while Gordon3 is still on the lock screen!
+            CreatePersonaViaFlowB(host1, "Gordon1", "g1-pass");
+            CreatePersonaViaFlowB(host2, "Gordon2", "g2-pass");
+            var g1Pid = ReadRosterPersonaId(host1, RamLocalRosterOff, 0);
+            var g2Pid = ReadRosterPersonaId(host2, RamLocalRosterOff, 0);
+
+            for (var t = 0; t < 10; t++)
+            {
+                Assert.True(host1.StepFrameTick() > 0UL);
+                Assert.True(host2.StepFrameTick() > 0UL);
+                if (ReadRamU32(host1, 140) >= 1u && ReadRamU32(host2, 140) >= 1u &&
+                    ReadRamU32(host1, 380) >= 1u && ReadRamU32(host2, 380) >= 1u)
+                {
+                    break;
+                }
+            }
+
+            AssertPeerPairSessionSynchronized(host1, g1Pid, host2, g2Pid);
+            SetDirectoryScopeMesh(host1, dirRect);
+            SetDirectoryScopeMesh(host2, dirRect);
+            ConnectPairViaOfflineInvite(host2, host1, "Gordon2", dirRect, contactsRect, isUdp: false);
+            Assert.Single(ReadAllContacts(host1));
+            Assert.Single(ReadAllContacts(host2));
+
+            // Advance host1 & host2 right up to a periodic HDP2 beacon boundary (tick 29), THEN unlock Gordon3!
+            while ((ReadRamU32(host2, 400) % 30u) != 29u)
+            {
+                Assert.True(host1.StepFrameTick() > 0UL);
+                Assert.True(host2.StepFrameTick() > 0UL);
+            }
+
+            CreatePersonaViaFlowB(host3, "Gordon3", "g3-pass");
+            var g3Pid = ReadRosterPersonaId(host3, RamLocalRosterOff, 0);
+
+            // Deliver TWO back-to-back HDP2 beacons from host2 AND host3 BEFORE either completes handshake
+            // (exact live race: periodic HDP2 broadcast + immediate unicast HDP2 reply landing in the same RX batch)!
+            host2.InjectHardwareSignal(1); // TrigNicBeacon #1
+            Assert.True(host2.StepFrameTick() > 0UL);
+            host2.InjectHardwareSignal(1); // TrigNicBeacon #2 (arrives while host3 is already queued/handshaking!)
+            Assert.True(host2.StepFrameTick() > 0UL);
+            host3.InjectHardwareSignal(1);
+            Assert.True(host3.StepFrameTick() > 0UL);
+
+            // Pump ticks until all 3 nodes are established and appear in each other's Directory!
+            for (var t = 0; t < 20; t++)
+            {
+                Assert.True(host1.StepFrameTick() > 0UL);
+                Assert.True(host2.StepFrameTick() > 0UL);
+                Assert.True(host3.StepFrameTick() > 0UL);
+            }
+
+            Assert.Equal(2u, ReadRamU32(host1, 140));
+            Assert.Equal(2u, ReadRamU32(host2, 140));
+            Assert.Equal(2u, ReadRamU32(host3, 140));
+
+            // Critical invariant: ALL 3 pairs MUST have strictly matching session IDs AND directional ChaCha20 keys!
+            AssertPeerPairSessionSynchronized(host1, g1Pid, host2, g2Pid);
+            AssertPeerPairSessionSynchronized(host2, g2Pid, host3, g3Pid);
+            AssertPeerPairSessionSynchronized(host1, g1Pid, host3, g3Pid);
+
+            // Now connect Gordon2 <-> Gordon3 via + Invite (MUST complete immediately without hanging on "Verifying with peer...")!
+            SetDirectoryScopeMesh(host3, dirRect);
+            ConnectPairViaOfflineInvite(host2, host3, "Gordon2", dirRect, contactsRect, isUdp: false);
+            Assert.Equal(2, ReadAllContacts(host2).Count);
+            Assert.Single(ReadAllContacts(host3));
+        }
+
+        // --- Part 2: Simultaneous ClientHello collision + stale ServerHello transcript mismatch + delayed ClientHello replay ---
+        {
+            var sw = new VirtualSwitchBackend();
+            var captured = new List<(NicFrameHeader Header, byte[] Payload)>();
+            const ulong hwA = 0x0248_4A00_0099_0001UL;
+            const ulong hwB = 0x0248_4A00_0099_0002UL;
+            const ulong tapHw = 0x0248_4A00_0099_00FFUL;
+
+            using var hostA = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.CompactTest, NicBackend: sw, NicHwAddr: hwA,
+                DeterministicEntropySeed: 0x0817_51A0_AAAA_0001UL, UtcClockSource: FixedClockSource, InitialWidth: vpW, InitialHeight: vpH));
+            using var hostB = new NativeMachineHost(new NativeMachineConfig(
+                Profile: ChipProfileKind.CompactTest, NicBackend: sw, NicHwAddr: hwB,
+                DeterministicEntropySeed: 0x0817_51A0_BBBB_0002UL, UtcClockSource: FixedClockSource, InitialWidth: vpW, InitialHeight: vpH));
+
+            Assert.True(hostA.BootFromSignedImage(image.SignedHnbiBytes.Span, image.TrustAnchor).Succeeded);
+            Assert.True(hostB.BootFromSignedImage(image.SignedHnbiBytes.Span, image.TrustAnchor).Succeeded);
+
+            CreatePersonaViaFlowB(hostA, "NodeA", "pass-a");
+            CreatePersonaViaFlowB(hostB, "NodeB", "pass-b");
+            var pidA = ReadRosterPersonaId(hostA, RamLocalRosterOff, 0);
+            var pidB = ReadRosterPersonaId(hostB, RamLocalRosterOff, 0);
+
+            var aIsLower = IsNodeIdLess(pidA, pidB);
+            var lowerHost = aIsLower ? hostA : hostB;
+            var higherHost = aIsLower ? hostB : hostA;
+            var lowerPid = aIsLower ? pidA : pidB;
+            var higherPid = aIsLower ? pidB : pidA;
+            var lowerHw = aIsLower ? hwA : hwB;
+            var higherHw = aIsLower ? hwB : hwA;
+
+            // Craft a valid Ed25519-signed ClientHello from higherHost (simulating simultaneous open) and capture lowerHost's ClientHello!
+            byte[] BuildSignedClientHello(NativeMachineHost signerHost, byte[] signerPid, ulong sid, ulong bootEpoch, ulong tsTicks)
+            {
+                var pub = ReadRamSlice(signerHost, RamSysActiveKeysOff + 0, 32);
+                var priv = ReadRamSlice(signerHost, RamSysActiveKeysOff + 32, 32);
+                var pkt = new byte[256];
+                BinaryPrimitives.WriteUInt32LittleEndian(pkt.AsSpan(0, 4), 0x0101_4648u); // HF v1 PktHandshakeInit
+                BinaryPrimitives.WriteUInt32LittleEndian(pkt.AsSpan(4, 4), 0x0008_0008u); // UNDERLAY_L2, hop=8
+                BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(24, 2), 224);
+                BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(32, 2), 1); // SuitePqHybridChaCha
+                BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(34, 2), 3); // SigAlgHybrid
+                BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(36, 2), 32); // x25519_len
+                BinaryPrimitives.WriteUInt64LittleEndian(pkt.AsSpan(40, 8), sid);
+                BinaryPrimitives.WriteUInt64LittleEndian(pkt.AsSpan(48, 8), bootEpoch);
+                BinaryPrimitives.WriteUInt64LittleEndian(pkt.AsSpan(56, 8), tsTicks);
+                signerPid.CopyTo(pkt.AsSpan(64, 32));
+                signerPid.CopyTo(pkt.AsSpan(96, 32));
+                // Non-zero synthetic X25519 pubkey at [128..160]
+                for (var i = 0; i < 32; i++)
+                {
+                    pkt[128 + i] = (byte)(0x41 + i);
+                }
+
+                pub.CopyTo(pkt.AsSpan(160, 32));
+                var crypto = new CryptoEdgeActor(1u, new BufferCapTable());
+                var resp = crypto.HandleMessage(new EdgeIoRequest(
+                    1u, 0, 0UL, 0u, CryptoCommandIds.Ed25519Sign, CryptoDispatchMode.Inline,
+                    CryptoWireCodec.EncodeEd25519Sign(priv, pkt.AsSpan(0, 192)),
+                    CapPermissions.Send | CapPermissions.Write));
+                Assert.True(resp.Succeeded);
+                resp.PayloadBytes.Span.CopyTo(pkt.AsSpan(192, 64));
+                return pkt;
+            }
+
+            byte[] BuildSignedServerHello(NativeMachineHost signerHost, byte[] signerPid, ulong respSid, ulong bootEpoch, byte[] fakeTranscriptHash)
+            {
+                var pub = ReadRamSlice(signerHost, RamSysActiveKeysOff + 0, 32);
+                var priv = ReadRamSlice(signerHost, RamSysActiveKeysOff + 32, 32);
+                var pkt = new byte[256];
+                BinaryPrimitives.WriteUInt32LittleEndian(pkt.AsSpan(0, 4), 0x0201_4648u); // HF v1 PktHandshakeResp
+                BinaryPrimitives.WriteUInt32LittleEndian(pkt.AsSpan(4, 4), 0x0008_0008u);
+                BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(24, 2), 224);
+                BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(32, 2), 1);
+                BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(34, 2), 3);
+                BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(36, 2), 32);
+                BinaryPrimitives.WriteUInt64LittleEndian(pkt.AsSpan(40, 8), respSid);
+                BinaryPrimitives.WriteUInt64LittleEndian(pkt.AsSpan(48, 8), bootEpoch);
+                BinaryPrimitives.WriteUInt64LittleEndian(pkt.AsSpan(56, 8), 999UL);
+                signerPid.CopyTo(pkt.AsSpan(64, 32));
+                fakeTranscriptHash.CopyTo(pkt.AsSpan(96, 32));
+                for (var i = 0; i < 32; i++)
+                {
+                    pkt[128 + i] = (byte)(0x71 + i);
+                }
+
+                pub.CopyTo(pkt.AsSpan(160, 32));
+                var crypto = new CryptoEdgeActor(1u, new BufferCapTable());
+                var resp = crypto.HandleMessage(new EdgeIoRequest(
+                    1u, 0, 0UL, 0u, CryptoCommandIds.Ed25519Sign, CryptoDispatchMode.Inline,
+                    CryptoWireCodec.EncodeEd25519Sign(priv, pkt.AsSpan(0, 192)),
+                    CapPermissions.Send | CapPermissions.Write));
+                Assert.True(resp.Succeeded);
+                resp.PayloadBytes.Span.CopyTo(pkt.AsSpan(192, 64));
+                return pkt;
+            }
+
+            sw.AttachEndpoint(tapHw, 0, (hdr, payload) => captured.Add((hdr, payload.ToArray())));
+            // Pause higherHost by not stepping it yet: let lowerHost receive higherHost's HDP2 and enter StateHandshaking!
+            higherHost.InjectHardwareSignal(1);
+            Assert.True(higherHost.StepFrameTick() > 0UL);
+            Assert.True(lowerHost.StepFrameTick() > 0UL);
+            var lowerSlot = FindPeerSlotByNodeId(lowerHost, higherPid);
+            Assert.True(lowerSlot >= 0);
+            Assert.Equal(1u, ReadRamU32(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 4)); // StateHandshaking!
+            var lowerInitSid = ReadRamU64(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 24);
+            var lowerLprvBefore = ReadRamSlice(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 168, 32);
+            Assert.Contains(lowerLprvBefore, static b => b != 0);
+
+            // (2a) Simultaneous ClientHello from higherHost arrives while lowerHost is StateHandshaking:
+            //      lowerHost MUST keep StateHandshaking & NOT overwrite its Initiator session or wipe lprv!
+            var collidingHigherInit = BuildSignedClientHello(higherHost, higherPid, sid: 0xC011_0001UL, bootEpoch: 1UL << 16, tsTicks: 500UL);
+            sw.Transmit(new NicFrameHeader(lowerHw, higherHw, NicProtocolTags.Flip, (ushort)collidingHigherInit.Length, 0), collidingHigherInit, 0);
+            Assert.True(lowerHost.StepFrameTick() > 0UL);
+            Assert.Equal(1u, ReadRamU32(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 4)); // STILL StateHandshaking!
+            Assert.Equal(lowerInitSid, ReadRamU64(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 24));
+            Assert.Equal(lowerLprvBefore, ReadRamSlice(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 168, 32));
+
+            // (2b) Valid Ed25519-signed ServerHello from higherHost with WRONG transcript_hash (stale ClientHello #1):
+            //      lowerHost MUST reject it WITHOUT wiping lprv and stay StateHandshaking!
+            var staleServerHello = BuildSignedServerHello(higherHost, higherPid, respSid: 0xBAD5_0001UL, bootEpoch: 1UL << 16, fakeTranscriptHash: lowerPid);
+            sw.Transmit(new NicFrameHeader(lowerHw, higherHw, NicProtocolTags.Flip, (ushort)staleServerHello.Length, 0), staleServerHello, 0);
+            Assert.True(lowerHost.StepFrameTick() > 0UL);
+            Assert.Equal(1u, ReadRamU32(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 4)); // STILL StateHandshaking!
+            Assert.Equal(lowerLprvBefore, ReadRamSlice(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 168, 32));
+
+            // (2c) Now let higherHost step to process lowerHost's REAL ClientHello and send its real ServerHello -> BOTH establish synchronously!
+            Assert.True(higherHost.StepFrameTick() > 0UL);
+            Assert.True(lowerHost.StepFrameTick() > 0UL);
+            AssertPeerPairSessionSynchronized(lowerHost, lowerPid, higherHost, higherPid);
+            Assert.All(ReadRamSlice(lowerHost, RamFlipPeersOff + (lowerSlot * FlipPeerStride) + 168, 32), static b => Assert.Equal(0, b)); // lprv wiped AFTER real DH!
+
+            // (2d) Delayed/reordered stale ClientHello (same bootEpoch, tsTicks = 1 <= accepted ts) arriving at higherHost:
+            //      higherHost MUST ignore it and keep the healthy established session intact!
+            var preReplayHigher = ReadPeerSession(higherHost, lowerPid);
+            var staleLowerInit = BuildSignedClientHello(lowerHost, lowerPid, sid: 0xDEAD_0001UL, bootEpoch: 1UL << 16, tsTicks: 1UL);
+            sw.Transmit(new NicFrameHeader(higherHw, lowerHw, NicProtocolTags.Flip, (ushort)staleLowerInit.Length, 0), staleLowerInit, 0);
+            Assert.True(higherHost.StepFrameTick() > 0UL);
+            var postReplayHigher = ReadPeerSession(higherHost, lowerPid);
+            Assert.Equal(preReplayHigher.LocalSid, postReplayHigher.LocalSid);
+            Assert.Equal(preReplayHigher.RemoteSid, postReplayHigher.RemoteSid);
+            Assert.Equal(preReplayHigher.TxKey, postReplayHigher.TxKey);
+            Assert.Equal(preReplayHigher.RxKey, postReplayHigher.RxKey);
+            AssertPeerPairSessionSynchronized(lowerHost, lowerPid, higherHost, higherPid);
+        }
+    }
 }

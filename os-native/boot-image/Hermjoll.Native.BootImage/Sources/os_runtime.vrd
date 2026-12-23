@@ -2088,6 +2088,58 @@ yields (bool, hjob.Hash256, hjob.Hash256)
     ret (true, key_ir, key_ri)
 end
 
+// Computes the canonical 32-byte PQ-FLIP handshake transcript binding hash via CryptoEdgeActor SHA-256:
+//   SHA-256("HERMJOLL-FLIP-HSHAKE-V1\0" || client_sid_le[8] || client_x25519_pub[32] || init_node[32] || resp_node[32])
+// Uses strictly disjoint net_crypto_io[1024..1184] scratch and wipes it under an SWI barrier before returning!
+func ComputeHandshakeTranscriptHash
+    crypto_cap : u64
+    net_crypto_io : borrow! io.BufferCap
+    net_crypto_id : idhw.DmaBuf
+    client_sid : u64
+    pub0 : u64
+    pub1 : u64
+    pub2 : u64
+    pub3 : u64
+    init_node : hjob.Hash256
+    resp_node : hjob.Hash256
+yields (bool, hjob.Hash256)
+    let base : u32 = 1024u32
+    var w : u64 = 0u64
+    w = w.BitOr(other = net_crypto_io.StoreU64(offset = base + 0u32, value = 0x4C4C_4F4A_4D52_4548u64))  // "HERMJOLL"
+    w = w.BitOr(other = net_crypto_io.StoreU64(offset = base + 8u32, value = 0x5348_2D50_494C_462Du64))  // "-FLIP-HS"
+    w = w.BitOr(other = net_crypto_io.StoreU64(offset = base + 16u32, value = 0x0031_562D_454B_4148u64)) // "HAKE-V1\0"
+    w = w.BitOr(other = net_crypto_io.StoreU64(offset = base + 24u32, value = client_sid))
+    w = w.BitOr(other = net_crypto_io.StoreU64(offset = base + 32u32, value = pub0))
+    w = w.BitOr(other = net_crypto_io.StoreU64(offset = base + 40u32, value = pub1))
+    w = w.BitOr(other = net_crypto_io.StoreU64(offset = base + 48u32, value = pub2))
+    w = w.BitOr(other = net_crypto_io.StoreU64(offset = base + 56u32, value = pub3))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! net_crypto_io, offset = base + 64u32, h = init_node))
+    w = w.BitOr(other = hjob.WriteHash256ToBuffer(buf = borrow! net_crypto_io, offset = base + 96u32, h = resp_node))
+    var ok : bool = false
+    var digest = hjob.ZeroHash256()
+    if ForceU64(v = w) and (w == 0u64) then
+        let (h_st, _) = idhw.CryptoSha256Dma(
+            crypto_cap = crypto_cap,
+            buf = net_crypto_id,
+            in_offset = base,
+            in_length = 128u32,
+            out_offset = base + 128u32)
+        if h_st == 0u32 then
+            digest = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = base + 128u32)
+            if ForceU64x4(a = digest.w0, b = digest.w1, c = digest.w2, d = digest.w3) then
+                ok = not digest.IsZero()
+            end
+        end
+    end
+    if ok or (not ok) then
+        let wz = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = base, qword_count = 20u32)
+        if ForceU64(v = wz) then
+            ret (ok, digest)
+        end
+    end
+    ret (ok, digest)
+end
+
 // Computes strictly monotonic non-zero wire FLIP boot epoch combining persistent disk boot_count (bits 16..63)
 // and in-memory Lock+Re-Unlock cycle counter (bits 0..15) so peers detect both cold reboots and volatile Lock wipes immediately!
 func ReadWireSessionBootEpoch
@@ -3271,6 +3323,7 @@ func ProcessNicRxFrames
     ram : uxhw.UxDmaBuf
     pt : borrow! frouter.FlipPeerTable
     rx_count : u32
+    tick_seq : u32
     local_hw_addr : u64
     net_tx_io : borrow! io.BufferCap
     net_tx_id : u32
@@ -3282,6 +3335,8 @@ func ProcessNicRxFrames
 yields u64
     let local_node = ReadLocalNodeId(ram = ram)
     let is_locked = ram.LoadU32(offset = 8u32) != 0u32
+    var eff_tick : u32 = tick_seq
+    if eff_tick == 0u32 then eff_tick = 1u32 end
     var rx_w : u64 = 0u64
     var fi : u32 = 0u32
     while (fi < rx_count) and (fi < 4u32) do
@@ -3367,60 +3422,78 @@ yields u64
                     if bst == 0u16 then
                         if not beacon.node_id.Equals(other = local_node) then
                             let already_known = pt.FindPeerByNodeId(node_id = beacon.node_id) >= 0
-                            let (ist, pidx, _) = pt.IngestHdp2Beacon(beacon = beacon)
+                            let (ist, pidx, rebooted) = pt.IngestHdp2Beacon(beacon = beacon)
                             if (ist == 0u16) and ((pidx >= 0) and (pidx < 4)) then
-                                let p_state = pt.GetSessionState(peer_idx = pidx)
-                                if (p_state != 2u8) or (src_hw == pt.GetPeerHwAddr(peer_idx = pidx)) then
-                                    if rx_path_kind == 1u32 then
-                                        pt.direct_reachable[pidx] = 1u8
-                                    elsif rx_path_kind == 2u32 then
-                                        pt.direct_reachable[pidx] = 0u8
-                                    end
+                                let peer_off = RamFlipPeersOff() + (pidx.ToU32() * FlipPeerSlotStride())
+                                if (not already_known) or rebooted then
+                                    rx_w = rx_w.BitOr(other = ram.FillZero(offset = peer_off + 168u32, length = 32u32))
+                                    rx_w = rx_w.BitOr(other = ram.FillZero(offset = peer_off + 296u32, length = 24u32))
                                 end
-                                let lower_node = IsNodeIdLess(a = local_node, b = beacon.node_id)
-                                var should_init : bool = false
-                                if p_state == frouter.StateUnauthenticated() then
-                                    // Deterministic lower-NodeId tie-breaker on initial discovery; on subsequent
-                                    // periodic HDP2 beacons (already_known), allow re-initiation too so a peer
-                                    // recovering from Lock+Re-Unlock re-establishes seamlessly!
-                                    if lower_node or already_known then
-                                        should_init = true
+                                if ForceU64(v = rx_w) then
+                                    let p_state = pt.GetSessionState(peer_idx = pidx)
+                                    if (p_state != 2u8) or (src_hw == pt.GetPeerHwAddr(peer_idx = pidx)) then
+                                        if rx_path_kind == 1u32 then
+                                            pt.direct_reachable[pidx] = 1u8
+                                        elsif rx_path_kind == 2u32 then
+                                            pt.direct_reachable[pidx] = 0u8
+                                        end
                                     end
-                                elsif (p_state == frouter.StateHandshaking()) and (already_known and lower_node) then
-                                    // Retry handshake on subsequent periodic HDP2 beacon to recover from UDP packet loss!
-                                    should_init = true
-                                end
-                                if should_init then
-                                    let hs_st = InitiateFlipHandshake(
-                                        nic_cap = nic_cap,
-                                        crypto_cap = crypto_cap,
-                                        entropy_cap = entropy_cap,
-                                        clock_cap = clock_cap,
-                                        ram = ram,
-                                        pt = borrow! pt,
-                                        peer_idx = pidx,
-                                        net_tx_io = borrow! net_tx_io,
-                                        net_tx_id = net_tx_id,
-                                        net_tx_gen = net_tx_gen,
-                                        net_tx_len = net_tx_len,
-                                        net_crypto_io = borrow! net_crypto_io,
-                                        net_crypto_id = net_crypto_id)
-                                    rx_w = rx_w.BitOr(other = hs_st.ToU64())
-                                elsif ((p_state == frouter.StateUnauthenticated()) and (not already_known)) and (not lower_node) then
-                                    // First time hearing from a lower-NodeId peer (e.g., it was locked during our initial beacon):
-                                    // send ONE unicast HDP2 reply immediately so it initiates PQ-FLIP on the next tick instead of waiting 30 ticks!
-                                    if ((src_hw != 0u64) and (src_hw != 0xFFFF_FFFF_FFFF_FFFFu64)) and (net_tx_len >= 64u32) then
-                                        let rep_st = SendHdp2BeaconTo(
+                                    let lower_node = IsNodeIdLess(a = local_node, b = beacon.node_id)
+                                    var should_init : bool = false
+                                    if p_state == frouter.StateUnauthenticated() then
+                                        // Deterministic lower-NodeId Initiator role: prevents simultaneous ClientHello
+                                        // collisions; higher-NodeId peer replies with unicast HDP2 so lower-NodeId initiates!
+                                        if lower_node then
+                                            should_init = true
+                                        end
+                                    elsif (p_state == frouter.StateHandshaking()) and (already_known and lower_node) then
+                                        // Cooldown-gated handshake retry (~1.5s / 45 ticks) to recover from genuine UDP loss
+                                        // without letting back-to-back periodic+unicast HDP2 bursts clobber in-flight ClientHello!
+                                        let last_hs = ram.LoadU32(offset = peer_off + 296u32)
+                                        if (last_hs == 0u32) or (eff_tick.SubWrap(other = last_hs) >= 45u32) then
+                                            should_init = true
+                                        end
+                                    end
+                                    if should_init then
+                                        let hs_st = InitiateFlipHandshake(
                                             nic_cap = nic_cap,
+                                            crypto_cap = crypto_cap,
+                                            entropy_cap = entropy_cap,
+                                            clock_cap = clock_cap,
                                             ram = ram,
+                                            pt = borrow! pt,
+                                            peer_idx = pidx,
                                             net_tx_io = borrow! net_tx_io,
                                             net_tx_id = net_tx_id,
                                             net_tx_gen = net_tx_gen,
                                             net_tx_len = net_tx_len,
-                                            hw_addr = local_hw_addr,
-                                            dst_addr = src_hw,
-                                            flags = 0u16)
-                                        rx_w = rx_w.BitOr(other = rep_st.ToU64())
+                                            net_crypto_io = borrow! net_crypto_io,
+                                            net_crypto_id = net_crypto_id)
+                                        rx_w = rx_w.BitOr(other = hs_st.ToU64())
+                                        if hs_st == 0u32 then
+                                            rx_w = rx_w.BitOr(other = ram.StoreU32(offset = peer_off + 296u32, value = eff_tick))
+                                        end
+                                    elsif (p_state == frouter.StateUnauthenticated()) and (not lower_node) then
+                                        // Higher-NodeId Responder: reply with unicast HDP2 on first sight, reboot/re-unlock,
+                                        // or rate-limited retry (>= 15 ticks) so the lower-NodeId Initiator starts immediately!
+                                        let last_rep = ram.LoadU32(offset = peer_off + 300u32)
+                                        let allow_rep = ((not already_known) or rebooted) or ((last_rep == 0u32) or (eff_tick.SubWrap(other = last_rep) >= 15u32))
+                                        if allow_rep and (((src_hw != 0u64) and (src_hw != 0xFFFF_FFFF_FFFF_FFFFu64)) and (net_tx_len >= 64u32)) then
+                                            let rep_st = SendHdp2BeaconTo(
+                                                nic_cap = nic_cap,
+                                                ram = ram,
+                                                net_tx_io = borrow! net_tx_io,
+                                                net_tx_id = net_tx_id,
+                                                net_tx_gen = net_tx_gen,
+                                                net_tx_len = net_tx_len,
+                                                hw_addr = local_hw_addr,
+                                                dst_addr = src_hw,
+                                                flags = 0u16)
+                                            rx_w = rx_w.BitOr(other = rep_st.ToU64())
+                                            if rep_st == 0u32 then
+                                                rx_w = rx_w.BitOr(other = ram.StoreU32(offset = peer_off + 300u32, value = eff_tick))
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -3443,6 +3516,7 @@ yields u64
                                 let mlkem_len = p1.Shr(bits = 16u32).ToU16()
                                 let remote_sid = net_rx_io.LoadU64(offset = pay_off + 40u32)
                                 let remote_boot = net_rx_io.LoadU64(offset = pay_off + 48u32)
+                                let remote_ts = net_rx_io.LoadU64(offset = pay_off + 56u32)
                                 let remote_node = hjob.ReadHash256FromBuffer(buf = borrow! net_rx_io, offset = pay_off + 64u32)
                                 let framing_ok = ((suite_id == fcodec.SuitePqHybridChaCha()) and ((sig_alg >= 1u16) and (sig_alg <= 3u16))) and ((x25519_len == 32u16) and (mlkem_len == 0u16))
                                 let node_ok = (not remote_node.IsZero()) and ((not remote_node.Equals(other = local_node)) and ((remote_sid != 0u64) and (remote_boot != 0u64)))
@@ -3457,6 +3531,7 @@ yields u64
                                     if sig_verified then
                                         hs_valid = true
                                         var pidx = pt.FindPeerByNodeId(node_id = remote_node)
+                                        var newly_inserted : bool = false
                                         if pidx < 0 then
                                             let syn_b = fcodec.Hdp2Beacon with
                                                 node_id = remote_node
@@ -3467,46 +3542,255 @@ yields u64
                                             end
                                             let (_, npidx, _) = pt.IngestHdp2Beacon(beacon = syn_b)
                                             pidx = npidx
+                                            newly_inserted = true
                                         end
                                         if (pidx >= 0) and (pidx < 4) then
-                                            let (ent_st, _) = idhw.EntropyFillDma(entropy_cap = entropy_cap, dst_buf = net_crypto_id, dst_offset = 0u32, byte_count = 40u32)
-                                            if ent_st == 0u32 then
-                                                let (kg_st, _) = idhw.CryptoExecDma(
+                                            let peer_off = RamFlipPeersOff() + (pidx.ToU32() * FlipPeerSlotStride())
+                                            if newly_inserted then
+                                                rx_w = rx_w.BitOr(other = ram.FillZero(offset = peer_off + 296u32, length = 24u32))
+                                            end
+                                            let cur_state = pt.GetSessionState(peer_idx = pidx)
+                                            let cur_boot = pt.GetBootCount(peer_idx = pidx)
+                                            let last_acc_ts = ram.LoadU64(offset = peer_off + 304u32)
+                                            var accept_init : bool = true
+                                            if remote_boot < cur_boot then
+                                                accept_init = false
+                                            elsif remote_boot > cur_boot then
+                                                if cur_state == frouter.StateHandshaking() then
+                                                    rx_w = rx_w.BitOr(other = ram.FillZero(offset = peer_off + 168u32, length = 32u32))
+                                                end
+                                            elsif cur_state == frouter.StateHandshaking() then
+                                                // Simultaneous ClientHello collision (same boot epoch): deterministic total-order tie-breaker!
+                                                // Lower NodeId stays Initiator and ignores higher's ClientHello; higher yields & wipes lprv!
+                                                if IsNodeIdLess(a = local_node, b = remote_node) then
+                                                    accept_init = false
+                                                else
+                                                    rx_w = rx_w.BitOr(other = ram.FillZero(offset = peer_off + 168u32, length = 32u32))
+                                                end
+                                            elsif cur_state == frouter.StateEstablished() then
+                                                // Same boot epoch while Established: ignore duplicate or delayed/reordered stale ClientHello
+                                                // while still allowing genuine newer retry (remote_sid != current && remote_ts > last_acc_ts)!
+                                                if (remote_sid == pt.remote_session_ids[pidx]) or ((last_acc_ts != 0u64) and (remote_ts <= last_acc_ts)) then
+                                                    accept_init = false
+                                                end
+                                            end
+                                            if accept_init and ForceU64(v = rx_w) then
+                                                if remote_boot > cur_boot then
+                                                    pt.hw_addrs[pidx] = src_hw
+                                                end
+                                                let (ent_st, _) = idhw.EntropyFillDma(entropy_cap = entropy_cap, dst_buf = net_crypto_id, dst_offset = 0u32, byte_count = 40u32)
+                                                if ent_st == 0u32 then
+                                                    let (kg_st, _) = idhw.CryptoExecDma(
+                                                        crypto_cap = crypto_cap,
+                                                        command = io.CmdCryptoX25519Keygen(),
+                                                        in_buf = net_crypto_id,
+                                                        in_offset = 0u32,
+                                                        in_length = 32u32,
+                                                        out_buf = net_crypto_id,
+                                                        out_offset = 64u32,
+                                                        out_capacity = 64u32)
+                                                    if kg_st == 0u32 then
+                                                        var resp_sid : u64 = net_crypto_io.LoadU64(offset = 32u32)
+                                                        if resp_sid == 0u64 then resp_sid = 0x2002u64 end
+                                                        let pub0 = net_crypto_io.LoadU64(offset = 64u32)
+                                                        let pub1 = net_crypto_io.LoadU64(offset = 72u32)
+                                                        let pub2 = net_crypto_io.LoadU64(offset = 80u32)
+                                                        let pub3 = net_crypto_io.LoadU64(offset = 88u32)
+                                                        let prv0 = net_crypto_io.LoadU64(offset = 96u32)
+                                                        let prv1 = net_crypto_io.LoadU64(offset = 104u32)
+                                                        let prv2 = net_crypto_io.LoadU64(offset = 112u32)
+                                                        let prv3 = net_crypto_io.LoadU64(offset = 120u32)
+                                                        let pp0 = net_rx_io.LoadU64(offset = pay_off + 128u32)
+                                                        let pp1 = net_rx_io.LoadU64(offset = pay_off + 136u32)
+                                                        let pp2 = net_rx_io.LoadU64(offset = pay_off + 144u32)
+                                                        let pp3 = net_rx_io.LoadU64(offset = pay_off + 152u32)
+                                                        let forced_ok = (ForceU64x4(a = pub0, b = pub1, c = pub2, d = pub3) and ForceU64x4(a = prv0, b = prv1, c = prv2, d = prv3)) and ForceU64x4(a = pp0, b = pp1, c = pp2, d = pp3)
+                                                        if forced_ok then
+                                                            var w_dh : u64 = 0u64
+                                                            w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 128u32, value = prv0))
+                                                            w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 136u32, value = prv1))
+                                                            w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 144u32, value = prv2))
+                                                            w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 152u32, value = prv3))
+                                                            w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 160u32, value = pp0))
+                                                            w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 168u32, value = pp1))
+                                                            w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 176u32, value = pp2))
+                                                            w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 184u32, value = pp3))
+                                                            if w_dh == 0u64 then
+                                                                let (dh_st, _) = idhw.CryptoExecDma(
+                                                                    crypto_cap = crypto_cap,
+                                                                    command = io.CmdCryptoX25519Dh(),
+                                                                    in_buf = net_crypto_id,
+                                                                    in_offset = 128u32,
+                                                                    in_length = 64u32,
+                                                                    out_buf = net_crypto_id,
+                                                                    out_offset = 192u32,
+                                                                    out_capacity = 32u32)
+                                                                if dh_st == 0u32 then
+                                                                    let ss = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = 192u32)
+                                                                    let (kdf_ok, key_ir, key_ri) = DeriveDirectionalFlipKeys(
+                                                                        crypto_cap = crypto_cap,
+                                                                        net_crypto_io = borrow! net_crypto_io,
+                                                                        net_crypto_id = net_crypto_id,
+                                                                        shared_secret = ss)
+                                                                    if kdf_ok then
+                                                                        let (th_ok, hs_transcript) = ComputeHandshakeTranscriptHash(
+                                                                            crypto_cap = crypto_cap,
+                                                                            net_crypto_io = borrow! net_crypto_io,
+                                                                            net_crypto_id = net_crypto_id,
+                                                                            client_sid = remote_sid,
+                                                                            pub0 = pp0, pub1 = pp1, pub2 = pp2, pub3 = pp3,
+                                                                            init_node = remote_node,
+                                                                            resp_node = local_node)
+                                                                        if th_ok then
+                                                                        let acc_st = pt.AcceptClientHello(
+                                                                            peer_idx = pidx,
+                                                                            local_session_id = resp_sid,
+                                                                            remote_session_id = remote_sid,
+                                                                            client_boot_count = remote_boot,
+                                                                            sig_verified = sig_verified,
+                                                                            tx_key = key_ri,
+                                                                            rx_key = key_ir)
+                                                                        rx_w = rx_w.BitOr(other = acc_st.ToU64())
+                                                                        if acc_st == 0u16 then
+                                                                            rx_w = rx_w.BitOr(other = ram.StoreU64(offset = peer_off + 304u32, value = remote_ts))
+                                                                            let now_ticks = idhw.ClockNow(clock_cap = clock_cap)
+                                                                            let resp_frame = fcodec.PqHandshakeFrame with
+                                                                                suite_id = fcodec.SuitePqHybridChaCha()
+                                                                                sig_alg = fcodec.SigAlgHybrid()
+                                                                                x25519_len = 32u16
+                                                                                mlkem_len = 0u16
+                                                                                proposed_session_id = resp_sid
+                                                                                boot_count = ReadWireSessionBootEpoch(ram = ram)
+                                                                                timestamp_ticks = now_ticks
+                                                                                node_id = local_node
+                                                                                transcript_hash = hs_transcript
+                                                                            end
+                                                                            let (es, wl) = fcodec.EncodePqHandshakeToBuffer(
+                                                                                buf = borrow! net_tx_io,
+                                                                                is_server_hello = true,
+                                                                                frame = resp_frame,
+                                                                                extra_key_bytes = 128u16)
+                                                                            if es == 0u16 then
+                                                                                var w_pub : u64 = 0u64
+                                                                                w_pub = w_pub.BitOr(other = net_tx_io.StoreU64(offset = 128u32, value = pub0))
+                                                                                w_pub = w_pub.BitOr(other = net_tx_io.StoreU64(offset = 136u32, value = pub1))
+                                                                                w_pub = w_pub.BitOr(other = net_tx_io.StoreU64(offset = 144u32, value = pub2))
+                                                                                w_pub = w_pub.BitOr(other = net_tx_io.StoreU64(offset = 152u32, value = pub3))
+                                                                                if w_pub == 0u64 then
+                                                                                    if SignFlipHandshakeInTxBuffer(
+                                                                                        crypto_cap = crypto_cap,
+                                                                                        ram = ram,
+                                                                                        net_tx_io = borrow! net_tx_io,
+                                                                                        net_crypto_io = borrow! net_crypto_io,
+                                                                                        net_crypto_id = net_crypto_id) then
+                                                                                        let (tx_st, _) = bhw.NicTransmitBuffer(
+                                                                                            nic_cap = nic_cap,
+                                                                                            buf_id = net_tx_id,
+                                                                                            buf_gen = net_tx_gen,
+                                                                                            buf_len = net_tx_len,
+                                                                                            dst_addr = src_hw,
+                                                                                            protocol_tag = fcodec.NicProtoFlip(),
+                                                                                            payload_offset = 0u16,
+                                                                                            payload_length = wl.ToU16(),
+                                                                                            flags = 0u16)
+                                                                                        rx_w = rx_w.BitOr(other = tx_st.ToU64())
+                                                                                        // Strict SWI barrier on tx_st BEFORE reusing net_tx_io to send Responder's signed HPA1!
+                                                                                        if tx_st == 0u32 then
+                                                                                            let ann_st = SendActivePersonaAnnounceTo(
+                                                                                                nic_cap = nic_cap, ram = ram, dst_hw = src_hw,
+                                                                                                net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                                                                                            rx_w = rx_w.BitOr(other = ann_st.ToU64())
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                                // Always wipe responder ephemeral X25519 secret scratch AFTER handshake steps complete!
+                                                if rx_w == 0u64 then
+                                                    rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 40u32))
+                                                else
+                                                    rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 40u32))
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            if not hs_valid then
+                                rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32))
+                            end
+                        elsif hdr.packet_kind == fcodec.PktHandshakeResp() then
+                            // Initiator step 2: verify ServerHello Ed25519 signature + ClientHello transcript_hash binding
+                            // strictly BEFORE reading/wiping ephemeral X25519 privkey or calling CompleteClientHandshake!
+                            var resp_valid : bool = false
+                            if (plen == 256u16) and (hdr.payload_len == 224u16) then
+                                let p0 = net_rx_io.LoadU32(offset = pay_off + 32u32)
+                                let p1 = net_rx_io.LoadU32(offset = pay_off + 36u32)
+                                let suite_id = p0.BitAnd(other = 0xFFFFu32).ToU16()
+                                let sig_alg = p0.Shr(bits = 16u32).ToU16()
+                                let x25519_len = p1.BitAnd(other = 0xFFFFu32).ToU16()
+                                let mlkem_len = p1.Shr(bits = 16u32).ToU16()
+                                let resp_sid = net_rx_io.LoadU64(offset = pay_off + 40u32)
+                                let resp_boot = net_rx_io.LoadU64(offset = pay_off + 48u32)
+                                let remote_node = hjob.ReadHash256FromBuffer(buf = borrow! net_rx_io, offset = pay_off + 64u32)
+                                let resp_transcript = hjob.ReadHash256FromBuffer(buf = borrow! net_rx_io, offset = pay_off + 96u32)
+                                let framing_ok = ((suite_id == fcodec.SuitePqHybridChaCha()) and ((sig_alg >= 1u16) and (sig_alg <= 3u16))) and ((x25519_len == 32u16) and (mlkem_len == 0u16))
+                                let node_ok = (not remote_node.IsZero()) and ((not remote_node.Equals(other = local_node)) and ((resp_sid != 0u64) and (resp_boot != 0u64)))
+                                if framing_ok and node_ok then
+                                    let sig_verified = VerifyFlipHandshakeSignature(
+                                        crypto_cap = crypto_cap,
+                                        net_rx_io = borrow! net_rx_io,
+                                        pay_off = pay_off,
+                                        remote_node = remote_node,
+                                        net_crypto_io = borrow! net_crypto_io,
+                                        net_crypto_id = net_crypto_id)
+                                    if sig_verified then
+                                        let pidx = pt.FindPeerByNodeId(node_id = remote_node)
+                                        if (pidx >= 0) and (pidx < 4) then
+                                            if ((pt.states[pidx] == frouter.StateHandshaking()) and (pt.local_session_ids[pidx] != 0u64)) and (resp_boot >= pt.boot_counts[pidx]) then
+                                                let peer_off = RamFlipPeersOff() + (pidx.ToU32() * FlipPeerSlotStride())
+                                                let lpub0 = ram.LoadU64(offset = peer_off + 200u32)
+                                                let lpub1 = ram.LoadU64(offset = peer_off + 208u32)
+                                                let lpub2 = ram.LoadU64(offset = peer_off + 216u32)
+                                                let lpub3 = ram.LoadU64(offset = peer_off + 224u32)
+                                                let (th_ok, exp_transcript) = ComputeHandshakeTranscriptHash(
                                                     crypto_cap = crypto_cap,
-                                                    command = io.CmdCryptoX25519Keygen(),
-                                                    in_buf = net_crypto_id,
-                                                    in_offset = 0u32,
-                                                    in_length = 32u32,
-                                                    out_buf = net_crypto_id,
-                                                    out_offset = 64u32,
-                                                    out_capacity = 64u32)
-                                                if kg_st == 0u32 then
-                                                    var resp_sid : u64 = net_crypto_io.LoadU64(offset = 32u32)
-                                                    if resp_sid == 0u64 then resp_sid = 0x2002u64 end
-                                                    let pub0 = net_crypto_io.LoadU64(offset = 64u32)
-                                                    let pub1 = net_crypto_io.LoadU64(offset = 72u32)
-                                                    let pub2 = net_crypto_io.LoadU64(offset = 80u32)
-                                                    let pub3 = net_crypto_io.LoadU64(offset = 88u32)
-                                                    let prv0 = net_crypto_io.LoadU64(offset = 96u32)
-                                                    let prv1 = net_crypto_io.LoadU64(offset = 104u32)
-                                                    let prv2 = net_crypto_io.LoadU64(offset = 112u32)
-                                                    let prv3 = net_crypto_io.LoadU64(offset = 120u32)
-                                                    let pp0 = net_rx_io.LoadU64(offset = pay_off + 128u32)
-                                                    let pp1 = net_rx_io.LoadU64(offset = pay_off + 136u32)
-                                                    let pp2 = net_rx_io.LoadU64(offset = pay_off + 144u32)
-                                                    let pp3 = net_rx_io.LoadU64(offset = pay_off + 152u32)
-                                                    let forced_ok = (ForceU64x4(a = pub0, b = pub1, c = pub2, d = pub3) and ForceU64x4(a = prv0, b = prv1, c = prv2, d = prv3)) and ForceU64x4(a = pp0, b = pp1, c = pp2, d = pp3)
-                                                    if forced_ok then
-                                                        var w_dh : u64 = 0u64
-                                                        w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 128u32, value = prv0))
-                                                        w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 136u32, value = prv1))
-                                                        w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 144u32, value = prv2))
-                                                        w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 152u32, value = prv3))
-                                                        w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 160u32, value = pp0))
-                                                        w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 168u32, value = pp1))
-                                                        w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 176u32, value = pp2))
-                                                        w_dh = w_dh.BitOr(other = net_crypto_io.StoreU64(offset = 184u32, value = pp3))
-                                                        if w_dh == 0u64 then
+                                                    net_crypto_io = borrow! net_crypto_io,
+                                                    net_crypto_id = net_crypto_id,
+                                                    client_sid = pt.local_session_ids[pidx],
+                                                    pub0 = lpub0, pub1 = lpub1, pub2 = lpub2, pub3 = lpub3,
+                                                    init_node = local_node,
+                                                    resp_node = remote_node)
+                                                if th_ok and resp_transcript.Equals(other = exp_transcript) then
+                                                    resp_valid = true
+                                                    let lprv0 = ram.LoadU64(offset = peer_off + 168u32)
+                                                    let lprv1 = ram.LoadU64(offset = peer_off + 176u32)
+                                                    let lprv2 = ram.LoadU64(offset = peer_off + 184u32)
+                                                    let lprv3 = ram.LoadU64(offset = peer_off + 192u32)
+                                                    let rpub0 = net_rx_io.LoadU64(offset = pay_off + 128u32)
+                                                    let rpub1 = net_rx_io.LoadU64(offset = pay_off + 136u32)
+                                                    let rpub2 = net_rx_io.LoadU64(offset = pay_off + 144u32)
+                                                    let rpub3 = net_rx_io.LoadU64(offset = pay_off + 152u32)
+                                                    if ForceU64x4(a = lprv0, b = lprv1, c = lprv2, d = lprv3) and ForceU64x4(a = rpub0, b = rpub1, c = rpub2, d = rpub3) then
+                                                        // Immediately wipe ephemeral X25519 private key from os_ram!
+                                                        rx_w = rx_w.BitOr(other = ram.FillZero(offset = peer_off + 168u32, length = 32u32))
+                                                        var w_dh2 : u64 = 0u64
+                                                        w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 128u32, value = lprv0))
+                                                        w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 136u32, value = lprv1))
+                                                        w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 144u32, value = lprv2))
+                                                        w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 152u32, value = lprv3))
+                                                        w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 160u32, value = rpub0))
+                                                        w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 168u32, value = rpub1))
+                                                        w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 176u32, value = rpub2))
+                                                        w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 184u32, value = rpub3))
+                                                        if w_dh2 == 0u64 then
                                                             let (dh_st, _) = idhw.CryptoExecDma(
                                                                 crypto_cap = crypto_cap,
                                                                 command = io.CmdCryptoX25519Dh(),
@@ -3524,173 +3808,35 @@ yields u64
                                                                     net_crypto_id = net_crypto_id,
                                                                     shared_secret = ss)
                                                                 if kdf_ok then
-                                                                    let acc_st = pt.AcceptClientHello(
+                                                                    if resp_boot > pt.boot_counts[pidx] then
+                                                                        pt.boot_counts[pidx] = resp_boot
+                                                                    end
+                                                                    let c_st = pt.CompleteClientHandshake(
                                                                         peer_idx = pidx,
-                                                                        local_session_id = resp_sid,
-                                                                        remote_session_id = remote_sid,
-                                                                        client_boot_count = remote_boot,
+                                                                        remote_session_id = resp_sid,
                                                                         sig_verified = sig_verified,
-                                                                        tx_key = key_ri,
-                                                                        rx_key = key_ir)
-                                                                    rx_w = rx_w.BitOr(other = acc_st.ToU64())
-                                                                    if acc_st == 0u16 then
-                                                                        let now_ticks = idhw.ClockNow(clock_cap = clock_cap)
-                                                                        let resp_frame = fcodec.PqHandshakeFrame with
-                                                                            suite_id = fcodec.SuitePqHybridChaCha()
-                                                                            sig_alg = fcodec.SigAlgHybrid()
-                                                                            x25519_len = 32u16
-                                                                            mlkem_len = 0u16
-                                                                            proposed_session_id = resp_sid
-                                                                            boot_count = ReadWireSessionBootEpoch(ram = ram)
-                                                                            timestamp_ticks = now_ticks
-                                                                            node_id = local_node
-                                                                            transcript_hash = remote_node
-                                                                        end
-                                                                        let (es, wl) = fcodec.EncodePqHandshakeToBuffer(
-                                                                            buf = borrow! net_tx_io,
-                                                                            is_server_hello = true,
-                                                                            frame = resp_frame,
-                                                                            extra_key_bytes = 128u16)
-                                                                        if es == 0u16 then
-                                                                            var w_pub : u64 = 0u64
-                                                                            w_pub = w_pub.BitOr(other = net_tx_io.StoreU64(offset = 128u32, value = pub0))
-                                                                            w_pub = w_pub.BitOr(other = net_tx_io.StoreU64(offset = 136u32, value = pub1))
-                                                                            w_pub = w_pub.BitOr(other = net_tx_io.StoreU64(offset = 144u32, value = pub2))
-                                                                            w_pub = w_pub.BitOr(other = net_tx_io.StoreU64(offset = 152u32, value = pub3))
-                                                                            if w_pub == 0u64 then
-                                                                                if SignFlipHandshakeInTxBuffer(
-                                                                                    crypto_cap = crypto_cap,
-                                                                                    ram = ram,
-                                                                                    net_tx_io = borrow! net_tx_io,
-                                                                                    net_crypto_io = borrow! net_crypto_io,
-                                                                                    net_crypto_id = net_crypto_id) then
-                                                                                    let (tx_st, _) = bhw.NicTransmitBuffer(
-                                                                                        nic_cap = nic_cap,
-                                                                                        buf_id = net_tx_id,
-                                                                                        buf_gen = net_tx_gen,
-                                                                                        buf_len = net_tx_len,
-                                                                                        dst_addr = src_hw,
-                                                                                        protocol_tag = fcodec.NicProtoFlip(),
-                                                                                        payload_offset = 0u16,
-                                                                                        payload_length = wl.ToU16(),
-                                                                                        flags = 0u16)
-                                                                                    rx_w = rx_w.BitOr(other = tx_st.ToU64())
-                                                                                    // Strict SWI barrier on tx_st BEFORE reusing net_tx_io to send Responder's signed HPA1!
-                                                                                    if tx_st == 0u32 then
-                                                                                        let ann_st = SendActivePersonaAnnounceTo(
-                                                                                            nic_cap = nic_cap, ram = ram, dst_hw = src_hw,
-                                                                                            net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
-                                                                                        rx_w = rx_w.BitOr(other = ann_st.ToU64())
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
+                                                                        tx_key = key_ir,
+                                                                        rx_key = key_ri)
+                                                                    rx_w = rx_w.BitOr(other = c_st.ToU64())
+                                                                    if c_st == 0u16 then
+                                                                        let ann_st = SendActivePersonaAnnounceTo(
+                                                                            nic_cap = nic_cap, ram = ram, dst_hw = src_hw,
+                                                                            net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
+                                                                        rx_w = rx_w.BitOr(other = ann_st.ToU64())
                                                                     end
                                                                 end
                                                             end
                                                         end
                                                     end
-                                                end
-                                            end
-                                            // Always wipe responder ephemeral X25519 secret scratch AFTER handshake steps complete!
-                                            if rx_w == 0u64 then
-                                                rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 40u32))
-                                            else
-                                                rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 40u32))
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                            if not hs_valid then
-                                rx_w = rx_w.BitOr(other = ram.StoreU32(offset = 276u32, value = ram.LoadU32(offset = 276u32) + 1u32))
-                            end
-                        elsif hdr.packet_kind == fcodec.PktHandshakeResp() then
-                            // Initiator step 2: verify ServerHello Ed25519 signature, run X25519 DH, ZEROIZE ephemeral X25519 privkey!
-                            var resp_valid : bool = false
-                            if (plen == 256u16) and (hdr.payload_len == 224u16) then
-                                let p0 = net_rx_io.LoadU32(offset = pay_off + 32u32)
-                                let p1 = net_rx_io.LoadU32(offset = pay_off + 36u32)
-                                let suite_id = p0.BitAnd(other = 0xFFFFu32).ToU16()
-                                let sig_alg = p0.Shr(bits = 16u32).ToU16()
-                                let x25519_len = p1.BitAnd(other = 0xFFFFu32).ToU16()
-                                let mlkem_len = p1.Shr(bits = 16u32).ToU16()
-                                let resp_sid = net_rx_io.LoadU64(offset = pay_off + 40u32)
-                                let remote_node = hjob.ReadHash256FromBuffer(buf = borrow! net_rx_io, offset = pay_off + 64u32)
-                                let framing_ok = ((suite_id == fcodec.SuitePqHybridChaCha()) and ((sig_alg >= 1u16) and (sig_alg <= 3u16))) and ((x25519_len == 32u16) and (mlkem_len == 0u16))
-                                let node_ok = (not remote_node.IsZero()) and ((not remote_node.Equals(other = local_node)) and (resp_sid != 0u64))
-                                if framing_ok and node_ok then
-                                    let sig_verified = VerifyFlipHandshakeSignature(
-                                        crypto_cap = crypto_cap,
-                                        net_rx_io = borrow! net_rx_io,
-                                        pay_off = pay_off,
-                                        remote_node = remote_node,
-                                        net_crypto_io = borrow! net_crypto_io,
-                                        net_crypto_id = net_crypto_id)
-                                    if sig_verified then
-                                        let pidx = pt.FindPeerByNodeId(node_id = remote_node)
-                                        if (pidx >= 0) and (pidx < 4) then
-                                            resp_valid = true
-                                            let peer_off = RamFlipPeersOff() + (pidx.ToU32() * FlipPeerSlotStride())
-                                            let lprv0 = ram.LoadU64(offset = peer_off + 168u32)
-                                            let lprv1 = ram.LoadU64(offset = peer_off + 176u32)
-                                            let lprv2 = ram.LoadU64(offset = peer_off + 184u32)
-                                            let lprv3 = ram.LoadU64(offset = peer_off + 192u32)
-                                            let rpub0 = net_rx_io.LoadU64(offset = pay_off + 128u32)
-                                            let rpub1 = net_rx_io.LoadU64(offset = pay_off + 136u32)
-                                            let rpub2 = net_rx_io.LoadU64(offset = pay_off + 144u32)
-                                            let rpub3 = net_rx_io.LoadU64(offset = pay_off + 152u32)
-                                            if ForceU64x4(a = lprv0, b = lprv1, c = lprv2, d = lprv3) and ForceU64x4(a = rpub0, b = rpub1, c = rpub2, d = rpub3) then
-                                                // Immediately wipe ephemeral X25519 private key from os_ram!
-                                                rx_w = rx_w.BitOr(other = ram.FillZero(offset = peer_off + 168u32, length = 32u32))
-                                                var w_dh2 : u64 = 0u64
-                                                w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 128u32, value = lprv0))
-                                                w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 136u32, value = lprv1))
-                                                w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 144u32, value = lprv2))
-                                                w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 152u32, value = lprv3))
-                                                w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 160u32, value = rpub0))
-                                                w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 168u32, value = rpub1))
-                                                w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 176u32, value = rpub2))
-                                                w_dh2 = w_dh2.BitOr(other = net_crypto_io.StoreU64(offset = 184u32, value = rpub3))
-                                                if w_dh2 == 0u64 then
-                                                    let (dh_st, _) = idhw.CryptoExecDma(
-                                                        crypto_cap = crypto_cap,
-                                                        command = io.CmdCryptoX25519Dh(),
-                                                        in_buf = net_crypto_id,
-                                                        in_offset = 128u32,
-                                                        in_length = 64u32,
-                                                        out_buf = net_crypto_id,
-                                                        out_offset = 192u32,
-                                                        out_capacity = 32u32)
-                                                    if dh_st == 0u32 then
-                                                        let ss = hjob.ReadHash256FromBuffer(buf = borrow! net_crypto_io, offset = 192u32)
-                                                        let (kdf_ok, key_ir, key_ri) = DeriveDirectionalFlipKeys(
-                                                            crypto_cap = crypto_cap,
-                                                            net_crypto_io = borrow! net_crypto_io,
-                                                            net_crypto_id = net_crypto_id,
-                                                            shared_secret = ss)
-                                                        if kdf_ok then
-                                                            let c_st = pt.CompleteClientHandshake(
-                                                                peer_idx = pidx,
-                                                                remote_session_id = resp_sid,
-                                                                sig_verified = sig_verified,
-                                                                tx_key = key_ir,
-                                                                rx_key = key_ri)
-                                                            rx_w = rx_w.BitOr(other = c_st.ToU64())
-                                                            if c_st == 0u16 then
-                                                                let ann_st = SendActivePersonaAnnounceTo(
-                                                                    nic_cap = nic_cap, ram = ram, dst_hw = src_hw,
-                                                                    net_tx_io = borrow! net_tx_io, net_tx_id = net_tx_id, net_tx_gen = net_tx_gen, net_tx_len = net_tx_len)
-                                                                rx_w = rx_w.BitOr(other = ann_st.ToU64())
-                                                            end
-                                                        end
+                                                    if rx_w == 0u64 then
+                                                        rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 40u32))
+                                                    else
+                                                        rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 40u32))
                                                     end
                                                 end
-                                            end
-                                            if rx_w == 0u64 then
-                                                rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 40u32))
-                                            else
-                                                rx_w = rx_w.BitOr(other = ZeroIoBufQwords(buf = borrow! net_crypto_io, offset = 0u32, qword_count = 40u32))
+                                            elsif pt.states[pidx] == frouter.StateEstablished() then
+                                                // Duplicate late ServerHello after we already established: ignore cleanly without touching keys!
+                                                resp_valid = true
                                             end
                                         end
                                     end
@@ -4153,6 +4299,7 @@ func HandleNicRxIfAny
     dma_id : idhw.DmaBuf
     ram : uxhw.UxDmaBuf
     rx_count : u32
+    tick_seq : u32
     local_hw_addr : u64
     net_tx_io : borrow! io.BufferCap
     net_tx_id : u32
@@ -4174,6 +4321,7 @@ yields u64
         ram = ram,
         pt = borrow! pt,
         rx_count = rx_count,
+        tick_seq = tick_seq,
         local_hw_addr = local_hw_addr,
         net_tx_io = borrow! net_tx_io,
         net_tx_id = net_tx_id,
@@ -8577,6 +8725,7 @@ yields u64
             dma_id = dma_id,
             ram = ram,
             rx_count = nic_rx_count,
+            tick_seq = tick_seq,
             local_hw_addr = nic_hw_addr,
             net_tx_io = borrow! net_tx_io,
             net_tx_id = net_tx_id,
