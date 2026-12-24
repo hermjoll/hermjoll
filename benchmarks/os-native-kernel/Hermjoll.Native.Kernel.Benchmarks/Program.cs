@@ -71,7 +71,15 @@ internal static class Program
         {
             var baseImg = BaseKernel.Value;
             var tcb = NativeTcbCatalog.CoreBundle;
-            var serviceSeed = baseImg.MultiBundles.Where(static b => b.Kind == HnbiBundleKind.VerdandiService).ToArray();
+            // Cycle uniformly over the 6 compiled native kernel modules so 1x (size=6) and 8x (size=48)
+            // have identical per-bundle byte/template composition rather than skewing across stdlib vs kernel sizes.
+            var kernelSeed = NativeMicrokernelCatalog.KernelModules
+                .Select(m =>
+                {
+                    var mod = baseImg.ProjectResult.Modules[m.NamespaceName];
+                    return new HnbiBundlePayload(HnbiBundleKind.VerdandiService, mod.LbcBytes, mod.ContainerHash);
+                })
+                .ToArray();
 
             var bundles = new List<HnbiBundlePayload>(size + 1)
             {
@@ -82,7 +90,7 @@ internal static class Program
 
             for (var i = 0; i < size; i++)
             {
-                var templateBundle = serviceSeed[i % serviceSeed.Length];
+                var templateBundle = kernelSeed[i % kernelSeed.Length];
                 bundles.Add(templateBundle);
                 services.Add(new HbmfServiceEntry(
                     string.Create(CultureInfo.InvariantCulture, $"NativeSvc_{i}"),
