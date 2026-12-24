@@ -73,11 +73,13 @@ The [`docs/`](./docs/) directory is an **Obsidian vault** containing the project
    ```bash
    # Terminal 1 (binds first free discovery port in 4318..4325):
    dotnet run --project os/desktop/Hermjoll.NativeDesktop/Hermjoll.NativeDesktop.csproj \
-     -c Release -- --boot-image ./hermjoll-os.hnbi --trust-anchor ./hermjoll-os.trust --disk-image /tmp/node1.hdsk
+     -c Release -- --boot-image ./hermjoll-os.hnbi --trust-anchor ./hermjoll-os.trust --disk-image /tmp/node1.hdsk \
+     --relay relay-eu-central.hermjoll.net:4318
 
    # Terminal 2 (auto-discovers Terminal 1 over loopback UDP & establishes a PQ-FLIP session):
    dotnet run --project os/desktop/Hermjoll.NativeDesktop/Hermjoll.NativeDesktop.csproj \
-     -c Release -- --boot-image ./hermjoll-os.hnbi --trust-anchor ./hermjoll-os.trust --disk-image /tmp/node2.hdsk
+     -c Release -- --boot-image ./hermjoll-os.hnbi --trust-anchor ./hermjoll-os.trust --disk-image /tmp/node2.hdsk \
+     --relay relay-eu-central.hermjoll.net:4318
    ```
 
    Each machine starts at the Flow B login screen (create a new Persona on a fresh disk or search/unlock an existing one). Shutting down and re-launching with the same `--disk-image` cold-boots from disk, preserves your Personas, encrypted Vault, Gallery layout, Contacts, Messages, and Notes, and automatically reconnects to peers.

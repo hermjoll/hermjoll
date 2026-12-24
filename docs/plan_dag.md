@@ -3,22 +3,23 @@
 Tentative three-level development plan for the Hermjoll computing system
 (Verdandi language, Laeradr tiled interaction-net processor, simulated hardware
 and content-addressed networking, HermjollOS capability microkernel, 3D spatial
-UX, desktop experience polish, full self-hosting on Laeradr silicon, and legal,
-ethical & governance foundations), organized into strictly nested architectural
-rings (`R0`–`R9`).
+UX, desktop experience polish, full self-hosting on Laeradr silicon, legal,
+ethical & governance foundations, and initial deployment/operations), organized
+into strictly nested architectural rings (`R0`–`R10`).
 
 Design decisions are intentionally deferred into explicit specification and ADR
 tasks whose outputs live in the Obsidian vault under `docs/Specs/` so humans
 can read and navigate the evolving architecture directly.
 
-Current wave: Wave 42 Sealed (All 62/62 Milestones Done across Rings R0–R9!)
+Current wave: Wave 43 Ready (Ring R10 — Initial Deployment & Operations: R10-01 Ready)
 
 ## Status
 
-### Wave 42 Sealed — `R9-07` (`Done`) — Ring `R9` (`7/7`) & All `62/62` Hermjoll Milestones Sealed!
+### Wave 43 Ready — Ring `R10` (`Initial Deployment & Operations`) Opened (`R10-01` Ready)
 
-- **Completed (`R0-01`..`R9-07`):** **`62/62` milestones (`196/196` tasks) `Done:`** across all **`10/10` architectural rings (`R0`–`R9`)**!
-- **Active / Ready:** None — Ring `R9` (`Legal, Ethical & Governance Foundations`) and the complete ten-ring roadmap (`R0`–`R9`) are sealed (`Done:`). Ready for next human-architect refinement or Ring `R10`.
+- **Completed (`R0-01`..`R9-07`):** **`62/63` milestones (`196/199` tasks) `Done:`** across completed rings **`R0`–`R9`**.
+- **Active:** None.
+- **Ready (Wave 43):** `R10-01` (GitHub Actions build, self-contained publish, and atomic Hetzner Cloud deployment workflow for headless `Hermjoll.FlipRelay`).
 
 ## Rings
 
@@ -34,6 +35,7 @@ Current wave: Wave 42 Sealed (All 62/62 Milestones Done across Rings R0–R9!)
 | R7 | Native Self-Hosted HermjollOS on Laeradr ChipSimulator |
 | R8 | UX Refinements & Native Polish |
 | R9 | Legal, Ethical & Governance Foundations |
+| R10 | Initial Deployment & Operations |
 
 ## Items by level
 
@@ -101,6 +103,7 @@ Current wave: Wave 42 Sealed (All 62/62 Milestones Done across Rings R0–R9!)
 | 37 | R9-05 | Done: Implement Option A Domain-scoped 3-of-5 ComplianceAnchor, HLGC LegalReadCap, 7-day StorageEpochKey rotation, and UX transparency disclosure natively in Verdandi | L | yes | R9-02 | `os-native/identity/`, `os-native/microkernel/`, `os-native/ux-shell/` |
 | 37 | R9-06 | Done: Implement HDP3 discovery, FLIP version negotiation, NetworkId/NetworkEpoch separation, 3-of-5 Steward HESN, and Selective Local Archive Import across native stack and FlipRelay | L | yes | R9-03 | `os-native/network/`, `os/relay/`, `laeradr/peripherals/Laeradr.Peripherals/Nic/`, `benchmarks/os-native-net-persist/` |
 | 38 | R9-07 | Done: Integrate Ring R9 governance primitives into signed HNBI boot image and verify anti-abuse, legal-process, epoch-reset acceptance, Gate 1, and 1x->8x scaling | M | yes | R9-04, R9-05, R9-06 | `os-native/boot-image/`, `tests/native-os-acceptance/` |
+| 39 | R10-01 | Create GitHub Actions workflow to build, test, package, and deploy headless Hermjoll.FlipRelay to Hetzner Cloud | M | no | R9-07 | `.github/workflows/deploy-relay.yml`, `tooling/scripts/deploy-relay-hetzner.sh`, `docs/Planning/Hetzner Cloud FLIP Relay Setup.md` |
 
 ## Module sub-DAGs
 
@@ -302,6 +305,9 @@ Current wave: Wave 42 Sealed (All 62/62 Milestones Done across Rings R0–R9!)
 | R9-06 | protocol-reset-bench | Done: Verify cross-epoch quarantine, MITM downgrade defense, anti-amplification version advisory, forged HESN rejection, and 1x->8x scaling benchmarks | relay-epoch-and-sunset | `os-native/network/`, `os/relay/`, `benchmarks/os-native-net-persist/` |
 | R9-07 | r9-boot-image-wire | Done: Integrate Ring R9 storage economics, legal-process primitives, and NetworkEpoch/StewardTrustAnchor into signed HNBI boot image and NativeBootTrustAnchor | none | `os-native/boot-image/` |
 | R9-07 | r9-acceptance-gate | Done: Run full-stack on-chip acceptance suite for anti-abuse storage, legal-process negative controls, and multi-node epoch reset plus Gate 1 zero-C#-OS-logic and 1x->8x scaling | r9-boot-image-wire | `tests/native-os-acceptance/` |
+| R10-01 | relay-publish-workflow | Create GitHub Actions workflow (.github/workflows/deploy-relay.yml) with manual/tag triggers, FlipRelay tests, linux-x64 and linux-arm64 self-contained single-file publish, and SHA-256 artifact checksums | none | `.github/workflows/deploy-relay.yml` |
+| R10-01 | relay-hetzner-deploy | Implement atomic SSH/SCP Hetzner deployment script with pinned known_hosts, optional ephemeral HCLOUD_TOKEN SSH firewall pinhole, systemd restart, loopback /healthz verification, and automatic rollback | relay-publish-workflow | `.github/workflows/deploy-relay.yml`, `tooling/scripts/deploy-relay-hetzner.sh` |
+| R10-01 | relay-deploy-verify | Validate workflow YAML/shell hygiene, verify local linux-x64/linux-arm64 self-contained publish & binary smoke tests (--help, /healthz, --network-epoch), check zero secrets in repo, and sync Hetzner runbook | relay-hetzner-deploy | `.github/workflows/deploy-relay.yml`, `tooling/scripts/deploy-relay-hetzner.sh`, `docs/Planning/Hetzner Cloud FLIP Relay Setup.md` |
 
 ## Completion log
 
