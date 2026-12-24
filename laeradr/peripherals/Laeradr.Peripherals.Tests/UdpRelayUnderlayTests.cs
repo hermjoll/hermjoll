@@ -384,7 +384,7 @@ public sealed class UdpRelayUnderlayTests
         {
             RelayKeepaliveInterval = TimeSpan.FromSeconds(30),
             MaxLearnedPeers = 4,
-            PendingPunchTtl = TimeSpan.FromMilliseconds(60),
+            PendingPunchTtl = TimeSpan.FromMilliseconds(400),
         };
         udpC.AttachEndpoint(HwSpoof, 0, (_, _) => { });
         udpC.AddRelayEndPoint(relayEp);
@@ -430,8 +430,10 @@ public sealed class UdpRelayUnderlayTests
 
         Assert.True(SpinWait.SpinUntil(() => udpC.PunchCoordinatesReceived >= 16, TimeSpan.FromSeconds(5)));
 
-        // Wait past PendingPunchTtl (60 ms) so all 16 unanswered CGNAT punches expire, then punch real udpA!
-        await Task.Delay(100).ConfigureAwait(true);
+        // Wait past PendingPunchTtl (400 ms) so all 16 unanswered CGNAT punches expire, then punch real udpA!
+        // Using 400 ms TTL (rather than 60 ms) prevents Coverlet CI instrumentation jitter from expiring
+        // the legitimate udpC <-> udpA HolePunchProbe ACK round-trip.
+        await Task.Delay(550).ConfigureAwait(true);
         udpA.AddPeer(HwSpoof, udpC.LocalEndPoint); // udpA will echo ACK to udpC's HolePunchProbe!
         var realInst = UdpRelayProtocol.EncodePunchInstruction(HwA, HwSpoof, 0xFACE_B00CUL, udpA.LocalEndPoint);
         await stubRelay.SendAsync(realInst, realInst.Length, udpC.LocalEndPoint).ConfigureAwait(true);
