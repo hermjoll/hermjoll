@@ -76,8 +76,8 @@ In Hetzner Cloud Console → **Firewalls → Create Firewall**, name it `hermjol
 | **Inbound** | `TCP` | `22` | Your static admin IP/CIDR *(or `Any` — see note below)* | SSH admin & CI deploy (key-only, root & password login disabled) |
 
 > **SSH & GitHub Actions note:** GitHub-hosted runners use rotating public IPs. You have two clean choices:
-> - **Locked-down (recommended):** Restrict `TCP 22` to your own IP/VPN at rest, and give the `R10-01` workflow `HCLOUD_TOKEN` + `HCLOUD_FIREWALL_ID` secrets so it temporarily adds `<runner-ip>/32 -> TCP 22` before deploy and removes it in an `if: always()` cleanup step.
-> - **Simple starter:** Leave `TCP 22` open to `Any` with `PasswordAuthentication no`, `PermitRootLogin no`, `fail2ban`, and the locked-down `hermjoll-deploy` user below.
+> - **Locked-down (recommended):** Restrict `TCP 22` to your own IP/VPN at rest, and configure the `production-relay` GitHub Environment with the `HCLOUD_TOKEN` secret and `HCLOUD_FIREWALL_ID` variable so `tooling/scripts/deploy-relay-hetzner.sh` temporarily adds `<runner-ip>/32 -> TCP 22` before deploy and unconditionally removes only that rule in its `EXIT` trap (even if `scp`/`ssh` fails).
+> - **Simple starter:** Leave `TCP 22` open to `Any` with `PasswordAuthentication no`, `PermitRootLogin no`, `fail2ban`, and the locked-down `hermjoll-deploy` user below. (If `TCP 22` is already open to `0.0.0.0/0` or the runner IP, the deploy script detects it automatically and skips modifying the firewall.)
 
 ### Step 3: Provision the VM with `cloud-init`
 
@@ -110,14 +110,14 @@ users:
 
   - name: hermjoll-deploy
     shell: /bin/bash
-    home: /home/hermjoll-deploy
+    homedir: /home/hermjoll-deploy
     ssh_authorized_keys:
       - <PASTE_CONTENT_OF_hermjoll_relay_ci_deploy.pub>
 
   - name: hermjoll-relay
     system: true
     shell: /usr/sbin/nologin
-    home: /var/lib/hermjoll-relay
+    homedir: /var/lib/hermjoll-relay
 
 write_files:
   - path: /etc/sysctl.d/99-hermjoll-relay.conf
@@ -164,6 +164,7 @@ write_files:
       User=hermjoll-relay
       Group=hermjoll-relay
       WorkingDirectory=/var/lib/hermjoll-relay
+      Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/hermjoll-relay/.net
       EnvironmentFile=/etc/hermjoll-relay/relay.env
       ExecStart=/opt/hermjoll-relay/Hermjoll.FlipRelay \
         --bind-address ${BIND_ADDRESS} \
@@ -211,20 +212,50 @@ write_files:
       TARGET_BIN="${TARGET_DIR}/${BIN_NAME}"
       PREV_BIN="${TARGET_DIR}/${BIN_NAME}.prev"
 
-      if [[ ! -f "${STAGED_BIN}" || ! -f "${SHA_FILE}" ]]; then
-        echo "ERROR: Missing staged binary or sha256 file in ${STAGE_DIR}" >&2
+      if [[ -L "${STAGE_DIR}" || ! -d "${STAGE_DIR}" ]]; then
+        echo "ERROR: Invalid staging directory ${STAGE_DIR}" >&2
+        exit 1
+      fi
+      if [[ -L "${STAGED_BIN}" || ! -f "${STAGED_BIN}" || -L "${SHA_FILE}" || ! -f "${SHA_FILE}" ]]; then
+        echo "ERROR: Missing or symlinked staged binary or sha256 file in ${STAGE_DIR}" >&2
         exit 1
       fi
 
-      (cd "${STAGE_DIR}" && sha256sum -c "${BIN_NAME}.sha256")
-      chmod 0755 "${STAGED_BIN}"
-      "${STAGED_BIN}" --help >/dev/null
+      WORK_DIR="$(mktemp -d)"
+      chmod 0700 "${WORK_DIR}"
+      cleanup_work() {
+        rm -rf "${WORK_DIR}"
+      }
+      trap cleanup_work EXIT
+
+      cp --no-dereference "${STAGED_BIN}" "${WORK_DIR}/${BIN_NAME}"
+      cp --no-dereference "${SHA_FILE}" "${WORK_DIR}/${BIN_NAME}.sha256"
+
+      if [[ -L "${WORK_DIR}/${BIN_NAME}" || ! -f "${WORK_DIR}/${BIN_NAME}" \
+        || -L "${WORK_DIR}/${BIN_NAME}.sha256" || ! -f "${WORK_DIR}/${BIN_NAME}.sha256" ]]; then
+        echo "ERROR: Staged artifact is not a regular file" >&2
+        exit 1
+      fi
+
+      if [[ "$(wc -l < "${WORK_DIR}/${BIN_NAME}.sha256")" -ne 1 ]] \
+        || ! grep -Eq '^[0-9a-fA-F]{64} [ *]Hermjoll\.FlipRelay$' "${WORK_DIR}/${BIN_NAME}.sha256"; then
+        echo "ERROR: Invalid sha256 checksum file format" >&2
+        exit 1
+      fi
+
+      (cd "${WORK_DIR}" && sha256sum -c "${BIN_NAME}.sha256")
+
+      install -o root -g root -m 0755 "${WORK_DIR}/${BIN_NAME}" "${TARGET_BIN}.new"
+      if ! runuser -u hermjoll-relay -- env DOTNET_BUNDLE_EXTRACT_BASE_DIR=/var/lib/hermjoll-relay/.net "${TARGET_BIN}.new" --help >/dev/null; then
+        rm -f "${TARGET_BIN}.new"
+        echo "ERROR: Unprivileged --help check failed for staged binary" >&2
+        exit 1
+      fi
 
       if [[ -f "${TARGET_BIN}" ]]; then
         cp -f "${TARGET_BIN}" "${PREV_BIN}"
       fi
 
-      install -o hermjoll-relay -g hermjoll-relay -m 0755 "${STAGED_BIN}" "${TARGET_BIN}.new"
       mv -f "${TARGET_BIN}.new" "${TARGET_BIN}"
 
       systemctl daemon-reload
@@ -255,8 +286,11 @@ write_files:
 
 runcmd:
   - sysctl --system
-  - mkdir -p /opt/hermjoll-relay /var/lib/hermjoll-relay /var/lib/hermjoll-deploy/staging
-  - chown -R hermjoll-relay:hermjoll-relay /opt/hermjoll-relay /var/lib/hermjoll-relay
+  - mkdir -p /opt/hermjoll-relay /var/lib/hermjoll-relay/.net /var/lib/hermjoll-deploy/staging
+  - chown root:root /opt/hermjoll-relay
+  - chmod 0755 /opt/hermjoll-relay
+  - chown -R hermjoll-relay:hermjoll-relay /var/lib/hermjoll-relay
+  - chmod 0750 /var/lib/hermjoll-relay /var/lib/hermjoll-relay/.net
   - chown -R hermjoll-deploy:hermjoll-deploy /var/lib/hermjoll-deploy
   - systemctl enable --now fail2ban
   - systemctl daemon-reload
@@ -329,15 +363,63 @@ ssh -i ~/.ssh/hermjoll_relay_ci_deploy \
 
 ## 4. GitHub Actions CI/CD Secrets & Variables Contract (`R10-01`)
 
-To let the `R10-01` GitHub Actions workflow (`.github/workflows/deploy-relay.yml`) build and deploy automatically without storing any credentials in the repository, create a GitHub Environment named **`production-relay`** (Settings → Environments → New environment) with:
+The automated build, verification, packaging, and Hetzner deployment workflow lives in:
+
+- **Workflow:** `.github/workflows/deploy-relay.yml` (**`Deploy FLIP Relay (Hetzner Cloud)`**)
+- **Deploy script:** `tooling/scripts/deploy-relay-hetzner.sh`
+- **Offline verification & negative-control test suite:** `tooling/scripts/test-deploy-relay-hetzner.py`
+
+### Triggers & Manual Inputs
+
+| Trigger / Input | Type / Pattern | Default | Behavior |
+|---|---|---|---|
+| **Tag push** | `relay-v*` | — | Runs `build-and-package`, then deploys to all hosts in `RELAY_HOSTS_JSON` via `production-relay`. |
+| **`workflow_dispatch` → `target_host`** | `string` | `""` | Optional relay `name` or `host` from `RELAY_HOSTS_JSON`. Empty deploys all configured hosts sequentially. |
+| **`workflow_dispatch` → `dry_run`** | `boolean` | `false` | Runs unit tests, deploy-script self-tests, `linux-x64` + `linux-arm64` single-file publish, and loopback `/healthz` + `/metrics` smoke test without running `deploy-hetzner`. |
+| **`workflow_dispatch` → `skip_firewall_pinhole`** | `boolean` | `false` | Skips the ephemeral Hetzner Cloud Firewall `TCP/22` pinhole even when `HCLOUD_TOKEN` and `HCLOUD_FIREWALL_ID` are configured. |
+
+### `production-relay` Environment Secrets & Variables
+
+Create a GitHub Environment named **`production-relay`** (Settings → Environments → New environment; optionally require manual reviewer approval) with:
 
 | Kind | Name | Value |
 |---|---|---|
 | **Secret** | `RELAY_SSH_PRIVATE_KEY` | Contents of `~/.ssh/hermjoll_relay_ci_deploy` (dedicated deploy-only Ed25519 private key) |
-| **Secret** | `RELAY_HOSTS_JSON` | JSON array of target nodes, e.g. `[{"name":"relay-us-west","host":"relay-us-w.hermjoll.example","port":22,"user":"hermjoll-deploy","rid":"linux-x64"}]` |
-| **Secret** | `RELAY_SSH_KNOWN_HOSTS` | Output of `ssh-keyscan -t ed25519 <host>` for each target relay (strict host-key verification) |
+| **Secret** | `RELAY_HOSTS_JSON` | JSON array of target nodes (see schema below) |
+| **Secret** | `RELAY_SSH_KNOWN_HOSTS` | Output of `ssh-keyscan -t ed25519 <host>` for each target relay (strict `StrictHostKeyChecking=yes` verification) |
 | **Secret** *(optional)* | `HCLOUD_TOKEN` | Hetzner Cloud API token for ephemeral `TCP 22` firewall pinhole during deploy |
 | **Variable** *(optional)* | `HCLOUD_FIREWALL_ID` | Numeric Hetzner Cloud Firewall ID of `hermjoll-flip-relay` |
+
+### `RELAY_HOSTS_JSON` Entry Schema
+
+```json
+[
+  {
+    "name": "relay-us-west",
+    "host": "relay-us-w.hermjoll.example",
+    "port": 22,
+    "user": "hermjoll-deploy",
+    "rid": "linux-x64",
+    "address_family": "ipv4"
+  }
+]
+```
+
+| Field | Required | Default | Allowed Values / Notes |
+|---|---|---|---|
+| `name` | Yes | — | Logical node label matching `^[A-Za-z0-9._-]{1,64}$` (cannot start with `-`). Usable with `target_host`. |
+| `host` | Yes | — | DNS hostname, IPv4, or IPv6 literal (strictly validated; no whitespace or shell metacharacters). Usable with `target_host`. |
+| `port` | No | `22` | Integer in `1..65535`. |
+| `user` | No | `"hermjoll-deploy"` | POSIX username matching `^[a-z_][a-z0-9_-]{0,31}$`. |
+| `rid` | No | `"linux-x64"` | `"linux-x64"` (`CPX11`/`CX22`) or `"linux-arm64"` (`CAX11`). |
+| `address_family` | No | `"ipv4"` | `"ipv4"` (`ssh -4`/`scp -4`, recommended default so GitHub IPv4 runners and IPv4 firewall pinholes never stall on IPv6), `"ipv6"` (`-6`), or `"any"`. |
+
+### Operational & Safety Guarantees
+
+- **Non-canceling concurrency:** Concurrency group `deploy-relay-production` sets `cancel-in-progress: false` so an in-flight binary swap is never interrupted mid-deployment.
+- **Pre-flight fail-closed checks:** `deploy-relay-hetzner.sh` validates all secrets, host entries, and local `sha256sum -c Hermjoll.FlipRelay.sha256` checksums before contacting the Hetzner API or initiating SSH.
+- **Atomic rolling rollout:** Hosts are updated sequentially. Each host runs `sudo -n /usr/local/sbin/hermjoll-relay-install` and must emit `DEPLOY_OK` with exit status `0`, after which `/var/lib/hermjoll-deploy/staging/` is cleaned up. If any host fails health checks, it automatically rolls back to `Hermjoll.FlipRelay.prev` and the workflow aborts before touching remaining hosts.
+- **Safe ephemeral firewall pinhole:** When enabled and `TCP/22` does not already cover the runner IPv4, the script appends a uniquely tagged rule (`gh-deploy-relay-<run_id>`) for `<runner-ip>/32`, then on `EXIT` re-fetches current rules (preserving concurrent manual edits) and removes only its own tagged rule alongside wiping the temporary `0700` SSH key directory.
 
 ---
 

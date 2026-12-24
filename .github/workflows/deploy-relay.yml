@@ -1,0 +1,181 @@
+name: Deploy FLIP Relay (Hetzner Cloud)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_host:
+        description: Optional relay name or hostname from RELAY_HOSTS_JSON (empty deploys all configured hosts)
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: Build, test, publish, and smoke-test binaries without deploying to Hetzner
+        required: false
+        default: false
+        type: boolean
+      skip_firewall_pinhole:
+        description: Skip ephemeral Hetzner Cloud Firewall TCP/22 pinhole even when HCLOUD_TOKEN is configured
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "relay-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-relay-production
+  cancel-in-progress: false
+
+jobs:
+  build-and-package:
+    name: Build, Test & Package Relay Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'Directory.Packages.props', 'Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Run FlipRelay unit tests (Release)
+        run: dotnet test os/relay/Hermjoll.FlipRelay.Tests/Hermjoll.FlipRelay.Tests.csproj --configuration Release
+
+      - name: Run offline deploy script self-tests
+        run: python3 tooling/scripts/test-deploy-relay-hetzner.py
+
+      - name: Publish self-contained single-file relay binaries (linux-x64 and linux-arm64)
+        run: |
+          set -euo pipefail
+          for rid in linux-x64 linux-arm64; do
+            out_dir="artifacts/relay/${rid}"
+            rm -rf "${out_dir}"
+            dotnet publish os/relay/Hermjoll.FlipRelay/Hermjoll.FlipRelay.csproj \
+              -c Release \
+              -r "${rid}" \
+              --self-contained true \
+              -p:PublishSingleFile=true \
+              -p:IncludeNativeLibrariesForSelfExtract=true \
+              -p:DebugType=none \
+              -p:DebugSymbols=false \
+              -o "${out_dir}"
+            # Keep artifact directory spotless: single-file binary + SHA-256 checksum only
+            find "${out_dir}" -maxdepth 1 -type f ! -name 'Hermjoll.FlipRelay' -delete
+            chmod 0755 "${out_dir}/Hermjoll.FlipRelay"
+            (cd "${out_dir}" && sha256sum Hermjoll.FlipRelay > Hermjoll.FlipRelay.sha256)
+            ls -lh "${out_dir}"
+          done
+
+      - name: Smoke-test published linux-x64 relay binary on loopback
+        run: |
+          set -euo pipefail
+          bin_dir="artifacts/relay/linux-x64"
+          (cd "${bin_dir}" && sha256sum -c Hermjoll.FlipRelay.sha256)
+
+          help_out="$("${bin_dir}/Hermjoll.FlipRelay" --help)"
+          printf '%s\n' "${help_out}"
+          grep -Fq -- "--network-epoch" <<< "${help_out}"
+
+          relay_pid=""
+          cleanup_smoke() {
+            if [[ -n "${relay_pid}" ]] && kill -0 "${relay_pid}" 2>/dev/null; then
+              kill -TERM "${relay_pid}" 2>/dev/null || true
+              wait "${relay_pid}" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_smoke EXIT
+
+          "${bin_dir}/Hermjoll.FlipRelay" \
+            --bind-address 127.0.0.1 \
+            --listen-udp 0 \
+            --alt-udp 0 \
+            --network-id HMJ1 \
+            --network-epoch 1 \
+            --metrics-bind 127.0.0.1:19108 &
+          relay_pid=$!
+
+          healthy=0
+          for _ in $(seq 1 30); do
+            if ! kill -0 "${relay_pid}" 2>/dev/null; then
+              echo "ERROR: Hermjoll.FlipRelay exited prematurely during loopback smoke test." >&2
+              exit 1
+            fi
+            health_body="$(curl -fsS --max-time 2 http://127.0.0.1:19108/healthz 2>/dev/null || true)"
+            if [[ "${health_body}" == "ok" ]]; then
+              healthy=1
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [[ "${healthy}" -ne 1 ]]; then
+            echo "ERROR: /healthz did not return exact body 'ok' within 15s." >&2
+            exit 1
+          fi
+
+          metrics_body="$(curl -fsS --max-time 2 http://127.0.0.1:19108/metrics)"
+          if ! grep -Fq "hermjoll_relay_active_peers" <<< "${metrics_body}" \
+            || ! grep -Fq "hermjoll_relay_epoch_mismatch_dropped_total" <<< "${metrics_body}"; then
+            echo "ERROR: /metrics did not contain expected hermjoll_relay_* Prometheus metrics." >&2
+            printf '%s\n' "${metrics_body}" >&2
+            exit 1
+          fi
+
+          kill -TERM "${relay_pid}"
+          relay_rc=0
+          wait "${relay_pid}" || relay_rc=$?
+          relay_pid=""
+          if [[ "${relay_rc}" -ne 0 ]]; then
+            echo "ERROR: Hermjoll.FlipRelay exited with non-zero status ${relay_rc} on SIGTERM." >&2
+            exit 1
+          fi
+          echo "Loopback smoke test passed: checksum, --help, /healthz, /metrics, and SIGTERM clean exit verified."
+
+      - name: Upload published relay binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermjoll-flip-relay-binaries
+          path: artifacts/relay/
+          retention-days: 14
+          if-no-files-found: error
+
+  deploy-hetzner:
+    name: Deploy to Hetzner Cloud
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    environment: production-relay
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download published relay binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: hermjoll-flip-relay-binaries
+          path: artifacts/relay
+
+      - name: Deploy relay binaries to Hetzner Cloud
+        env:
+          ARTIFACTS_DIR: artifacts/relay
+          RELAY_SSH_PRIVATE_KEY: ${{ secrets.RELAY_SSH_PRIVATE_KEY }}
+          RELAY_SSH_KNOWN_HOSTS: ${{ secrets.RELAY_SSH_KNOWN_HOSTS }}
+          RELAY_HOSTS_JSON: ${{ secrets.RELAY_HOSTS_JSON }}
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          HCLOUD_FIREWALL_ID: ${{ vars.HCLOUD_FIREWALL_ID }}
+          TARGET_HOST: ${{ inputs.target_host }}
+          SKIP_FIREWALL_PINHOLE: ${{ inputs.skip_firewall_pinhole }}
+          GITHUB_RUN_ID_TAG: ${{ github.run_id }}
+        run: ./tooling/scripts/deploy-relay-hetzner.sh
